@@ -654,3 +654,38 @@ func TestWardenSneakAdvancementTouchMobCombatAndPersistence(t *testing.T) {
 		t.Fatal("expected ClearWardenSuspect to remove suspect entry")
 	}
 }
+
+func TestWardenAngerByUUIDJSONPersistence(t *testing.T) {
+	srv := newSurvivalTestServer(t)
+	feetY := float64(world.FlatSurfaceY + 1)
+	wardenID, err := srv.SpawnWarden(world.DimensionOverworld, 10.5, feetY, 10.5, false)
+	if err != nil {
+		t.Fatalf("SpawnWarden: %v", err)
+	}
+
+	u := [16]byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}
+	mgr := srv.wardenManager()
+	mgr.mu.Lock()
+	if mgr.wardens[wardenID].AngerByUUID == nil {
+		mgr.wardens[wardenID].AngerByUUID = make(map[[16]byte]int)
+	}
+	mgr.wardens[wardenID].AngerByUUID[u] = 95
+	mgr.mu.Unlock()
+
+	savePath := filepath.Join(t.TempDir(), "wardens.json")
+	if err := srv.SaveWardensFile(savePath); err != nil {
+		t.Fatalf("SaveWardensFile: %v", err)
+	}
+
+	srv2 := newSurvivalTestServer(t)
+	if err := srv2.LoadWardensFile(savePath); err != nil {
+		t.Fatalf("LoadWardensFile: %v", err)
+	}
+	loaded, ok := srv2.GetWardenState(wardenID)
+	if !ok {
+		t.Fatalf("expected Warden %d to be restored", wardenID)
+	}
+	if got := loaded.AngerByUUID[u]; got != 95 {
+		t.Fatalf("restored AngerByUUID[%x] = %d, want 95", u, got)
+	}
+}

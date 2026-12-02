@@ -1,12 +1,14 @@
 package server
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"regionio/internal/protocol"
@@ -281,7 +283,53 @@ type WardenState struct {
 	ActiveTargetIsPlayer bool
 	ClientAngerLevel     int
 	Suspects             map[int32]*WardenSuspectEntry
-	AngerByUUID          map[[16]byte]int
+	AngerByUUID          map[[16]byte]int `json:"-"`
+}
+
+type wardenStateJSON struct {
+	wardenStateAlias
+	AngerByUUID map[string]int `json:"AngerByUUID,omitempty"`
+}
+
+type wardenStateAlias WardenState
+
+// MarshalJSON encodes WardenState with AngerByUUID keys serialized as 32-char
+// lowercase hex strings so encoding/json does not fail on map[[16]byte]int.
+func (w WardenState) MarshalJSON() ([]byte, error) {
+	wire := wardenStateJSON{
+		wardenStateAlias: wardenStateAlias(w),
+	}
+	if len(w.AngerByUUID) > 0 {
+		wire.AngerByUUID = make(map[string]int, len(w.AngerByUUID))
+		for u, anger := range w.AngerByUUID {
+			wire.AngerByUUID[hex.EncodeToString(u[:])] = anger
+		}
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes WardenState and parses hex/dashed UUID keys back into
+// AngerByUUID.
+func (w *WardenState) UnmarshalJSON(data []byte) error {
+	var wire wardenStateJSON
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*w = WardenState(wire.wardenStateAlias)
+	if len(wire.AngerByUUID) > 0 {
+		w.AngerByUUID = make(map[[16]byte]int, len(wire.AngerByUUID))
+		for k, anger := range wire.AngerByUUID {
+			clean := strings.ReplaceAll(strings.TrimSpace(k), "-", "")
+			b, err := hex.DecodeString(clean)
+			if err != nil || len(b) != 16 {
+				continue
+			}
+			var u [16]byte
+			copy(u[:], b)
+			w.AngerByUUID[u] = anger
+		}
+	}
+	return nil
 }
 
 // Clone returns a deep copy of w (including cloned Suspects and AngerByUUID maps).

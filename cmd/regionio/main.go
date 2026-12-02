@@ -97,6 +97,9 @@ func main() {
 	if err := srv.SaveAll(); err != nil {
 		log.Error("saving world", "err", err)
 	}
+	if srv.Chunks() != nil {
+		srv.Chunks().Close()
+	}
 	if srv.Store() != nil {
 		srv.Store().Close()
 	}
