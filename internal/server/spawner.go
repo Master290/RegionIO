@@ -39,19 +39,23 @@ func (s *Server) entityTracker() *EntityTracker {
 // Cache.StartAutosave's convention: these are background loops that have to be
 // able to report a failure nobody is waiting on.
 func (s *Server) StartSpawning(ctx context.Context, log *slog.Logger) {
-	_ = s.LoadAllMaps()
-	_ = s.LoadScoreboardFile()
-	_ = s.LoadBossBarsFile()
-	_ = s.LoadSignsAndLecternsFile()
-	_ = s.LoadBannersFile()
-	_ = s.LoadDragonFightFile()
-	_ = s.LoadRaids()
-	_ = s.LoadBrewingStands()
+	if !s.startupLoaded.Swap(true) {
+		_ = s.LoadAllMaps()
+		_ = s.LoadScoreboardFile()
+		_ = s.LoadBossBarsFile()
+		_ = s.LoadSignsAndLecternsFile()
+		_ = s.LoadBannersFile()
+		_ = s.LoadDragonFightFile()
+		_ = s.LoadRaids()
+		_ = s.LoadBrewingStands()
+	}
+	s.spawningActive.Add(1)
 	go s.entityTickLoop(ctx, log)
 	go s.mobSpawnLoop(ctx)
 }
 
 func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
+	defer s.spawningActive.Add(-1)
 	ticker := time.NewTicker(50 * time.Millisecond) // 20 TPS
 	defer ticker.Stop()
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -98,6 +102,8 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			s.TickVillagers()
 			s.TickRaids()
 			s.TickMaps()
+			s.TickExperienceOrbs()
+			s.TickTrialSpawnersAndVaults()
 			tracker.TickAndBroadcast(s, rng)
 		}
 	}

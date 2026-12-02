@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"math"
 	"sync"
@@ -66,9 +67,9 @@ func (h *handler) beginPlay() error {
 	}
 
 	h.srv.SetPlayerViewDistance(session, h.visibilityRadius())
-	if rawInfo, ok := pendingHandlerClientInfo.LoadAndDelete(h); ok {
-		info := rawInfo.(server.ClientInformationState)
-		h.srv.SetPlayerClientInformation(session, info, false)
+	if h.hasClientInfo {
+		h.srv.SetPlayerClientInformation(session, h.clientInfo, false)
+		h.hasClientInfo = false
 	}
 	snap := session.Snapshot()
 	startCX := int32(int64(math.Floor(snap.X)) >> 4)
@@ -178,7 +179,7 @@ func (h *handler) beginPlay() error {
 	h.streamer.requestRecenter(startCX, startCZ)
 	go h.keepAliveLoop()
 	go h.entitySyncLoop()
-	go h.serverTickLoop()
+	h.startServerTickLoop()
 	return nil
 }
 
@@ -554,88 +555,196 @@ func (h *handler) entitySyncLoop() {
 	}
 }
 
-var activeServerTickLoops sync.Map // map[*server.Server]bool
+var (
+	activeServerTickLoops sync.Map // map[*server.Server]chan struct{}
+	serverTickMu          sync.Mutex
+	serverTickControllers = make(map[*server.Server]*serverTickController)
+)
 
-// serverTickLoop drives the 20 TPS brewing stand, world border, jukebox, random
-// block, and status effect ticks for h.srv while at least one play connection is active.
-func (h *handler) serverTickLoop() {
-	if h.srv == nil {
+type serverTickController struct {
+	refs     int
+	stopCh   chan struct{} // closed when refs reaches 0 or server stops
+	loopDone chan struct{} // closed when runServerTickLoop exits
+	stopped  bool
+}
+
+// startServerTickLoop ensures a single 20 TPS server tick loop is running for
+// h.srv and stays alive as long as at least one play connection on h.srv is
+// active (and h.srv.StopCh() has not closed), independent of whether the first
+// joining player disconnects.
+func (h *handler) startServerTickLoop() {
+	if h == nil || h.srv == nil {
 		return
 	}
-	loopDone := make(chan struct{})
-	if _, loaded := activeServerTickLoops.LoadOrStore(h.srv, loopDone); loaded {
+	if h.ctx != nil && h.ctx.Err() != nil {
 		return
 	}
+	srv := h.srv
+	select {
+	case <-srv.StopCh():
+		return
+	default:
+	}
+
+	ctrl := acquireServerTickController(srv)
+	h.tickLoopCtrl = ctrl
+	if h.ctx != nil {
+		h.tickLoopStopAfter = context.AfterFunc(h.ctx, func() {
+			h.stopTickLoopOnce.Do(func() {
+				releaseServerTickController(srv, ctrl)
+			})
+		})
+	}
+}
+
+func (h *handler) releaseServerTickLoop() {
+	if h == nil || h.srv == nil {
+		return
+	}
+	ctrl := h.tickLoopCtrl
+	if ctrl == nil {
+		return
+	}
+	if h.tickLoopStopAfter != nil {
+		h.tickLoopStopAfter()
+	}
+	h.stopTickLoopOnce.Do(func() {
+		releaseServerTickController(h.srv, ctrl)
+	})
+}
+
+func acquireServerTickController(srv *server.Server) *serverTickController {
+	serverTickMu.Lock()
+	if ctrl := serverTickControllers[srv]; ctrl != nil {
+		ctrl.refs++
+		serverTickMu.Unlock()
+		return ctrl
+	}
+	var prevDone chan struct{}
+	if v, ok := activeServerTickLoops.Load(srv); ok {
+		if ch, ok := v.(chan struct{}); ok {
+			prevDone = ch
+		}
+	}
+	ctrl := &serverTickController{
+		refs:     1,
+		stopCh:   make(chan struct{}),
+		loopDone: make(chan struct{}),
+	}
+	serverTickControllers[srv] = ctrl
+	activeServerTickLoops.Store(srv, ctrl.loopDone)
+	serverTickMu.Unlock()
+
+	go runServerTickLoop(srv, ctrl, prevDone)
+	return ctrl
+}
+
+func releaseServerTickController(srv *server.Server, ctrl *serverTickController) {
+	serverTickMu.Lock()
+	if ctrl.refs > 0 {
+		ctrl.refs--
+	}
+	if ctrl.refs == 0 && !ctrl.stopped {
+		ctrl.stopped = true
+		close(ctrl.stopCh)
+		if serverTickControllers[srv] == ctrl {
+			delete(serverTickControllers, srv)
+		}
+	}
+	serverTickMu.Unlock()
+}
+
+// runServerTickLoop drives the 20 TPS world-block, container, world-border,
+// jukebox, random-block, and fallback entity/effect ticks for srv while at
+// least one play connection is active (and until srv.StopCh() closes).
+func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone chan struct{}) {
 	defer func() {
-		activeServerTickLoops.Delete(h.srv)
-		close(loopDone)
+		serverTickMu.Lock()
+		if !ctrl.stopped {
+			ctrl.stopped = true
+			close(ctrl.stopCh)
+		}
+		if serverTickControllers[srv] == ctrl {
+			delete(serverTickControllers, srv)
+		}
+		activeServerTickLoops.CompareAndDelete(srv, ctrl.loopDone)
+		serverTickMu.Unlock()
+		close(ctrl.loopDone)
 	}()
+
+	srvStopCh := srv.StopCh()
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-ctrl.stopCh:
+			return
+		case <-srvStopCh:
+			return
+		}
+	}
 
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
-	stopCh := h.srv.StopCh()
-	lastGameTime, _ := h.srv.WorldTime()
 	for {
 		select {
-		case <-h.ctx.Done():
+		case <-ctrl.stopCh:
 			return
-		case <-stopCh:
+		case <-srvStopCh:
 			return
 		case <-ticker.C:
 			select {
-			case <-h.ctx.Done():
+			case <-ctrl.stopCh:
 				return
-			case <-stopCh:
+			case <-srvStopCh:
 				return
 			default:
 			}
-			if h.srv.Difficulty() == server.DifficultyPeaceful {
-				h.srv.DespawnHostileMobs()
+			if srv.Difficulty() == server.DifficultyPeaceful {
+				srv.DespawnHostileMobs()
 			}
-			h.srv.TickBrewingStands()
-			h.srv.TickLingeringClouds()
-			h.srv.TickHoppers()
-			h.srv.TickCrafters()
-			h.srv.TickCampfires()
-			h.srv.TickAllPlayersCampfireContactDamage()
-			h.srv.TickFire()
-			h.srv.TickWorldBorder()
-			h.srv.TickJukeboxes()
-			h.srv.TickBeacons()
-			h.srv.TickConduits()
-			h.srv.TickAllSculk()
-			h.srv.TickCauldrons(nil)
-			h.srv.TickVehicles()
-			h.srv.TickPortals()
-			h.srv.TickMaps()
-			h.srv.TickPrimedTNT()
-			h.srv.TickDispenserProjectiles()
-			h.srv.TickRangedWeaponsAndProjectiles()
-			h.srv.TickAllPlayerStats()
-			h.srv.TickAllPlayerDeaths()
-			h.srv.TickAllBlockUpdates()
-			if res := h.srv.TickRandomBlocks(); len(res.Changes) > 0 || len(res.LightChanged) > 0 {
-				h.broadcastBlockChanges(world.DimensionOverworld, h.srv.Chunks(), res)
+			srv.TickHoppers()
+			srv.TickCrafters()
+			srv.TickCampfires()
+			srv.TickAllPlayersCampfireContactDamage()
+			srv.TickFire()
+			srv.TickWorldBorder()
+			srv.TickJukeboxes()
+			srv.TickBeacons()
+			srv.TickConduits()
+			srv.TickAllSculk()
+			srv.TickCauldrons(nil)
+			srv.TickVehicles()
+			srv.TickPortals()
+			srv.TickPrimedTNT()
+			srv.TickDispenserProjectiles()
+			srv.TickRangedWeaponsAndProjectiles()
+			srv.TickAllPlayerStats()
+			srv.TickAllPlayerDeaths()
+			srv.TickAllBlockUpdates()
+			if res := srv.TickRandomBlocks(); len(res.Changes) > 0 || len(res.LightChanged) > 0 {
+				broadcastServerBlockChanges(srv, world.DimensionOverworld, srv.Chunks(), res)
 			}
-			nowGameTime, _ := h.srv.WorldTime()
-			if nowGameTime == lastGameTime {
-				// StartSpawning is not advancing the world clock; tick player,
-				// entity status effects, block breaking, raids, and boss fights here.
-				h.srv.TickAllPlayerEffects()
-				h.srv.TickAllPlayersBlockBreaking()
-				h.srv.TickAllEntityEffects()
-				h.srv.TickVillagers()
-				h.srv.TickRaids()
-				h.srv.TickIllagersWitchesRavagersAndVexes(nil)
-				h.srv.TickWithers(nil)
-				h.srv.TickEnderDragons(nil)
-				h.srv.TickWardens(nil)
-				h.srv.TickFishingBobbers(nil)
-				h.srv.TickExperienceOrbs()
-				h.srv.TickFireworkRockets()
+			if !srv.IsSpawningActive() {
+				// StartSpawning is not running its 20 TPS entityTickLoop;
+				// tick brewing stands, maps, status effects (including entity
+				// effects and lingering clouds), block breaking, raids, XP orbs,
+				// trial spawners/vaults, and boss/entity loops here.
+				srv.TickBrewingStands()
+				srv.TickMaps()
+				srv.TickAllPlayerEffects()
+				srv.TickAllPlayersBlockBreaking()
+				srv.TickVillagers()
+				srv.TickRaids()
+				srv.TickIllagersWitchesRavagersAndVexes(nil)
+				srv.TickWithers(nil)
+				srv.TickEnderDragons(nil)
+				srv.TickWardens(nil)
+				srv.TickFishingBobbers(nil)
+				srv.TickExperienceOrbs()
+				srv.TickTrialSpawnersAndVaults()
+				srv.TickFireworkRockets()
 			}
-			lastGameTime = nowGameTime
 		}
 	}
 }
@@ -1301,7 +1410,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		}
 		return nil
 
-	case protocol.PlaySignUpdate, 0x3c:
+	case protocol.PlaySignUpdate:
 		if h.srv != nil && h.session != nil {
 			return h.srv.HandleSignUpdatePacket(h.session, pkt.Body())
 		}
@@ -1587,7 +1696,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		protocol.PlayJigsawGenerateSB,
 		protocol.PlaySetCommandBlockSB, protocol.PlaySetCommandMinecartSB,
 		protocol.PlaySetJigsawBlockSB, protocol.PlaySetStructureBlockSB,
-		protocol.PlayTestInstanceBlockActionSB:
+		protocol.PlaySetTestBlockSB, protocol.PlayTestInstanceBlockActionSB:
 		return nil
 
 	default:
@@ -2747,7 +2856,11 @@ func (h *handler) broadcastBlockUpdate(x, y, z int, state uint16, lightChunks []
 }
 
 func (h *handler) broadcastBlockChanges(dim string, cache *world.Cache, res world.BlockUpdateResult) {
-	if h.srv == nil {
+	broadcastServerBlockChanges(h.srv, dim, cache, res)
+}
+
+func broadcastServerBlockChanges(srv *server.Server, dim string, cache *world.Cache, res world.BlockUpdateResult) {
+	if srv == nil {
 		return
 	}
 	dim = world.NormalizeDimension(dim)
@@ -2757,12 +2870,12 @@ func (h *handler) broadcastBlockChanges(dim string, cache *world.Cache, res worl
 		w.VarInt(int32(ch.NewState))
 		cx := int32(ch.Pos.X >> 4)
 		cz := int32(ch.Pos.Z >> 4)
-		h.srv.BroadcastDimensionChunk(dim, cx, cz, protocol.PlayBlockUpdate, w.Bytes())
+		srv.BroadcastDimensionChunk(dim, cx, cz, protocol.PlayBlockUpdate, w.Bytes())
 	}
 	if cache != nil {
 		for _, chunk := range res.LightChanged {
 			if light, err := cache.LightUpdate(chunk.X, chunk.Z); err == nil {
-				h.srv.BroadcastDimensionChunk(dim, chunk.X, chunk.Z, protocol.PlayLightUpdate, light)
+				srv.BroadcastDimensionChunk(dim, chunk.X, chunk.Z, protocol.PlayLightUpdate, light)
 			}
 		}
 	}

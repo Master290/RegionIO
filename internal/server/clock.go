@@ -218,7 +218,6 @@ func (s *Server) advanceWorldTime() (gameTime, dayTime int64) {
 		dayTime = s.clock.dayTime.Load()
 	}
 	s.TickFurnaces()
-	s.TickRaids()
 	s.RunDueScheduledFunctions()
 	return gameTime, dayTime
 }

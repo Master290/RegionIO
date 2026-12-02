@@ -3,14 +3,11 @@ package network
 import (
 	"errors"
 	"math"
-	"sync"
 
 	"regionio/internal/protocol"
 	"regionio/internal/registry"
 	"regionio/internal/server"
 )
-
-var pendingHandlerClientInfo sync.Map // map[*handler]server.ClientInformationState
 
 // beginConfiguration is called on entering the configuration phase. It mirrors
 // the vanilla opening sequence: server brand, enabled feature flags, then the
@@ -142,7 +139,8 @@ func (h *handler) handleClientInformation(pkt protocol.Packet) error {
 	}
 	info.ViewDistance = vdInt
 	h.viewDistance = vdInt
-	pendingHandlerClientInfo.Store(h, info)
+	h.clientInfo = info
+	h.hasClientInfo = true
 	if h.srv != nil && h.session != nil {
 		h.srv.SetPlayerClientInformation(h.session, info, h.conn != nil && h.conn.State() == protocol.StatePlay)
 	}

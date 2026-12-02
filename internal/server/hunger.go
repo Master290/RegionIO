@@ -841,7 +841,7 @@ func (s *Server) TickPlayerHunger(session *PlayerSession) {
 }
 
 // TickAllPlayersHunger steps hunger, eating, status effects, and combat cooldowns
-// by one tick for all connected players (plus entity effects and lingering clouds).
+// by one tick for all connected players (plus entity effects and elytra flight).
 func (s *Server) TickAllPlayersHunger() {
 	if s == nil {
 		return
@@ -854,12 +854,10 @@ func (s *Server) TickAllPlayersHunger() {
 	s.playersMu.RUnlock()
 
 	for _, p := range players {
-		s.tickPlayerCombatCooldown(p)
 		s.TickPlayerHunger(p)
 		s.TickSpectatorCamera(p)
 	}
 	s.TickAllEntityEffects()
-	s.TickLingeringClouds()
 	s.TickElytraPlayers()
 }
 

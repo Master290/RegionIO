@@ -185,6 +185,9 @@ type Server struct {
 	stopCh   chan struct{}
 	stopFunc func()
 
+	spawningActive atomic.Int32
+	startupLoaded  atomic.Bool
+
 	clock worldClock
 }
 
@@ -425,6 +428,9 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 	}
 	s.RegisterWardenSummonHook()
 	if store != nil {
+		_ = s.LoadShowcaseBlockEntitiesFromStore()
+	}
+	if store != nil || cfg.WorldDir != "" {
 		_ = s.LoadStorageContainers()
 		_ = s.LoadBeehives()
 		_ = s.LoadFurnaces()
@@ -433,7 +439,6 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		_ = s.LoadDispensers()
 		_ = s.LoadCrafters()
 		_ = s.LoadCampfires()
-		_ = s.LoadShowcaseBlockEntitiesFromStore()
 	}
 	if cfg.WorldDir != "" {
 		_ = s.LoadWorldSettingsFile()
@@ -451,17 +456,9 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		_ = s.LoadDragonFightFile()
 		_ = s.LoadBeacons()
 		_ = s.LoadConduits()
-		_ = s.LoadBrewingStands()
 		_ = s.LoadSculk()
 		_ = s.LoadWardenFile()
 		_ = s.LoadVehiclesFile()
-		_ = s.LoadDispensers()
-		_ = s.LoadHoppers()
-		_ = s.LoadFurnaces()
-		_ = s.LoadCampfires()
-		_ = s.LoadStorageContainers()
-		_ = s.LoadBeehives()
-		_ = s.LoadCrafters()
 		_ = s.LoadChiseledBookshelves()
 		_ = s.LoadDecoratedPots()
 		_ = s.LoadCopperBlockEntities()
@@ -470,6 +467,7 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		_ = s.LoadEquinesAndLlamasFile()
 		_ = s.LoadVillagersFile()
 	}
+	s.startupLoaded.Store(true)
 	return s
 }
 
@@ -2776,6 +2774,12 @@ func (s *Server) SetStopFunc(fn func()) {
 // StopCh returns a channel that is closed when RequestStop is called.
 func (s *Server) StopCh() <-chan struct{} {
 	return s.stopCh
+}
+
+// IsSpawningActive reports whether StartSpawning's 20 TPS entity tick loop
+// is currently running.
+func (s *Server) IsSpawningActive() bool {
+	return s != nil && s.spawningActive.Load() > 0
 }
 
 // RequestStop saves the world (dirty chunks + world clock) and signals the

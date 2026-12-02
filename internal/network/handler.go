@@ -38,9 +38,15 @@ type handler struct {
 	protocolVersion int32
 	handshakeIntent int32
 	cookies         map[string][]byte
+	clientInfo      server.ClientInformationState
+	hasClientInfo   bool
 	lastPackID      [16]byte
 	lastPackAction  int32
 	hasPackStatus   bool
+
+	stopTickLoopOnce  sync.Once
+	tickLoopCtrl      *serverTickController
+	tickLoopStopAfter func() bool
 
 	keepAliveMu      sync.Mutex
 	keepAlivePending bool
@@ -123,6 +129,7 @@ func (h *handler) serve() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel() // stops the streamer when the read loop ends
+	defer h.releaseServerTickLoop()
 	h.ctx = ctx
 
 	defer func() { h.srv.UnregisterPlayer(h.session) }()
