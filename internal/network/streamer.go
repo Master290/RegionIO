@@ -49,6 +49,8 @@ type streamer struct {
 	desiredChunksPerTick     float32
 	unacknowledgedBatches    int
 	maxUnacknowledgedBatches int
+	flowControlActive        bool
+	batchAckCh               chan struct{}
 
 	// The loaded-set and current center are owned solely by the streamer's run
 	// goroutine — no other goroutine reads or writes them.
@@ -101,6 +103,7 @@ func newStreamer(cache *world.Cache, conn *Conn, log *slog.Logger, viewDistance 
 		poolSize:                 pool,
 		desiredChunksPerTick:     9.0,
 		maxUnacknowledgedBatches: 1,
+		batchAckCh:               make(chan struct{}, 1),
 	}
 	if cache != nil {
 		s.tickets = cache.NewTicketSet()
@@ -141,6 +144,7 @@ func (s *streamer) prepareDimensionSwitch() {
 	s.switching = true
 	s.switchMu.Unlock()
 	s.batchSendMu.Unlock()
+	s.notifyBatchAck()
 
 	s.residentMu.Lock()
 	s.resident = make(map[[2]int32]bool)
@@ -166,6 +170,7 @@ func (s *streamer) switchDimension(cache *world.Cache, cx, cz int32) {
 	s.batchMu.Lock()
 	s.unacknowledgedBatches = 0
 	s.batchMu.Unlock()
+	s.notifyBatchAck()
 
 	s.residentMu.Lock()
 	s.resident = make(map[[2]int32]bool)
@@ -187,12 +192,68 @@ func (s *streamer) onChunkBatchReceived(desiredChunksPerTick float32) {
 		desiredChunksPerTick = 64.0
 	}
 	s.batchMu.Lock()
+	s.flowControlActive = true
 	if s.unacknowledgedBatches > 0 {
 		s.unacknowledgedBatches--
 	}
 	s.desiredChunksPerTick = desiredChunksPerTick
 	s.maxUnacknowledgedBatches = 10
 	s.batchMu.Unlock()
+	s.notifyBatchAck()
+}
+
+func (s *streamer) notifyBatchAck() {
+	if s == nil || s.batchAckCh == nil {
+		return
+	}
+	select {
+	case s.batchAckCh <- struct{}{}:
+	default:
+	}
+}
+
+// waitForBatchSlot blocks when chunk-batch flow control is active and the
+// number of unacknowledged in-flight batches has reached maxUnacknowledgedBatches.
+// It wakes on PlayChunkBatchReceivedSB, a pending dimension/view switch, or ctx cancellation.
+func (s *streamer) waitForBatchSlot(ctx context.Context) bool {
+	for {
+		if s.hasPendingSwitch() {
+			return false
+		}
+		s.batchMu.Lock()
+		blocked := s.flowControlActive && s.unacknowledgedBatches >= s.maxUnacknowledgedBatches
+		s.batchMu.Unlock()
+		if !blocked {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-s.batchAckCh:
+		}
+	}
+}
+
+func (s *streamer) batchChunkLimit() int {
+	limit := s.poolSize
+	if limit < 1 {
+		limit = 1
+	}
+	s.batchMu.Lock()
+	active := s.flowControlActive
+	desired := s.desiredChunksPerTick
+	s.batchMu.Unlock()
+	if !active {
+		return limit
+	}
+	desiredLimit := int(math.Ceil(float64(desired)))
+	if desiredLimit < 1 {
+		desiredLimit = 1
+	}
+	if desiredLimit < limit {
+		return desiredLimit
+	}
+	return limit
 }
 
 // setViewDistance updates the streamer's viewRadius dynamically on the fly and
@@ -211,6 +272,7 @@ func (s *streamer) setViewDistance(viewDistance int, cx, cz int32) {
 	s.switchMu.Lock()
 	s.pendingViewRadius = viewDistance
 	s.switchMu.Unlock()
+	s.notifyBatchAck()
 	s.requestRecenter(cx, cz)
 }
 
@@ -355,6 +417,9 @@ func (s *streamer) processRecenter(ctx context.Context, cx, cz int32) (recenterR
 	if next, superseded := s.streamPriority(ctx, cx, cz, toSend, true); superseded {
 		return next, true
 	}
+	if s.hasPendingSwitch() {
+		return recenterReq{}, false
+	}
 	// Preload terrain only. Building full frames here would calculate lighting
 	// for off-screen chunks and recursively generate yet another outer ring.
 	if next, superseded := s.streamPriority(ctx, cx, cz, toPreGen, false); superseded {
@@ -400,8 +465,12 @@ func (s *streamer) streamPriority(ctx context.Context, cx, cz int32, keys [][2]i
 				return next, true
 			}
 		}
+		batchLimit := s.poolSize
+		if send {
+			batchLimit = s.batchChunkLimit()
+		}
 		end := start
-		for end < len(keys) && end-start < s.poolSize && chunkDistanceFrom(cx, cz, keys[end]) == ring {
+		for end < len(keys) && end-start < batchLimit && chunkDistanceFrom(cx, cz, keys[end]) == ring {
 			end++
 		}
 		if send {
@@ -411,6 +480,9 @@ func (s *streamer) streamPriority(ctx context.Context, cx, cz int32, keys [][2]i
 		}
 		if next, ok := s.latestRecenter(); ok {
 			return next, true
+		}
+		if s.hasPendingSwitch() {
+			return recenterReq{}, false
 		}
 		select {
 		case <-ctx.Done():
@@ -496,6 +568,9 @@ func (s *streamer) parallelSend(ctx context.Context, keys [][2]int32) {
 		pending = append(pending, frameJob{k[0], k[1]})
 	}
 	if len(pending) == 0 {
+		return
+	}
+	if s.conn != nil && !s.waitForBatchSlot(ctx) {
 		return
 	}
 

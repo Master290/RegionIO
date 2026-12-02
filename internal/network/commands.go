@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -264,6 +265,8 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	randomNode := greedyCmd("random")
 	rotateNode := greedyCmd("rotate")
 	triggerNode := greedyCmd("trigger")
+	functionNode := greedyCmd("function")
+	scheduleNode := greedyCmd("schedule")
 
 	nodes[rootIdx].Children = []int32{
 		tpNode,
@@ -339,6 +342,8 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 		randomNode,
 		rotateNode,
 		triggerNode,
+		functionNode,
+		scheduleNode,
 	}
 	return nodes, rootIdx
 }
@@ -387,6 +392,9 @@ func (h *handler) sendCommands() error {
 }
 
 func (h *handler) handleChatCommand(pkt protocol.Packet) error {
+	if err := h.checkChatRateLimit(time.Now()); err != nil {
+		return err
+	}
 	var cmd string
 	if pkt.ID == protocol.PlayChatCommandSigned {
 		signedCmd, err := server.DecodeServerboundChatCommandSignedPacket(pkt.Body())
@@ -401,7 +409,9 @@ func (h *handler) handleChatCommand(pkt protocol.Packet) error {
 			return err
 		}
 	}
-	h.log.Info("command", "player", h.conn.Profile.Name, "cmd", cmd)
+	if h.log != nil {
+		h.log.Info("command", "player", h.conn.Profile.Name, "cmd", cmd)
+	}
 	reply := ExecuteCommand(h.srv, h.session, cmd)
 	if reply != "" && (h.srv == nil || h.srv.SendCommandFeedback()) {
 		return h.srv.SendSystemChat(h.session, reply)

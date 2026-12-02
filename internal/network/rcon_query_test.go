@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -263,5 +264,171 @@ func TestIssue36ServerListPingStatusAndRateLimit(t *testing.T) {
 	}
 	if err := h.checkPacketRateLimit(now); !errors.Is(err, ErrPacketRateLimitExceeded) {
 		t.Fatalf("checkPacketRateLimit 4th packet = %v, want ErrPacketRateLimitExceeded", err)
+	}
+}
+
+func TestQueryServerChallengeEvictionAndCap(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	qs := NewQueryServer(nil, nil)
+	qs.maxChallenges = 4
+	qs.now = func() time.Time { return now }
+
+	// Fill challenge table up to cap with distinct peers.
+	tokens := make(map[string]int32, 4)
+	for i := 0; i < 4; i++ {
+		peer := fmt.Sprintf("192.0.2.%d:10000", i+1)
+		resp, err := qs.HandleQueryPacket(peer, EncodeQueryHandshakeRequest(uint32(i+1)))
+		if err != nil {
+			t.Fatalf("handshake peer %d: %v", i, err)
+		}
+		_, tok, err := DecodeQueryHandshakeResponse(resp)
+		if err != nil {
+			t.Fatalf("decode handshake peer %d: %v", i, err)
+		}
+		if tok < 1 || tok > 0x00FFFFFF {
+			t.Fatalf("token = %d, want in [1, 0x00FFFFFF]", tok)
+		}
+		tokens[peer] = tok
+	}
+
+	// New peer must be rejected when table is full of unexpired entries.
+	if _, err := qs.HandleQueryPacket("192.0.2.99:10000", EncodeQueryHandshakeRequest(99)); !errors.Is(err, ErrQueryChallengeTableFull) {
+		t.Fatalf("handshake at cap = %v, want ErrQueryChallengeTableFull", err)
+	}
+	qs.mu.Lock()
+	tableLen := len(qs.challenges)
+	qs.mu.Unlock()
+	if tableLen != 4 {
+		t.Fatalf("challenge table len = %d, want 4", tableLen)
+	}
+
+	// Existing peer refreshing its own token still succeeds at cap.
+	if _, err := qs.HandleQueryPacket("192.0.2.1:10000", EncodeQueryHandshakeRequest(10)); err != nil {
+		t.Fatalf("existing peer refresh at cap failed: %v", err)
+	}
+
+	// Advance past TTL: expired stat request must fail and delete the entry,
+	// and a new peer handshake must evict all expired entries and succeed.
+	now = now.Add(QueryChallengeTTL + time.Second)
+	if _, err := qs.HandleQueryPacket("192.0.2.2:10000", EncodeQueryStatRequest(2, tokens["192.0.2.2:10000"], false)); !errors.Is(err, ErrQueryInvalidToken) {
+		t.Fatalf("expired stat = %v, want ErrQueryInvalidToken", err)
+	}
+	if _, err := qs.HandleQueryPacket("192.0.2.100:10000", EncodeQueryHandshakeRequest(100)); err != nil {
+		t.Fatalf("handshake after TTL eviction failed: %v", err)
+	}
+	qs.mu.Lock()
+	tableLen = len(qs.challenges)
+	qs.mu.Unlock()
+	if tableLen != 1 {
+		t.Fatalf("challenge table len after eviction = %d, want 1", tableLen)
+	}
+}
+
+func TestRCONServerLimitsDeadlinesAndClientMultiPacketReassembly(t *testing.T) {
+	// 1. Incoming vs outgoing frame length limits.
+	oversizedIncoming := EncodeRCONPacket(RCONPacket{
+		RequestID: 1,
+		Type:      RCONTypeExecCommand,
+		Payload:   strings.Repeat("x", int(RCONMaxFrameLength)), // frame length = RCONMaxFrameLength + 10
+	})
+	if _, err := decodeRCONPacket(bytes.NewReader(oversizedIncoming), RCONMaxFrameLength); !errors.Is(err, ErrRCONFrameTooLarge) {
+		t.Fatalf("decodeRCONPacket(oversized incoming) = %v, want ErrRCONFrameTooLarge", err)
+	}
+	oversizedResponse := EncodeRCONPacket(RCONPacket{
+		RequestID: 1,
+		Type:      RCONTypeResponseValue,
+		Payload:   strings.Repeat("y", RCONMaxResponseChunk+1),
+	})
+	if _, err := DecodeRCONPacket(bytes.NewReader(oversizedResponse)); !errors.Is(err, ErrRCONFrameTooLarge) {
+		t.Fatalf("DecodeRCONPacket(oversized response) = %v, want ErrRCONFrameTooLarge", err)
+	}
+
+	// 2. RCONServer rejects oversized incoming frame and enforces idle read deadline.
+	rconSrv, err := NewRCONServer(nil, "secret", nil)
+	if err != nil {
+		t.Fatalf("NewRCONServer: %v", err)
+	}
+	rconSrv.readTimeout = 80 * time.Millisecond
+	rconSrv.writeTimeout = 80 * time.Millisecond
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = rconSrv.ServeListener(ctx, ln)
+	}()
+
+	// Idle client should be closed by readTimeout.
+	idleConn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("Dial(idle): %v", err)
+	}
+	defer idleConn.Close()
+	_ = idleConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if _, err := idleConn.Read(one[:]); err == nil {
+		t.Fatal("expected idle RCON connection to be closed by server read timeout")
+	}
+
+	// Oversized incoming frame must cause server to disconnect the client.
+	bigConn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("Dial(oversized): %v", err)
+	}
+	defer bigConn.Close()
+	_, _ = bigConn.Write(oversizedIncoming)
+	_ = bigConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := bigConn.Read(one[:]); err == nil {
+		t.Fatal("expected oversized RCON frame to be rejected and closed")
+	}
+	cancel()
+	<-srvDone
+
+	// 3. RCONClient.Execute reassembles fragmented responses (>4096 bytes) for both
+	// non-multiple (10,000 bytes) and exact-multiple (8,192 bytes) payloads over net.Pipe().
+	for _, totalLen := range []int{5000, 8192, 10000} {
+		t.Run(fmt.Sprintf("len_%d", totalLen), func(t *testing.T) {
+			want := strings.Repeat("0123456789abcdef", totalLen/16+1)[:totalLen]
+			cConn, sConn := net.Pipe()
+			defer cConn.Close()
+			defer sConn.Close()
+
+			go func() {
+				for {
+					pkt, err := decodeRCONPacket(sConn, RCONMaxFrameLength)
+					if err != nil {
+						return
+					}
+					switch pkt.Type {
+					case RCONTypeExecCommand:
+						if err := writeRCONCommandResponse(sConn, pkt.RequestID, want); err != nil {
+							return
+						}
+					default:
+						if _, err := sConn.Write(EncodeRCONPacket(RCONPacket{
+							RequestID: pkt.RequestID,
+							Type:      RCONTypeResponseValue,
+							Payload:   fmt.Sprintf("Unknown request %x", pkt.Type),
+						})); err != nil {
+							return
+						}
+					}
+				}
+			}()
+
+			client := NewRCONClient(cConn)
+			got, err := client.Execute("bigcmd")
+			if err != nil {
+				t.Fatalf("Execute(len=%d): %v", totalLen, err)
+			}
+			if got != want {
+				t.Fatalf("Execute(len=%d) returned %d bytes, want %d bytes", totalLen, len(got), len(want))
+			}
+		})
 	}
 }

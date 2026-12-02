@@ -3,7 +3,9 @@ package nbt
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -153,4 +155,86 @@ func FuzzUnmarshalNeverPanics(f *testing.F) {
 	f.Fuzz(func(t *testing.T, input []byte) {
 		_, _ = Unmarshal(input)
 	})
+}
+
+type unknownTestTag struct{}
+
+func (unknownTestTag) ID() byte { return 0x7f }
+
+func TestMarshalErrRejectsOversizedStrings(t *testing.T) {
+	// Exactly 65535 ASCII bytes is the maximum valid NBT string length.
+	maxStr := strings.Repeat("a", 65535)
+	enc, err := MarshalErr(String(maxStr))
+	if err != nil {
+		t.Fatalf("MarshalErr(65535 bytes): %v", err)
+	}
+	dec, err := Unmarshal(enc)
+	if err != nil {
+		t.Fatalf("Unmarshal(65535 bytes): %v", err)
+	}
+	if string(dec.(String)) != maxStr {
+		t.Fatalf("round-trip 65535-byte string length = %d, want 65535", len(dec.(String)))
+	}
+
+	// 65536 ASCII bytes must return ErrStringTooLong instead of silently truncating via uint16.
+	if _, err := MarshalErr(String(strings.Repeat("a", 65536))); !errors.Is(err, ErrStringTooLong) {
+		t.Fatalf("MarshalErr(65536 ASCII) = %v, want ErrStringTooLong", err)
+	}
+
+	// Supplementary runes expand to 6 bytes each in modified UTF-8 (11000 * 6 = 66000 > 65535).
+	if _, err := MarshalErr(String(strings.Repeat("😀", 11000))); !errors.Is(err, ErrStringTooLong) {
+		t.Fatalf("MarshalErr(11000 emoji) = %v, want ErrStringTooLong", err)
+	}
+
+	// Oversized compound key.
+	c := NewCompound().Set(strings.Repeat("k", 65536), Byte(1))
+	if _, err := MarshalErr(c); !errors.Is(err, ErrStringTooLong) {
+		t.Fatalf("MarshalErr(oversized key) = %v, want ErrStringTooLong", err)
+	}
+
+	// Oversized named root name.
+	if _, err := MarshalNamedErr(strings.Repeat("r", 65536), NewCompound()); !errors.Is(err, ErrStringTooLong) {
+		t.Fatalf("MarshalNamedErr(oversized root name) = %v, want ErrStringTooLong", err)
+	}
+}
+
+func TestMarshalErrRejectsInvalidAndUnsupportedTags(t *testing.T) {
+	if _, err := MarshalErr(unknownTestTag{}); !errors.Is(err, ErrUnsupportedTag) {
+		t.Fatalf("MarshalErr(unknownTag) = %v, want ErrUnsupportedTag", err)
+	}
+	if _, err := MarshalNamedErr("root", unknownTestTag{}); !errors.Is(err, ErrUnsupportedTag) {
+		t.Fatalf("MarshalNamedErr(unknownTag) = %v, want ErrUnsupportedTag", err)
+	}
+	if _, err := MarshalErr(nil); !errors.Is(err, ErrNilTag) {
+		t.Fatalf("MarshalErr(nil) = %v, want ErrNilTag", err)
+	}
+	var nilComp *Compound
+	if _, err := MarshalErr(nilComp); !errors.Is(err, ErrNilTag) {
+		t.Fatalf("MarshalErr(nil *Compound) = %v, want ErrNilTag", err)
+	}
+	var nilList *List
+	if _, err := MarshalErr(nilList); !errors.Is(err, ErrNilTag) {
+		t.Fatalf("MarshalErr(nil *List) = %v, want ErrNilTag", err)
+	}
+	if _, err := MarshalErr(NewCompound().Set("x", nil)); !errors.Is(err, ErrNilTag) {
+		t.Fatalf("MarshalErr(compound with nil value) = %v, want ErrNilTag", err)
+	}
+	if _, err := MarshalErr(List{ElemID: TagInt, Elems: []Tag{String("wrong")}}); !errors.Is(err, ErrListElemType) {
+		t.Fatalf("MarshalErr(mismatched list elem) = %v, want ErrListElemType", err)
+	}
+
+	// Pointer *List should encode identically to value List.
+	ptrList := &List{ElemID: TagInt, Elems: []Tag{Int(1), Int(2)}}
+	enc, err := MarshalErr(NewCompound().Set("nums", ptrList))
+	if err != nil {
+		t.Fatalf("MarshalErr(*List): %v", err)
+	}
+	dec, err := Unmarshal(enc)
+	if err != nil {
+		t.Fatalf("Unmarshal(*List): %v", err)
+	}
+	gotList, ok := dec.(*Compound).Get("nums")
+	if !ok || len(gotList.(List).Elems) != 2 {
+		t.Fatalf("decoded *List = %+v, ok=%v", gotList, ok)
+	}
 }

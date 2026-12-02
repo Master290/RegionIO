@@ -2,7 +2,9 @@ package network
 
 import (
 	"context"
+	"errors"
 	"math"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -104,7 +106,7 @@ func TestDefaultCommandTreeWireEncoding(t *testing.T) {
 		t.Fatalf("trailing %d bytes in commands packet", r.Remaining())
 	}
 
-	for _, want := range []string{"tp", "teleport", "execute", "gamemode", "time", "query", "weather", "clear", "rain", "thunder", "seed", "save-all", "stop", "list", "help"} {
+	for _, want := range []string{"tp", "teleport", "execute", "gamemode", "time", "query", "weather", "clear", "rain", "thunder", "seed", "save-all", "stop", "list", "help", "function", "schedule"} {
 		if !literals[want] {
 			t.Errorf("command tree missing literal %q", want)
 		}
@@ -1497,6 +1499,61 @@ func TestIssue30AllCommandsSelectorsPermissionsAndSuggestions(t *testing.T) {
 		if !found {
 			t.Fatalf("ComputeCommandSuggestions(%q) = %v, missing %q", tc.input, got, tc.want)
 		}
+	}
+}
+
+func TestHandleChatCommandRateLimit(t *testing.T) {
+	cfg := server.DefaultConfig()
+	cfg.WorldDir = ""
+	srv, err := server.NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
+	if err != nil {
+		t.Fatalf("NewWithCache: %v", err)
+	}
+	sess, err := srv.RegisterPlayer(server.Profile{UUID: server.OfflineUUID("Spammer"), Name: "Spammer"}, func(int32, []byte) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterPlayer: %v", err)
+	}
+
+	cServer, cClient := net.Pipe()
+	defer cServer.Close()
+	defer cClient.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := cClient.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	conn := NewConn(cServer)
+	defer conn.Close()
+	conn.SetState(protocol.StatePlay)
+	conn.Profile = sess.Profile
+
+	h := &handler{
+		conn:          conn,
+		srv:           srv,
+		session:       sess,
+		chatRateLimit: true,
+	}
+
+	// First 10 rapid commands reach 200 spam points and must be accepted.
+	for i := 0; i < 10; i++ {
+		w := protocol.NewWriter(16)
+		w.String("seed")
+		if err := h.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommand, Data: w.Bytes()}); err != nil {
+			t.Fatalf("command #%d unexpectedly rejected: %v", i+1, err)
+		}
+	}
+
+	// 11th rapid command exceeds 200 spam points and must disconnect with ErrChatSpamDisconnect.
+	w := protocol.NewWriter(16)
+	w.String("seed")
+	if err := h.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommand, Data: w.Bytes()}); !errors.Is(err, ErrChatSpamDisconnect) {
+		t.Fatalf("11th rapid command err = %v, want ErrChatSpamDisconnect", err)
 	}
 }
 

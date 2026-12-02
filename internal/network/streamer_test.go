@@ -347,3 +347,125 @@ func TestStreamerServesPregeneratedSpawnWithoutGenerating(t *testing.T) {
 	}
 }
 
+func TestStreamerChunkBatchBackpressureAndDesiredRate(t *testing.T) {
+	cache := world.NewCache(-1, func(cx, cz int32) *world.Chunk {
+		return world.NewChunk(cx, cz, world.BiomePlains)
+	})
+	recorder := &recordingConn{}
+	conn := NewConn(recorder)
+	defer conn.Close()
+
+	s := newStreamer(cache, conn, nil, 2)
+	s.genRadius = s.viewRadius
+	s.poolSize = 4
+
+	// Activate flow control with a tight in-flight cap (2 batches) and desired rate of 2 chunks/batch.
+	s.onChunkBatchReceived(2.0)
+	s.batchMu.Lock()
+	s.maxUnacknowledgedBatches = 2
+	s.batchMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.processRecenter(ctx, 0, 0)
+	}()
+
+	// Wait for the streamer to emit 2 batches and pause on backpressure.
+	deadline := time.Now().Add(5 * time.Second)
+	for recorder.countPacketID(protocol.PlayChunkBatchFinished) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := recorder.countPacketID(protocol.PlayChunkBatchFinished); got != 2 {
+		t.Fatalf("batches sent before ack = %d, want 2", got)
+	}
+
+	// Confirm the streamer remains blocked while unacknowledgedBatches == maxUnacknowledgedBatches.
+	time.Sleep(40 * time.Millisecond)
+	if got := recorder.countPacketID(protocol.PlayChunkBatchFinished); got != 2 {
+		t.Fatalf("streamer bypassed backpressure: batches sent = %d, want 2", got)
+	}
+	// First batch is ring 0 (1 chunk), second batch is ring 1 capped by desiredChunksPerTick=2.
+	if got := recorder.countPacketID(protocol.PlayLevelChunk); got != 3 {
+		t.Fatalf("chunks sent in first 2 batches = %d, want 3 (1 + 2)", got)
+	}
+
+	// ACK batches until streaming finishes all 25 chunks.
+	acked := 0
+	for {
+		select {
+		case <-done:
+			goto finished
+		default:
+		}
+		if recorder.countPacketID(protocol.PlayChunkBatchFinished) > acked {
+			acked++
+			s.onChunkBatchReceived(4.0)
+		} else {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for streamer to finish after acks (sent=%d, acked=%d)",
+				recorder.countPacketID(protocol.PlayLevelChunk), acked)
+		}
+	}
+
+finished:
+	defer s.tickets.Close()
+	if got := recorder.countPacketID(protocol.PlayLevelChunk); got != 25 {
+		t.Fatalf("total chunks sent = %d, want 25", got)
+	}
+}
+
+func TestStreamerWaitForBatchSlotCancelsAndWakesOnSwitch(t *testing.T) {
+	s := newStreamer(nil, nil, nil, 2)
+	s.batchMu.Lock()
+	s.flowControlActive = true
+	s.maxUnacknowledgedBatches = 1
+	s.unacknowledgedBatches = 1
+	s.batchMu.Unlock()
+
+	// 1. Context cancellation wakes waitForBatchSlot immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- s.waitForBatchSlot(ctx)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	select {
+	case ok := <-resCh:
+		if ok {
+			t.Fatal("waitForBatchSlot returned true after ctx cancel")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForBatchSlot hung after ctx cancel")
+	}
+
+	// 2. prepareDimensionSwitch wakes waitForBatchSlot and switchDimension resets unacknowledgedBatches.
+	resCh2 := make(chan bool, 1)
+	go func() {
+		resCh2 <- s.waitForBatchSlot(context.Background())
+	}()
+	time.Sleep(15 * time.Millisecond)
+	s.prepareDimensionSwitch()
+	select {
+	case ok := <-resCh2:
+		if ok {
+			t.Fatal("waitForBatchSlot returned true during dimension switch")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForBatchSlot hung during prepareDimensionSwitch")
+	}
+
+	s.switchDimension(nil, 0, 0)
+	s.batchMu.Lock()
+	unacked := s.unacknowledgedBatches
+	s.batchMu.Unlock()
+	if unacked != 0 {
+		t.Fatalf("unacknowledgedBatches after switchDimension = %d, want 0", unacked)
+	}
+}
+

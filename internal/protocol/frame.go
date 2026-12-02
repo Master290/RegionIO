@@ -5,7 +5,48 @@ import (
 	"bytes"
 	"compress/zlib"
 	"io"
+	"sync"
 )
+
+const maxPooledZlibBufCap = 64 * 1024
+
+var (
+	zlibWriterPool = sync.Pool{
+		New: func() any {
+			return zlib.NewWriter(io.Discard)
+		},
+	}
+	zlibBufPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	zlibReaderPool sync.Pool
+)
+
+func acquireZlibReader(r *bytes.Reader) (io.ReadCloser, error) {
+	if v := zlibReaderPool.Get(); v != nil {
+		zr := v.(io.ReadCloser)
+		if resetter, ok := zr.(zlib.Resetter); ok {
+			if err := resetter.Reset(r, nil); err != nil {
+				r.Reset(nil)
+				zlibReaderPool.Put(zr)
+				return nil, err
+			}
+			return zr, nil
+		}
+	}
+	return zlib.NewReader(r)
+}
+
+func releaseZlibReader(zr io.ReadCloser, r *bytes.Reader) {
+	if r != nil {
+		r.Reset(nil)
+	}
+	if _, ok := zr.(zlib.Resetter); ok {
+		zlibReaderPool.Put(zr)
+	}
+}
 
 // Packet is a decoded frame: a packet ID plus its raw body bytes.
 // The body excludes the ID and any length/compression prefixes.
@@ -73,7 +114,7 @@ func parseCompressed(frame []byte, threshold int32) (Packet, error) {
 	}
 
 	compressed := bytes.NewReader(payload)
-	zr, err := zlib.NewReader(compressed)
+	zr, err := acquireZlibReader(compressed)
 	if err != nil {
 		return Packet{}, err
 	}
@@ -83,17 +124,21 @@ func parseCompressed(frame []byte, threshold int32) (Packet, error) {
 
 	out := make([]byte, dataLen)
 	if _, err := io.ReadFull(zr, out); err != nil {
-		zr.Close()
+		_ = zr.Close()
+		releaseZlibReader(zr, compressed)
 		return Packet{}, err
 	}
 	var extra [1]byte
 	if n, err := zr.Read(extra[:]); n != 0 || err != io.EOF {
-		zr.Close()
+		_ = zr.Close()
+		releaseZlibReader(zr, compressed)
 		return Packet{}, ErrBadCompression
 	}
 	if err := zr.Close(); err != nil || compressed.Len() != 0 {
+		releaseZlibReader(zr, compressed)
 		return Packet{}, ErrBadCompression
 	}
+	releaseZlibReader(zr, compressed)
 	return parseIDBody(out)
 }
 
@@ -110,7 +155,10 @@ func parseIDBody(buf []byte) (Packet, error) {
 // WritePacket writes one frame to w with the given ID and body, using the
 // uncompressed format when threshold < 0 and the compressed format otherwise.
 func WritePacket(w io.Writer, threshold int32, id int32, body []byte) error {
-	frame := AppendPacket(nil, threshold, id, body)
+	frame, err := appendPacket(nil, threshold, id, body)
+	if err != nil {
+		return err
+	}
 	for len(frame) > 0 {
 		n, err := w.Write(frame)
 		if err != nil {
@@ -128,8 +176,22 @@ func WritePacket(w io.Writer, threshold int32, id int32, body []byte) error {
 // The produced bytes are identical to what WritePacket would write, so callers
 // may cache them and replay via a raw write.
 func AppendPacket(dst []byte, threshold int32, id int32, body []byte) []byte {
+	out, err := appendPacket(dst, threshold, id, body)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// AppendPacketErr appends one fully-framed packet to dst and returns any
+// compression error instead of panicking.
+func AppendPacketErr(dst []byte, threshold int32, id int32, body []byte) ([]byte, error) {
+	return appendPacket(dst, threshold, id, body)
+}
+
+func appendPacket(dst []byte, threshold int32, id int32, body []byte) ([]byte, error) {
 	if threshold < 0 {
-		return appendUncompressed(dst, id, body)
+		return appendUncompressed(dst, id, body), nil
 	}
 	return appendCompressed(dst, threshold, id, body)
 }
@@ -141,27 +203,63 @@ func appendUncompressed(dst []byte, id int32, body []byte) []byte {
 	return append(dst, body...)
 }
 
-func appendCompressed(dst []byte, threshold int32, id int32, body []byte) []byte {
-	// raw = packet ID + body, the unit that compression applies to.
-	raw := make([]byte, 0, VarIntLen(id)+len(body))
-	raw = AppendVarInt(raw, id)
-	raw = append(raw, body...)
+func writeZlibPayload(w io.Writer, id int32, body []byte) error {
+	zw := zlibWriterPool.Get().(*zlib.Writer)
+	zw.Reset(w)
+	var idBuf [5]byte
+	if _, err := zw.Write(AppendVarInt(idBuf[:0], id)); err != nil {
+		_ = zw.Close()
+		zw.Reset(io.Discard)
+		return err
+	}
+	if len(body) > 0 {
+		if _, err := zw.Write(body); err != nil {
+			_ = zw.Close()
+			zw.Reset(io.Discard)
+			return err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		zw.Reset(io.Discard)
+		return err
+	}
+	zw.Reset(io.Discard)
+	zlibWriterPool.Put(zw)
+	return nil
+}
 
-	var payload []byte
-	if len(raw) >= int(threshold) {
-		var buf bytes.Buffer
-		zw := zlib.NewWriter(&buf)
-		zw.Write(raw)
-		zw.Close()
+func appendCompressed(dst []byte, threshold int32, id int32, body []byte) ([]byte, error) {
+	// raw = packet ID + body, the unit that compression applies to.
+	rawLen := VarIntLen(id) + len(body)
+
+	if rawLen >= int(threshold) {
+		buf := zlibBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		err := writeZlibPayload(buf, id, body)
+		if err != nil {
+			if buf.Cap() <= maxPooledZlibBufCap {
+				buf.Reset()
+				zlibBufPool.Put(buf)
+			}
+			return nil, err
+		}
 		// Data Length = uncompressed size, then the compressed bytes.
-		payload = AppendVarInt(make([]byte, 0, VarIntLen(int32(len(raw)))+buf.Len()), int32(len(raw)))
-		payload = append(payload, buf.Bytes()...)
-	} else {
-		// Below threshold: Data Length = 0, raw stored verbatim.
-		payload = AppendVarInt(make([]byte, 0, 1+len(raw)), 0)
-		payload = append(payload, raw...)
+		dataLen := int32(rawLen)
+		payloadLen := int32(VarIntLen(dataLen) + buf.Len())
+		dst = AppendVarInt(dst, payloadLen)
+		dst = AppendVarInt(dst, dataLen)
+		dst = append(dst, buf.Bytes()...)
+		if buf.Cap() <= maxPooledZlibBufCap {
+			buf.Reset()
+			zlibBufPool.Put(buf)
+		}
+		return dst, nil
 	}
 
-	dst = AppendVarInt(dst, int32(len(payload)))
-	return append(dst, payload...)
+	// Below threshold: Data Length = 0, raw stored verbatim.
+	payloadLen := int32(1 + rawLen)
+	dst = AppendVarInt(dst, payloadLen)
+	dst = AppendVarInt(dst, 0)
+	dst = AppendVarInt(dst, id)
+	return append(dst, body...), nil
 }
