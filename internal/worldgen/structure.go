@@ -27,13 +27,17 @@ type TemplateBlock struct {
 	State uint16
 }
 
-// LoadTemplate reads a vanilla structure NBT file.
+// LoadTemplate reads a vanilla structure NBT file from disk.
 func LoadTemplate(path string) (*Template, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	return LoadTemplateBytes(b)
+}
 
+// LoadTemplateBytes parses a vanilla structure NBT payload (raw or gzipped).
+func LoadTemplateBytes(b []byte) (*Template, error) {
 	// NBT files are usually gzipped.
 	var r io.Reader = bytes.NewReader(b)
 	if len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b {

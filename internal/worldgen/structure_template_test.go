@@ -7,12 +7,16 @@ import (
 )
 
 // TestLoadRuinedPortalTemplate loads a real vanilla template from the
-// extracted datapack data and checks that every block resolves and that the
+// embedded structure archive and checks that every block resolves and that the
 // transform keeps points inside the rotated bounding box.
 func TestLoadRuinedPortalTemplate(t *testing.T) {
-	path := filepath.Join("data", "structure_template", "ruined_portal", "portal_1.nbt")
-	if _, err := os.Stat(path); err != nil {
-		t.Skipf("template data not installed: %v", err)
+	raw, err := EmbeddedStructureTemplate("ruined_portal/portal_1")
+	if err != nil {
+		t.Fatalf("EmbeddedStructureTemplate: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "portal_1.nbt")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	blocks, size, err := LoadResolvedTemplate(path, func(name string, props map[string]string) (uint16, bool) {
 		// The resolver is not under test here; accept every palette entry.

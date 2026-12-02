@@ -107,19 +107,19 @@ func TestPerlinSimplexNoiseVanilla2612GoldenVectors(t *testing.T) {
 	}
 
 	// 3D SimplexNoise.getValue(x, y, z) vectors:
-	s3d := newSimplexNoise(NewLegacy(4242))
+	s3d := NewSimplexNoise(NewLegacy(4242))
 	s3dTests := []struct {
 		x, y, z float64
 		want    uint64
 	}{
-		{s3d.xo, s3d.yo, s3d.zo, 0x3fd62ffe2b139341},
+		{s3d.Xo, s3d.Yo, s3d.Zo, 0x3fd62ffe2b139341},
 		{1.25, -3.5, 7.75, 0xbf96d0bdad44802c},
 		{-12.125, 0.5, -9.875, 0xbfe0a1dfb6c715f8},
 	}
 	for _, tc := range s3dTests {
-		got := math.Float64bits(s3d.value3D(tc.x, tc.y, tc.z))
+		got := math.Float64bits(s3d.GetValue3D(tc.x, tc.y, tc.z))
 		if got != tc.want {
-			t.Errorf("value3D(%v, %v, %v) bits = 0x%016x, want 0x%016x", tc.x, tc.y, tc.z, got, tc.want)
+			t.Errorf("GetValue3D(%v, %v, %v) bits = 0x%016x, want 0x%016x", tc.x, tc.y, tc.z, got, tc.want)
 		}
 	}
 }

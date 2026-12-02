@@ -495,7 +495,8 @@ func (l *Loader) parseObject(m map[string]any) (DensityFunction, error) {
 	arg := func(k string) (DensityFunction, error) { return l.parseNode(m[k]) }
 	num := func(k string) float64 { f, _ := m[k].(float64); return f }
 
-	switch strings.TrimPrefix(typ, "minecraft:") {
+	cleanType := strings.TrimPrefix(typ, "minecraft:")
+	switch cleanType {
 	case "add", "mul", "min", "max":
 		a, err := arg("argument1")
 		if err != nil {
@@ -505,7 +506,7 @@ func (l *Loader) parseObject(m map[string]any) (DensityFunction, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch typ[10:] {
+		switch cleanType {
 		case "add":
 			return Add(a, b), nil
 		case "mul":
@@ -520,7 +521,7 @@ func (l *Loader) parseObject(m map[string]any) (DensityFunction, error) {
 		if err != nil {
 			return nil, err
 		}
-		return unaryByName(strings.TrimPrefix(typ, "minecraft:"), a), nil
+		return unaryByName(cleanType, a), nil
 	case "clamp":
 		a, err := arg("input")
 		if err != nil {
@@ -572,7 +573,7 @@ func (l *Loader) parseObject(m map[string]any) (DensityFunction, error) {
 		if err != nil {
 			return nil, err
 		}
-		if typ[10:] == "shift_a" {
+		if cleanType == "shift_a" {
 			return ShiftA{n}, nil
 		}
 		return ShiftB{n}, nil
@@ -625,10 +626,17 @@ func (l *Loader) parseObject(m map[string]any) (DensityFunction, error) {
 		n := &Interpolated{Inner: inner, Index: len(l.interpolated)}
 		l.interpolated = append(l.interpolated, n)
 		return n, nil
-	case "blend_density", "flat_cache", "cache_2d", "cache_once", "cache_all_in_cell":
-		// 2D caches and blend wrappers are value-preserving for per-point
-		// evaluation (recomputed rather than cached); only the 3D interpolated
-		// marker changes the result and is handled above.
+	case "flat_cache", "cache_2d":
+		inner, err := arg("argument")
+		if err != nil {
+			return nil, err
+		}
+		return newCache2D(inner), nil
+	case "blend_density", "cache_once", "cache_all_in_cell":
+		// blend_density is a no-op without chunk blending (blend_alpha=1,
+		// blend_offset=0). cache_once and cache_all_in_cell depend on 3D
+		// chunk-local evaluation context, so they remain transparent for
+		// stateless per-point evaluation.
 		return arg("argument")
 	case "end_islands":
 		if l.endIslands == nil {

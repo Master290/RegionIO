@@ -2,6 +2,7 @@ package worldgen
 
 import (
 	"math"
+	"runtime"
 	"sync"
 )
 
@@ -186,38 +187,57 @@ func NewAquifer(od *OverworldDensity, chunkX, chunkZ int, picker FluidPicker) *A
 	topUsedGridY := min(aquiferGridY(a.skipSamplingAboveY+1)+1, maxGridY)
 
 	xp, isXoro := od.AquiferRandom.(*xoroshiroPositional)
-	var wg sync.WaitGroup
-	for gy := a.minGridY; gy <= topUsedGridY; gy++ {
-		wg.Add(1)
-		go func(gy int) {
-			defer wg.Done()
-			for gz := a.minGridZ; gz < a.minGridZ+a.gridSizeZ; gz++ {
-				for gx := a.minGridX; gx < a.minGridX+a.gridSizeX; gx++ {
-					i := a.index(gx, gy, gz)
-					var pos aquiferPos
-					if isXoro {
-						r := xp.atValue(gx, gy, gz)
-						pos = aquiferPos{
-							x: fromAquiferGridX(gx, int(r.NextIntN(aquiferXRange))),
-							y: fromAquiferGridY(gy, int(r.NextIntN(aquiferYRange))),
-							z: fromAquiferGridZ(gz, int(r.NextIntN(aquiferZRange))),
-						}
-					} else {
-						r := od.AquiferRandom.At(gx, gy, gz)
-						pos = aquiferPos{
-							x: fromAquiferGridX(gx, int(r.NextIntN(aquiferXRange))),
-							y: fromAquiferGridY(gy, int(r.NextIntN(aquiferYRange))),
-							z: fromAquiferGridZ(gz, int(r.NextIntN(aquiferZRange))),
-						}
-					}
-					a.locations[i] = pos
-					a.status[i] = a.computeFluid(pos.x, pos.y, pos.z)
-				}
-			}
-		}(gy)
+	numY := topUsedGridY - a.minGridY + 1
+	// Bound per-chunk goroutine fan-out to avoid spawning ~30+ goroutines per
+	// chunk on top of the world generator's outer worker pool. Interleaved Y
+	// striding balances expensive deep-underground cells against cheap shallow
+	// early-returns across workers.
+	workers := min(numY, min(runtime.GOMAXPROCS(0), 4))
+	if workers <= 1 {
+		if numY > 0 {
+			a.fillGridStride(xp, isXoro, topUsedGridY, 0, 1)
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func(offset int) {
+				defer wg.Done()
+				a.fillGridStride(xp, isXoro, topUsedGridY, offset, workers)
+			}(w)
+		}
+		a.fillGridStride(xp, isXoro, topUsedGridY, 0, workers)
+		wg.Wait()
 	}
-	wg.Wait()
 	return a
+}
+
+func (a *Aquifer) fillGridStride(xp *xoroshiroPositional, isXoro bool, topUsedGridY, offset, step int) {
+	for gy := a.minGridY + offset; gy <= topUsedGridY; gy += step {
+		for gz := a.minGridZ; gz < a.minGridZ+a.gridSizeZ; gz++ {
+			for gx := a.minGridX; gx < a.minGridX+a.gridSizeX; gx++ {
+				i := a.index(gx, gy, gz)
+				var pos aquiferPos
+				if isXoro {
+					r := xp.atValue(gx, gy, gz)
+					pos = aquiferPos{
+						x: fromAquiferGridX(gx, int(r.NextIntN(aquiferXRange))),
+						y: fromAquiferGridY(gy, int(r.NextIntN(aquiferYRange))),
+						z: fromAquiferGridZ(gz, int(r.NextIntN(aquiferZRange))),
+					}
+				} else {
+					r := a.od.AquiferRandom.At(gx, gy, gz)
+					pos = aquiferPos{
+						x: fromAquiferGridX(gx, int(r.NextIntN(aquiferXRange))),
+						y: fromAquiferGridY(gy, int(r.NextIntN(aquiferYRange))),
+						z: fromAquiferGridZ(gz, int(r.NextIntN(aquiferZRange))),
+					}
+				}
+				a.locations[i] = pos
+				a.status[i] = a.computeFluid(pos.x, pos.y, pos.z)
+			}
+		}
+	}
 }
 
 func (a *Aquifer) index(gridX, gridY, gridZ int) int {

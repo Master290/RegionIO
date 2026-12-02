@@ -65,13 +65,13 @@ func LoadResolvedTemplate(path string, resolve func(name string, props map[strin
 	return LoadResolvedTemplateBytes(raw, resolve)
 }
 
-// EmbeddedStructureTemplate reads a template from the embedded datapack data
+// EmbeddedStructureTemplate reads a template from the embedded structure archive
 // by its resource-path name, e.g. "ruined_portal/portal_1" or "village/plains/houses/plains_small_house_1".
 func EmbeddedStructureTemplate(name string) ([]byte, error) {
 	if b, ok := EmbeddedStructureTemplateZip(name); ok {
 		return b, nil
 	}
-	return dataFS.ReadFile("data/structure_template/" + name + ".nbt")
+	return nil, fmt.Errorf("embedded structure template %q: %w", name, os.ErrNotExist)
 }
 
 type resolvedPaletteEntry struct {

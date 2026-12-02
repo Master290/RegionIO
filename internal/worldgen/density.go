@@ -3,6 +3,7 @@ package worldgen
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 // FunctionContext is the sample point for a density function (block coords).
@@ -32,6 +33,103 @@ func (n *Interpolated) Compute(c FunctionContext) float64 {
 		return c.interp[n.Index]
 	}
 	return n.Inner.Compute(c)
+}
+
+const (
+	cache2DShards        = 64
+	cache2DSlotsPerShard = 64 // 64x64 = 4096 direct-mapped entries
+)
+
+type cache2DEntry struct {
+	xb, zb uint64
+	val    float64
+	valid  bool
+}
+
+type cache2DShard struct {
+	mu    sync.Mutex
+	slots [cache2DSlotsPerShard]cache2DEntry
+}
+
+// cache2D memoizes a pure 2D (X, Z) density function (flat_cache / cache_2d)
+// in a 64-shard zero-allocation direct-mapped table keyed on exact IEEE-754
+// (X, Z) bits. Sharding by X keeps parallel per-column chunk workers on
+// disjoint locks; the slot hash maps any 64x64 block region (4x4 chunks) and
+// any 16x16 chunk quart-aligned grid collision-free while preserving bit-exact
+// results.
+type cache2D struct {
+	inner  DensityFunction
+	shards [cache2DShards]cache2DShard
+}
+
+func newCache2D(inner DensityFunction) DensityFunction {
+	switch inner.(type) {
+	case *cache2D, *EndIslandDF, Constant:
+		return inner
+	}
+	if !isPure2D(inner) {
+		return inner
+	}
+	return &cache2D{inner: inner}
+}
+
+func (n *cache2D) Compute(c FunctionContext) float64 {
+	xb := math.Float64bits(c.X)
+	zb := math.Float64bits(c.Z)
+	ix := uint64(int64(c.X))
+	iz := uint64(int64(c.Z))
+	hx := (ix ^ ((ix >> 6) & 3)) & (cache2DShards - 1)
+	hz := (iz ^ ((iz >> 6) & 3)) & (cache2DSlotsPerShard - 1)
+	s := &n.shards[hx]
+	s.mu.Lock()
+	ent := s.slots[hz]
+	if ent.valid && ent.xb == xb && ent.zb == zb {
+		s.mu.Unlock()
+		return ent.val
+	}
+	s.mu.Unlock()
+	v := n.inner.Compute(FunctionContext{X: c.X, Y: 0, Z: c.Z})
+	s.mu.Lock()
+	s.slots[hz] = cache2DEntry{xb: xb, zb: zb, val: v, valid: true}
+	s.mu.Unlock()
+	return v
+}
+
+// isPure2D reports whether df depends solely on (c.X, c.Z) and never reads c.Y
+// or c.interp, making (X, Z) memoization mathematically bit-exact.
+func isPure2D(df DensityFunction) bool {
+	switch n := df.(type) {
+	case Constant, ShiftA, ShiftB, *cache2D, *EndIslandDF:
+		return true
+	case NoiseDF:
+		return n.YScale == 0
+	case ShiftedNoise:
+		if n.YScale != 0 {
+			return false
+		}
+		if cy, ok := n.ShiftY.(Constant); !ok || float64(cy) != 0 {
+			return false
+		}
+		return isPure2D(n.ShiftX) && isPure2D(n.ShiftZ)
+	case binaryOp:
+		return isPure2D(n.a) && isPure2D(n.b)
+	case unaryOp:
+		return isPure2D(n.a)
+	case RangeChoice:
+		return isPure2D(n.Input) && isPure2D(n.WhenInRange) && isPure2D(n.WhenOutOfRange)
+	case *CubicSpline:
+		if !isPure2D(n.coordinate) {
+			return false
+		}
+		for _, v := range n.values {
+			if !isPure2D(v) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // DensityFunction is a node in the density-function tree. Compute returns the
@@ -258,113 +356,19 @@ func clampedMap(v, inMin, inMax, outMin, outMax float64) float64 {
 	return outMin + t*(outMax-outMin)
 }
 
-// SimplexNoise ports net.minecraft.world.level.levelgen.synth.SimplexNoise.
-type SimplexNoise struct {
-	p          [512]int
-	Xo, Yo, Zo float64
-}
-
-var (
-	simplexSqrt3     = math.Sqrt(3.0)
-	simplexF2        = 0.5 * (simplexSqrt3 - 1.0)
-	simplexG2        = (3.0 - simplexSqrt3) / 6.0
-	simplexGradients = [16][3]float64{
-		{1, 1, 0},
-		{-1, 1, 0},
-		{1, -1, 0},
-		{-1, -1, 0},
-		{1, 0, 1},
-		{-1, 0, 1},
-		{1, 0, -1},
-		{-1, 0, -1},
-		{0, 1, 1},
-		{0, -1, 1},
-		{0, 1, -1},
-		{0, -1, -1},
-		{1, 1, 0},
-		{0, -1, 1},
-		{-1, 1, 0},
-		{0, -1, -1},
-	}
-)
-
-// NewSimplexNoise constructs a SimplexNoise from a RandomSource, matching
-// SimplexNoise(RandomSource).
-func NewSimplexNoise(r RandomSource) *SimplexNoise {
-	sn := &SimplexNoise{
-		Xo: r.NextDouble() * 256.0,
-		Yo: r.NextDouble() * 256.0,
-		Zo: r.NextDouble() * 256.0,
-	}
-	for i := 0; i < 256; i++ {
-		sn.p[i] = i
-	}
-	for i := 0; i < 256; i++ {
-		j := int(r.NextIntN(int32(256 - i)))
-		k := sn.p[i]
-		sn.p[i] = sn.p[i+j]
-		sn.p[i+j] = k
-	}
-	return sn
-}
-
-func (sn *SimplexNoise) pVal(i int) int {
-	return sn.p[i&255]
-}
-
-func (sn *SimplexNoise) cornerNoise3D(gi int, x, y, z, falloff float64) float64 {
-	t := falloff - x*x - y*y - z*z
-	if t < 0.0 {
-		return 0.0
-	}
-	t *= t
-	g := simplexGradients[gi]
-	dot := g[0]*x + g[1]*y + g[2]*z
-	return t * t * dot
-}
-
-// GetValue2D mirrors SimplexNoise.getValue(double, double).
-func (sn *SimplexNoise) GetValue2D(x, y float64) float64 {
-	s := (x + y) * simplexF2
-	i := int(math.Floor(x + s))
-	j := int(math.Floor(y + s))
-	t := float64(i+j) * simplexG2
-	X0 := float64(i) - t
-	Y0 := float64(j) - t
-	x0 := x - X0
-	y0 := y - Y0
-	var i1, j1 int
-	if x0 > y0 {
-		i1, j1 = 1, 0
-	} else {
-		i1, j1 = 0, 1
-	}
-	x1 := x0 - float64(i1) + simplexG2
-	y1 := y0 - float64(j1) + simplexG2
-	x2 := x0 - 1.0 + 2.0*simplexG2
-	y2 := y0 - 1.0 + 2.0*simplexG2
-	ii := i & 255
-	jj := j & 255
-	gi0 := sn.pVal(ii+sn.pVal(jj)) % 12
-	gi1 := sn.pVal(ii+i1+sn.pVal(jj+j1)) % 12
-	gi2 := sn.pVal(ii+1+sn.pVal(jj+1)) % 12
-	n0 := sn.cornerNoise3D(gi0, x0, y0, 0.0, 0.5)
-	n1 := sn.cornerNoise3D(gi1, x1, y1, 0.0, 0.5)
-	n2 := sn.cornerNoise3D(gi2, x2, y2, 0.0, 0.5)
-	return 70.0 * (n0 + n1 + n2)
-}
+const endIslandCacheSize = 4096
 
 type endIslandCacheEntry struct {
-	valid  bool
 	ix, iz int32
 	val    float32
 }
 
 // EndIslandDF ports DensityFunctions$EndIslandDensityFunction.
+// Its lock-free direct-mapped cache avoids global mutex contention across
+// concurrent chunk workers while preserving identical float32 results.
 type EndIslandDF struct {
 	islandNoise *SimplexNoise
-	mu          sync.Mutex
-	cache       [1024]endIslandCacheEntry
+	cache       [endIslandCacheSize]atomic.Pointer[endIslandCacheEntry]
 }
 
 // NewEndIslandDF constructs the EndIslandDensityFunction for the given world seed.
@@ -421,18 +425,12 @@ func clamp32(v, lo, hi float32) float32 {
 func (e *EndIslandDF) Compute(c FunctionContext) float64 {
 	ix := int(math.Floor(c.X)) / 8
 	iz := int(math.Floor(c.Z)) / 8
-	slot := uint32(int32(ix)*73428767^int32(iz)*912931) & 1023
-	e.mu.Lock()
-	ent := e.cache[slot]
-	if ent.valid && ent.ix == int32(ix) && ent.iz == int32(iz) {
-		e.mu.Unlock()
+	slot := uint32(int32(ix)*73428767^int32(iz)*912931) & (endIslandCacheSize - 1)
+	if ent := e.cache[slot].Load(); ent != nil && ent.ix == int32(ix) && ent.iz == int32(iz) {
 		return (float64(ent.val) - 8.0) / 128.0
 	}
-	e.mu.Unlock()
 	h := endIslandHeightValue(e.islandNoise, ix, iz)
-	e.mu.Lock()
-	e.cache[slot] = endIslandCacheEntry{valid: true, ix: int32(ix), iz: int32(iz), val: h}
-	e.mu.Unlock()
+	e.cache[slot].Store(&endIslandCacheEntry{ix: int32(ix), iz: int32(iz), val: h})
 	return (float64(h) - 8.0) / 128.0
 }
 

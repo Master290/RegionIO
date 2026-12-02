@@ -5,18 +5,26 @@ import (
 	"slices"
 )
 
-// simplexNoise ports net.minecraft.world.level.levelgen.synth.SimplexNoise
+var (
+	simplexSqrt3 = math.Sqrt(3.0)
+	simplexF2    = 0.5 * (simplexSqrt3 - 1.0)
+	simplexG2    = (3.0 - simplexSqrt3) / 6.0
+)
+
+// SimplexNoise ports net.minecraft.world.level.levelgen.synth.SimplexNoise
 // (both 2D getValue(x, y) and 3D getValue(x, y, z)).
-type simplexNoise struct {
-	xo, yo, zo float64
+type SimplexNoise struct {
+	Xo, Yo, Zo float64
 	p          [256]int
 }
 
-func newSimplexNoise(random RandomSource) *simplexNoise {
-	n := &simplexNoise{
-		xo: random.NextDouble() * 256.0,
-		yo: random.NextDouble() * 256.0,
-		zo: random.NextDouble() * 256.0,
+// NewSimplexNoise constructs a SimplexNoise from a RandomSource, matching
+// SimplexNoise(RandomSource).
+func NewSimplexNoise(random RandomSource) *SimplexNoise {
+	n := &SimplexNoise{
+		Xo: random.NextDouble() * 256.0,
+		Yo: random.NextDouble() * 256.0,
+		Zo: random.NextDouble() * 256.0,
 	}
 	for i := range n.p {
 		n.p[i] = i
@@ -28,22 +36,20 @@ func newSimplexNoise(random RandomSource) *simplexNoise {
 	return n
 }
 
-func (n *simplexNoise) perm(index int) int { return n.p[index&255] }
+func (n *SimplexNoise) perm(index int) int { return n.p[index&255] }
 
-func (n *simplexNoise) value2D(x, y float64) float64 {
-	sqrt3 := math.Sqrt(3)
-	f2 := 0.5 * (sqrt3 - 1)
-	g2 := (3 - sqrt3) / 6
-	skew := (x + y) * f2
+// GetValue2D mirrors SimplexNoise.getValue(double, double).
+func (n *SimplexNoise) GetValue2D(x, y float64) float64 {
+	skew := (x + y) * simplexF2
 	i, j := int(math.Floor(x+skew)), int(math.Floor(y+skew))
-	unskew := float64(i+j) * g2
+	unskew := float64(i+j) * simplexG2
 	x0, y0 := x-(float64(i)-unskew), y-(float64(j)-unskew)
 	i1, j1 := 0, 1
 	if x0 > y0 {
 		i1, j1 = 1, 0
 	}
-	x1, y1 := x0-float64(i1)+g2, y0-float64(j1)+g2
-	x2, y2 := x0-1+2*g2, y0-1+2*g2
+	x1, y1 := x0-float64(i1)+simplexG2, y0-float64(j1)+simplexG2
+	x2, y2 := x0-1+2*simplexG2, y0-1+2*simplexG2
 	ii, jj := i&255, j&255
 	g0 := n.perm(ii+n.perm(jj)) % 12
 	g1 := n.perm(ii+i1+n.perm(jj+j1)) % 12
@@ -52,7 +58,8 @@ func (n *simplexNoise) value2D(x, y float64) float64 {
 		simplexCorner(g1, x1, y1, 0.5) + simplexCorner(g2i, x2, y2, 0.5))
 }
 
-func (n *simplexNoise) value3D(x, y, z float64) float64 {
+// GetValue3D mirrors SimplexNoise.getValue(double, double, double).
+func (n *SimplexNoise) GetValue3D(x, y, z float64) float64 {
 	const f3 = 1.0 / 3.0
 	const g3 = 1.0 / 6.0
 	s := (x + y + z) * f3
@@ -127,7 +134,7 @@ func simplexCorner3D(gradientIndex int, x, y, z, radius float64) float64 {
 // TEMPERATURE_NOISE (1234, [0]), FROZEN_TEMPERATURE_NOISE (3456, [-2, -1, 0]),
 // and BIOME_INFO_NOISE (2345, [0]).
 type PerlinSimplexNoise struct {
-	noiseLevels            []*simplexNoise
+	noiseLevels            []*SimplexNoise
 	highestFreqInputFactor float64
 	highestFreqValueFactor float64
 }
@@ -151,25 +158,25 @@ func NewPerlinSimplexNoise(random RandomSource, octaves []int) *PerlinSimplexNoi
 	if k < 1 {
 		panic("worldgen: PerlinSimplexNoise total number of octaves needs to be >= 1")
 	}
-	simplex := newSimplexNoise(random)
+	simplex := NewSimplexNoise(random)
 	l := j
-	noiseLevels := make([]*simplexNoise, k)
+	noiseLevels := make([]*SimplexNoise, k)
 	if l >= 0 && l < k && hasOctave(0) {
 		noiseLevels[l] = simplex
 	}
 	for m := l + 1; m < k; m++ {
 		if m >= 0 && hasOctave(l-m) {
-			noiseLevels[m] = newSimplexNoise(random)
+			noiseLevels[m] = NewSimplexNoise(random)
 		} else {
 			random.ConsumeCount(262)
 		}
 	}
 	if j > 0 {
-		n := int64(simplex.value3D(simplex.xo, simplex.yo, simplex.zo) * 9.223372036854776e18)
+		n := int64(simplex.GetValue3D(simplex.Xo, simplex.Yo, simplex.Zo) * 9.223372036854776e18)
 		random2 := NewLegacy(n)
 		for o := l - 1; o >= 0; o-- {
 			if o < k && hasOctave(l-o) {
-				noiseLevels[o] = newSimplexNoise(random2)
+				noiseLevels[o] = NewSimplexNoise(random2)
 			} else {
 				random2.ConsumeCount(262)
 			}
@@ -191,9 +198,9 @@ func (p *PerlinSimplexNoise) GetValue(x, y float64, useNoiseOffsets bool) float6
 		if level != nil {
 			var ox, oy float64
 			if useNoiseOffsets {
-				ox, oy = level.xo, level.yo
+				ox, oy = level.Xo, level.Yo
 			}
-			d += level.value2D(x*e+ox, y*e+oy) * f
+			d += level.GetValue2D(x*e+ox, y*e+oy) * f
 		}
 		e /= 2.0
 		f *= 2.0
