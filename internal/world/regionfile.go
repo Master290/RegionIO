@@ -36,10 +36,11 @@ var ErrChunkNotFound = errors.New("world: chunk not found in region")
 // RegionFile is an open Anvil .mca file. It is safe for concurrent use: the
 // mutex serializes Read/Write since both move the file offset.
 type RegionFile struct {
-	path    string
-	f       *os.File
-	mu      sync.Mutex
-	offsets [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
+	path       string
+	f          *os.File
+	mu         sync.Mutex
+	offsets    [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
+	sectorRefs []uint16                // reference count per 4KiB sector; 0 = free
 }
 
 // OpenRegion opens (creating if needed) r.<regionX>.<regionZ>.mca under dir.
@@ -61,6 +62,7 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 		f.Close()
 		return nil, err
 	}
+	totalSectors := headerSectors
 	if info.Size() < headerSectors*sectorSize {
 		// New/short file: write a zeroed header (two sectors).
 		if _, err := f.WriteAt(make([]byte, headerSectors*sectorSize), 0); err != nil {
@@ -76,7 +78,11 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 		for i := 0; i < chunksPerRegion; i++ {
 			rf.offsets[i] = binary.BigEndian.Uint32(hdr[i*4:])
 		}
+		if sectors := int((info.Size() + sectorSize - 1) / sectorSize); sectors > totalSectors {
+			totalSectors = sectors
+		}
 	}
+	rf.initSectorRefsLocked(totalSectors)
 	return rf, nil
 }
 
@@ -146,10 +152,19 @@ func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if len(r.sectorRefs) < headerSectors {
+		r.initSectorRefsLocked(r.endSectorLocked())
+	}
+
 	idx := locationIndex(localX, localZ)
-	// Always use copy-on-write. Reusing the published allocation would let a
-	// crash during WriteAt corrupt the only readable copy of the chunk.
-	offset := r.endSectorLocked()
+	oldLoc := r.offsets[idx]
+	// Copy-on-write over already-unreferenced sectors: oldLoc's sectors stay
+	// referenced until the new header offset is durably synced, so a crash at
+	// any point during WriteAt or Sync leaves the old readable copy intact.
+	offset := r.findFreeSectorsLocked(sectorsNeeded)
+	if offset > 0xFFFFFF {
+		return fmt.Errorf("world: region file offset overflow: %d", offset)
+	}
 
 	// Build the on-disk record: length + compression byte + compressed data,
 	// zero-padded to a sector boundary.
@@ -161,7 +176,7 @@ func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 		return err
 	}
 	// Publish the new location only after the complete record is durable. A
-	// crash before this sync leaves an unreachable tail and the old slot intact.
+	// crash before this sync leaves the old header slot intact.
 	if err := r.f.Sync(); err != nil {
 		return err
 	}
@@ -172,11 +187,124 @@ func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 	if _, err := r.f.WriteAt(locationBytes[:], int64(idx*4)); err != nil {
 		return err
 	}
+	// Mark the new sectors referenced before syncing the header so even if
+	// Sync returns an error we never overwrite sectors the header may reference.
+	r.markSectorsUsedLocked(offset, sectorsNeeded)
 	if err := r.f.Sync(); err != nil {
 		return err
 	}
 	r.offsets[idx] = location
+	// Only release the previous sectors for future reuse once the new header
+	// entry is durably synced on disk.
+	r.releaseLocationLocked(oldLoc)
 	return nil
+}
+
+// initSectorRefsLocked builds the per-sector reference count table from the
+// 1024 header offset entries and totalSectors file length. Caller holds r.mu.
+func (r *RegionFile) initSectorRefsLocked(totalSectors int) {
+	if totalSectors < headerSectors {
+		totalSectors = headerSectors
+	}
+	maxSector := totalSectors
+	maxReasonable := totalSectors + 256
+	for _, loc := range r.offsets {
+		if loc == 0 {
+			continue
+		}
+		off := int(loc >> 8)
+		cnt := int(loc & 0xFF)
+		if off < headerSectors || cnt == 0 {
+			continue
+		}
+		end := off + cnt
+		if end > maxSector && end <= maxReasonable {
+			maxSector = end
+		}
+	}
+	r.sectorRefs = make([]uint16, maxSector)
+	for s := 0; s < headerSectors; s++ {
+		r.sectorRefs[s] = 1
+	}
+	for _, loc := range r.offsets {
+		if loc == 0 {
+			continue
+		}
+		off := int(loc >> 8)
+		cnt := int(loc & 0xFF)
+		if off < headerSectors || cnt == 0 {
+			continue
+		}
+		end := off + cnt
+		if end > len(r.sectorRefs) {
+			continue
+		}
+		for s := off; s < end; s++ {
+			r.sectorRefs[s]++
+		}
+	}
+}
+
+// findFreeSectorsLocked returns the lowest sector offset >= headerSectors where
+// sectorsNeeded contiguous unreferenced sectors can be written. If free sectors
+// exist at the end of the file, allocation starts there and extends only by the
+// remaining deficit. Caller holds r.mu.
+func (r *RegionFile) findFreeSectorsLocked(sectorsNeeded int) int {
+	runStart := -1
+	runLen := 0
+	for s := headerSectors; s < len(r.sectorRefs); s++ {
+		if r.sectorRefs[s] == 0 {
+			if runStart < 0 {
+				runStart = s
+			}
+			runLen++
+			if runLen >= sectorsNeeded {
+				return runStart
+			}
+		} else {
+			runStart = -1
+			runLen = 0
+		}
+	}
+	if runStart >= 0 {
+		return runStart
+	}
+	if len(r.sectorRefs) < headerSectors {
+		return headerSectors
+	}
+	return len(r.sectorRefs)
+}
+
+func (r *RegionFile) markSectorsUsedLocked(offset, count int) {
+	end := offset + count
+	if end > len(r.sectorRefs) {
+		grown := make([]uint16, end)
+		copy(grown, r.sectorRefs)
+		r.sectorRefs = grown
+	}
+	for s := offset; s < end; s++ {
+		r.sectorRefs[s]++
+	}
+}
+
+func (r *RegionFile) releaseLocationLocked(loc uint32) {
+	if loc == 0 {
+		return
+	}
+	off := int(loc >> 8)
+	cnt := int(loc & 0xFF)
+	if off < headerSectors || cnt == 0 {
+		return
+	}
+	end := off + cnt
+	if end > len(r.sectorRefs) {
+		end = len(r.sectorRefs)
+	}
+	for s := off; s < end; s++ {
+		if r.sectorRefs[s] > 0 {
+			r.sectorRefs[s]--
+		}
+	}
 }
 
 // writeTablesLocked writes the offset + timestamp tables back to the header.

@@ -37,6 +37,12 @@ type cacheTNTState struct {
 
 var cacheTNTStates sync.Map // map[*Cache]*cacheTNTState
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheTNTStates.Delete(c)
+	})
+}
+
 func (c *Cache) tntState() *cacheTNTState {
 	if s, ok := cacheTNTStates.Load(c); ok {
 		return s.(*cacheTNTState)

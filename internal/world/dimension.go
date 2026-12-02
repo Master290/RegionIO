@@ -70,6 +70,9 @@ func init() {
 		"minecraft:ender_eye":       1129,
 		"minecraft:fire_charge":     1219,
 	})
+	registerCacheCleanup(func(c *Cache) {
+		cachePortalPOIs.Delete(c)
+	})
 }
 
 // DimensionType holds the vanilla 26.1.2 dimension_type properties.
@@ -486,23 +489,6 @@ func NewDimensionStoreForSeed(worldDir, dim string, seed int64) (*Store, error) 
 	return NewDimensionStore(worldDir, dim)
 }
 
-var storeDimensionMap sync.Map // map[*Store]*dimensionStoreSet
-
-type dimensionStoreSet struct {
-	mu     sync.Mutex
-	stores map[string]*Store
-}
-
-func getDimensionStoreSet(root *Store) *dimensionStoreSet {
-	if v, ok := storeDimensionMap.Load(root); ok {
-		return v.(*dimensionStoreSet)
-	}
-	actual, _ := storeDimensionMap.LoadOrStore(root, &dimensionStoreSet{
-		stores: make(map[string]*Store),
-	})
-	return actual.(*dimensionStoreSet)
-}
-
 // DimensionStore returns the per-dimension Store for dim under s.dir using the
 // vanilla 26.1.2 layout (<worldDir>/dimensions/minecraft/<dim>/region).
 func (s *Store) DimensionStore(dim string) (*Store, error) {
@@ -514,10 +500,9 @@ func (s *Store) DimensionStore(dim string) (*Store, error) {
 	if filepath.Clean(dimDir) == filepath.Clean(s.dir) {
 		return s, nil
 	}
-	set := getDimensionStoreSet(s)
-	set.mu.Lock()
-	defer set.mu.Unlock()
-	if existing, ok := set.stores[norm]; ok {
+	s.dimMu.Lock()
+	defer s.dimMu.Unlock()
+	if existing, ok := s.dimStores[norm]; ok {
 		return existing, nil
 	}
 	sub, err := newStore(dimDir, nil)
@@ -530,7 +515,10 @@ func (s *Store) DimensionStore(dim string) (*Store, error) {
 	if norm == DimensionOverworld {
 		sub.fallbackDir = s.dir
 	}
-	set.stores[norm] = sub
+	if s.dimStores == nil {
+		s.dimStores = make(map[string]*Store)
+	}
+	s.dimStores[norm] = sub
 	return sub, nil
 }
 
@@ -542,13 +530,6 @@ func (s *Store) SaveDimensionChunk(dim string, c *Chunk) error {
 	ds, err := s.DimensionStore(dim)
 	if err != nil {
 		return err
-	}
-	if NormalizeDimension(dim) == DimensionOverworld && ds != s {
-		// Keep root store and dimensions/minecraft/overworld in sync.
-		if err := s.SaveChunk(c); err != nil {
-			return err
-		}
-		return ds.SaveChunk(c)
 	}
 	return ds.SaveChunk(c)
 }
@@ -562,30 +543,25 @@ func (s *Store) LoadDimensionChunk(dim string, cx, cz int32) (*Chunk, error) {
 	if err != nil {
 		return nil, err
 	}
-	ch, err := ds.LoadChunk(cx, cz)
-	if err == ErrChunkNotFound && NormalizeDimension(dim) == DimensionOverworld && ds != s {
-		return s.LoadChunk(cx, cz)
-	}
-	return ch, err
+	return ds.LoadChunk(cx, cz)
 }
 
 func (s *Store) closeDimensionStores() error {
-	v, ok := storeDimensionMap.LoadAndDelete(s)
-	if !ok {
+	if s == nil {
 		return nil
 	}
-	set := v.(*dimensionStoreSet)
-	set.mu.Lock()
-	defer set.mu.Unlock()
+	s.dimMu.Lock()
+	stores := s.dimStores
+	s.dimStores = nil
+	s.dimMu.Unlock()
 	var firstErr error
-	for _, sub := range set.stores {
+	for _, sub := range stores {
 		if sub != nil && sub != s {
 			if err := sub.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
 	}
-	set.stores = nil
 	return firstErr
 }
 

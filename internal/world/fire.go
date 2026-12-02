@@ -25,6 +25,12 @@ type cacheFireState struct {
 
 var cacheFireStates sync.Map // map[*Cache]*cacheFireState
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheFireStates.Delete(c)
+	})
+}
+
 func (c *Cache) fireState() *cacheFireState {
 	if s, ok := cacheFireStates.Load(c); ok {
 		return s.(*cacheFireState)

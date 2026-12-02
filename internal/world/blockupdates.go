@@ -192,6 +192,12 @@ type BlockUpdateScheduler struct {
 
 var cacheSchedulers sync.Map // map[*Cache]*BlockUpdateScheduler
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheSchedulers.Delete(c)
+	})
+}
+
 // BlockUpdates returns the BlockUpdateScheduler bound to c, creating it on
 // first use.
 func (c *Cache) BlockUpdates() *BlockUpdateScheduler {

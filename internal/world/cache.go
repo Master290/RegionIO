@@ -1324,3 +1324,35 @@ func (c *Cache) SaveAll() error {
 	}
 	return c.flushDirty()
 }
+
+var (
+	cacheCleanupMu    sync.RWMutex
+	cacheCleanupHooks []func(*Cache)
+)
+
+// registerCacheCleanup registers a subsystem hook called by Cache.Close to
+// purge per-cache state from package-level registries.
+func registerCacheCleanup(fn func(*Cache)) {
+	if fn == nil {
+		return
+	}
+	cacheCleanupMu.Lock()
+	cacheCleanupHooks = append(cacheCleanupHooks, fn)
+	cacheCleanupMu.Unlock()
+}
+
+// Close releases per-cache subsystem state held in package-level registries so
+// discarded Cache instances can be garbage collected. It is safe to call on a
+// nil receiver or multiple times. Close does not close the underlying Store.
+func (c *Cache) Close() {
+	if c == nil {
+		return
+	}
+	cacheCleanupMu.RLock()
+	hooks := make([]func(*Cache), len(cacheCleanupHooks))
+	copy(hooks, cacheCleanupHooks)
+	cacheCleanupMu.RUnlock()
+	for _, fn := range hooks {
+		fn(c)
+	}
+}

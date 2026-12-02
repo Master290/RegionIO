@@ -481,6 +481,17 @@ type copperChestOpenKey struct {
 
 var copperChestOpenCounts sync.Map // map[copperChestOpenKey]int
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		copperChestOpenCounts.Range(func(k, _ any) bool {
+			if key, ok := k.(copperChestOpenKey); ok && key.c == c {
+				copperChestOpenCounts.Delete(k)
+			}
+			return true
+		})
+	})
+}
+
 // SetCopperChestOpenCount sets the active viewer count on a copper_chest at
 // (x, y, z) (and its paired double-chest partner, if any), matching vanilla
 // WeatheringCopperChestBlock.randomTick's `getEntitiesWithContainerOpen().isEmpty()` check.

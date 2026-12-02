@@ -29,6 +29,12 @@ var (
 	farmingFeatureSet     *worldgen.FeatureSet
 )
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheFarmingStates.Delete(c)
+	})
+}
+
 func loadFarmingFeatureSet() *worldgen.FeatureSet {
 	farmingFeatureSetOnce.Do(func() {
 		farmingFeatureSet, _ = worldgen.LoadFeatureSet()

@@ -55,6 +55,12 @@ type NoteBlockPlayListener func(x, y, z, note int, instrument string)
 
 var noteBlockListeners sync.Map // map[*Cache]NoteBlockPlayListener
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		noteBlockListeners.Delete(c)
+	})
+}
+
 // SetNoteBlockPlayListener registers an optional callback invoked when a note
 // block at (x, y, z) triggers in c.
 func (c *Cache) SetNoteBlockPlayListener(fn NoteBlockPlayListener) {

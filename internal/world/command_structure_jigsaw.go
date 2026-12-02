@@ -283,6 +283,33 @@ var (
 	commandBlockAutoTicks       sync.Map // map[*Cache]int64
 )
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		commandBlockExecutors.Delete(c)
+		commandBlockGameTimeGetters.Delete(c)
+		commandBlockChainLimits.Delete(c)
+		commandBlockAutoTicks.Delete(c)
+		commandBlockEntities.Range(func(k, _ any) bool {
+			if key, ok := k.(cacheBlockEntityKey); ok && key.c == c {
+				commandBlockEntities.Delete(k)
+			}
+			return true
+		})
+		structureBlockEntities.Range(func(k, _ any) bool {
+			if key, ok := k.(cacheBlockEntityKey); ok && key.c == c {
+				structureBlockEntities.Delete(k)
+			}
+			return true
+		})
+		jigsawBlockEntities.Range(func(k, _ any) bool {
+			if key, ok := k.(cacheBlockEntityKey); ok && key.c == c {
+				jigsawBlockEntities.Delete(k)
+			}
+			return true
+		})
+	})
+}
+
 // SetCommandBlockExecutor registers the command execution callback for command
 // blocks in c.
 func (c *Cache) SetCommandBlockExecutor(fn CommandBlockExecutorFunc) {

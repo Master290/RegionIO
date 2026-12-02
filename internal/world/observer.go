@@ -20,6 +20,12 @@ type observerTracker struct {
 
 var observerTrackers sync.Map // map[*Cache]*observerTracker
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		observerTrackers.Delete(c)
+	})
+}
+
 func (c *Cache) getObserverTracker() *observerTracker {
 	if v, ok := observerTrackers.Load(c); ok {
 		return v.(*observerTracker)

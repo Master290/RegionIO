@@ -42,6 +42,26 @@ var (
 	daylightContextProviders  sync.Map // map[*Cache]DaylightContextProvider
 )
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		pressurePlateCounters.Delete(c)
+		buttonProjectileChecks.Delete(c)
+		tripwireEntityChecks.Delete(c)
+		comparatorSignalProviders.Delete(c)
+		jukeboxPowerProviders.Delete(c)
+		dispenserFireListeners.Delete(c)
+		crafterFireListeners.Delete(c)
+		railPowerChangeListeners.Delete(c)
+		daylightContextProviders.Delete(c)
+		trappedChestOpenCounts.Range(func(k, _ any) bool {
+			if key, ok := k.(trappedChestOpenKey); ok && key.c == c {
+				trappedChestOpenCounts.Delete(k)
+			}
+			return true
+		})
+	})
+}
+
 // SetCrafterFireListener registers an optional callback invoked when a
 // scheduled 4-tick redstone update fires on a triggered crafter at (x, y, z).
 func (c *Cache) SetCrafterFireListener(fn func(x, y, z int)) {

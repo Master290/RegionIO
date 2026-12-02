@@ -64,6 +64,12 @@ type cacheSnowRules struct {
 
 var cacheSnowRuleMap sync.Map // map[*Cache]*cacheSnowRules
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheSnowRuleMap.Delete(c)
+	})
+}
+
 func (c *Cache) snowRules() *cacheSnowRules {
 	if v, ok := cacheSnowRuleMap.Load(c); ok {
 		return v.(*cacheSnowRules)

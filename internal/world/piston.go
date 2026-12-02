@@ -57,6 +57,15 @@ var (
 	pistonDestroyBlockHandlers sync.Map // map[*Cache]func(pos BlockPos, oldState uint16)
 )
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		pistonTrackers.Delete(c)
+		pistonBlockEventHandlers.Delete(c)
+		pistonMoveEntitiesHandlers.Delete(c)
+		pistonDestroyBlockHandlers.Delete(c)
+	})
+}
+
 func (c *Cache) pistonTracker() *pistonRuntimeTracker {
 	if v, ok := pistonTrackers.Load(c); ok {
 		return v.(*pistonRuntimeTracker)

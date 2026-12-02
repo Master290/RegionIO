@@ -36,6 +36,12 @@ type cacheFluidRules struct {
 
 var cacheFluidRuleMap sync.Map // map[*Cache]*cacheFluidRules
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheFluidRuleMap.Delete(c)
+	})
+}
+
 func (c *Cache) fluidRules() *cacheFluidRules {
 	if v, ok := cacheFluidRuleMap.Load(c); ok {
 		return v.(*cacheFluidRules)

@@ -1306,6 +1306,12 @@ type worldSculkTracker struct {
 
 var sculkTrackers sync.Map // map[*Cache]*worldSculkTracker
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		sculkTrackers.Delete(c)
+	})
+}
+
 func (c *Cache) getSculkTracker() *worldSculkTracker {
 	if v, ok := sculkTrackers.Load(c); ok {
 		return v.(*worldSculkTracker)

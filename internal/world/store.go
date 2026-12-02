@@ -418,9 +418,13 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 	}
 	raw, err := rf.ReadChunk(lx, lz)
 	if errors.Is(err, ErrChunkNotFound) && s.fallbackDir != "" {
-		if fbRF, fbErr := OpenRegion(filepath.Join(s.fallbackDir, "region"), rx, rz); fbErr == nil {
-			raw, err = fbRF.ReadChunk(lx, lz)
-			fbRF.Close()
+		fbDir := filepath.Join(s.fallbackDir, "region")
+		fbPath := filepath.Join(fbDir, fmt.Sprintf("r.%d.%d.mca", rx, rz))
+		if _, statErr := os.Stat(fbPath); statErr == nil {
+			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
+				raw, err = fbRF.ReadChunk(lx, lz)
+				fbRF.Close()
+			}
 		}
 	}
 	if err != nil {
@@ -533,6 +537,9 @@ func (s *Store) saveChunkEntitiesSnapshot(c *Chunk, lx, lz int) error {
 
 // Close releases all open region files. Called on shutdown.
 func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
 	firstErr := s.closeDimensionStores()
 	s.mu.Lock()
 	defer s.mu.Unlock()

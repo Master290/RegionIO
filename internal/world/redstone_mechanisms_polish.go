@@ -234,6 +234,12 @@ type redstoneTorchTracker struct {
 
 var cacheTorchTrackers sync.Map // map[*Cache]*redstoneTorchTracker
 
+func init() {
+	registerCacheCleanup(func(c *Cache) {
+		cacheTorchTrackers.Delete(c)
+	})
+}
+
 func (c *Cache) torchTracker() *redstoneTorchTracker {
 	if t, ok := cacheTorchTrackers.Load(c); ok {
 		return t.(*redstoneTorchTracker)
