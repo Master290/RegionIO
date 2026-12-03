@@ -108,21 +108,30 @@ const minYSection = -4
 // layer reads as a self-contained unit.
 func mkdirAll(path string) error { return os.MkdirAll(path, 0o755) }
 
-// biomeNameByID resolves a numeric biome ID back to its registry name. It scans
-// the synced biome registry once per call (cheap; 65 entries). Returns
+// biomeNameByID resolves a numeric biome ID back to its registry name. Returns
 // "minecraft:plains" as a safe fallback for unknown IDs.
 func biomeNameByID(id uint16) string {
-	for _, reg := range registry.Synced() {
-		if reg.Name != "minecraft:worldgen/biome" {
-			continue
+	biomeNamesOnce.Do(func() {
+		for _, reg := range registry.Synced() {
+			if reg.Name == "minecraft:worldgen/biome" {
+				biomeNames = reg.Entries
+				break
+			}
 		}
-		if int(id) < len(reg.Entries) {
-			return reg.Entries[id]
-		}
-		break
+	})
+	if int(id) < len(biomeNames) {
+		return biomeNames[id]
 	}
 	return "minecraft:plains"
 }
+
+var (
+	biomeNamesOnce sync.Once
+	// biomeNames is the synced biome registry's entry list, resolved once: the
+	// registry is immutable after init, and this runs per palette entry on every
+	// chunk save and per biome probe throughout worldgen.
+	biomeNames []string
+)
 
 // biomeIDByName is the reverse of biomeNameByID for decoding on-disk chunk NBT.
 func biomeIDByName(name string) uint16 {
@@ -478,7 +487,9 @@ func (s *Store) saveSnapshot(c *Chunk) error {
 	if err != nil {
 		return err
 	}
-	raw := nbt.MarshalNamed("", chunkToNBT(c))
+	// c is a detached snapshot marshaled immediately, so its light arrays can
+	// be referenced instead of copied.
+	raw := nbt.MarshalNamed("", chunkToNBTAliased(c))
 	_, _, lx, lz := regionIndex(c.X, c.Z)
 	if err := rf.WriteChunk(lx, lz, raw); err != nil {
 		return err
@@ -567,7 +578,18 @@ func (s *Store) Close() error {
 // package could read our region files, and we could not read a world the
 // official server generated. That last part is what the surface-height parity
 // capture needs.
-func chunkToNBT(c *Chunk) *nbt.Compound {
+//
+// The returned tree owns all of its data: light arrays are copied out of the
+// chunk. The save path, which marshals a private snapshot immediately, uses
+// chunkToNBTAliased to skip those copies.
+func chunkToNBT(c *Chunk) *nbt.Compound { return buildChunkNBT(c, false) }
+
+// chunkToNBTAliased is chunkToNBT for a detached snapshot that is marshaled
+// straight away: the light arrays are referenced rather than copied, so the
+// result must not outlive, or be mutated alongside, the snapshot.
+func chunkToNBTAliased(c *Chunk) *nbt.Compound { return buildChunkNBT(c, true) }
+
+func buildChunkNBT(c *Chunk, aliasLight bool) *nbt.Compound {
 	startSec, endSec := c.sectionBounds()
 	yPos := int32(startSec + minYSection)
 	root := nbt.NewCompound().
@@ -586,9 +608,12 @@ func chunkToNBT(c *Chunk) *nbt.Compound {
 	// Sections: one compound per vertical section, including empty ones so the
 	// section Y range is contiguous (vanilla expects all sections present for
 	// the full height, though absent sections are tolerated as air).
-	sections := nbt.List{ElemID: nbt.TagCompound}
+	enc := acquireSectionEncoder()
+	defer enc.release()
+	enc.aliasLight = aliasLight
+	sections := nbt.List{ElemID: nbt.TagCompound, Elems: make([]nbt.Tag, 0, max(endSec-startSec, 0))}
 	for si := startSec; si < endSec; si++ {
-		sections.Elems = append(sections.Elems, sectionToNBT(c, si))
+		sections.Elems = append(sections.Elems, enc.section(c, si))
 	}
 	root.Set("sections", sections)
 
@@ -610,80 +635,184 @@ func chunkToNBT(c *Chunk) *nbt.Compound {
 	return root
 }
 
+// sectionEncoder holds the reusable working state for turning sections into
+// NBT: palette discovery tables (so no per-section map or slice is allocated)
+// and a per-chunk cache of palette entry compounds, since neighbouring
+// sections overwhelmingly share their block states.
+//
+// blockIdx maps any uint16 block-state ID to (paletteIndex + 1), 0 meaning not
+// yet seen in the current section. Only the entries recorded in
+// palette[:paletteLen] are cleared afterwards, which avoids a 128 KiB clear per
+// section.
+type sectionEncoder struct {
+	blockIdx [65536]uint16
+	palette  [sectionVol]uint16
+	mapped   [sectionVol]uint16
+
+	// entries caches blockPaletteEntry compounds for the chunk being encoded.
+	// The compounds are shared between sections of one tree and are read-only
+	// once built; the tree is only ever marshaled.
+	entries    map[uint16]*nbt.Compound
+	aliasLight bool
+}
+
+var sectionEncoderPool = sync.Pool{New: func() any {
+	return &sectionEncoder{entries: make(map[uint16]*nbt.Compound, 64)}
+}}
+
+func acquireSectionEncoder() *sectionEncoder { return sectionEncoderPool.Get().(*sectionEncoder) }
+
+// release clears per-chunk state and returns the encoder to the pool.
+func (e *sectionEncoder) release() {
+	clear(e.entries)
+	e.aliasLight = false
+	sectionEncoderPool.Put(e)
+}
+
+// paletteEntry returns the (cached) block palette compound for id.
+func (e *sectionEncoder) paletteEntry(id uint16) *nbt.Compound {
+	if entry, ok := e.entries[id]; ok {
+		return entry
+	}
+	entry := blockPaletteEntry(id)
+	e.entries[id] = entry
+	return entry
+}
+
 // sectionToNBT builds one section compound: Y + block_states + biomes. Palettes
 // are emitted even for single-value sections (no "data" array) which vanilla
 // reads as "the whole section is this one entry".
 func sectionToNBT(c *Chunk, si int) *nbt.Compound {
+	enc := acquireSectionEncoder()
+	defer enc.release()
+	return enc.section(c, si)
+}
+
+func (e *sectionEncoder) section(c *Chunk, si int) *nbt.Compound {
 	yIdx := int32(si + minYSection)
 	// Vanilla writes Y as a byte and reads it with getByteOr; an Int here makes
 	// every section decode as index 0 on the other side.
 	sec := nbt.NewCompound().Set("Y", nbt.Byte(int8(yIdx)))
+	sec.Set("block_states", e.blockStates(c.sections[si]))
+	sec.Set("biomes", e.biomes(c, si))
+	if c.lightReady {
+		if sky := c.skyLight[si]; sky != nil {
+			sec.Set("SkyLight", e.lightArray(sky))
+		}
+		if block := c.blockLight[si]; block != nil {
+			sec.Set("BlockLight", e.lightArray(block))
+		}
+	}
+	return sec
+}
 
-	// Block states: build a palette of distinct IDs in the section, then a packed
-	// long array of indices (only when more than one distinct value).
-	var palette []uint16
-	indexOf := map[uint16]int{}
+func (e *sectionEncoder) lightArray(light *[2048]byte) nbt.ByteArray {
+	if e.aliasLight {
+		return nbt.ByteArray(light[:])
+	}
+	return nbt.ByteArray(append([]byte(nil), light[:]...))
+}
+
+// blockStates builds a section's block_states compound: a palette of the
+// distinct IDs in first-seen order, and a packed long array of indices (only
+// when more than one distinct value). A nil section is a single air entry.
+func (e *sectionEncoder) blockStates(s *[sectionVol]uint16) *nbt.Compound {
 	blockStates := nbt.NewCompound()
-	hasBlocks := c.sections[si] != nil
-	if hasBlocks {
-		s := c.sections[si]
-		// Collect palette in first-seen order.
-		for _, id := range s {
-			if _, ok := indexOf[id]; !ok {
-				indexOf[id] = len(palette)
-				palette = append(palette, id)
-			}
-		}
-		palList := nbt.List{ElemID: nbt.TagCompound}
-		for _, id := range palette {
-			palList.Elems = append(palList.Elems, blockPaletteEntry(id))
-		}
-		blockStates.Set("palette", palList)
-		if bits := blockStorageBits(len(palette)); bits > 0 {
-			blockStates.Set("data", packIndices(s[:], indexOf, bits))
-		}
-	} else {
+	if s == nil {
 		// Empty section → air palette, no data.
 		blockStates.Set("palette", nbt.List{
 			ElemID: nbt.TagCompound,
-			Elems:  []nbt.Tag{blockPaletteEntry(StateAir)},
+			Elems:  []nbt.Tag{e.paletteEntry(StateAir)},
 		})
+		return blockStates
 	}
-	sec.Set("block_states", blockStates)
 
-	// Biomes: 4×4×4 cells. Per-section array if present, else the uniform biome.
-	biomes := nbt.NewCompound()
-	biomePalette := []uint16{c.biome}
-	biomeIndexOf := map[uint16]int{c.biome: 0}
-	if c.biomes[si] != nil {
-		biomePalette = biomePalette[:0]
-		biomeIndexOf = map[uint16]int{}
-		for _, id := range c.biomes[si] {
-			if _, ok := biomeIndexOf[id]; !ok {
-				biomeIndexOf[id] = len(biomePalette)
-				biomePalette = append(biomePalette, id)
+	// Collect the palette in first-seen order, recording each cell's index.
+	// Runs of equal IDs reuse the previous cell's index without a table lookup.
+	first := s[0]
+	e.palette[0] = first
+	e.blockIdx[first] = 1
+	paletteLen := 1
+	lastV := first
+	var lastIdx uint16
+	for i := range s {
+		v := s[i]
+		if v != lastV {
+			lastV = v
+			slot := e.blockIdx[v]
+			if slot == 0 {
+				e.palette[paletteLen] = v
+				paletteLen++
+				slot = uint16(paletteLen)
+				e.blockIdx[v] = slot
 			}
+			lastIdx = slot - 1
 		}
+		e.mapped[i] = lastIdx
 	}
-	biomePalList := nbt.List{ElemID: nbt.TagString}
-	for _, id := range biomePalette {
-		biomePalList.Elems = append(biomePalList.Elems, nbt.String(biomeNameByID(id)))
-	}
-	biomes.Set("palette", biomePalList)
-	if bits := biomeStorageBits(len(biomePalette)); c.biomes[si] != nil && bits > 0 {
-		biomes.Set("data", packIndices(c.biomes[si][:], biomeIndexOf, bits))
-	}
-	sec.Set("biomes", biomes)
-	if c.lightReady {
-		if sky := c.skyLight[si]; sky != nil {
-			sec.Set("SkyLight", nbt.ByteArray(append([]byte(nil), sky[:]...)))
-		}
-		if block := c.blockLight[si]; block != nil {
-			sec.Set("BlockLight", nbt.ByteArray(append([]byte(nil), block[:]...)))
-		}
+	for i := 0; i < paletteLen; i++ {
+		e.blockIdx[e.palette[i]] = 0
 	}
 
-	return sec
+	elems := make([]nbt.Tag, paletteLen)
+	for i := range elems {
+		elems[i] = e.paletteEntry(e.palette[i])
+	}
+	blockStates.Set("palette", nbt.List{ElemID: nbt.TagCompound, Elems: elems})
+	if bits := blockStorageBits(paletteLen); bits > 0 {
+		blockStates.Set("data", packMapped(e.mapped[:], bits))
+	}
+	return blockStates
+}
+
+// biomes builds a section's biomes compound over its 4×4×4 cells: the
+// per-section array if present, else the chunk's uniform biome.
+func (e *sectionEncoder) biomes(c *Chunk, si int) *nbt.Compound {
+	biomes := nbt.NewCompound()
+	cells := c.biomes[si]
+	if cells == nil {
+		biomes.Set("palette", nbt.List{
+			ElemID: nbt.TagString,
+			Elems:  []nbt.Tag{nbt.String(biomeNameByID(c.biome))},
+		})
+		return biomes
+	}
+
+	// A section has at most 64 cells, so a linear scan over the palette built
+	// so far beats a map by a wide margin.
+	var palette, mapped [biomeCellsPerSection]uint16
+	lastID, lastIdx := cells[0], uint16(0)
+	palette[0] = lastID
+	paletteLen := 1
+	for i, id := range cells {
+		if id != lastID {
+			lastID = id
+			idx := -1
+			for j := 0; j < paletteLen; j++ {
+				if palette[j] == id {
+					idx = j
+					break
+				}
+			}
+			if idx < 0 {
+				idx = paletteLen
+				palette[paletteLen] = id
+				paletteLen++
+			}
+			lastIdx = uint16(idx)
+		}
+		mapped[i] = lastIdx
+	}
+
+	elems := make([]nbt.Tag, paletteLen)
+	for i := range elems {
+		elems[i] = nbt.String(biomeNameByID(palette[i]))
+	}
+	biomes.Set("palette", nbt.List{ElemID: nbt.TagString, Elems: elems})
+	if bits := biomeStorageBits(paletteLen); bits > 0 {
+		biomes.Set("data", packMapped(mapped[:], bits))
+	}
+	return biomes
 }
 
 // buildHeightmaps emits the three client heightmaps (WORLD_SURFACE,
@@ -691,18 +820,31 @@ func sectionToNBT(c *Chunk, si int) *nbt.Compound {
 // like vanilla.
 func buildHeightmaps(c *Chunk) *nbt.Compound {
 	surface, motion, motionNoLeaves := c.heightmaps()
-	packToNBT := func(h [256]uint16) nbt.LongArray {
-		packed := packHeightmap(h)
-		longs := make(nbt.LongArray, len(packed))
-		for i, v := range packed {
-			longs[i] = int64(v)
-		}
-		return longs
-	}
 	return nbt.NewCompound().
-		Set("WORLD_SURFACE", packToNBT(surface)).
-		Set("MOTION_BLOCKING", packToNBT(motion)).
-		Set("MOTION_BLOCKING_NO_LEAVES", packToNBT(motionNoLeaves))
+		Set("WORLD_SURFACE", packHeightmapLongs(&surface)).
+		Set("MOTION_BLOCKING", packHeightmapLongs(&motion)).
+		Set("MOTION_BLOCKING_NO_LEAVES", packHeightmapLongs(&motionNoLeaves))
+}
+
+// packHeightmapLongs is packHeightmap writing straight into an NBT long array:
+// 256 heights at 9 bits each, 7 per long, 37 longs.
+func packHeightmapLongs(h *[256]uint16) nbt.LongArray {
+	longs := make(nbt.LongArray, 37)
+	for l := 0; l < 36; l++ {
+		base := l * 7
+		longs[l] = int64(uint64(h[base]&0x1FF) |
+			uint64(h[base+1]&0x1FF)<<9 |
+			uint64(h[base+2]&0x1FF)<<18 |
+			uint64(h[base+3]&0x1FF)<<27 |
+			uint64(h[base+4]&0x1FF)<<36 |
+			uint64(h[base+5]&0x1FF)<<45 |
+			uint64(h[base+6]&0x1FF)<<54)
+	}
+	longs[36] = int64(uint64(h[252]&0x1FF) |
+		uint64(h[253]&0x1FF)<<9 |
+		uint64(h[254]&0x1FF)<<18 |
+		uint64(h[255]&0x1FF)<<27)
+	return longs
 }
 
 // topNonAirY returns the Y of the highest non-air block in column (x,z), or
@@ -742,21 +884,24 @@ func blockStorageBits(paletteSize int) int {
 // three bits still stores palette indices, just at its own width.
 func biomeStorageBits(paletteSize int) int { return bitsFor(paletteSize) }
 
-// packIndices packs a slice of IDs into a long array at the given bit width,
+// packMapped packs palette indices into a long array at the given bit width,
 // with no value spanning a long boundary — vanilla's SimpleBitStorage layout.
 // A width of zero means the container carries no data array at all.
-func packIndices(ids []uint16, indexOf map[uint16]int, bits int) nbt.LongArray {
+func packMapped(indices []uint16, bits int) nbt.LongArray {
 	if bits < 1 {
 		return nil
 	}
 	perLong := 64 / bits
-	numLongs := (len(ids) + perLong - 1) / perLong
-	longs := make(nbt.LongArray, numLongs)
-	for i, id := range ids {
-		idx := int64(indexOf[id])
-		longIdx := i / perLong
-		bitOff := (i % perLong) * bits
-		longs[longIdx] |= idx << uint(bitOff)
+	longs := make(nbt.LongArray, (len(indices)+perLong-1)/perLong)
+	i := 0
+	for l := range longs {
+		var word uint64
+		shift := uint(0)
+		for end := min(i+perLong, len(indices)); i < end; i++ {
+			word |= uint64(indices[i]) << shift
+			shift += uint(bits)
+		}
+		longs[l] = int64(word)
 	}
 	return longs
 }
@@ -809,7 +954,7 @@ func nbtToChunkVersioned(root *nbt.Compound, regionX, regionZ, localX, localZ in
 			c.dimHeight = len(secList.Elems) * 16
 		}
 	}
-	seenSections := make(map[int]bool, len(secList.Elems))
+	var seenSections [SectionCount]bool
 	for index, st := range secList.Elems {
 		sc, ok := st.(*nbt.Compound)
 		if !ok {
@@ -892,8 +1037,13 @@ func readBlockStates(c *Chunk, si int, sc *nbt.Compound) error {
 	if len(pal.Elems) == 0 || len(pal.Elems) > totalBlockStates {
 		return fmt.Errorf("palette size %d out of range", len(pal.Elems))
 	}
-	// Decode palette entries to state IDs.
-	ids := make([]uint16, len(pal.Elems))
+	// Decode palette entries to state IDs. Real palettes are small, so the IDs
+	// live on the stack unless a section genuinely carries a large palette.
+	var idsBuf [64]uint16
+	ids := idsBuf[:0]
+	if len(pal.Elems) > len(idsBuf) {
+		ids = make([]uint16, 0, len(pal.Elems))
+	}
 	for i, e := range pal.Elems {
 		ec, ok := e.(*nbt.Compound)
 		if !ok {
@@ -908,21 +1058,21 @@ func readBlockStates(c *Chunk, si int, sc *nbt.Compound) error {
 			return fmt.Errorf("palette entry %d has invalid Name", i)
 		}
 		name := string(nameValue)
-		props := readProps(ec)
-		var resolved bool
-		ids[i], resolved = nameToStateID(name, props)
+		id, resolved := paletteStateID(name, ec)
 		if !resolved {
 			return fmt.Errorf("unknown block state %q", name)
 		}
+		ids = append(ids, id)
 	}
-	c.section(si) // ensure allocated
-	s := c.sections[si]
+	s := c.section(si) // ensure allocated
 	if len(ids) == 1 {
-		var fill [sectionVol]uint16
-		for i := range fill {
-			fill[i] = ids[0]
+		// c.section hands back a zeroed section; only a non-zero state needs a fill.
+		if id := ids[0]; id != 0 {
+			s[0] = id
+			for n := 1; n < len(s); n *= 2 {
+				copy(s[n:], s[:n])
+			}
 		}
-		c.sections[si] = &fill
 		return nil
 	}
 	dataTag, ok := bs.Get("data")
@@ -961,7 +1111,8 @@ func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
 	if len(pal.Elems) == 0 || len(pal.Elems) > totalBiomes {
 		return fmt.Errorf("palette size %d out of range", len(pal.Elems))
 	}
-	ids := make([]uint16, len(pal.Elems))
+	var idsBuf [totalBiomes]uint16 // palette length is bounded by totalBiomes above
+	ids := idsBuf[:len(pal.Elems)]
 	for i, e := range pal.Elems {
 		name, ok := e.(nbt.String)
 		if !ok {
@@ -999,6 +1150,77 @@ func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
 	}
 	c.biomes[si] = cells
 	return nil
+}
+
+// paletteStateID resolves a block palette entry ({Name, Properties?}) to a
+// state ID. It returns exactly nameToStateID(name, readProps(entry)) but reads
+// the properties in place instead of copying them into a map per palette entry,
+// which is the dominant allocation when loading a chunk. Keep it in step with
+// nameToStateID; TestPaletteStateIDMatchesNameToStateID checks every block
+// state and a set of malformed property lists.
+func paletteStateID(name string, entry *nbt.Compound) (uint16, bool) {
+	pTag, ok := entry.Get("Properties")
+	if !ok {
+		return nameToStateID(name, nil)
+	}
+	pc, ok := pTag.(*nbt.Compound)
+	if !ok {
+		return nameToStateID(name, nil)
+	}
+	// readProps keeps only string values; with none of those the entry has no
+	// properties as far as the lookup is concerned.
+	hasString := false
+	for _, k := range pc.Keys() {
+		if v, _ := pc.Get(k); v != nil {
+			if _, isString := v.(nbt.String); isString {
+				hasString = true
+				break
+			}
+		}
+	}
+	if !hasString {
+		return nameToStateID(name, nil)
+	}
+	stateByIDOnce.Do(buildStateTable)
+	lookup := blockLookupByName[name]
+	if lookup == nil {
+		return nameToStateID(name, nil)
+	}
+	idx := 0
+	for i := range lookup.axes {
+		ax := &lookup.axes[i]
+		valIdx := ax.defaultIdx
+		if tag, present := pc.Get(ax.key); present {
+			if override, isString := tag.(nbt.String); isString {
+				if ax.valueMap != nil {
+					vi, ok := ax.valueMap[string(override)]
+					if !ok {
+						return lookup.defaultID, true
+					}
+					valIdx = vi
+				} else {
+					found := -1
+					for j, v := range ax.values {
+						if v == string(override) {
+							found = j
+							break
+						}
+					}
+					if found < 0 {
+						return lookup.defaultID, true
+					}
+					valIdx = found
+				}
+			}
+		}
+		idx += valIdx * ax.stride
+	}
+	if idx < len(lookup.table) {
+		if encoded := lookup.table[idx]; encoded != 0 {
+			return encoded - 1, true
+		}
+	}
+	return lookup.defaultID, true
 }
 
 func readProps(c *nbt.Compound) map[string]string {
@@ -1077,15 +1299,23 @@ func unpackIndices(dst []uint16, ids []uint16, data nbt.LongArray, bits int) err
 		return errors.New("invalid zero-bit packed data")
 	}
 	perLong := 64 / bits
-	mask := int64(1)<<uint(bits) - 1
-	for i := range dst {
-		longIdx := i / perLong
-		bitOff := (i % perLong) * bits
-		idx := int((data[longIdx] >> uint(bitOff)) & mask)
-		if idx < 0 || idx >= len(ids) {
-			return fmt.Errorf("palette index %d out of range %d", idx, len(ids))
+	mask := uint64(1)<<uint(bits) - 1
+	uBits := uint(bits)
+	i := 0
+	for _, word := range data {
+		w := uint64(word)
+		for k := 0; k < perLong && i < len(dst); k++ {
+			idx := int(w & mask)
+			w >>= uBits
+			if idx >= len(ids) {
+				return fmt.Errorf("palette index %d out of range %d", idx, len(ids))
+			}
+			dst[i] = ids[idx]
+			i++
 		}
-		dst[i] = ids[idx]
+		if i == len(dst) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("packed data holds %d entries, want %d", i, len(dst))
 }

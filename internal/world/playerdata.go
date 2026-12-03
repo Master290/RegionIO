@@ -1252,16 +1252,67 @@ func mapNBTSlotToContainer(slot int) int {
 // matching vanilla's playerdata/<uuid>.dat file format.
 func MarshalPlayerDataNBT(d PlayerData) ([]byte, error) {
 	rawNBT := nbt.MarshalNamed("", PlayerDataToCompound(d))
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	buf := acquireCodecBuf()
+	defer releaseCodecBuf(buf)
+	buf.Grow(len(rawNBT)/2 + 64)
+
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(buf)
 	if _, err := gz.Write(rawNBT); err != nil {
+		// An errored writer is dropped, never pooled.
 		_ = gz.Close()
 		return nil, err
 	}
 	if err := gz.Close(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	// Detach from buf so the pool does not keep it alive.
+	gz.Reset(io.Discard)
+	gzipWriterPool.Put(gz)
+	return bytes.Clone(buf.Bytes()), nil
+}
+
+var (
+	// gzipWriterPool holds *gzip.Writer values attached to io.Discard. Like a
+	// zlib.Writer, one carries several hundred KiB of compressor state.
+	gzipWriterPool = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+	// gzipReaderPool holds *pooledGzipReader values ready for Reset.
+	gzipReaderPool sync.Pool
+)
+
+// pooledGzipReader pairs a reusable gzip reader with its bytes.Reader source.
+type pooledGzipReader struct {
+	gr *gzip.Reader
+	br bytes.Reader
+}
+
+// gunzipPlayerData inflates a gzip stream into buf (which must be empty) using
+// a pooled reader. A reader that hit an error is not returned to the pool.
+func gunzipPlayerData(raw []byte, buf *bytes.Buffer) error {
+	p, _ := gzipReaderPool.Get().(*pooledGzipReader)
+	if p == nil {
+		p = &pooledGzipReader{}
+		p.br.Reset(raw)
+		gr, err := gzip.NewReader(&p.br)
+		if err != nil {
+			return fmt.Errorf("world: gunzip playerdata: %w", err)
+		}
+		p.gr = gr
+	} else {
+		p.br.Reset(raw)
+		if err := p.gr.Reset(&p.br); err != nil {
+			return fmt.Errorf("world: gunzip playerdata: %w", err)
+		}
+	}
+	buf.Grow(min(len(raw)*4, maxPooledCodecBufCap))
+	if _, err := buf.ReadFrom(p.gr); err != nil {
+		_ = p.gr.Close()
+		return fmt.Errorf("world: read gunzipped playerdata: %w", err)
+	}
+	_ = p.gr.Close()
+	p.br.Reset(nil)
+	gzipReaderPool.Put(p)
+	return nil
 }
 
 // UnmarshalPlayerDataNBT parses PlayerData from gzip-compressed or uncompressed
@@ -1272,15 +1323,14 @@ func UnmarshalPlayerDataNBT(raw []byte) (PlayerData, error) {
 	}
 	nbtBytes := raw
 	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-		gr, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return PlayerData{}, fmt.Errorf("world: gunzip playerdata: %w", err)
+		// The decoded tree copies every string and array out of its input,
+		// so the scratch buffer can go back to the pool once it is parsed.
+		buf := acquireCodecBuf()
+		defer releaseCodecBuf(buf)
+		if err := gunzipPlayerData(raw, buf); err != nil {
+			return PlayerData{}, err
 		}
-		defer gr.Close()
-		nbtBytes, err = io.ReadAll(gr)
-		if err != nil {
-			return PlayerData{}, fmt.Errorf("world: read gunzipped playerdata: %w", err)
-		}
+		nbtBytes = buf.Bytes()
 	}
 	_, root, err := nbt.UnmarshalNamed(nbtBytes)
 	if err != nil {

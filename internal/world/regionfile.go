@@ -29,6 +29,9 @@ const (
 	compressionZlib = 2
 )
 
+// zeroSector supplies the zero padding that rounds a record up to a sector.
+var zeroSector [sectorSize]byte
+
 // ErrChunkNotFound is returned when a chunk's offset is 0 (not stored) or the
 // region file does not exist.
 var ErrChunkNotFound = errors.New("world: chunk not found in region")
@@ -96,39 +99,56 @@ func (r *RegionFile) ReadChunk(localX, localZ int) ([]byte, error) {
 		return nil, fmt.Errorf("world: local coordinates out of bounds")
 	}
 
+	// Only the file read needs the lock; inflating the payload does not touch
+	// the region, so concurrent readers decompress in parallel.
+	record := acquireCodecBuf()
+	defer releaseCodecBuf(record)
+	if err := r.readRecord(localX, localZ, record); err != nil {
+		return nil, err
+	}
+	raw := record.Bytes()
+	if raw[0] != compressionZlib {
+		return nil, fmt.Errorf("world: unsupported compression type %d", raw[0])
+	}
+	return zlibInflate(raw[1:])
+}
+
+// readRecord reads the on-disk record body (compression byte + compressed
+// payload) of a stored chunk into dst, which must be empty. It returns
+// ErrChunkNotFound for an absent chunk.
+func (r *RegionFile) readRecord(localX, localZ int, dst *bytes.Buffer) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	loc := r.offsets[locationIndex(localX, localZ)]
 	if loc == 0 {
-		return nil, ErrChunkNotFound
+		return ErrChunkNotFound
 	}
 	sectorOffset := int(loc >> 8)
 	sectorCount := int(loc & 0xFF)
 	if sectorOffset < headerSectors {
-		return nil, fmt.Errorf("world: invalid sector offset %d", sectorOffset)
+		return fmt.Errorf("world: invalid sector offset %d", sectorOffset)
 	}
 
 	// 4-byte length then payload (compression byte + compressed data).
 	var lenBuf [4]byte
 	if _, err := r.f.ReadAt(lenBuf[:], int64(sectorOffset)*sectorSize); err != nil {
-		return nil, err
+		return err
 	}
 	length := int(binary.BigEndian.Uint32(lenBuf[:]))
 	// length covers compression-type byte + compressed payload, and must fit
 	// within the allocated sectors (minus the 4 length bytes).
 	maxLen := sectorCount*sectorSize - 4
 	if length <= 0 || length > maxLen {
-		return nil, fmt.Errorf("world: chunk length %d out of range (max %d)", length, maxLen)
+		return fmt.Errorf("world: chunk length %d out of range (max %d)", length, maxLen)
 	}
-	raw := make([]byte, length)
+	dst.Grow(length)
+	raw := dst.AvailableBuffer()[:length]
 	if _, err := r.f.ReadAt(raw, int64(sectorOffset)*sectorSize+4); err != nil {
-		return nil, err
+		return err
 	}
-	if raw[0] != compressionZlib {
-		return nil, fmt.Errorf("world: unsupported compression type %d", raw[0])
-	}
-	return zlibInflate(raw[1:])
+	dst.Write(raw)
+	return nil
 }
 
 // WriteChunk stores the NBT payload for the chunk, allocating (or reusing)
@@ -137,17 +157,23 @@ func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 	if localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
 		return fmt.Errorf("world: local coordinates out of bounds")
 	}
-	deflated, err := zlibDeflate(nbt)
-	if err != nil {
+	// Assemble the on-disk record in one pooled buffer: 4-byte length,
+	// compression byte, zlib stream, then zero padding to a sector boundary.
+	rec := acquireCodecBuf()
+	defer releaseCodecBuf(rec)
+	rec.Write([]byte{0, 0, 0, 0, compressionZlib})
+	if err := zlibDeflateInto(rec, nbt); err != nil {
 		return err
 	}
-	compressed := append([]byte{compressionZlib}, deflated...)
 	// +4 for the length prefix; sectors needed to hold everything.
-	totalLen := 4 + len(compressed)
+	totalLen := rec.Len()
 	sectorsNeeded := (totalLen + sectorSize - 1) / sectorSize
 	if sectorsNeeded > 255 {
 		return fmt.Errorf("world: chunk too large: %d bytes (%d sectors)", totalLen, sectorsNeeded)
 	}
+	// The length field covers the compression byte and the compressed payload.
+	binary.BigEndian.PutUint32(rec.Bytes(), uint32(totalLen-4))
+	rec.Write(zeroSector[:sectorsNeeded*sectorSize-totalLen])
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -166,13 +192,8 @@ func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 		return fmt.Errorf("world: region file offset overflow: %d", offset)
 	}
 
-	// Build the on-disk record: length + compression byte + compressed data,
-	// zero-padded to a sector boundary.
-	rec := make([]byte, sectorsNeeded*sectorSize)
-	binary.BigEndian.PutUint32(rec, uint32(len(compressed)))
-	copy(rec[4:], compressed)
 	off := int64(offset) * sectorSize
-	if _, err := r.f.WriteAt(rec, off); err != nil {
+	if _, err := r.f.WriteAt(rec.Bytes(), off); err != nil {
 		return err
 	}
 	// Publish the new location only after the complete record is durable. A
