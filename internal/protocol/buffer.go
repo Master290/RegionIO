@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -46,14 +47,82 @@ func (r *Reader) readN(n int) ([]byte, error) {
 
 // VarInt reads a 32-bit VarInt.
 func (r *Reader) VarInt() (int32, error) {
-	v, _, err := ReadVarInt(r)
-	return v, err
+	buf := r.buf
+	pos := r.pos
+	if pos >= len(buf) {
+		return 0, ErrShortBuffer
+	}
+	b0 := buf[pos]
+	if b0 < 0x80 {
+		r.pos = pos + 1
+		return int32(b0), nil
+	}
+	if pos+1 >= len(buf) {
+		r.pos = pos + 1
+		return 0, ErrShortBuffer
+	}
+	b1 := buf[pos+1]
+	if b1 < 0x80 {
+		r.pos = pos + 2
+		return int32(uint32(b0&0x7F) | uint32(b1)<<7), nil
+	}
+	result := uint32(b0&0x7F) | uint32(b1&0x7F)<<7
+	pos += 2
+	for shift := uint(14); shift < 35; shift += 7 {
+		if pos >= len(buf) {
+			r.pos = pos
+			return 0, ErrShortBuffer
+		}
+		b := buf[pos]
+		pos++
+		result |= uint32(b&0x7F) << shift
+		if b < 0x80 {
+			r.pos = pos
+			return int32(result), nil
+		}
+	}
+	r.pos = pos
+	return 0, ErrVarIntTooBig
 }
 
 // VarLong reads a 64-bit VarLong.
 func (r *Reader) VarLong() (int64, error) {
-	v, _, err := ReadVarLong(r)
-	return v, err
+	buf := r.buf
+	pos := r.pos
+	if pos >= len(buf) {
+		return 0, ErrShortBuffer
+	}
+	b0 := buf[pos]
+	if b0 < 0x80 {
+		r.pos = pos + 1
+		return int64(b0), nil
+	}
+	if pos+1 >= len(buf) {
+		r.pos = pos + 1
+		return 0, ErrShortBuffer
+	}
+	b1 := buf[pos+1]
+	if b1 < 0x80 {
+		r.pos = pos + 2
+		return int64(uint64(b0&0x7F) | uint64(b1)<<7), nil
+	}
+	result := uint64(b0&0x7F) | uint64(b1&0x7F)<<7
+	pos += 2
+	for shift := uint(14); shift < 70; shift += 7 {
+		if pos >= len(buf) {
+			r.pos = pos
+			return 0, ErrShortBuffer
+		}
+		b := buf[pos]
+		pos++
+		result |= uint64(b&0x7F) << shift
+		if b < 0x80 {
+			r.pos = pos
+			return int64(result), nil
+		}
+	}
+	r.pos = pos
+	return 0, ErrVarIntTooBig
 }
 
 // Bool reads a single-byte boolean.
@@ -123,7 +192,7 @@ func (r *Reader) String() (string, error) {
 	if !utf8.Valid(b) {
 		return "", ErrInvalidString
 	}
-	if utf8.RuneCount(b) > MaxStringLen {
+	if len(b) > MaxStringLen && utf8.RuneCount(b) > MaxStringLen {
 		return "", ErrStringTooLong
 	}
 	return string(b), nil
@@ -220,7 +289,9 @@ func (w *Writer) Float64(v float64) *Writer {
 
 // String appends a VarInt-length-prefixed UTF-8 string.
 func (w *Writer) String(s string) *Writer {
-	w.buf = AppendVarInt(w.buf, int32(len(s)))
+	n := int32(len(s))
+	w.buf = slices.Grow(w.buf, VarIntLen(n)+len(s))
+	w.buf = AppendVarInt(w.buf, n)
 	w.buf = append(w.buf, s...)
 	return w
 }

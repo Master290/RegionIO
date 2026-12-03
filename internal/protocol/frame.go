@@ -5,15 +5,27 @@ import (
 	"bytes"
 	"compress/zlib"
 	"io"
+	"slices"
 	"sync"
 )
 
 const maxPooledZlibBufCap = 64 * 1024
 
+type pooledZlibWriter struct {
+	zw    *zlib.Writer
+	idBuf [MaxVarIntLen]byte
+}
+
+type pooledZlibReader struct {
+	zr    io.ReadCloser
+	br    bytes.Reader
+	extra [1]byte
+}
+
 var (
 	zlibWriterPool = sync.Pool{
 		New: func() any {
-			return zlib.NewWriter(io.Discard)
+			return &pooledZlibWriter{zw: zlib.NewWriter(io.Discard)}
 		},
 	}
 	zlibBufPool = sync.Pool{
@@ -21,30 +33,53 @@ var (
 			return new(bytes.Buffer)
 		},
 	}
+	frameBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 512)
+			return &b
+		},
+	}
 	zlibReaderPool sync.Pool
 )
 
-func acquireZlibReader(r *bytes.Reader) (io.ReadCloser, error) {
+func acquireZlibReader(payload []byte) (*pooledZlibReader, error) {
 	if v := zlibReaderPool.Get(); v != nil {
-		zr := v.(io.ReadCloser)
-		if resetter, ok := zr.(zlib.Resetter); ok {
-			if err := resetter.Reset(r, nil); err != nil {
-				r.Reset(nil)
-				zlibReaderPool.Put(zr)
+		p := v.(*pooledZlibReader)
+		p.br.Reset(payload)
+		if resetter, ok := p.zr.(zlib.Resetter); ok {
+			if err := resetter.Reset(&p.br, nil); err != nil {
+				p.br.Reset(nil)
+				zlibReaderPool.Put(p)
 				return nil, err
 			}
-			return zr, nil
+			return p, nil
 		}
 	}
-	return zlib.NewReader(r)
+	p := &pooledZlibReader{}
+	p.br.Reset(payload)
+	zr, err := zlib.NewReader(&p.br)
+	if err != nil {
+		p.br.Reset(nil)
+		return nil, err
+	}
+	p.zr = zr
+	return p, nil
 }
 
-func releaseZlibReader(zr io.ReadCloser, r *bytes.Reader) {
-	if r != nil {
-		r.Reset(nil)
+func releaseZlibReader(p *pooledZlibReader) {
+	p.br.Reset(nil)
+	if _, ok := p.zr.(zlib.Resetter); ok {
+		zlibReaderPool.Put(p)
 	}
-	if _, ok := zr.(zlib.Resetter); ok {
-		zlibReaderPool.Put(zr)
+}
+
+func putFrameBuf(bp *[]byte, buf []byte) {
+	if cap(buf) <= maxPooledZlibBufCap {
+		*bp = buf[:0]
+		frameBufPool.Put(bp)
+	} else if cap(*bp) <= maxPooledZlibBufCap {
+		*bp = (*bp)[:0]
+		frameBufPool.Put(bp)
 	}
 }
 
@@ -79,20 +114,43 @@ func ReadPacket(br *bufio.Reader, threshold int32) (Packet, error) {
 		return Packet{}, ErrPacketTooLarge
 	}
 
+	if threshold < 0 {
+		frame := make([]byte, length)
+		if _, err := io.ReadFull(br, frame); err != nil {
+			return Packet{}, err
+		}
+		return parseIDBody(frame)
+	}
+
+	if int(length) <= maxPooledZlibBufCap {
+		bp := frameBufPool.Get().(*[]byte)
+		var frame []byte
+		if cap(*bp) >= int(length) {
+			frame = (*bp)[:length]
+		} else {
+			frame = make([]byte, length)
+		}
+		if _, err := io.ReadFull(br, frame); err != nil {
+			putFrameBuf(bp, frame)
+			return Packet{}, err
+		}
+		pkt, err := parseCompressed(frame, threshold, true)
+		putFrameBuf(bp, frame)
+		return pkt, err
+	}
+
 	frame := make([]byte, length)
 	if _, err := io.ReadFull(br, frame); err != nil {
 		return Packet{}, err
 	}
-
-	if threshold < 0 {
-		return parseIDBody(frame)
-	}
-	return parseCompressed(frame, threshold)
+	return parseCompressed(frame, threshold, false)
 }
 
 // parseCompressed handles a frame that begins with a Data Length VarInt.
-func parseCompressed(frame []byte, threshold int32) (Packet, error) {
-	r := NewReader(frame)
+// When copyUncompressed is true, frame aliases a pooled scratch buffer so any
+// uncompressed body must be copied before returning.
+func parseCompressed(frame []byte, threshold int32, copyUncompressed bool) (Packet, error) {
+	r := Reader{buf: frame}
 	dataLen, err := r.VarInt()
 	if err != nil {
 		return Packet{}, err
@@ -104,7 +162,18 @@ func parseCompressed(frame []byte, threshold int32) (Packet, error) {
 		if len(payload) >= int(threshold) {
 			return Packet{}, ErrBadCompression
 		}
-		return parseIDBody(payload)
+		pkt, err := parseIDBody(payload)
+		if err != nil || !copyUncompressed {
+			return pkt, err
+		}
+		if len(pkt.Data) == 0 {
+			pkt.Data = []byte{}
+			return pkt, nil
+		}
+		owned := make([]byte, len(pkt.Data))
+		copy(owned, pkt.Data)
+		pkt.Data = owned
+		return pkt, nil
 	}
 	if dataLen < 0 || int(dataLen) > MaxPacketSize {
 		return Packet{}, ErrPacketTooLarge
@@ -113,38 +182,36 @@ func parseCompressed(frame []byte, threshold int32) (Packet, error) {
 		return Packet{}, ErrBadCompression
 	}
 
-	compressed := bytes.NewReader(payload)
-	zr, err := acquireZlibReader(compressed)
+	p, err := acquireZlibReader(payload)
 	if err != nil {
 		return Packet{}, err
 	}
-	if multistream, ok := zr.(interface{ Multistream(bool) }); ok {
+	if multistream, ok := p.zr.(interface{ Multistream(bool) }); ok {
 		multistream.Multistream(false)
 	}
 
 	out := make([]byte, dataLen)
-	if _, err := io.ReadFull(zr, out); err != nil {
-		_ = zr.Close()
-		releaseZlibReader(zr, compressed)
+	if _, err := io.ReadFull(p.zr, out); err != nil {
+		_ = p.zr.Close()
+		releaseZlibReader(p)
 		return Packet{}, err
 	}
-	var extra [1]byte
-	if n, err := zr.Read(extra[:]); n != 0 || err != io.EOF {
-		_ = zr.Close()
-		releaseZlibReader(zr, compressed)
+	if n, err := p.zr.Read(p.extra[:]); n != 0 || err != io.EOF {
+		_ = p.zr.Close()
+		releaseZlibReader(p)
 		return Packet{}, ErrBadCompression
 	}
-	if err := zr.Close(); err != nil || compressed.Len() != 0 {
-		releaseZlibReader(zr, compressed)
+	if err := p.zr.Close(); err != nil || p.br.Len() != 0 {
+		releaseZlibReader(p)
 		return Packet{}, ErrBadCompression
 	}
-	releaseZlibReader(zr, compressed)
+	releaseZlibReader(p)
 	return parseIDBody(out)
 }
 
 // parseIDBody splits a VarInt packet ID off the front of buf.
 func parseIDBody(buf []byte) (Packet, error) {
-	r := NewReader(buf)
+	r := Reader{buf: buf}
 	id, err := r.VarInt()
 	if err != nil {
 		return Packet{}, err
@@ -155,20 +222,26 @@ func parseIDBody(buf []byte) (Packet, error) {
 // WritePacket writes one frame to w with the given ID and body, using the
 // uncompressed format when threshold < 0 and the compressed format otherwise.
 func WritePacket(w io.Writer, threshold int32, id int32, body []byte) error {
-	frame, err := appendPacket(nil, threshold, id, body)
+	bp := frameBufPool.Get().(*[]byte)
+	orig, err := appendPacket((*bp)[:0], threshold, id, body)
 	if err != nil {
+		putFrameBuf(bp, *bp)
 		return err
 	}
+	frame := orig
 	for len(frame) > 0 {
 		n, err := w.Write(frame)
 		if err != nil {
+			putFrameBuf(bp, orig)
 			return err
 		}
 		if n <= 0 || n > len(frame) {
+			putFrameBuf(bp, orig)
 			return io.ErrShortWrite
 		}
 		frame = frame[n:]
 	}
+	putFrameBuf(bp, orig)
 	return nil
 }
 
@@ -198,16 +271,17 @@ func appendPacket(dst []byte, threshold int32, id int32, body []byte) ([]byte, e
 
 func appendUncompressed(dst []byte, id int32, body []byte) []byte {
 	total := VarIntLen(id) + len(body)
+	dst = slices.Grow(dst, VarIntLen(int32(total))+total)
 	dst = AppendVarInt(dst, int32(total))
 	dst = AppendVarInt(dst, id)
 	return append(dst, body...)
 }
 
 func writeZlibPayload(w io.Writer, id int32, body []byte) error {
-	zw := zlibWriterPool.Get().(*zlib.Writer)
+	pw := zlibWriterPool.Get().(*pooledZlibWriter)
+	zw := pw.zw
 	zw.Reset(w)
-	var idBuf [5]byte
-	if _, err := zw.Write(AppendVarInt(idBuf[:0], id)); err != nil {
+	if _, err := zw.Write(AppendVarInt(pw.idBuf[:0], id)); err != nil {
 		_ = zw.Close()
 		zw.Reset(io.Discard)
 		return err
@@ -224,7 +298,7 @@ func writeZlibPayload(w io.Writer, id int32, body []byte) error {
 		return err
 	}
 	zw.Reset(io.Discard)
-	zlibWriterPool.Put(zw)
+	zlibWriterPool.Put(pw)
 	return nil
 }
 
@@ -246,6 +320,7 @@ func appendCompressed(dst []byte, threshold int32, id int32, body []byte) ([]byt
 		// Data Length = uncompressed size, then the compressed bytes.
 		dataLen := int32(rawLen)
 		payloadLen := int32(VarIntLen(dataLen) + buf.Len())
+		dst = slices.Grow(dst, VarIntLen(payloadLen)+int(payloadLen))
 		dst = AppendVarInt(dst, payloadLen)
 		dst = AppendVarInt(dst, dataLen)
 		dst = append(dst, buf.Bytes()...)
@@ -258,8 +333,9 @@ func appendCompressed(dst []byte, threshold int32, id int32, body []byte) ([]byt
 
 	// Below threshold: Data Length = 0, raw stored verbatim.
 	payloadLen := int32(1 + rawLen)
+	dst = slices.Grow(dst, VarIntLen(payloadLen)+int(payloadLen))
 	dst = AppendVarInt(dst, payloadLen)
-	dst = AppendVarInt(dst, 0)
+	dst = append(dst, 0)
 	dst = AppendVarInt(dst, id)
 	return append(dst, body...), nil
 }

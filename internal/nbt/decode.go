@@ -31,7 +31,7 @@ func Unmarshal(b []byte) (Tag, error) {
 // UnmarshalPrefix decodes a single network-format payload (unnamed root) from
 // the start of b, returning the decoded Tag and the number of bytes consumed.
 func UnmarshalPrefix(b []byte) (Tag, int, error) {
-	d := &decoder{b: b}
+	d := decoder{b: b}
 	id, err := d.u8()
 	if err != nil {
 		return nil, 0, err
@@ -49,7 +49,7 @@ func UnmarshalPrefix(b []byte) (Tag, int, error) {
 // UnmarshalNamed decodes a classic named-format payload, returning the root
 // name and tag.
 func UnmarshalNamed(b []byte) (string, Tag, error) {
-	d := &decoder{b: b}
+	d := decoder{b: b}
 	id, err := d.u8()
 	if err != nil {
 		return "", nil, err
@@ -69,7 +69,7 @@ func (d *decoder) need(n int) error {
 	if n < 0 {
 		return errNegativeLen
 	}
-	if d.pos+n > len(d.b) {
+	if n > len(d.b)-d.pos {
 		return errTruncated
 	}
 	return nil
@@ -116,11 +116,12 @@ func (d *decoder) str() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := d.need(int(n)); err != nil {
-		return "", err
+	ln := int(n)
+	if ln > len(d.b)-d.pos {
+		return "", errTruncated
 	}
-	s, err := decodeModifiedUTF8(d.b[d.pos : d.pos+int(n)])
-	d.pos += int(n)
+	s, err := decodeModifiedUTF8(d.b[d.pos : d.pos+ln])
+	d.pos += ln
 	return s, err
 }
 
@@ -171,12 +172,10 @@ func (d *decoder) payload(id byte) (Tag, error) {
 			return nil, err
 		}
 		out := make(IntArray, count)
+		src := d.b[d.pos : d.pos+count*4]
+		d.pos += count * 4
 		for i := range out {
-			v, err := d.u32()
-			if err != nil {
-				return nil, err
-			}
-			out[i] = int32(v)
+			out[i] = int32(binary.BigEndian.Uint32(src[i*4:]))
 		}
 		return out, nil
 	case TagLongArray:
@@ -189,18 +188,28 @@ func (d *decoder) payload(id byte) (Tag, error) {
 			return nil, err
 		}
 		out := make(LongArray, count)
+		src := d.b[d.pos : d.pos+count*8]
+		d.pos += count * 8
 		for i := range out {
-			v, err := d.u64()
-			if err != nil {
-				return nil, err
-			}
-			out[i] = int64(v)
+			out[i] = int64(binary.BigEndian.Uint64(src[i*8:]))
 		}
 		return out, nil
 	case TagList:
-		return d.container(d.list)
+		if d.depth >= maxDecodeDepth {
+			return nil, errTooDeep
+		}
+		d.depth++
+		t, err := d.list()
+		d.depth--
+		return t, err
 	case TagCompound:
-		return d.container(d.compound)
+		if d.depth >= maxDecodeDepth {
+			return nil, errTooDeep
+		}
+		d.depth++
+		t, err := d.compound()
+		d.depth--
+		return t, err
 	default:
 		return nil, errBadTag
 	}
@@ -217,13 +226,23 @@ func (d *decoder) count(n uint32, width int) (int, error) {
 	return int(count), nil
 }
 
-func (d *decoder) container(decode func() (Tag, error)) (Tag, error) {
-	if d.depth >= maxDecodeDepth {
-		return nil, errTooDeep
+// tagMinWidth returns the minimum number of bytes a single payload of tag id
+// consumes on the wire, or 0 if id is not a valid non-end payload tag.
+func tagMinWidth(id byte) int {
+	switch id {
+	case TagByte, TagCompound:
+		return 1
+	case TagShort, TagString:
+		return 2
+	case TagInt, TagFloat, TagByteArray, TagIntArray, TagLongArray:
+		return 4
+	case TagList:
+		return 5
+	case TagLong, TagDouble:
+		return 8
+	default:
+		return 0
 	}
-	d.depth++
-	defer func() { d.depth-- }()
-	return decode()
 }
 
 func (d *decoder) list() (Tag, error) {
@@ -235,22 +254,29 @@ func (d *decoder) list() (Tag, error) {
 	if err != nil {
 		return nil, err
 	}
-	count, err := d.count(n, 1) // every non-empty payload consumes at least one byte
-	if err != nil {
-		return nil, err
+	count := int64(int32(n))
+	if count < 0 {
+		return nil, errNegativeLen
 	}
-	if elemID == TagEnd && count != 0 {
+	if count == 0 {
+		return List{ElemID: elemID, Elems: make([]Tag, 0)}, nil
+	}
+	minWidth := tagMinWidth(elemID)
+	if minWidth == 0 {
 		return nil, errBadTag
 	}
-	l := List{ElemID: elemID, Elems: make([]Tag, 0, count)}
-	for i := 0; i < count; i++ {
+	if count*int64(minWidth) > int64(len(d.b)-d.pos) {
+		return nil, errTruncated
+	}
+	elems := make([]Tag, int(count))
+	for i := range elems {
 		t, err := d.payload(elemID)
 		if err != nil {
 			return nil, err
 		}
-		l.Elems = append(l.Elems, t)
+		elems[i] = t
 	}
-	return l, nil
+	return List{ElemID: elemID, Elems: elems}, nil
 }
 
 func (d *decoder) compound() (Tag, error) {

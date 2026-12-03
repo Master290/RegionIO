@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 )
 
 var (
@@ -39,7 +40,8 @@ func MarshalErr(root Tag) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	dst := []byte{id}
+	dst := make([]byte, 1, 1+estimatePayloadSize(root, 0))
+	dst[0] = id
 	return appendPayload(dst, root)
 }
 
@@ -62,12 +64,68 @@ func MarshalNamedErr(name string, root Tag) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	dst := []byte{id}
+	dst := make([]byte, 1, 1+2+len(name)+estimatePayloadSize(root, 0))
+	dst[0] = id
 	dst, err = appendString(dst, name)
 	if err != nil {
 		return nil, err
 	}
 	return appendPayload(dst, root)
+}
+
+const maxEstimateDepth = 64
+
+// estimatePayloadSize returns a lower-bound encoded byte count for t (exact
+// when strings are pure ASCII) so MarshalErr/MarshalNamedErr can pre-size the
+// output slice in a single allocation.
+func estimatePayloadSize(t Tag, depth int) int {
+	if depth >= maxEstimateDepth || t == nil {
+		return 0
+	}
+	switch v := t.(type) {
+	case Byte:
+		return 1
+	case Short:
+		return 2
+	case Int, Float:
+		return 4
+	case Long, Double:
+		return 8
+	case ByteArray:
+		return 4 + len(v)
+	case String:
+		return 2 + len(v)
+	case IntArray:
+		return 4 + len(v)*4
+	case LongArray:
+		return 4 + len(v)*8
+	case List:
+		n := 5
+		for _, e := range v.Elems {
+			n += estimatePayloadSize(e, depth+1)
+		}
+		return n
+	case *List:
+		if v == nil {
+			return 0
+		}
+		n := 5
+		for _, e := range v.Elems {
+			n += estimatePayloadSize(e, depth+1)
+		}
+		return n
+	case *Compound:
+		if v == nil {
+			return 0
+		}
+		n := 1 // trailing TagEnd
+		for k, elem := range v.m {
+			n += 1 + 2 + len(k) + estimatePayloadSize(elem, depth+1)
+		}
+		return n
+	default:
+		return 0
+	}
 }
 
 func tagID(t Tag) (byte, error) {
@@ -114,6 +172,13 @@ func tagID(t Tag) (byte, error) {
 
 // appendString writes a modified-UTF-8 string with an unsigned-short length.
 func appendString(dst []byte, s string) ([]byte, error) {
+	if isPureMUTF8ASCII(s) {
+		if len(s) > math.MaxUint16 {
+			return nil, fmt.Errorf("%w: %d bytes", ErrStringTooLong, len(s))
+		}
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(s)))
+		return append(dst, s...), nil
+	}
 	start := len(dst)
 	dst = append(dst, 0, 0) // length placeholder
 	dst = encodeModifiedUTF8(dst, s)
@@ -149,15 +214,21 @@ func appendPayload(dst []byte, t Tag) ([]byte, error) {
 	case String:
 		return appendString(dst, string(v))
 	case IntArray:
+		dst = slices.Grow(dst, 4+len(v)*4)
 		dst = binary.BigEndian.AppendUint32(dst, uint32(len(v)))
-		for _, n := range v {
-			dst = binary.BigEndian.AppendUint32(dst, uint32(n))
+		off := len(dst)
+		dst = dst[:off+len(v)*4]
+		for i, n := range v {
+			binary.BigEndian.PutUint32(dst[off+i*4:], uint32(n))
 		}
 		return dst, nil
 	case LongArray:
+		dst = slices.Grow(dst, 4+len(v)*8)
 		dst = binary.BigEndian.AppendUint32(dst, uint32(len(v)))
-		for _, n := range v {
-			dst = binary.BigEndian.AppendUint64(dst, uint64(n))
+		off := len(dst)
+		dst = dst[:off+len(v)*8]
+		for i, n := range v {
+			binary.BigEndian.PutUint64(dst[off+i*8:], uint64(n))
 		}
 		return dst, nil
 	case List:

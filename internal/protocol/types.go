@@ -76,8 +76,22 @@ var (
 // ReadVarInt reads a 32-bit VarInt from r, returning the value and the number
 // of bytes consumed.
 func ReadVarInt(r io.ByteReader) (value int32, n int, err error) {
-	var result uint32
-	for i := 0; i < MaxVarIntLen; i++ {
+	b0, e := r.ReadByte()
+	if e != nil {
+		return 0, 0, e
+	}
+	if b0 < 0x80 {
+		return int32(b0), 1, nil
+	}
+	b1, e := r.ReadByte()
+	if e != nil {
+		return 0, 1, e
+	}
+	if b1 < 0x80 {
+		return int32(uint32(b0&0x7F) | uint32(b1)<<7), 2, nil
+	}
+	result := uint32(b0&0x7F) | uint32(b1&0x7F)<<7
+	for i := 2; i < MaxVarIntLen; i++ {
 		b, e := r.ReadByte()
 		if e != nil {
 			return 0, i, e
@@ -92,8 +106,22 @@ func ReadVarInt(r io.ByteReader) (value int32, n int, err error) {
 
 // ReadVarLong reads a 64-bit VarLong from r.
 func ReadVarLong(r io.ByteReader) (value int64, n int, err error) {
-	var result uint64
-	for i := 0; i < MaxVarLongLen; i++ {
+	b0, e := r.ReadByte()
+	if e != nil {
+		return 0, 0, e
+	}
+	if b0 < 0x80 {
+		return int64(b0), 1, nil
+	}
+	b1, e := r.ReadByte()
+	if e != nil {
+		return 0, 1, e
+	}
+	if b1 < 0x80 {
+		return int64(uint64(b0&0x7F) | uint64(b1)<<7), 2, nil
+	}
+	result := uint64(b0&0x7F) | uint64(b1&0x7F)<<7
+	for i := 2; i < MaxVarLongLen; i++ {
 		b, e := r.ReadByte()
 		if e != nil {
 			return 0, i, e
@@ -109,34 +137,53 @@ func ReadVarLong(r io.ByteReader) (value int64, n int, err error) {
 // AppendVarInt encodes v as a VarInt and appends it to dst.
 func AppendVarInt(dst []byte, v int32) []byte {
 	u := uint32(v)
-	for {
-		if u&^0x7F == 0 {
-			return append(dst, byte(u))
-		}
-		dst = append(dst, byte(u&0x7F)|0x80)
-		u >>= 7
+	switch {
+	case u < 1<<7:
+		return append(dst, byte(u))
+	case u < 1<<14:
+		return append(dst, byte(u)|0x80, byte(u>>7))
+	case u < 1<<21:
+		return append(dst, byte(u)|0x80, byte(u>>7)|0x80, byte(u>>14))
+	case u < 1<<28:
+		return append(dst, byte(u)|0x80, byte(u>>7)|0x80, byte(u>>14)|0x80, byte(u>>21))
+	default:
+		return append(dst, byte(u)|0x80, byte(u>>7)|0x80, byte(u>>14)|0x80, byte(u>>21)|0x80, byte(u>>28))
 	}
 }
 
 // AppendVarLong encodes v as a VarLong and appends it to dst.
 func AppendVarLong(dst []byte, v int64) []byte {
 	u := uint64(v)
-	for {
-		if u&^uint64(0x7F) == 0 {
-			return append(dst, byte(u))
-		}
-		dst = append(dst, byte(u&0x7F)|0x80)
-		u >>= 7
+	if u < 1<<7 {
+		return append(dst, byte(u))
 	}
+	if u < 1<<14 {
+		return append(dst, byte(u)|0x80, byte(u>>7))
+	}
+	var tmp [MaxVarLongLen]byte
+	n := 0
+	for u >= 0x80 {
+		tmp[n] = byte(u) | 0x80
+		u >>= 7
+		n++
+	}
+	tmp[n] = byte(u)
+	return append(dst, tmp[:n+1]...)
 }
 
 // VarIntLen returns the number of bytes the VarInt encoding of v occupies.
 func VarIntLen(v int32) int {
 	u := uint32(v)
-	n := 1
-	for u&^0x7F != 0 {
-		u >>= 7
-		n++
+	switch {
+	case u < 1<<7:
+		return 1
+	case u < 1<<14:
+		return 2
+	case u < 1<<21:
+		return 3
+	case u < 1<<28:
+		return 4
+	default:
+		return 5
 	}
-	return n
 }
