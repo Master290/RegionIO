@@ -1,0 +1,58 @@
+name: verify-linux
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+          cache-dependency-path: go.mod
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -short ./...
+      - name: Run e2e integration tests
+        run: go test -v -timeout 2m -count=1 ./internal/e2e
+      - name: Fail if the test suite dirtied the working tree
+        run: |
+          dirty="$(git status --porcelain)"
+          if [ -n "$dirty" ]; then
+            echo "The test suite left the working tree dirty:"
+            echo "$dirty"
+            exit 1
+          fi
+
+  race:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: other-packages
+            args: "./cmd/... ./internal/e2e ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/server ./internal/worldgen"
+          - name: world-A-G
+            args: "./internal/world -run '^Test[A-G]'"
+          - name: world-H-U
+            args: "./internal/world -run '^Test[H-U]'"
+          - name: world-V-Z
+            args: "./internal/world -run '^Test[V-Z]'"
+    env:
+      CGO_ENABLED: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+          cache-dependency-path: go.mod
+      - name: Run race shard (${{ matrix.shard.name }})
+        run: go test -race -short -timeout 15m ${{ matrix.shard.args }}

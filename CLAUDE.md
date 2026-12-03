@@ -11,9 +11,10 @@ README.md describes what the server does. This file is about how to work on it.
 go build ./... && go vet ./...
 make test          # go test -short ./...
 make test-full     # go test ./... (includes heavy multi-chunk parity fixtures)
-make test-race     # sharded go test -race -short (matches CI matrix)
+make test-race     # sharded go test -race -short (matches CI matrix, including ./internal/e2e)
 make verify        # build, vet, test (-short), sharded test-race, and gated diagnostics
 make parity        # requires the committed vanilla ocean and land block fixtures
+go test -v -timeout 2m -count=1 ./internal/e2e  # headless protocol-775 E2E suite
 
 go run ./cmd/regionio -seed 12345            # serves on 0.0.0.0:25565 (reads server.properties if present)
 go run ./cmd/regionio -seed 12345 -world ""  # in-memory world, nothing read from or written to disk
@@ -126,20 +127,23 @@ cmd/regionio/     entry point (flags, server.properties, listener, console stdin
 cmd/gendump/      client-free generator diagnostics — biome spread, surface blocks,
                   subsurface banding, deep-layer composition, bedrock band, fluid census,
                   cross-section
-cmd/genblocks/    generates internal/worldgen/generated_blocks.go from the block report
+cmd/genblocks/    generates internal/worldgen/generated_blocks.go from the block report (sorted, deterministic)
 cmd/genfeatures/  extracts the embedded placed/configured feature + biome + tag archive from server.jar
-cmd/genlight/     legacy light-table generator, superseded by tools/VanillaBlockStateDump.java
 cmd/vanillacapture/ captures vanilla block/biome/heightmap fixtures from the official server (Java 25)
 tools/            Java dumpers run against the jar, plus their Go-side fixtures
-internal/protocol/  VarInt, framing, compression, packet IDs
+internal/protocol/  VarInt, framing, pooled zlib compression, packet IDs
 internal/nbt/       NBT codec (modified UTF-8)
-internal/registry/  28 embedded synced registries + tags, verbatim from vanilla
-internal/world/     chunk model, wire encoder, cache + tickets, Anvil store, playerdata, lighting,
-                    entities, the chunk generator itself (vanilla.go), decoration
-internal/worldgen/  the library: noise, density-function interpreter, surface rules,
-                    aquifer, climate/biome finder, embedded datapack under data/
-internal/network/   per-connection state machine (login/crypto, configuration, play, Brigadier commands)
-internal/server/    shared core: config, server.properties, ops/whitelist, sessions, status, entity spawner
+internal/registry/  28 embedded synced registries + tags (`synced_tags.bin`), verbatim from vanilla
+internal/world/     chunk model, wire encoder, cache + tickets (`Cache.Close()` cleanup), crash-safe Anvil `.mca`
+                    store with sector reuse, playerdata, lighting, Overworld/Nether/End generators & structures,
+                    decoration, redstone/sculk/fluid/block updates, `block_properties.bin`
+internal/worldgen/  the library: noise, density-function interpreter, surface rules, aquifer, climate/biome finder,
+                    embedded `feature_data.zip` and `structure_data.zip` datapacks
+internal/network/   per-connection state machine (login/crypto, configuration, play, chunk-batch flow control,
+                    rate-limited Brigadier commands, hardened RCON/Query)
+internal/server/    shared core: config, server.properties, ops/whitelist, sessions, status, dimensions,
+                    embedded `recipe_data.zip`, containers, workstations, combat, mobs/bosses, villagers/raids
+internal/e2e/       headless protocol-775 client harness and full-lifecycle integration tests
 ```
 
 Note the split: `internal/worldgen` is a *library* over the datapack; the chunk generator that drives
@@ -174,9 +178,21 @@ Two things a surface rule cannot do silently: name a block that is not in `world
 missing from the whole world), and be added without the world's height bounds (anchors resolve at
 parse time).
 
-Known gaps, roughly in order of how visible they are:
+Current coverage & architecture highlights:
 
-- **Feature replay covers most of the decoration steps, not every configured type.** `worldgen/features.go` parses
+- **Dimensions, embedded datapacks & full gameplay**: RegionIO covers all three vanilla dimensions
+  (Overworld, Nether with 5×5 `FeatureSorter` biome decoration parity, and End with islands/structures)
+  alongside embedded `internal/worldgen/feature_data.zip`, `internal/worldgen/structure_data.zip`,
+  `internal/world/block_properties.bin`, `internal/registry/synced_tags.bin`, and
+  `internal/server/recipe_data.zip`. On the server side, gameplay covers containers (`HashedStack` /
+  `stateId` sync), workstations & recipe placement, combat/potions/enchanting/elytra, redstone/pistons/observers/sculk,
+  passive/neutral/hostile/aquatic/Nether/End mobs, bosses (Ender Dragon, Wither, Warden), villagers
+  (POI/gossip/trading), patrols, raids, RCON/Query, and headless protocol-775 E2E tests
+  (`TestHeadlessClientFullLifecycle` in `internal/e2e`).
+- **Storage & shutdown safety**: `internal/world/regionfile.go` implements crash-safe Anvil `.mca`
+  sector reuse, Overworld storage avoids duplicate writes, and `Cache.Close()` cleanly drains/closes
+  chunk cache resources on shutdown (`cmd/regionio/main.go`).
+- **Datapack feature & structure replay**: `worldgen/features.go` parses
   the placed/configured feature graph (placement modifiers, anchors, `VeryBiasedToBottomHeight` and
   other height providers, biome filters, inline `FeatureRef` placement chains) and the
   production region replay runs it for stage-1 lava lakes (`world/lakes.go`), stage-2 geodes,
@@ -187,18 +203,15 @@ Known gaps, roughly in order of how visible they are:
   `sculk_vein`, `sculk_patch_deep_dark`, `dripstone_cluster`, `pointed_dripstone`), stage-8 springs
   (`world/springs.go`, including 5-direction flowing water/lava tick spread),
   and stage-9 vegetation — lush-cave patches, `multiface_growth` (`glow_lichen`) and `vines`, plus trees, flowers, grass
-  and mushrooms (`world/vegetation_patches.go`, `world/multiface.go`, `world/tree_features.go`) — see `world/feature_scheduler.go` and `world/region_ores.go`. Of the
-  structure sets, ruined portals (`world/ruined_portal.go`), ocean ruins (`world/ocean_ruin.go`,
-  with the post-placement falling-gravel/bubble-column/water-refill physics vanilla's block ticks
-  add), and mineshafts (`world/mineshafts.go`, verified against the saved vanilla start NBT
-  piece-for-piece and against a structures-only capture cell-for-cell) replay from their datapack
-  configurations. 26.1.2 has no water-lake configured feature left, so `LakeFeature`'s freeze pass
+  and mushrooms (`world/vegetation_patches.go`, `world/multiface.go`, `world/tree_features.go`) — see `world/feature_scheduler.go` and `world/region_ores.go`. Structures replay from `structure_data.zip` and their datapack
+  configurations, including ruined portals (`world/ruined_portal.go`), ocean ruins (`world/ocean_ruin.go`,
+  with post-placement falling-gravel/bubble-column/water-refill physics), mineshafts (`world/mineshafts.go`),
+  strongholds, monuments, mansions, shipwrecks, scattered structures, jigsaw structures (including ancient cities),
+  Nether structures, and End structures. 26.1.2 has no water-lake configured feature left, so `LakeFeature`'s freeze pass
   never fires. What is still hand-written is the ore scatter of the
   **legacy per-chunk generator** (`placeVanillaOres` in `world/placed_features.go`, reached from
-  `decorateGeneratedNonOre` at `world/region_generator.go:173`); after this branch deleted its
-  trees, springs, flora, desert features and rocks it places no surface decoration at all, which
-  is fine because that generator is a comparison fallback
-  (`REGIONIO_PARITY_GENERATOR=legacy`) and not a second implementation.
+  `decorateGeneratedNonOre` at `world/region_generator.go`); that generator is retained only as a comparison fallback
+  (`REGIONIO_PARITY_GENERATOR=legacy`) and not as a second production implementation.
 - **Trees are vanilla's own algorithm**: four trunk placers (straight, giant, fancy, dark oak), six
   foliage placers (blob, pine, spruce, mega pine, fancy, dark oak), five tree decorators
   (beehive, alter-ground, place-on-ground, trunk-vine, attached-to-logs), plus the huge red/brown
@@ -229,7 +242,7 @@ Known gaps, roughly in order of how visible they are:
   outside the rule tree in `worldgen/surface_system.go` and `world/vanilla.go`, for eroded badlands
   spires and frozen-ocean icebergs.
 
-Parity baseline (fixture seed 12345, measured on `generatorVersion` 49): biomes and heightmaps exact
+Parity baseline (fixture seed 12345, current `generatorVersion` **65** in `internal/world/store.go`): biomes and heightmaps exact
 everywhere; blocks 95.960% through the legacy single-chunk path (`REGIONIO_PARITY_GENERATOR=legacy`)
 and **100.000% through the production region replay** (393,216/393,216 on both ocean and land fixtures).
 Featureless vanilla captures
@@ -237,12 +250,13 @@ Featureless vanilla captures
 undecorated pipeline bit-exact on both sets — 393,216/393,216 ocean and 786,432/786,432 land
 (`testdata/vanilla_land_base_12345.bin`, the four land chunks plus four decoration sources):
 density, surface rules, carvers, aquifers, and noise-router veins match every cell, and
-`runBaseTerrainParity` now fails on a single mismatch.
-That ocean fixture cannot see a surface, so land has its own (`testdata/vanilla_land_12345.bin`, four land
-chunks): **100.000%** (393,216/393,216), **0** residual cells (`deep=0`, `underground=0`,
-`waterline=0`, `surface=0`), with **789/789** tree cells above sea level and **1,024/1,024** on all
-three heightmaps. Both the surface and waterline bands are ratcheted at **0** (`landSurfaceRatchet = 0`,
-`landWaterlineRatchet = 0`, `landCellRatchet = 393216`) in `world/vanilla_land_parity_test.go`.
+`runBaseTerrainParity` fails on a single mismatch.
+`TestVanillaBlockParity` enforces `minBlockPercent = 100.0` (`minBlockExact = 393216`) on the ocean
+fixture (`testdata/vanilla_overworld_12345.bin`), and `TestVanillaLandBlockParity` enforces
+`landCellRatchet = 393216`, `landSurfaceRatchet = 0`, and `landWaterlineRatchet = 0` on the four-chunk
+land fixture (`testdata/vanilla_land_12345.bin`, **0** residual cells across `deep`, `underground`,
+`waterline`, and `surface`, **789/789** tree cells above sea level, and **1,024/1,024** on all three
+heightmaps).
 
 **Every vanilla `getBiome(BlockPos)` is the zoomed lookup, `BiomeManager.getBiome`.** It is the
 fiddled Voronoi zoom over the noise biomes, seeded by `obfuscateSeed` — not the 4×4×4 cell holding
@@ -274,25 +288,13 @@ source-water refill); mineshafts (`world/mineshafts.go`) replay piece-for-piece 
 vanilla start NBT and cell-for-cell against a structures-only capture, which is what closed the
 fixture's (-1,-1) pocket — a monster room whose wall opening a mineshaft corridor carved.
 
-The ocean residual (179 cells) is now one family, not a tail: `moss_block`↔`deepslate` is 47 cells
-(34 where we have moss and vanilla has deepslate, 13 the other way), and lush-cave clay anchors are
-14 (`maxMissing = 75`, `maxAnchors = 14`, `maxExtra = 4` in `TestVanillaLushClayDiff`). Everything
-else in the 179 is a shuffle among ground cover, cave vines, kelp and dripleaves, and those counts
-are printed rather than quoted here: run the parity test under `REGIONIO_PARITY_DIAGNOSTIC=1` and it
-lists the net per state and the split by y band. Numbers written into a document go stale the moment
-the fixture is re-measured, which has already happened to this sentence three times.
-
-The one reading that was held and is now known wrong: a net of 35 fewer moss cells was taken as an
-extent or radius difference in `moss_patch`. It is not. Per-target nets inside that family point in
-both directions (+15, -8, -13, -29 across the four chunks), so the patch covers what vanilla covers
-and the disagreement is which cells within it, which is a position-stream question like the rest.
-
-The lush-cave clay pools used to be the headline defect — one waterlogged pool landing fifteen blocks
-off in chunk (-1,-1), with moss and vine positions cascading from it. That is closed: `2c29024`
-aligned the decoration source ordering with vanilla's `rangeClosed` stream, and the differential
-capture below now shows clay anchors at 14 cells against 268-extra/49-missing before. Two structural
-facts came out of the chase and are worth keeping, because they rule whole hypothesis classes out
-cheaply:
+The lush-cave clay differential (`TestVanillaLushClayDiff`) and the remaining ocean moss/vine/kelp
+cells that previously formed the 179-cell ocean residual are now closed at **0** mismatches
+(`maxMissing = 0`, `maxAnchors = 0`, `maxExtra = 0` in `world/lush_clay_diff_test.go`, and
+393,216/393,216 in `TestVanillaBlockParity`). Run `TestVanillaBlockParity` or `TestVanillaLandBlockParity`
+under `REGIONIO_PARITY_DIAGNOSTIC=1` to print per-state nets and y-band splits whenever investigating
+a future regression. Two structural facts from that investigation remain worth keeping, because they
+rule whole hypothesis classes out cheaply:
 
 - `SetFeatureSeed` (`worldgen/random.go:367`) fully reseeds from `decorationSeed + featureIndex +
   10000*stage`, so an earlier feature consuming a different number of draws **cannot** shift a later
@@ -317,21 +319,13 @@ but not production: `server.New` uses the hybrid, and no ratchet was loosened. T
 entry point and ring-closure test are kept so a later switch is a wiring decision, not a new
 architecture hidden in a parity edit. The hand-written `worldgen.PlaceStructures` village pass
 is no longer called by the production region replay; only the explicitly legacy per-chunk
-fallback retains it. Because that removal changes generated terrain, `generatorVersion` went to 41:
-every chunk stamped 40 or earlier regenerates rather than keeping the hand-placed village. It is
-48 now: 42 for the per-block biome zoom in the surface rules and carvers, 43 for the same zoom
-in the decoration region's biome filter, 44 for the remaining stage-9 tree decorators
-(`place_on_ground`, `trunk_vine`, `attached_to_logs`), huge mushrooms, and fallen trees, 45 for
-stage-2 `large_dripstone`, 46 for stage-7 underground decoration (`ore_infested`, `sculk_vein`,
-`sculk_patch_deep_dark`, `dripstone_cluster`, `pointed_dripstone`), stage-9 `multiface_growth` / `vines`,
-and inline `FeatureRef` placement chains, 47 for `SculkPatchFeature.canSpreadFrom` /
-`SculkVeinBlock.hasSubstrateAccess`, noise-based and `randomized_int` state providers in
-`SimpleBlockFeature`, zero-draw `SimpleStateProvider`, and block-specific `simpleBlockCanSurvive`
-rules, and 48 for tree leaf distance propagation across pre-existing logs and adjacent settled
-leaves (`world/leaf_distance.go`), stage-8 `SpringFeature` flowing tick spread and
-`VeryBiasedToBottomHeight` (`world/springs.go`), pre-stage `glow_lichen` RNG parity and
-`DoublePlantBlock` waterlogging (`world/vegetation_patches.go`), `Climate.quantizeCoord` truncation
-toward zero (`worldgen/biome.go`), and column-major `decorationSources`.
+fallback retains it. `generatorVersion` in `internal/world/store.go` is now **65** (see the version
+log in `internal/world/store.go` for the full progression from 41 through 65: biome zoom, tree
+placers/decorators, stage-2/7/8/9 features, leaf distance propagation, far coordinates and edge/string
+seeds, mangrove/cherry/jungle/pale garden/savanna/badlands/cold/mountain/ocean/swamp/cave/flower
+forest/old-growth biome parity, and Nether 5×5 `FeatureSorter` biome decoration parity for
+`crimson_forest`, `warped_forest`, `basalt_deltas`, and `soul_sand_valley`). Any saved chunk stamped
+with an older `generatorVersion` regenerates automatically rather than keeping stale terrain.
 
 The canonical cache treats a stored chunk as read-only, never as a replay input. A request for a
 tile probes the store for its own target first and reconciles the remaining members afterwards, so
@@ -390,8 +384,10 @@ effect, including what downstream stages did differently because those cells had
 `make diagnostics` compiles every test binary and then runs the gated probes with their variables set.
 The compile half matters more than it looks: `go build ./...` never touches `_test.go` files, and
 debug instrumentation left in `internal/world` has twice broken the package's build in a way the
-plain build could not see. GitHub Actions mirrors the target as its own `diagnostics` job, because
-`make` is not on the runner - so a probe added to one list needs adding to the other.
+plain build could not see. GitHub Actions mirrors the target in `.github/workflows/verify.yml`
+(self-hosted Windows runner: `verify`, sharded `race`, `parity`, and `diagnostics`) alongside
+`.github/workflows/verify-linux.yml` (`ubuntu-latest`: `verify`, E2E, and sharded `race`) — so a
+probe added to `Makefile` needs adding to `.github/workflows/verify.yml` as well.
 
 Every gate the source reads is set by some runner, or excused in writing in
 `excusedGates` inside `TestEveryDiagnosticGateIsReachable`, which compares the names

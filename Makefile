@@ -19,7 +19,7 @@ test-full:
 # `-short` (covered by `parity` and `diagnostics`) brings each shard down to ~1-4m
 # under -race with a 15m per-shard timeout, matching `.github/workflows/verify.yml`.
 test-race:
-	go test -race -short -timeout 10m ./cmd/... ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/server ./internal/worldgen
+	go test -race -short -timeout 10m ./cmd/... ./internal/e2e ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/server ./internal/worldgen
 	go test -race -short -timeout 15m ./internal/world -run '^Test[A-G]'
 	go test -race -short -timeout 15m ./internal/world -run '^Test[H-U]'
 	go test -race -short -timeout 15m ./internal/world -run '^Test[V-Z]'
