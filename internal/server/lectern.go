@@ -769,7 +769,11 @@ func (s *Server) CloseLecternIfOpen(session *PlayerSession) {
 	if s == nil || session == nil {
 		return
 	}
-	st := s.lecternStore()
+	v, ok := lecternStores.Load(s)
+	if !ok {
+		return
+	}
+	st := v.(*serverLecternStore)
 	st.mu.Lock()
 	delete(st.openBy, session)
 	st.mu.Unlock()

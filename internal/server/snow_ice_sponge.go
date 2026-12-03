@@ -183,13 +183,14 @@ type entityPowderSnowState struct {
 	freezeTickCounter int
 }
 
-var serverEntityPowderSnowStates sync.Map // map[int32]*entityPowderSnowState
+var serverEntityPowderSnowStates sync.Map // map[serverEntityKey]*entityPowderSnowState
 
-func getEntityPowderSnowState(entityID int32) *entityPowderSnowState {
-	if v, ok := serverEntityPowderSnowStates.Load(entityID); ok {
+func (s *Server) getEntityPowderSnowState(entityID int32) *entityPowderSnowState {
+	key := serverEntityKey{srv: s, entityID: entityID}
+	if v, ok := serverEntityPowderSnowStates.Load(key); ok {
 		return v.(*entityPowderSnowState)
 	}
-	actual, _ := serverEntityPowderSnowStates.LoadOrStore(entityID, &entityPowderSnowState{})
+	actual, _ := serverEntityPowderSnowStates.LoadOrStore(key, &entityPowderSnowState{})
 	return actual.(*entityPowderSnowState)
 }
 
@@ -198,7 +199,7 @@ func (s *Server) EntityTicksFrozen(entityID int32) int {
 	if s == nil || entityID <= 0 {
 		return 0
 	}
-	st := getEntityPowderSnowState(entityID)
+	st := s.getEntityPowderSnowState(entityID)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.ticksFrozen
@@ -214,7 +215,7 @@ func (s *Server) SetEntityTicksFrozen(entityID int32, ticks int) {
 	} else if ticks > world.PowderSnowMinFreezeTicks {
 		ticks = world.PowderSnowMinFreezeTicks
 	}
-	st := getEntityPowderSnowState(entityID)
+	st := s.getEntityPowderSnowState(entityID)
 	st.mu.Lock()
 	st.ticksFrozen = ticks
 	st.mu.Unlock()
@@ -265,7 +266,7 @@ func (s *Server) StepEntityPowderSnow(entityID int32, hasLeatherArmor bool) (tic
 	}
 
 	immune := hasLeatherArmor || world.IsFreezeImmuneEntityType(ent.TypeName)
-	st := getEntityPowderSnowState(entityID)
+	st := s.getEntityPowderSnowState(entityID)
 	st.mu.Lock()
 	nextFrozen, frozen := world.StepPowderSnowFreezing(inPowderSnow, immune, st.ticksFrozen)
 	st.ticksFrozen = nextFrozen

@@ -20,7 +20,7 @@ type slimeInheritedProps2612 struct {
 
 var (
 	slimeSplitPropsMu       sync.RWMutex
-	slimeSplitPropsByEntity = make(map[int32]slimeInheritedProps2612)
+	slimeSplitPropsByEntity = make(map[serverEntityKey]slimeInheritedProps2612)
 
 	flattenedBlockTagsOnce sync.Once
 	flattenedBlockTagSets  map[string]map[string]bool
@@ -738,7 +738,7 @@ func (s *Server) SetSlimeOrMagmaCubeCustomProps2612(entityID int32, customName s
 	}
 	_ = s.ensureMagmaOrSlimeState(entityID, norm, ent.EffectiveDimension())
 	slimeSplitPropsMu.Lock()
-	slimeSplitPropsByEntity[entityID] = slimeInheritedProps2612{
+	slimeSplitPropsByEntity[serverEntityKey{srv: s, entityID: entityID}] = slimeInheritedProps2612{
 		CustomName:   strings.TrimSpace(customName),
 		NoAI:         noAI,
 		Silent:       silent,
@@ -751,7 +751,7 @@ func (s *Server) SetSlimeOrMagmaCubeCustomProps2612(entityID int32, customName s
 // GetSlimeOrMagmaCubeCustomProps2612 returns the inherited custom properties for `entityID`.
 func (s *Server) GetSlimeOrMagmaCubeCustomProps2612(entityID int32) (customName string, noAI, silent, invulnerable bool) {
 	slimeSplitPropsMu.RLock()
-	p := slimeSplitPropsByEntity[entityID]
+	p := slimeSplitPropsByEntity[serverEntityKey{srv: s, entityID: entityID}]
 	slimeSplitPropsMu.RUnlock()
 	return p.CustomName, p.NoAI, p.Silent, p.Invulnerable
 }

@@ -60,7 +60,7 @@ const (
 	ZombieVillagerMaxCatalystBlocks = 14
 )
 
-var spiderClimbingFlags sync.Map // map[int32]bool
+var spiderClimbingFlags sync.Map // map[serverEntityKey]bool
 
 // IsSpiderFamilyMob reports whether typeName is `minecraft:spider` or `minecraft:cave_spider`.
 func IsSpiderFamilyMob(typeName string) bool {
@@ -131,10 +131,11 @@ func (s *Server) SetSpiderClimbing(entityID int32, climbing bool) bool {
 	if ent == nil || !IsSpiderFamilyMob(ent.TypeName) {
 		return false
 	}
+	key := serverEntityKey{srv: s, entityID: entityID}
 	if climbing {
-		spiderClimbingFlags.Store(entityID, true)
+		spiderClimbingFlags.Store(key, true)
 	} else {
-		spiderClimbingFlags.Delete(entityID)
+		spiderClimbingFlags.Delete(key)
 	}
 	cp := ent.ChunkPos()
 	s.BroadcastDimensionChunk(ent.EffectiveDimension(), cp.X, cp.Z, protocol.PlaySetEntityData,
@@ -148,7 +149,7 @@ func (s *Server) IsSpiderClimbing(entityID int32) bool {
 	if entityID <= 0 {
 		return false
 	}
-	v, ok := spiderClimbingFlags.Load(entityID)
+	v, ok := spiderClimbingFlags.Load(serverEntityKey{srv: s, entityID: entityID})
 	return ok && v == true
 }
 

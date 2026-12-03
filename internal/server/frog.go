@@ -631,8 +631,9 @@ func (s *Server) SplitSlimeOrMagmaCubeOnDeath(entityID int32, rng *rand.Rand) (c
 	}
 	size := s.SlimeSize(entityID)
 	slimeSplitPropsMu.Lock()
-	inheritedProps, hasInheritedProps := slimeSplitPropsByEntity[entityID]
-	delete(slimeSplitPropsByEntity, entityID)
+	key := serverEntityKey{srv: s, entityID: entityID}
+	inheritedProps, hasInheritedProps := slimeSplitPropsByEntity[key]
+	delete(slimeSplitPropsByEntity, key)
 	slimeSplitPropsMu.Unlock()
 
 	mgr := s.frogManager()
@@ -695,7 +696,7 @@ func (s *Server) SplitSlimeOrMagmaCubeOnDeath(entityID int32, rng *rand.Rand) (c
 				}
 				if hasInheritedProps {
 					slimeSplitPropsMu.Lock()
-					slimeSplitPropsByEntity[cid] = inheritedProps
+					slimeSplitPropsByEntity[serverEntityKey{srv: s, entityID: cid}] = inheritedProps
 					slimeSplitPropsMu.Unlock()
 				}
 				childIDs = append(childIDs, cid)

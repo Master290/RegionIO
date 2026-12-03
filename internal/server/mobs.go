@@ -1250,7 +1250,7 @@ func ComputeCreeperExplosionDamage(dist, radius float64) float32 {
 	return float32(raw)
 }
 
-var creeperChargedMap sync.Map // map[int32]bool
+var creeperChargedMap sync.Map // map[serverEntityKey]bool
 
 // SetCreeperCharged sets whether the creeper with entityID is charged (explosion radius 6.0 instead of 3.0)
 // and broadcasts Creeper.DATA_IS_POWERED (index 18) to nearby viewers.
@@ -1258,10 +1258,11 @@ func (s *Server) SetCreeperCharged(entityID int32, charged bool) {
 	if entityID <= 0 {
 		return
 	}
+	key := serverEntityKey{srv: s, entityID: entityID}
 	if charged {
-		creeperChargedMap.Store(entityID, true)
+		creeperChargedMap.Store(key, true)
 	} else {
-		creeperChargedMap.Delete(entityID)
+		creeperChargedMap.Delete(key)
 	}
 	if s != nil && s.entities != nil {
 		if ent := s.entities.Get(entityID); ent != nil && canonicalResourceName(ent.TypeName) == MobTypeCreeper {
@@ -1279,7 +1280,7 @@ func (s *Server) IsCreeperCharged(entityID int32) bool {
 	if entityID <= 0 {
 		return false
 	}
-	v, ok := creeperChargedMap.Load(entityID)
+	v, ok := creeperChargedMap.Load(serverEntityKey{srv: s, entityID: entityID})
 	return ok && v == true
 }
 
@@ -1891,7 +1892,7 @@ func (s *Server) FireDamageAtPosition(dimension string, x, y, z, width, height f
 // raft rocks/wobbles on the surface of a bubble column before sinking.
 const BoatBubbleColumnSinkTicks = 60
 
-var boatBubbleColumnTicks sync.Map // map[int32]int
+var boatBubbleColumnTicks sync.Map // map[serverEntityKey]int
 
 func isBoatOrRaftEntityType(typeName string) bool {
 	norm := canonicalResourceName(typeName)
@@ -1972,11 +1973,12 @@ func (s *Server) StepEntityFluidAndBubbleColumn(entityID int32) (vx, vy, vz floa
 		if isBoat {
 			onSurface := colY+1 >= world.MinY+world.WorldHeight || cache.GetBlock(bx, colY+1, bz) == world.StateAir
 			if onSurface {
+				boatKey := serverEntityKey{srv: s, entityID: entityID}
 				ticks := 1
-				if prev, loaded := boatBubbleColumnTicks.Load(entityID); loaded {
+				if prev, loaded := boatBubbleColumnTicks.Load(boatKey); loaded {
 					ticks = prev.(int) + 1
 				}
-				boatBubbleColumnTicks.Store(entityID, ticks)
+				boatBubbleColumnTicks.Store(boatKey, ticks)
 				if ticks < BoatBubbleColumnSinkTicks {
 					wobblePitch := float32(math.Sin(float64(ticks)*0.5) * 6.0)
 					s.entities.Update(entityID, func(e *world.Entity) {
@@ -1985,7 +1987,7 @@ func (s *Server) StepEntityFluidAndBubbleColumn(entityID int32) (vx, vy, vz floa
 					return curVX, 0, curVZ, true, false
 				}
 				// After 60 ticks of rocking on a bubble column, the boat sinks!
-				boatBubbleColumnTicks.Delete(entityID)
+				boatBubbleColumnTicks.Delete(boatKey)
 				if nvy > -0.7 {
 					nvy = -0.7
 				}
@@ -2018,7 +2020,7 @@ func (s *Server) StepEntityFluidAndBubbleColumn(entityID int32) (vx, vy, vz floa
 	}
 
 	if isBoat {
-		boatBubbleColumnTicks.Delete(entityID)
+		boatBubbleColumnTicks.Delete(serverEntityKey{srv: s, entityID: entityID})
 	}
 	return curVX, curVY, curVZ, false, false
 }

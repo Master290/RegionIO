@@ -1170,6 +1170,7 @@ func (s *Server) UnregisterPlayer(session *PlayerSession) {
 		}
 		_ = s.SavePlayerData(session)
 	}
+	runPlayerCleanups(s, session)
 }
 
 // LoadedFromDisk reports whether this session was populated from an existing
@@ -3914,5 +3915,126 @@ func (s *Server) TickDimensionRandomBlocks(dim string, rng *rand.Rand) {
 			rz := cz + rng.Intn(16)
 			s.RandomTickBlockAtInDimension(normDim, rx, ry, rz, rng)
 		}
+	}
+}
+
+type serverEntityKey struct {
+	srv      *Server
+	entityID int32
+}
+
+var (
+	serverCleanupMu          sync.RWMutex
+	serverCleanupHooks       []func(*Server)
+	playerCleanupMu          sync.RWMutex
+	playerCleanupHooks       []func(*PlayerSession)
+	serverPlayerCleanupMu    sync.RWMutex
+	serverPlayerCleanupHooks []func(*Server, *PlayerSession)
+)
+
+// registerServerCleanup registers a subsystem hook invoked by Server.Close to
+// purge per-server state from package-level registries.
+func registerServerCleanup(fn func(*Server)) {
+	if fn == nil {
+		return
+	}
+	serverCleanupMu.Lock()
+	serverCleanupHooks = append(serverCleanupHooks, fn)
+	serverCleanupMu.Unlock()
+}
+
+// registerPlayerCleanup registers a subsystem hook invoked by UnregisterPlayer
+// (and Server.Close for any remaining connected sessions) to purge per-session
+// state from package-level registries.
+func registerPlayerCleanup(fn func(*PlayerSession)) {
+	if fn == nil {
+		return
+	}
+	playerCleanupMu.Lock()
+	playerCleanupHooks = append(playerCleanupHooks, fn)
+	playerCleanupMu.Unlock()
+}
+
+// registerServerPlayerCleanup registers a subsystem hook invoked by
+// UnregisterPlayer (and Server.Close for any remaining connected sessions) to
+// purge per-session entries stored inside per-server manager structs.
+func registerServerPlayerCleanup(fn func(*Server, *PlayerSession)) {
+	if fn == nil {
+		return
+	}
+	serverPlayerCleanupMu.Lock()
+	serverPlayerCleanupHooks = append(serverPlayerCleanupHooks, fn)
+	serverPlayerCleanupMu.Unlock()
+}
+
+func runPlayerCleanups(s *Server, session *PlayerSession) {
+	if session == nil {
+		return
+	}
+	if s != nil {
+		serverPlayerCleanupMu.RLock()
+		spHooks := make([]func(*Server, *PlayerSession), len(serverPlayerCleanupHooks))
+		copy(spHooks, serverPlayerCleanupHooks)
+		serverPlayerCleanupMu.RUnlock()
+		for _, fn := range spHooks {
+			fn(s, session)
+		}
+	}
+	playerCleanupMu.RLock()
+	pHooks := make([]func(*PlayerSession), len(playerCleanupHooks))
+	copy(pHooks, playerCleanupHooks)
+	playerCleanupMu.RUnlock()
+	for _, fn := range pHooks {
+		fn(session)
+	}
+}
+
+// Close releases per-server and remaining per-player subsystem state held in
+// package-level registries, signals StopCh, and closes the server's chunk
+// caches so discarded Server instances can be garbage collected. It is safe to
+// call on a nil receiver, multiple times, or concurrently. Like world.Cache.Close,
+// Close does not save data to disk or close the underlying world.Store; callers
+// should call SaveAll before Close and Store().Close() after Close.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+		s.stopMu.Lock()
+		fn := s.stopFunc
+		s.stopMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
+
+	s.playersMu.Lock()
+	remaining := make([]*PlayerSession, 0, len(s.players))
+	for _, p := range s.players {
+		remaining = append(remaining, p)
+	}
+	clear(s.players)
+	clear(s.playerNames)
+	s.playersMu.Unlock()
+	for _, p := range remaining {
+		if p != nil {
+			p.joined.Store(false)
+			runPlayerCleanups(s, p)
+		}
+	}
+
+	serverCleanupMu.RLock()
+	hooks := make([]func(*Server), len(serverCleanupHooks))
+	copy(hooks, serverCleanupHooks)
+	serverCleanupMu.RUnlock()
+	for _, fn := range hooks {
+		fn(s)
+	}
+
+	if s.chunks != nil {
+		s.chunks.Close()
 	}
 }
