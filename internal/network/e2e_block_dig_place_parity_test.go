@@ -445,6 +445,9 @@ func TestIssue77E2EBlockDigAndPlaceParity(t *testing.T) {
 			_ = store.Close()
 			t.Fatalf("NewWithCacheAndStore: %v", err)
 		}
+		// Disable random ticks so grass from the flat-world floor cannot spread
+		// onto test dirt blocks (e.g., (2, surfaceY, 4)) mid-scenario.
+		srv.SetRandomTickSpeed(0)
 		ctx, cancel := context.WithCancel(context.Background())
 		listener := NewListener(srv, slog.Default())
 		done := make(chan error, 1)

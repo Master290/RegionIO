@@ -1582,6 +1582,33 @@ func TestHandleChatCommandRateLimit(t *testing.T) {
 	if err := hSigned.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommandSigned, Data: buildSignedSeed()}); !errors.Is(err, ErrChatSpamDisconnect) {
 		t.Fatalf("11th signed rapid command err = %v, want ErrChatSpamDisconnect", err)
 	}
+
+	// Operators bypass disconnect.spam matching vanilla ServerGamePacketListenerImpl.detectRateSpam.
+	opSess, err := srv.RegisterPlayer(server.Profile{UUID: server.OfflineUUID("OpSpammer"), Name: "OpSpammer"}, func(int32, []byte) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RegisterPlayer(OpSpammer): %v", err)
+	}
+	if err := srv.GrantOp(opSess.Profile); err != nil {
+		t.Fatalf("GrantOp(OpSpammer): %v", err)
+	}
+	hOp := &handler{
+		conn:          conn,
+		srv:           srv,
+		session:       opSess,
+		chatRateLimit: true,
+	}
+	for i := 0; i < 15; i++ {
+		w := protocol.NewWriter(16)
+		w.String("seed")
+		if err := hOp.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommand, Data: w.Bytes()}); err != nil {
+			t.Fatalf("op unsigned command #%d unexpectedly rejected: %v", i+1, err)
+		}
+		if err := hOp.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommandSigned, Data: buildSignedSeed()}); err != nil {
+			t.Fatalf("op signed command #%d unexpectedly rejected: %v", i+1, err)
+		}
+	}
 }
 
 func TestCommandTreeDispatchAndSuggestionsSync(t *testing.T) {

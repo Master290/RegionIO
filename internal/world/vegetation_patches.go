@@ -3,6 +3,7 @@ package world
 import (
 	"fmt"
 	"strconv"
+	"sync"
 
 	"regionio/internal/worldgen"
 )
@@ -598,19 +599,20 @@ func javaHashSetOrder(positions [][3]int) [][3]int {
 	return exactJavaHashSetOrder(positions)
 }
 
-var vegetationWaterID uint16
-var vegetationWaterOnce bool
+var (
+	vegetationWaterID   uint16
+	vegetationWaterOnce sync.Once
+)
 
 func initVegetationWater() {
-	if !vegetationWaterOnce {
-		vegetationWaterOnce = true
+	vegetationWaterOnce.Do(func() {
 		stateByIDOnce.Do(buildStateTable)
 		id, ok := nameToStateID("minecraft:water", nil)
 		if !ok {
 			panic("world: missing water state for vegetation patches")
 		}
 		vegetationWaterID = id
-	}
+	})
 }
 
 // patchColumnExposed mirrors WaterloggedVegetationPatchFeature.isExposed: the

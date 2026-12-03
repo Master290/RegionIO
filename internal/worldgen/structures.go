@@ -745,10 +745,15 @@ var (
 // structureIndexOverride lets tests pin a structure's step index when the
 // alphabetical hypothesis needs empirical verification (the mineshaft index
 // was confirmed this way). -1 disables the override.
-var structureIndexOverride = map[string]int{}
-var structureStepOverride = map[string]int{}
+var (
+	structureOverrideMu    sync.RWMutex
+	structureIndexOverride = map[string]int{}
+	structureStepOverride  = map[string]int{}
+)
 
 func SetStructureIndexOverride(name string, index int) {
+	structureOverrideMu.Lock()
+	defer structureOverrideMu.Unlock()
 	if index < 0 {
 		delete(structureIndexOverride, name)
 		return
@@ -757,6 +762,8 @@ func SetStructureIndexOverride(name string, index int) {
 }
 
 func SetStructureStepOverride(name string, step int) {
+	structureOverrideMu.Lock()
+	defer structureOverrideMu.Unlock()
 	if step < 0 {
 		delete(structureStepOverride, name)
 		return
@@ -767,12 +774,17 @@ func SetStructureStepOverride(name string, step int) {
 // StructureStepOverride reports the pinned step for a structure when tests
 // scan the reseed parameters.
 func StructureStepOverride(name string) (int, bool) {
+	structureOverrideMu.RLock()
 	step, ok := structureStepOverride[name]
+	structureOverrideMu.RUnlock()
 	return step, ok
 }
 
 func StructureIndexInStep(structureName string) int {
-	if idx, ok := structureIndexOverride[structureName]; ok {
+	structureOverrideMu.RLock()
+	idx, ok := structureIndexOverride[structureName]
+	structureOverrideMu.RUnlock()
+	if ok {
 		return idx
 	}
 	structureIndexOnce.Do(func() {

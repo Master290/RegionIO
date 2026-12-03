@@ -101,6 +101,11 @@ func (h *handler) checkChatRateLimit(now time.Time) error {
 	if h == nil || !h.chatRateLimit {
 		return nil
 	}
+	// Vanilla ServerGamePacketListenerImpl.detectRateSpam exempts operators from
+	// disconnect.spam.
+	if h.srv != nil && h.session != nil && h.srv.IsOp(h.session.Profile.Name) {
+		return nil
+	}
 	if !h.lastChatAt.IsZero() {
 		elapsedTicks := int(now.Sub(h.lastChatAt) / (50 * time.Millisecond))
 		if elapsedTicks > 0 {
