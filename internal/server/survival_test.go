@@ -1021,7 +1021,9 @@ func TestServerPersistenceHooksAndFurnaceCustomName(t *testing.T) {
 
 
 func TestProtocol775ServerboundHandlers_SwingPingChangeGameModeSetGameRuleSpectateEntity(t *testing.T) {
-	srv, err := New(DefaultConfig())
+	cfg := DefaultConfig()
+	cfg.WorldDir = ""
+	srv, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1152,6 +1154,7 @@ func TestProtocol775ServerboundHandlers_SwingPingChangeGameModeSetGameRuleSpecta
 
 func TestProtocol775ClientInfoAvatarDataRotateHeadAndTagQueries(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.WorldDir = ""
 	cfg.MaxViewDistance = 10
 	cache := world.NewCache(-1, world.GenerateFlat)
 	srv, err := NewWithCache(cfg, cache)
@@ -1305,6 +1308,7 @@ func TestProtocol775ClientInfoAvatarDataRotateHeadAndTagQueries(t *testing.T) {
 
 func TestFluidBucketsGamerulesBubbleColumnAndWaterlogging(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.WorldDir = ""
 	cfg.MaxViewDistance = 10
 	cache := world.NewCache(-1, world.GenerateFlat)
 	srv, err := NewWithCache(cfg, cache)

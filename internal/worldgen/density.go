@@ -2,7 +2,6 @@ package worldgen
 
 import (
 	"math"
-	"sync"
 	"sync/atomic"
 )
 
@@ -36,30 +35,25 @@ func (n *Interpolated) Compute(c FunctionContext) float64 {
 }
 
 const (
-	cache2DShards        = 64
-	cache2DSlotsPerShard = 64 // 64x64 = 4096 direct-mapped entries
+	cache2DWidth = 64
+	cache2DSize  = cache2DWidth * cache2DWidth // 4096 direct-mapped entries
 )
 
 type cache2DEntry struct {
 	xb, zb uint64
 	val    float64
-	valid  bool
-}
-
-type cache2DShard struct {
-	mu    sync.Mutex
-	slots [cache2DSlotsPerShard]cache2DEntry
 }
 
 // cache2D memoizes a pure 2D (X, Z) density function (flat_cache / cache_2d)
-// in a 64-shard zero-allocation direct-mapped table keyed on exact IEEE-754
-// (X, Z) bits. Sharding by X keeps parallel per-column chunk workers on
-// disjoint locks; the slot hash maps any 64x64 block region (4x4 chunks) and
-// any 16x16 chunk quart-aligned grid collision-free while preserving bit-exact
-// results.
+// in a lock-free direct-mapped table keyed on exact IEEE-754 (X, Z) bits.
+// Using atomic.Pointer slots eliminates mutex contention under high concurrency
+// (e.g., 128-goroutine stronghold ring search and parallel chunk workers) and
+// performs zero allocations on cache hits; the slot hash maps any 64x64 block
+// region (4x4 chunks) and any 16x16 chunk quart-aligned grid collision-free
+// while preserving bit-exact results.
 type cache2D struct {
-	inner  DensityFunction
-	shards [cache2DShards]cache2DShard
+	inner DensityFunction
+	slots [cache2DSize]atomic.Pointer[cache2DEntry]
 }
 
 func newCache2D(inner DensityFunction) DensityFunction {
@@ -78,20 +72,14 @@ func (n *cache2D) Compute(c FunctionContext) float64 {
 	zb := math.Float64bits(c.Z)
 	ix := uint64(int64(c.X))
 	iz := uint64(int64(c.Z))
-	hx := (ix ^ ((ix >> 6) & 3)) & (cache2DShards - 1)
-	hz := (iz ^ ((iz >> 6) & 3)) & (cache2DSlotsPerShard - 1)
-	s := &n.shards[hx]
-	s.mu.Lock()
-	ent := s.slots[hz]
-	if ent.valid && ent.xb == xb && ent.zb == zb {
-		s.mu.Unlock()
+	hx := (ix ^ ((ix >> 6) & 3)) & (cache2DWidth - 1)
+	hz := (iz ^ ((iz >> 6) & 3)) & (cache2DWidth - 1)
+	slot := (hx << 6) | hz
+	if ent := n.slots[slot].Load(); ent != nil && ent.xb == xb && ent.zb == zb {
 		return ent.val
 	}
-	s.mu.Unlock()
 	v := n.inner.Compute(FunctionContext{X: c.X, Y: 0, Z: c.Z})
-	s.mu.Lock()
-	s.slots[hz] = cache2DEntry{xb: xb, zb: zb, val: v, valid: true}
-	s.mu.Unlock()
+	n.slots[slot].Store(&cache2DEntry{xb: xb, zb: zb, val: v})
 	return v
 }
 

@@ -105,13 +105,14 @@ func TestCache2DBitExactAndConcurrentParity(t *testing.T) {
 		wantBits[i] = math.Float64bits(unwrapped)
 	}
 
-	// Concurrent stress test under -race across all cached 2D routers.
+	// Concurrent stress test under -race across all cached 2D routers,
+	// including 128-goroutine contention mirroring ConcentricRings.RingPositions.
 	var wg sync.WaitGroup
-	for g := 0; g < 8; g++ {
+	for g := 0; g < 128; g++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for r := 0; r < 16; r++ {
+			for r := 0; r < 8; r++ {
 				for i, p := range testPoints {
 					ctx := FunctionContext{X: p[0], Y: float64(-64 + ((id+r)&7)*32), Z: p[2]}
 					got := od.Continentalness.Compute(ctx)
@@ -123,10 +124,57 @@ func TestCache2DBitExactAndConcurrentParity(t *testing.T) {
 					_ = od.Weirdness.Compute(ctx)
 					_ = od.Depth.Compute(ctx)
 				}
+				// Also exercise colliding/evicting slots across 128 goroutines.
+				qx := float64(((id*13 + r*7) - 512) * 4)
+				qz := float64(((id*17 - r*11) - 512) * 4)
+				_ = od.Continentalness.Compute(FunctionContext{X: qx, Y: 0, Z: qz})
 			}
 		}(g)
 	}
 	wg.Wait()
+}
+
+func BenchmarkCache2DParallelHit(b *testing.B) {
+	od, err := LoadOverworldFinalDensity(12345)
+	if err != nil {
+		b.Fatalf("LoadOverworldFinalDensity: %v", err)
+	}
+	// Warm a 16x16 block region so every parallel lookup hits the lock-free cache.
+	for x := 0; x < 16; x++ {
+		for z := 0; z < 16; z++ {
+			_ = od.Continentalness.Compute(FunctionContext{X: float64(x), Y: 0, Z: float64(z)})
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			x := float64(i & 15)
+			z := float64((i >> 4) & 15)
+			_ = od.Continentalness.Compute(FunctionContext{X: x, Y: 64, Z: z})
+			i++
+		}
+	})
+}
+
+func BenchmarkCache2DParallelMixed(b *testing.B) {
+	od, err := LoadOverworldFinalDensity(12345)
+	if err != nil {
+		b.Fatalf("LoadOverworldFinalDensity: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			// Stride across quart-aligned coords wider than 64x64 to mix hits and evictions.
+			x := float64(((i * 3) & 255) * 4)
+			z := float64(((i * 5) & 255) * 4)
+			_ = od.Continentalness.Compute(FunctionContext{X: x, Y: 0, Z: z})
+			i++
+		}
+	})
 }
 
 func TestLoaderUnprefixedNodeTypes(t *testing.T) {

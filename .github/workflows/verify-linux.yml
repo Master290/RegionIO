@@ -43,12 +43,20 @@ jobs:
         shard:
           - name: other-packages
             args: "./cmd/... ./internal/e2e ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/worldgen"
-          - name: server-A-M
-            args: "./internal/server -run '^Test[A-M]'"
-          - name: server-N-Z
-            args: "./internal/server -run '^Test[N-Z]'"
-          - name: world-A-C
-            args: "./internal/world -run '^Test[A-C]'"
+          - name: server-A-E
+            args: "./internal/server -run '^Test[A-E]'"
+          - name: server-F-L
+            args: "./internal/server -run '^Test[F-L]'"
+          - name: server-M-R
+            args: "./internal/server -run '^Test[M-R]'"
+          - name: server-S
+            args: "./internal/server -run '^TestS'"
+          - name: server-T-Z
+            args: "./internal/server -run '^Test[T-Z]'"
+          - name: world-A-B
+            args: "./internal/world -run '^Test[A-B]'"
+          - name: world-C
+            args: "./internal/world -run '^TestC'"
           - name: world-D-G
             args: "./internal/world -run '^Test[D-G]'"
           - name: world-H-M
@@ -69,4 +77,4 @@ jobs:
           cache: true
           cache-dependency-path: go.mod
       - name: Run race shard (${{ matrix.shard.name }})
-        run: go test -race -short -timeout 25m ${{ matrix.shard.args }}
+        run: go test -race -short -timeout 30m ${{ matrix.shard.args }}

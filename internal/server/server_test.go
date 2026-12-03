@@ -12,6 +12,7 @@ import (
 
 func TestPlayerRegistrySupportsFourPlayersAndEnforcesLimit(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.WorldDir = ""
 	cfg.MaxPlayers = 4
 	srv, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
 	if err != nil {
@@ -108,6 +109,7 @@ func TestConcurrentFourPlayerTransformsAndChunkBroadcast(t *testing.T) {
 
 func TestPlayerRegistryRejectsDuplicateName(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.WorldDir = ""
 	srv, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +126,7 @@ func TestPlayerRegistryRejectsDuplicateName(t *testing.T) {
 
 func TestServerRejectsNegativeCacheLimit(t *testing.T) {
 	cfg := DefaultConfig()
+	cfg.WorldDir = ""
 	cfg.MaxCachedChunks = -1
 	if _, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat)); err == nil {
 		t.Fatal("negative cache limit was accepted")

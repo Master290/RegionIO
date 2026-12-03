@@ -1006,6 +1006,7 @@ func TestShowcaseBlockEntitiesLevelChunkWithLightAndBlockEntityData2612(t *testi
 
 	cache := world.NewCache(-1, world.GenerateFlat)
 	cfg := DefaultConfig()
+	cfg.WorldDir = ""
 	srv, err := NewWithCache(cfg, cache)
 	if err != nil {
 		t.Fatalf("NewWithCache: %v", err)
