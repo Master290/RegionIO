@@ -600,6 +600,48 @@ func ClampedSpecialDifficultyMultiplier2612(effectiveDifficulty float32) float32
 	return (effectiveDifficulty - 2.0) / 2.0
 }
 
+// EffectiveRegionalDifficulty2612 implements vanilla 26.1.2
+// `DifficultyInstance.calculateDifficulty(difficulty, dayTime, chunkInhabitedTime, moonBrightness)`.
+func EffectiveRegionalDifficulty2612(difficulty Difficulty, totalWorldTime, chunkInhabitedTicks int64, moonBrightness float32) float32 {
+	if difficulty == DifficultyPeaceful {
+		return 0.0
+	}
+	isHard := difficulty == DifficultyHard
+	f := float32(0.75)
+
+	timeFactor := float32(totalWorldTime-72000) / 1440000.0
+	if timeFactor < 0 {
+		timeFactor = 0
+	} else if timeFactor > 1 {
+		timeFactor = 1
+	}
+	timeFactor *= 0.25
+	f += timeFactor
+
+	inhFactor := float32(chunkInhabitedTicks) / 3600000.0
+	if inhFactor < 0 {
+		inhFactor = 0
+	} else if inhFactor > 1 {
+		inhFactor = 1
+	}
+	localFactor := inhFactor * 0.75
+	if isHard {
+		localFactor = inhFactor * 1.0
+	}
+	moonContrib := moonBrightness * 0.25
+	if moonContrib < 0 {
+		moonContrib = 0
+	} else if moonContrib > timeFactor {
+		moonContrib = timeFactor
+	}
+	localFactor += moonContrib
+	if difficulty == DifficultyEasy {
+		localFactor *= 0.5
+	}
+	f += localFactor
+	return float32(difficulty) * f
+}
+
 // GeneratedMobSpawnEquipment2612 holds the equipment and enchantment state
 // rolled by `PopulateNaturalSpawnEquipment2612`.
 type GeneratedMobSpawnEquipment2612 struct {
@@ -854,5 +896,334 @@ func (s *Server) SpawnNaturalZombieHorseJockey2612(dimension string, x, y, z flo
 		OnGround:  false,
 	})
 	s.SetMobHealth(zombieID, DefaultZombieMaxHealth)
+	est := s.ensureEquineState(horseID, MobTypeZombieHorse, nil)
+	mgr := s.equineManager()
+	mgr.mu.Lock()
+	est.RiderEntityID = zombieID
+	mgr.mu.Unlock()
+	if ent := s.entities.Get(horseID); ent != nil {
+		cp := ent.ChunkPos()
+		s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, PlaySetPassengersCB,
+			EncodeSetPassengersPacket(horseID, []int32{zombieID}))
+	}
+	s.ApplyNaturalSpawnEquipment2612(zombieID, MobTypeZombie, GeneratedMobSpawnEquipment2612{
+		MainHand: IronSpearItemID,
+	})
 	return horseID, zombieID, nil
+}
+
+func hasBiomeSpawnCostCandidate2612(mobType string) bool {
+	switch canonicalResourceName(mobType) {
+	case MobTypeSkeleton, MobTypeGhast, MobTypeEnderman, MobTypeStrider:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUndeadEquipmentMob2612(mobType string) bool {
+	switch canonicalResourceName(mobType) {
+	case MobTypeZombie, MobTypeZombieVillager, MobTypeHusk, MobTypeDrowned,
+		MobTypeSkeleton, MobTypeStray, MobTypeBogged, MobTypeParched, MobTypeWitherSkeleton:
+		return true
+	default:
+		return false
+	}
+}
+
+// ApplyNaturalSpawnEquipment2612 equips `entityID` with the slots rolled by
+// `PopulateNaturalSpawnEquipment2612`, updating both `MobEquipment` and undead
+// gear state (for sunlight helmet protection and archer bow checks).
+func (s *Server) ApplyNaturalSpawnEquipment2612(entityID int32, mobType string, eq GeneratedMobSpawnEquipment2612) {
+	if s == nil || entityID <= 0 {
+		return
+	}
+	slots := [6]struct {
+		slot int
+		item string
+	}{
+		{EquipmentSlotMainHand, eq.MainHand},
+		{EquipmentSlotOffHand, eq.OffHand},
+		{EquipmentSlotHead, eq.Head},
+		{EquipmentSlotChest, eq.Chest},
+		{EquipmentSlotLegs, eq.Legs},
+		{EquipmentSlotFeet, eq.Feet},
+	}
+	hasAny := false
+	for _, entry := range slots {
+		if entry.item == "" {
+			continue
+		}
+		hasAny = true
+		s.SetMobEquipment(entityID, entry.slot, world.NewNamedItemStack(entry.item, 1))
+	}
+	if !hasAny || !isUndeadEquipmentMob2612(mobType) {
+		return
+	}
+	norm := canonicalResourceName(mobType)
+	s.ensureUndeadState(entityID, norm, nil)
+	mgr := s.undeadManager()
+	mgr.mu.Lock()
+	if st := mgr.undead[entityID]; st != nil {
+		if eq.MainHand != "" {
+			st.MainHand = world.NewNamedItemStack(eq.MainHand, 1)
+		}
+		if eq.OffHand != "" {
+			st.OffHand = world.NewNamedItemStack(eq.OffHand, 1)
+		}
+		if eq.Head != "" {
+			st.Head = world.NewNamedItemStack(eq.Head, 1)
+			st.HelmetDamage = 0
+			st.HelmetMaxDamage = defaultHelmetMaxDurability(eq.Head)
+		}
+		if eq.Chest != "" {
+			st.Chest = world.NewNamedItemStack(eq.Chest, 1)
+		}
+		if eq.Legs != "" {
+			st.Legs = world.NewNamedItemStack(eq.Legs, 1)
+		}
+		if eq.Feet != "" {
+			st.Feet = world.NewNamedItemStack(eq.Feet, 1)
+		}
+	}
+	mgr.mu.Unlock()
+}
+
+// SpawnNaturalMobWithEquipmentAndJockey2612 spawns a natural mob at `(x, y, z)`
+// in `dimension`, applying vanilla 26.1.2 jockey variants, slime/magma cube size
+// scaling, difficulty-scaled equipment, and Hard-mode spider status effects.
+func (s *Server) SpawnNaturalMobWithEquipmentAndJockey2612(
+	dimension string,
+	x, y, z float64,
+	mobType, biomeName string,
+	canSeeSky bool,
+	difficulty Difficulty,
+	specialMult float32,
+	rng *rand.Rand,
+) ([]int32, bool) {
+	if s == nil || s.entities == nil {
+		return nil, false
+	}
+	normDim := world.NormalizeDimension(dimension)
+	normMob := canonicalResourceName(mobType)
+	cat := MobCategoryForEntityType(normMob)
+
+	jockey := RollNaturalJockeyVariant2612(normMob, biomeName, normDim, canSeeSky, rng)
+
+	// 1. Natural Zombie Horse jockey (plains / savanna / snowy_plains).
+	if jockey.MountType == MobTypeZombieHorse {
+		horseID, zombieID, err := s.SpawnNaturalZombieHorseJockey2612(normDim, x, y, z)
+		if err != nil || horseID <= 0 {
+			return nil, false
+		}
+		if zombieID > 0 {
+			eq := PopulateNaturalSpawnEquipment2612(MobTypeZombie, difficulty, specialMult, rng)
+			eq.MainHand = jockey.RiderMainHand
+			s.ApplyNaturalSpawnEquipment2612(zombieID, MobTypeZombie, eq)
+			return []int32{horseID, zombieID}, true
+		}
+		return []int32{horseID}, true
+	}
+
+	// 2. Desert Husk Camel Jockey trio (CamelHusk + Husk + Parched).
+	if jockey.MountType == MobTypeCamelHusk && jockey.CoRiderType != "" {
+		camelID, huskID, parchedID, ok := s.TrySpawnHuskCamelJockeyTrio2612(normDim, x, y, z, rng, true)
+		if !ok || camelID <= 0 {
+			return nil, false
+		}
+		ids := []int32{camelID}
+		if huskID > 0 {
+			eq := PopulateNaturalSpawnEquipment2612(MobTypeHusk, difficulty, specialMult, rng)
+			eq.MainHand = jockey.RiderMainHand
+			s.ApplyNaturalSpawnEquipment2612(huskID, MobTypeHusk, eq)
+			ids = append(ids, huskID)
+		}
+		if parchedID > 0 {
+			eq := PopulateNaturalSpawnEquipment2612(MobTypeParched, difficulty, specialMult, rng)
+			if jockey.CoRiderWeapon != "" {
+				eq.MainHand = jockey.CoRiderWeapon
+			}
+			s.ApplyNaturalSpawnEquipment2612(parchedID, MobTypeParched, eq)
+			ids = append(ids, parchedID)
+		}
+		return ids, true
+	}
+
+	// 3. Spider Jockey (Spider + Skeleton / Stray / WitherSkeleton).
+	if jockey.MountType == MobTypeSpider && jockey.RiderType != "" {
+		spiderID, err := s.SpawnMobInDimension(normDim, x, y, z, MobTypeSpider)
+		if err != nil || spiderID <= 0 {
+			return nil, false
+		}
+		if difficulty == DifficultyHard && rng != nil && rng.Float32() < 0.1*specialMult {
+			s.ApplyEntityEffectScaled(spiderID, NewStatusEffectInstance(SelectSpiderGroupEffect2612(rng), InfiniteEffectDuration, 0), 1.0)
+		}
+		riderID, rErr := s.SpawnMobInDimension(normDim, x, y, z, jockey.RiderType)
+		if rErr == nil && riderID > 0 {
+			if spiderEnt := s.entities.Get(spiderID); spiderEnt != nil {
+				cp := spiderEnt.ChunkPos()
+				s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, PlaySetPassengersCB,
+					EncodeSetPassengersPacket(spiderID, []int32{riderID}))
+			}
+			eq := PopulateNaturalSpawnEquipment2612(jockey.RiderType, difficulty, specialMult, rng)
+			if jockey.RiderMainHand != "" && eq.MainHand == "" {
+				eq.MainHand = jockey.RiderMainHand
+			}
+			s.ApplyNaturalSpawnEquipment2612(riderID, jockey.RiderType, eq)
+			return []int32{spiderID, riderID}, true
+		}
+		return []int32{spiderID}, true
+	}
+
+	// 4. Slimes & Magma Cubes roll vanilla natural size (1, 2, or 4).
+	if normMob == MobTypeSlime || normMob == MobTypeMagmaCube {
+		sizeIdx := 0
+		if rng != nil {
+			sizeIdx = rng.Intn(3)
+			if sizeIdx < 2 && rng.Float32() < 0.5*specialMult {
+				sizeIdx++
+			}
+		}
+		size := 1 << sizeIdx
+		var (
+			id  int32
+			err error
+		)
+		if normMob == MobTypeSlime {
+			id, err = s.SpawnSlime(normDim, x, y, z, size)
+		} else {
+			id, err = s.SpawnMagmaCube(normDim, x, y, z, size)
+		}
+		if err != nil || id <= 0 {
+			return nil, false
+		}
+		return []int32{id}, true
+	}
+
+	// 5. Standard mob (including baby undead + optional chicken jockey).
+	id, err := s.SpawnMobInDimension(normDim, x, y, z, normMob)
+	if err != nil || id <= 0 {
+		return nil, false
+	}
+	ids := []int32{id}
+	if jockey.IsBaby {
+		s.SetMobBaby(id, true)
+	}
+	if cat == MobCategoryMonster {
+		eq := PopulateNaturalSpawnEquipment2612(normMob, difficulty, specialMult, rng)
+		s.ApplyNaturalSpawnEquipment2612(id, normMob, eq)
+		if normMob == MobTypeSpider && difficulty == DifficultyHard && rng != nil && rng.Float32() < 0.1*specialMult {
+			s.ApplyEntityEffectScaled(id, NewStatusEffectInstance(SelectSpiderGroupEffect2612(rng), InfiniteEffectDuration, 0), 1.0)
+		}
+	}
+	if jockey.MountType == MobTypeChicken {
+		if chickenID, cErr := s.SpawnMobInDimension(normDim, x, y, z, MobTypeChicken); cErr == nil && chickenID > 0 {
+			if chickenEnt := s.entities.Get(chickenID); chickenEnt != nil {
+				cp := chickenEnt.ChunkPos()
+				s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, PlaySetPassengersCB,
+					EncodeSetPassengersPacket(chickenID, []int32{id}))
+			}
+			ids = append(ids, chickenID)
+		}
+	}
+	return ids, true
+}
+
+func canCreatureSpawnOnBlock2612(mobType string, floor uint16) bool {
+	norm := canonicalResourceName(mobType)
+	switch norm {
+	case MobTypeStrider:
+		return floor == world.StateLava
+	case MobTypeMooshroom:
+		return floor == world.StateMycelium
+	case MobTypeRabbit, MobTypeCamel:
+		return floor == world.StateGrass || floor == world.StateSand || floor == world.StateRedSand || floor == world.StateSnowBlock
+	case MobTypePolarBear:
+		if floor == world.StateGrass || floor == world.StateSnowBlock {
+			return true
+		}
+		name := world.BlockName(floor)
+		return name == "minecraft:ice" || name == "minecraft:packed_ice" || name == "minecraft:blue_ice"
+	case MobTypeFrog:
+		if floor == world.StateGrass {
+			return true
+		}
+		name := world.BlockName(floor)
+		return name == "minecraft:mud" || name == "minecraft:mangrove_roots" || name == "minecraft:muddy_mangrove_roots"
+	case MobTypeArmadillo:
+		if floor == world.StateGrass || floor == world.StateRedSand {
+			return true
+		}
+		name := world.BlockName(floor)
+		return name == "minecraft:coarse_dirt" || strings.HasSuffix(name, "terracotta")
+	default:
+		return floor == world.StateGrass
+	}
+}
+
+func isValidNaturalSpawnHeadroom2612(cache *world.Cache, x, y, z int, height int) bool {
+	if cache == nil {
+		return false
+	}
+	maxY := cache.MaxY()
+	if y+height > maxY {
+		return false
+	}
+	for dy := 0; dy < height; dy++ {
+		if !isPassableBlock(cache.GetBlock(x, y+dy, z)) {
+			return false
+		}
+	}
+	return true
+}
+
+func canMonsterSpawnAt2612(
+	dim, biomeName, mobType string,
+	cache *world.Cache,
+	x, y, z int,
+	skyEffective, blockLight, internalLight byte,
+	canSeeSky bool,
+	worldSeed, dayTime int64,
+	rng *rand.Rand,
+) bool {
+	normMob := canonicalResourceName(mobType)
+
+	// Drowned spawn in dark water rather than dry land.
+	if normMob == MobTypeDrowned {
+		if cache.GetBlock(x, y, z) != world.StateWater {
+			return false
+		}
+		return CanMonsterSpawnByLight2612(dim, normMob, skyEffective, blockLight)
+	}
+
+	floor := cache.GetBlock(x, y-1, z)
+	if !isSolidGroundBlock(floor) || floor == world.StateBedrock {
+		return false
+	}
+
+	// Vertical clearance by mob height.
+	requiredHeight := 2
+	switch normMob {
+	case MobTypeEnderman, MobTypeWitherSkeleton:
+		requiredHeight = 3
+	case MobTypeGhast:
+		requiredHeight = 4
+	}
+	if !isValidNaturalSpawnHeadroom2612(cache, x, y, z, requiredHeight) {
+		return false
+	}
+
+	// Slimes use vanilla swamp moon-phase & underground slime-chunk rules instead of standard darkness.
+	if normMob == MobTypeSlime {
+		return CanSlimeSpawnAt2612(biomeName, worldSeed, dayTime, x, y, z, internalLight, rng)
+	}
+
+	// Surface-only desert/snowy undead variants require sky exposure.
+	if normMob == MobTypeHusk || normMob == MobTypeStray {
+		if !canSeeSky {
+			return false
+		}
+	}
+
+	return CanMonsterSpawnByLight2612(dim, normMob, skyEffective, blockLight)
 }

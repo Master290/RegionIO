@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
+	"sort"
 	"sync"
 	"time"
 
@@ -1094,10 +1095,7 @@ func (s *Server) mobSpawnLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if s.PlayerCount() == 0 || s.entities.Count() >= 20 {
-				continue
-			}
-			s.spawnRandomMobNearPlayer(rng)
+			s.TickNaturalMobSpawning(rng)
 		}
 	}
 }
@@ -1246,38 +1244,539 @@ func (s *Server) spawnMobNearPlayer(rng *rand.Rand, pigType, zombieType int) boo
 	return false
 }
 
-func (s *Server) spawnRandomMobNearPlayer(rng *rand.Rand) bool {
-	players := s.PlayerSnapshots()
-	if len(players) == 0 {
+const (
+	// Vanilla 26.1.2 natural mob spawning distances (blocks).
+	naturalSpawnMinPlayerDist   = 24.0
+	naturalSpawnMinPlayerDistSq = naturalSpawnMinPlayerDist * naturalSpawnMinPlayerDist
+	naturalSpawnSampleMinDist   = 24.5
+	naturalSpawnSampleMaxDist   = 56.0
+	naturalSpawnAttemptsPerCat  = 8
+	naturalSpawnMaxPlayersPerDim = 4
+	naturalSpawnLocalCapChunks  = 8
+)
+
+var naturalSpawnCategoriesOrder = [...]MobCategory2612{
+	MobCategoryMonster,
+	MobCategoryCreature,
+	MobCategoryWaterCreature,
+	MobCategoryWaterAmbient,
+	MobCategoryAmbient,
+	MobCategoryUndergroundWaterCreature,
+	MobCategoryAxolotls,
+}
+
+func isNetherBiomeName2612(name string) bool {
+	switch name {
+	case "minecraft:nether_wastes", "minecraft:soul_sand_valley",
+		"minecraft:crimson_forest", "minecraft:warped_forest", "minecraft:basalt_deltas":
+		return true
+	default:
 		return false
 	}
-	player := players[rng.Intn(len(players))]
-	passiveTypes := AllPassiveAnimalTypes()
-	hostileTypes := AllHostileMobTypes()
-	for attempt := 0; attempt < 8; attempt++ {
-		angle := rng.Float64() * 2 * math.Pi
-		distance := 16.0 + rng.Float64()*16.0
-		x := int(math.Floor(player.X + math.Cos(angle)*distance))
-		z := int(math.Floor(player.Z + math.Sin(angle)*distance))
-		y, canPassive, canHostile := s.resolveSpawnColumn(x, z)
-		if !canPassive && !canHostile {
-			continue
-		}
+}
 
-		spawnHostile := canHostile && (!canPassive || rng.Float32() < 0.5)
-		var typeName string
-		if spawnHostile {
-			typeName = hostileTypes[rng.Intn(len(hostileTypes))]
-		} else {
-			typeName = passiveTypes[rng.Intn(len(passiveTypes))]
-		}
+func isEndBiomeName2612(name string) bool {
+	switch name {
+	case "minecraft:the_end", "minecraft:end_highlands", "minecraft:end_midlands",
+		"minecraft:small_end_islands", "minecraft:end_barrens":
+		return true
+	default:
+		return false
+	}
+}
 
-		if _, err := s.SpawnMob(float64(x)+0.5, float64(y), float64(z)+0.5, typeName); err != nil {
-			continue
+func defaultBiomeForDimension2612(dim string) string {
+	switch world.NormalizeDimension(dim) {
+	case world.DimensionNether:
+		return "minecraft:nether_wastes"
+	case world.DimensionEnd:
+		return "minecraft:the_end"
+	default:
+		return "minecraft:plains"
+	}
+}
+
+func (s *Server) naturalSpawnBiomeNameAt(dim string, cache *world.Cache, x, y, z int) string {
+	normDim := world.NormalizeDimension(dim)
+	if cache == nil {
+		return defaultBiomeForDimension2612(normDim)
+	}
+	biomeName := canonicalResourceName(biomeResourceNameByID(cache.GetBiomeAt(x, y, z)))
+	if biomeName == "" {
+		return defaultBiomeForDimension2612(normDim)
+	}
+	// Synthetic flat test worlds in Nether/End default to BiomePlains unless
+	// explicitly painted with a dimension biome; fall back gracefully.
+	if normDim == world.DimensionNether && !isNetherBiomeName2612(biomeName) {
+		return "minecraft:nether_wastes"
+	}
+	if normDim == world.DimensionEnd && !isEndBiomeName2612(biomeName) {
+		return "minecraft:the_end"
+	}
+	return biomeName
+}
+
+func (s *Server) naturalSpawnLightAt(dim string, cache *world.Cache, x, y, z int) (skyEffective, blockLight, internalLight byte, canSeeSky bool) {
+	if cache == nil {
+		return 0, 0, 0, false
+	}
+	normDim := world.NormalizeDimension(dim)
+	skyRaw := byte(cache.SkyLightAt(x, y, z))
+	blockLight = byte(cache.BlockLightAt(x, y, z))
+	if normDim == world.DimensionOverworld {
+		canSeeSky = skyRaw == 15
+		darken := s.SkyDarkening()
+		if skyRaw > darken {
+			skyEffective = skyRaw - darken
 		}
+	}
+	internalLight = skyEffective
+	if blockLight > internalLight {
+		internalLight = blockLight
+	}
+	return skyEffective, blockLight, internalLight, canSeeSky
+}
+
+func isDespawnableMobEntity(e *world.Entity) bool {
+	if e == nil || e.IsItem() || e.IsExperienceOrb() || IsDecorationEntity(e.TypeName) ||
+		IsStandardProjectileEntityType(e.TypeName) || IsFireballEntityType(e.TypeName) ||
+		IsWindChargeEntityType(e.TypeName) {
+		return false
+	}
+	switch e.TypeName {
+	case EntityTypeFishingBobber, EntityTypeLlamaSpit, EntityTypeLightning,
+		EntityTypeEvokerFangs, EntityTypeShulkerBullet:
+		return false
+	default:
 		return true
 	}
-	return false
+}
+
+func nearestPlayerDistSq(players []PlayerSnapshot, x, y, z float64) float64 {
+	best := math.Inf(1)
+	for i := range players {
+		dx := x - players[i].X
+		dy := y - players[i].Y
+		dz := z - players[i].Z
+		d2 := dx*dx + dy*dy + dz*dz
+		if d2 < best {
+			best = d2
+		}
+	}
+	return best
+}
+
+func nearbyPlayerIDsForChunk(players []PlayerSnapshot, cx, cz int32, dst []int32) []int32 {
+	dst = dst[:0]
+	for i := range players {
+		pcx := int32(int64(math.Floor(players[i].X)) >> 4)
+		pcz := int32(int64(math.Floor(players[i].Z)) >> 4)
+		dx := cx - pcx
+		if dx < 0 {
+			dx = -dx
+		}
+		dz := cz - pcz
+		if dz < 0 {
+			dz = -dz
+		}
+		if dx <= naturalSpawnLocalCapChunks && dz <= naturalSpawnLocalCapChunks {
+			dst = append(dst, players[i].EntityID)
+		}
+	}
+	return dst
+}
+
+func countSpawnableChunksForPlayers(players []PlayerSnapshot) int {
+	if len(players) <= 1 {
+		return NaturalSpawnerMagicNumber
+	}
+	seen := make(map[[2]int32]struct{}, len(players)*NaturalSpawnerMagicNumber)
+	for i := range players {
+		pcx := int32(int64(math.Floor(players[i].X)) >> 4)
+		pcz := int32(int64(math.Floor(players[i].Z)) >> 4)
+		for dx := int32(-naturalSpawnLocalCapChunks); dx <= naturalSpawnLocalCapChunks; dx++ {
+			for dz := int32(-naturalSpawnLocalCapChunks); dz <= naturalSpawnLocalCapChunks; dz++ {
+				seen[[2]int32{pcx + dx, pcz + dz}] = struct{}{}
+			}
+		}
+	}
+	if len(seen) < NaturalSpawnerMagicNumber {
+		return NaturalSpawnerMagicNumber
+	}
+	return len(seen)
+}
+
+func resolveNaturalSpawnYForCategory(dim string, cache *world.Cache, cat MobCategory2612, x, z int, playerY int) (int, bool) {
+	if cache == nil {
+		return 0, false
+	}
+	minY := cache.MinY()
+	maxY := cache.MaxY()
+	normDim := world.NormalizeDimension(dim)
+
+	switch cat {
+	case MobCategoryWaterCreature, MobCategoryWaterAmbient, MobCategoryUndergroundWaterCreature, MobCategoryAxolotls:
+		topScan := 62
+		if cat == MobCategoryUndergroundWaterCreature || cat == MobCategoryAxolotls {
+			topScan = 30
+		}
+		if topScan > maxY-2 {
+			topScan = maxY - 2
+		}
+		lowScan := playerY - 24
+		if lowScan < minY+1 {
+			lowScan = minY + 1
+		}
+		for y := topScan; y >= lowScan; y-- {
+			if cache.GetBlock(x, y, z) == world.StateWater {
+				return y, true
+			}
+		}
+		return 0, false
+
+	case MobCategoryCreature:
+		if normDim == world.DimensionNether {
+			topScan := playerY + 16
+			if topScan > 124 {
+				topScan = 124
+			}
+			if topScan > maxY-2 {
+				topScan = maxY - 2
+			}
+			lowScan := playerY - 24
+			if lowScan < minY+1 {
+				lowScan = minY + 1
+			}
+			for y := topScan; y >= lowScan; y-- {
+				if cache.GetBlock(x, y-1, z) == world.StateLava && isPassableBlock(cache.GetBlock(x, y, z)) {
+					return y, true
+				}
+			}
+			return 0, false
+		}
+		return cache.SafeSpawnY(x, z)
+
+	case MobCategoryAmbient:
+		if normDim != world.DimensionOverworld {
+			return 0, false
+		}
+		topScan := playerY + 12
+		if topScan > 62 {
+			topScan = 62
+		}
+		lowScan := playerY - 24
+		if lowScan < minY+1 {
+			lowScan = minY + 1
+		}
+		for y := topScan; y >= lowScan; y-- {
+			if isPassableBlock(cache.GetBlock(x, y, z)) && isSolidGroundBlock(cache.GetBlock(x, y-1, z)) {
+				return y, true
+			}
+		}
+		return 0, false
+
+	default: // MobCategoryMonster
+		if topY, ok := cache.SafeSpawnY(x, z); ok {
+			return topY, true
+		}
+		return 0, false
+	}
+}
+
+func (s *Server) canSpawnMobEntryAt(
+	dim, biomeName string,
+	cache *world.Cache,
+	cat MobCategory2612,
+	mobType string,
+	x, y, z int,
+	worldSeed, dayTime int64,
+	rng *rand.Rand,
+) (canSeeSky bool, ok bool) {
+	skyEffective, blockLight, internalLight, canSeeSky := s.naturalSpawnLightAt(dim, cache, x, y, z)
+	switch cat {
+	case MobCategoryMonster:
+		return canSeeSky, canMonsterSpawnAt2612(dim, biomeName, mobType, cache, x, y, z, skyEffective, blockLight, internalLight, canSeeSky, worldSeed, dayTime, rng)
+	case MobCategoryCreature:
+		floor := cache.GetBlock(x, y-1, z)
+		if !canCreatureSpawnOnBlock2612(mobType, floor) {
+			return canSeeSky, false
+		}
+		if !isColumnPassableAt(cache, x, y, z) {
+			return canSeeSky, false
+		}
+		if canonicalResourceName(mobType) == MobTypeStrider {
+			return canSeeSky, true
+		}
+		return canSeeSky, internalLight >= PassiveMinLightLevel
+	case MobCategoryAmbient:
+		if y >= 63 || canSeeSky || internalLight > 4 {
+			return canSeeSky, false
+		}
+		return canSeeSky, isPassableBlock(cache.GetBlock(x, y, z))
+	case MobCategoryWaterCreature, MobCategoryWaterAmbient:
+		return canSeeSky, cache.GetBlock(x, y, z) == world.StateWater
+	case MobCategoryUndergroundWaterCreature, MobCategoryAxolotls:
+		if y > 30 || internalLight > 0 || cache.GetBlock(x, y, z) != world.StateWater {
+			return canSeeSky, false
+		}
+		return canSeeSky, true
+	default:
+		return canSeeSky, false
+	}
+}
+
+// TickNaturalMobSpawning runs one vanilla 26.1.2 biome-aware natural mob
+// spawning and distance/Peaceful despawn pass across all dimensions with active
+// non-spectator players. Returns the total number of mobs spawned.
+func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
+	if s == nil || s.entities == nil || !s.DoMobSpawning() {
+		return 0
+	}
+	allPlayers := s.PlayerSnapshots()
+	if len(allPlayers) == 0 {
+		return 0
+	}
+
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+
+	playersByDim := make(map[string][]PlayerSnapshot, 3)
+	for i := range allPlayers {
+		p := allPlayers[i]
+		if p.GameMode == GameModeSpectator || p.Health <= 0 || p.RemovedAfterDeath {
+			continue
+		}
+		dim := world.NormalizeDimension(p.Dimension)
+		playersByDim[dim] = append(playersByDim[dim], p)
+	}
+	if len(playersByDim) == 0 {
+		return 0
+	}
+
+	dims := make([]string, 0, len(playersByDim))
+	for dim := range playersByDim {
+		dims = append(dims, dim)
+	}
+	sort.Strings(dims)
+
+	diff := s.Difficulty()
+	allowMonsters := diff != DifficultyPeaceful && s.SpawnMonsters()
+	gameTime, dayTime := s.WorldTime()
+	worldSeed := s.cfg.WorldSeed
+	moonBright := MoonBrightness2612(dayTime)
+	effectiveDiff := EffectiveRegionalDifficulty2612(diff, gameTime, 0, moonBright)
+	specialMult := ClampedSpecialDifficultyMultiplier2612(effectiveDiff)
+
+	simDistBlocks := float64(s.SimulationDistance()) * 16.0
+	baseSampleMax := naturalSpawnSampleMaxDist
+	if simDistBlocks > naturalSpawnSampleMinDist+4.0 && simDistBlocks < baseSampleMax {
+		baseSampleMax = simDistBlocks
+	}
+
+	allEntities := s.entities.All()
+	var nearbyBuf []int32
+	totalSpawned := 0
+
+	for _, dim := range dims {
+		dimPlayers := playersByDim[dim]
+		cache := s.DimensionChunks(dim)
+		if cache == nil {
+			continue
+		}
+
+		spawnableChunks := countSpawnableChunksForPlayers(dimPlayers)
+		var globalCounts [MobCategoryCount2612]int
+		localCalc := NewLocalMobCapCalculator2612()
+		var potentialCalc PotentialCalculator2612
+
+		// Pass 1: distance/Peaceful despawn check + per-category cap & potential energy tally.
+		for i := range allEntities {
+			e := &allEntities[i]
+			if e.EffectiveDimension() != dim || !isDespawnableMobEntity(e) {
+				continue
+			}
+			cat := MobCategoryForEntityType(e.TypeName)
+			if cat == MobCategoryMisc {
+				continue
+			}
+			distSq := nearestPlayerDistSq(dimPlayers, e.X, e.Y, e.Z)
+			nearestDist := math.Sqrt(distSq)
+			isPassenger := s.EntityMountedVehicle(e.ID) > 0
+			tamed := s.IsMobTamed(e.ID)
+			leashed := s.IsEntityLeashed(e.ID)
+			if shouldDespawn, _ := EvaluateMobDespawn2612(
+				e.TypeName, nearestDist, 0,
+				false, false, tamed, leashed, isPassenger,
+				diff, rng,
+			); shouldDespawn {
+				s.entities.Remove(e.ID)
+				continue
+			}
+
+			globalCounts[cat]++
+			ecx := int32(int64(math.Floor(e.X)) >> 4)
+			ecz := int32(int64(math.Floor(e.Z)) >> 4)
+			nearbyBuf = nearbyPlayerIDsForChunk(dimPlayers, ecx, ecz, nearbyBuf)
+			localCalc.AddMob(cat, nearbyBuf)
+
+			if hasBiomeSpawnCostCandidate2612(e.TypeName) {
+				ebx := int(math.Floor(e.X))
+				eby := int(math.Floor(e.Y))
+				ebz := int(math.Floor(e.Z))
+				eBiome := s.naturalSpawnBiomeNameAt(dim, cache, ebx, eby, ebz)
+				if cost, hasCost := BiomeMobSpawnCost2612(eBiome, e.TypeName); hasCost {
+					potentialCalc.AddCharge(ebx, eby, ebz, cost.Charge)
+				}
+			}
+		}
+
+		// Bound the number of anchor players iterated per tick for predictable CPU cost.
+		anchorLimit := len(dimPlayers)
+		if anchorLimit > naturalSpawnMaxPlayersPerDim {
+			anchorLimit = naturalSpawnMaxPlayersPerDim
+		}
+
+		// Pass 2: category-capped, biome-aware pack spawning around players.
+		for _, cat := range naturalSpawnCategoriesOrder {
+			if cat == MobCategoryMonster && !allowMonsters {
+				continue
+			}
+			if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, nil, nil) {
+				continue
+			}
+
+			despawnDist := float64(cat.DespawnDistance())
+			despawnDistSq := despawnDist * despawnDist
+			sampleMax := baseSampleMax
+			if sampleMax > despawnDist-1.0 {
+				sampleMax = despawnDist - 1.0
+			}
+			if sampleMax <= naturalSpawnSampleMinDist {
+				continue
+			}
+
+			for pIdx := 0; pIdx < anchorLimit; pIdx++ {
+				if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, nil, nil) {
+					break
+				}
+				anchor := dimPlayers[pIdx]
+				if len(dimPlayers) > anchorLimit {
+					anchor = dimPlayers[rng.Intn(len(dimPlayers))]
+				}
+				anchorY := int(math.Floor(anchor.Y))
+
+				for attempt := 0; attempt < naturalSpawnAttemptsPerCat; attempt++ {
+					angle := rng.Float64() * 2 * math.Pi
+					dist := naturalSpawnSampleMinDist + rng.Float64()*(sampleMax-naturalSpawnSampleMinDist)
+					ax := int(math.Floor(anchor.X + math.Cos(angle)*dist))
+					az := int(math.Floor(anchor.Z + math.Sin(angle)*dist))
+
+					ay, ok := resolveNaturalSpawnYForCategory(dim, cache, cat, ax, az, anchorY)
+					if !ok {
+						continue
+					}
+					d2 := nearestPlayerDistSq(dimPlayers, float64(ax)+0.5, float64(ay), float64(az)+0.5)
+					if d2 < naturalSpawnMinPlayerDistSq || d2 > despawnDistSq {
+						continue
+					}
+
+					acx := int32(ax >> 4)
+					acz := int32(az >> 4)
+					nearbyBuf = nearbyPlayerIDsForChunk(dimPlayers, acx, acz, nearbyBuf)
+					if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, localCalc, nearbyBuf) {
+						continue
+					}
+
+					biomeName := s.naturalSpawnBiomeNameAt(dim, cache, ax, ay, az)
+					entries := BiomeSpawnTableForCategory2612(biomeName, cat)
+					if len(entries) == 0 {
+						continue
+					}
+					entry, packSize, selOK := SelectWeightedBiomeSpawn2612(entries, rng)
+					if !selOK || entry.TypeName == "" {
+						continue
+					}
+
+					spawnedInPack := 0
+					maxPackTries := packSize * 2
+					if maxPackTries < 4 {
+						maxPackTries = 4
+					}
+					for tryIdx := 0; tryIdx < maxPackTries && spawnedInPack < packSize; tryIdx++ {
+						if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, localCalc, nearbyBuf) {
+							break
+						}
+						mx, my, mz := ax, ay, az
+						if tryIdx > 0 {
+							mx = ax + rng.Intn(11) - 5
+							mz = az + rng.Intn(11) - 5
+							var yOK bool
+							my, yOK = resolveNaturalSpawnYForCategory(dim, cache, cat, mx, mz, anchorY)
+							if !yOK {
+								continue
+							}
+						}
+						md2 := nearestPlayerDistSq(dimPlayers, float64(mx)+0.5, float64(my), float64(mz)+0.5)
+						if md2 < naturalSpawnMinPlayerDistSq || md2 > despawnDistSq {
+							continue
+						}
+
+						mBiome := biomeName
+						if tryIdx > 0 {
+							mBiome = s.naturalSpawnBiomeNameAt(dim, cache, mx, my, mz)
+						}
+						cost, hasCost := BiomeMobSpawnCost2612(mBiome, entry.TypeName)
+						if hasCost && !potentialCalc.CanSpawnWithinEnergyBudget(mx, my, mz, cost) {
+							continue
+						}
+
+						canSeeSky, validPos := s.canSpawnMobEntryAt(dim, mBiome, cache, cat, entry.TypeName, mx, my, mz, worldSeed, dayTime, rng)
+						if !validPos {
+							continue
+						}
+
+						spawnedIDs, spawned := s.SpawnNaturalMobWithEquipmentAndJockey2612(
+							dim,
+							float64(mx)+0.5, float64(my), float64(mz)+0.5,
+							entry.TypeName, mBiome, canSeeSky, diff, specialMult, rng,
+						)
+						if !spawned || len(spawnedIDs) == 0 {
+							continue
+						}
+
+						mcx := int32(mx >> 4)
+						mcz := int32(mz >> 4)
+						mNearby := nearbyPlayerIDsForChunk(dimPlayers, mcx, mcz, nearbyBuf)
+						nearbyBuf = mNearby
+						for _, sid := range spawnedIDs {
+							if ent := s.entities.Get(sid); ent != nil {
+								eCat := MobCategoryForEntityType(ent.TypeName)
+								if eCat != MobCategoryMisc {
+									globalCounts[eCat]++
+									localCalc.AddMob(eCat, mNearby)
+								}
+							}
+						}
+						if hasCost {
+							potentialCalc.AddCharge(mx, my, mz, cost.Charge)
+						}
+						spawnedInPack++
+						totalSpawned += len(spawnedIDs)
+					}
+					if spawnedInPack > 0 {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	return totalSpawned
+}
+
+func (s *Server) spawnRandomMobNearPlayer(rng *rand.Rand) bool {
+	return s.TickNaturalMobSpawning(rng) > 0
 }
 
 func decodeLightFromUpdate(raw []byte, x, y, z int) (skyLight, blockLight byte, ok bool) {
