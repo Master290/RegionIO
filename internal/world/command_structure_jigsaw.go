@@ -378,7 +378,7 @@ func (c *Cache) currentCommandBlockGameTime() int64 {
 
 // CommandBlockEntityAt returns the CommandBlockEntityData at (x, y, z) if present.
 func (c *Cache) CommandBlockEntityAt(x, y, z int) (CommandBlockEntityData, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return CommandBlockEntityData{}, false
 	}
 	st := c.GetBlock(x, y, z)
@@ -415,7 +415,7 @@ func (c *Cache) EnsureCommandBlockEntityAt(x, y, z int) CommandBlockEntityData {
 // command block and updating adjacent comparators.
 func (c *Cache) SetCommandBlockEntityAt(x, y, z int, data CommandBlockEntityData) BlockUpdateResult {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return res
 	}
 	st := c.GetBlock(x, y, z)
@@ -471,7 +471,7 @@ func (c *Cache) CommandBlockComparatorSignalAt(x, y, z int) int {
 //     block (`pos + opposite(facing)`); returns true iff that block is a
 //     command block whose `SuccessCount > 0`.
 func (c *Cache) CheckCommandBlockConditionAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	_, facing, conditional, ok := ParseCommandBlockState(c.GetBlock(x, y, z))
@@ -486,7 +486,7 @@ func (c *Cache) CheckCommandBlockConditionAt(x, y, z int) bool {
 		return false
 	}
 	bx, by, bz := x+dx, y+dy, z+dz
-	if by < MinY || by >= MinY+WorldHeight {
+	if !c.inYBounds(by) {
 		return false
 	}
 	behindBE, behindOK := c.CommandBlockEntityAt(bx, by, bz)
@@ -570,7 +570,7 @@ func (c *Cache) executeCommandBlockChainFrom(x, y, z int, initialFacing string, 
 		curX += dx
 		curY += dy
 		curZ += dz
-		if curY < MinY || curY >= MinY+WorldHeight {
+		if !c.inYBounds(curY) {
 			break
 		}
 		st := c.GetBlock(curX, curY, curZ)
@@ -637,7 +637,7 @@ func (c *Cache) stepCommandBlockUpdate(x, y, z int, state uint16, _ stateName, r
 // updated CommandBlockEntityData and redstone/comparator updates.
 func (c *Cache) TriggerCommandBlockAt(x, y, z int) (CommandBlockEntityData, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return CommandBlockEntityData{}, res
 	}
 	st := c.GetBlock(x, y, z)
@@ -917,7 +917,7 @@ func NormalizeStructureName(name string) string {
 
 // StructureBlockDataAt returns the StructureBlockEntityData at (x, y, z) if present.
 func (c *Cache) StructureBlockDataAt(x, y, z int) (StructureBlockEntityData, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StructureBlockEntityData{}, false
 	}
 	st := c.GetBlock(x, y, z)
@@ -936,7 +936,7 @@ func (c *Cache) StructureBlockDataAt(x, y, z int) (StructureBlockEntityData, boo
 // and synchronizes the block state `mode` property (`save`, `load`, `corner`, `data`).
 func (c *Cache) SetStructureBlockDataAt(x, y, z int, data StructureBlockEntityData) BlockUpdateResult {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return res
 	}
 	st := c.GetBlock(x, y, z)
@@ -1048,9 +1048,10 @@ func (c *Cache) SaveStructureAt(x, y, z int) bool {
 	startY := y + be.PosY
 	startZ := z + be.PosZ
 	var blocks []SavedStructureBlockEntry
+	minY, maxY := c.yBounds()
 	for dy := 0; dy < be.SizeY; dy++ {
 		wy := startY + dy
-		if wy < MinY || wy >= MinY+WorldHeight {
+		if wy < minY || wy >= maxY {
 			continue
 		}
 		for dz := 0; dz < be.SizeZ; dz++ {
@@ -1213,7 +1214,7 @@ func (c *Cache) PlaceStructureAt(x, y, z int) (bool, BlockUpdateResult) {
 		}
 		tx, ty, tz := transformStructureRelPos(entry.RelX, entry.RelY, entry.RelZ, be.Mirror, be.Rotation)
 		wx, wy, wz := originX+tx, originY+ty, originZ+tz
-		if wy < MinY || wy >= MinY+WorldHeight {
+		if !c.inYBounds(wy) {
 			continue
 		}
 		placedState := transformBlockStateForStructure(entry.State, be.Mirror, be.Rotation)
@@ -1455,7 +1456,7 @@ var jigsawBlockEntities sync.Map // map[cacheBlockEntityKey]JigsawBlockEntityDat
 
 // JigsawBlockEntityAt returns the JigsawBlockEntityData at (x, y, z) if present.
 func (c *Cache) JigsawBlockEntityAt(x, y, z int) (JigsawBlockEntityData, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return JigsawBlockEntityData{}, false
 	}
 	st := c.GetBlock(x, y, z)
@@ -1472,7 +1473,7 @@ func (c *Cache) JigsawBlockEntityAt(x, y, z int) (JigsawBlockEntityData, bool) {
 
 // SetJigsawBlockEntityAt stores `data` for the jigsaw block at (x, y, z).
 func (c *Cache) SetJigsawBlockEntityAt(x, y, z int, data JigsawBlockEntityData) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	st := c.GetBlock(x, y, z)

@@ -130,7 +130,7 @@ func RollChainTNTFuseTicks(rng *rand.Rand) int {
 // TNTIgnitionExplosion) if gamerule tntExplodes is enabled.
 func (c *Cache) PrimeTNTAt(x, y, z int, cause TNTIgnitionCause, rng *rand.Rand) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	if !c.TNTExplodes() {
@@ -166,7 +166,7 @@ func (c *Cache) notifyTNTPrimed(x, y, z int, fuse int, cause TNTIgnitionCause) {
 // receiving redstone power while tntExplodes is true; if so, it removes the TNT
 // block and primes it with an 80-tick fuse.
 func (c *Cache) evaluateTNTRedstone(x, y, z int, res *BlockUpdateResult) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	if !c.TNTExplodes() {
@@ -193,9 +193,10 @@ func (c *Cache) checkPoweredTNTAround(x, y, z int, res *BlockUpdateResult) {
 	if c == nil || !c.TNTExplodes() {
 		return
 	}
+	minY, maxY := c.yBounds()
 	for dy := -2; dy <= 2; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		for dz := -2; dz <= 2; dz++ {

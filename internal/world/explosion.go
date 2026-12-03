@@ -402,7 +402,7 @@ func (c *Cache) SimulateExplosionRays(x, y, z, radius float64, causesFire bool, 
 			bx := int(math.Floor(px))
 			by := int(math.Floor(py))
 			bz := int(math.Floor(pz))
-			if by < MinY || by >= MinY+WorldHeight {
+			if !c.inYBounds(by) {
 				break
 			}
 			state := c.GetBlock(bx, by, bz)
@@ -440,8 +440,9 @@ func (c *Cache) SimulateExplosionRays(x, y, z, radius float64, causesFire bool, 
 	}
 
 	if causesFire {
+		minY := c.minY()
 		for _, pos := range out.DestroyedBlocks {
-			if pos.Y <= MinY {
+			if pos.Y <= minY {
 				continue
 			}
 			// In vanilla ServerExplosion.createFire, each destroyed air cell
@@ -553,7 +554,7 @@ func (c *Cache) isSegmentObstructed(x0, y0, z0, x1, y1, z1 float64) bool {
 		}
 		if bx != lastBX || by != lastBY || bz != lastBZ {
 			lastBX, lastBY, lastBZ = bx, by, bz
-			if by >= MinY && by < MinY+WorldHeight {
+			if c.inYBounds(by) {
 				st := c.GetBlock(bx, by, bz)
 				if blocksExplosionSight(st) {
 					return true

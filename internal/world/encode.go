@@ -124,6 +124,18 @@ func (c *Chunk) worldHeight() int {
 	return WorldHeight
 }
 
+func (c *Chunk) maxY() int {
+	return c.minY() + c.worldHeight()
+}
+
+func (c *Chunk) inSectionBounds(si int) bool {
+	if !c.customBounds || c.dimHeight <= 0 {
+		return si >= 0 && si < SectionCount
+	}
+	startSec, endSec := c.sectionBounds()
+	return si >= startSec && si < endSec
+}
+
 func (c *Chunk) sectionBounds() (startSec, endSec int) {
 	if !c.customBounds || c.dimHeight <= 0 {
 		return 0, SectionCount
@@ -201,7 +213,7 @@ func (c *Chunk) GetBlock(lx, y, lz int) uint16 {
 // getBlock is the lock-free form used while operating on a private snapshot.
 func (c *Chunk) getBlock(lx, y, lz int) uint16 {
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return StateAir
 	}
 	s := c.sections[si]
@@ -218,7 +230,7 @@ func (c *Chunk) GetBiome(lx, y, lz int) uint16 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return c.biome
 	}
 	b := c.biomes[si]
@@ -244,7 +256,7 @@ func (c *Chunk) SetBlock(lx, y, lz int, state uint16) {
 // enters Cache, avoiding a mutex operation for every solid terrain block.
 func (c *Chunk) setBlockRaw(lx, y, lz int, state uint16) {
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return
 	}
 	c.section(si)[blockIndex(lx, y, lz)] = state
@@ -256,7 +268,7 @@ func (c *Chunk) setBlock(lx, y, lz int, state uint16) (revision uint64, changed 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return c.revision.Load(), false
 	}
 	idx := blockIndex(lx, y, lz)
@@ -287,7 +299,7 @@ func (c *Chunk) SetBiome(lx, y, lz int, biome uint16) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return
 	}
 	if c.biomes[si] == nil {

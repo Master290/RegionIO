@@ -450,7 +450,7 @@ func isConductiveSolidBlock(state uint16) bool {
 // returns their active output level; for other blocks it returns the strongest
 // signal received from adjacent blocks.
 func (c *Cache) RedstonePowerAt(x, y, z int) int {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
@@ -528,7 +528,7 @@ func (c *Cache) DirectSignalTo(sx, sy, sz, tx, ty, tz int) int {
 // (sx, sy, sz) into adjacent target (tx, ty, tz), including power conducted
 // through solid blocks.
 func (c *Cache) WeakSignalTo(sx, sy, sz, tx, ty, tz int) int {
-	if sy < MinY || sy >= MinY+WorldHeight {
+	if !c.inYBounds(sy) {
 		return 0
 	}
 	sState := c.GetBlock(sx, sy, sz)
@@ -545,7 +545,7 @@ func (c *Cache) bestNeighborSignalExcluding(x, y, z int, excludePos BlockPos, ha
 	best := 0
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if !c.inYBounds(ny) {
 			continue
 		}
 		if hasExclude && nx == excludePos.X && ny == excludePos.Y && nz == excludePos.Z {
@@ -585,7 +585,7 @@ func (c *Cache) strongPowerToSolidBlock(bx, by, bz int, excludePos BlockPos, has
 	best := 0
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := bx+off[0], by+off[1], bz+off[2]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if !c.inYBounds(ny) {
 			continue
 		}
 		if hasExclude && nx == excludePos.X && ny == excludePos.Y && nz == excludePos.Z {
@@ -605,7 +605,7 @@ func (c *Cache) strongPowerToSolidBlock(bx, by, bz int, excludePos BlockPos, has
 // emittedSignalFromSource returns the signal (0..15) emitted directly by the
 // block at (sx, sy, sz) into adjacent cell (tx, ty, tz).
 func (c *Cache) emittedSignalFromSource(sx, sy, sz, tx, ty, tz int, directOnly, ignoreWire bool) int {
-	if sy < MinY || sy >= MinY+WorldHeight {
+	if !c.inYBounds(sy) {
 		return 0
 	}
 	state := c.GetBlock(sx, sy, sz)
@@ -910,7 +910,7 @@ func clampPower(p int) int {
 // propagates redstone power to connected dust and mechanisms.
 func (c *Cache) ToggleLever(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -938,7 +938,7 @@ func (c *Cache) ToggleLever(x, y, z int) (bool, BlockUpdateResult) {
 // release after 20 ticks (stone/blackstone) or 30 ticks (wooden/bamboo/nether).
 func (c *Cache) PressButton(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -967,7 +967,7 @@ func (c *Cache) PressButton(x, y, z int) (bool, BlockUpdateResult) {
 // button at (x, y, z) when struck by an arrow or trident. Stone and polished
 // blackstone buttons ignore projectiles and return (false, empty).
 func (c *Cache) HitButtonWithProjectile(x, y, z int) (bool, BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, BlockUpdateResult{}
 	}
 	state := c.GetBlock(x, y, z)
@@ -987,7 +987,7 @@ func (c *Cache) HitButtonWithProjectile(x, y, z int) (bool, BlockUpdateResult) {
 // When activated, a 20-tick release check is scheduled automatically.
 func (c *Cache) UpdatePressurePlateEntities(x, y, z, entityCount int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -1038,7 +1038,7 @@ func (c *Cache) StepOnPressurePlate(x, y, z, entityCount int) (bool, BlockUpdate
 // (x, y, z) from 1 -> 2 -> 3 -> 4 -> 1.
 func (c *Cache) CycleRepeaterDelay(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -1065,7 +1065,7 @@ func (c *Cache) CycleRepeaterDelay(x, y, z int) (bool, BlockUpdateResult) {
 // "compare" and "subtract" mode and re-evaluates its output signal.
 func (c *Cache) ToggleComparatorMode(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -1093,7 +1093,7 @@ func (c *Cache) ToggleComparatorMode(x, y, z int) (bool, BlockUpdateResult) {
 // mechanisms.
 func (c *Cache) UpdateComparatorAt(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -1123,7 +1123,7 @@ func (c *Cache) UpdateComparatorAt(x, y, z int) (bool, BlockUpdateResult) {
 // through a solid conductive block) and propagates any changed output signals.
 func (c *Cache) UpdateComparatorsAround(x, y, z int) BlockUpdateResult {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return res
 	}
 	st := c.GetBlock(x, y, z)
@@ -1134,7 +1134,7 @@ func (c *Cache) UpdateComparatorsAround(x, y, z int) BlockUpdateResult {
 // ComparatorOutputSignalAt returns the active analog redstone signal (0..15)
 // emitted by a minecraft:comparator at (x, y, z).
 func (c *Cache) ComparatorOutputSignalAt(x, y, z int) int {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
@@ -1193,7 +1193,7 @@ func hasAnalogOutputSignal(state uint16) bool {
 func (c *Cache) comparatorRearSignal(x, y, z int, facing string) int {
 	inDX, inDZ := RepeaterInputOffset(facing)
 	ix, iy, iz := x+inDX, y, z+inDZ
-	if iy < MinY || iy >= MinY+WorldHeight {
+	if !c.inYBounds(iy) {
 		return 0
 	}
 	inState := c.GetBlock(ix, iy, iz)
@@ -1261,7 +1261,7 @@ func (c *Cache) comparatorSideSignal(x, y, z int, facing string) int {
 }
 
 func (c *Cache) analogSignalAt(x, y, z int) int {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return 0
 	}
 	sig := c.customComparatorSignalAt(x, y, z)
@@ -1341,7 +1341,7 @@ func (c *Cache) analogSignalAt(x, y, z int) int {
 // both upper and lower halves).
 func (c *Cache) ToggleDoor(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -1363,7 +1363,7 @@ func (c *Cache) ToggleDoor(x, y, z int) (bool, BlockUpdateResult) {
 // ToggleTrapdoor toggles the open state of a non-iron trapdoor at (x, y, z).
 func (c *Cache) ToggleTrapdoor(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -1389,7 +1389,7 @@ func (c *Cache) ToggleTrapdoor(x, y, z int) (bool, BlockUpdateResult) {
 // repeater, comparator, daylight detector, note block, non-iron door, or
 // non-iron trapdoor at (x, y, z).
 func (c *Cache) InteractRedstoneBlock(x, y, z int) (bool, BlockUpdateResult) {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, BlockUpdateResult{}
 	}
 	state := c.GetBlock(x, y, z)
@@ -1430,7 +1430,7 @@ func (c *Cache) InteractRedstoneBlock(x, y, z int) (bool, BlockUpdateResult) {
 // redstone lamps, observers, target blocks, lightning rods, tripwires, pistons,
 // dispensers, droppers, and crafters.
 func (c *Cache) stepRedstoneUpdate(x, y, z int, res *BlockUpdateResult) {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return
 	}
 	state := c.GetBlock(x, y, z)
@@ -1617,9 +1617,10 @@ func (c *Cache) propagateRedstoneAround(x, y, z int, oldState, newState uint16, 
 		wireChanged := c.recalculateWireNetworksAround(seeds, res)
 		allSeeds := make([]BlockPos, 0, len(seeds)+len(wireChanged)*2)
 		allSeeds = append(allSeeds, seeds...)
+		minY, maxY := c.yBounds()
 		for _, wp := range wireChanged {
 			allSeeds = append(allSeeds, wp)
-			if wp.Y > MinY {
+			if wp.Y > minY {
 				allSeeds = append(allSeeds, BlockPos{X: wp.X, Y: wp.Y - 1, Z: wp.Z})
 			}
 		}
@@ -1628,7 +1629,7 @@ func (c *Cache) propagateRedstoneAround(x, y, z int, oldState, newState uint16, 
 		var nextSeeds []BlockPos
 
 		for _, pos := range candidates {
-			if pos.Y < MinY || pos.Y >= MinY+WorldHeight {
+			if pos.Y < minY || pos.Y >= maxY {
 				continue
 			}
 			st := c.GetBlock(pos.X, pos.Y, pos.Z)
@@ -1838,7 +1839,7 @@ func (c *Cache) recalculateWireNetworksAround(seeds []BlockPos, res *BlockUpdate
 	for _, s := range seeds {
 		for dy := -1; dy <= 1; dy++ {
 			ny := s.Y + dy
-			if ny < MinY || ny >= MinY+WorldHeight {
+			if !c.inYBounds(ny) {
 				continue
 			}
 			for dz := -1; dz <= 1; dz++ {
@@ -1933,7 +1934,8 @@ func (c *Cache) recalculateWireNetworksAround(seeds []BlockPos, res *BlockUpdate
 func (c *Cache) connectedWireNeighbors(x, y, z int) []BlockPos {
 	var out [8]BlockPos
 	n := 0
-	aboveBlocked := y+1 < MinY+WorldHeight && isConductiveSolidBlock(c.GetBlock(x, y+1, z))
+	minY, maxY := c.yBounds()
+	aboveBlocked := y+1 < maxY && isConductiveSolidBlock(c.GetBlock(x, y+1, z))
 
 	for _, d := range cardinalDirs {
 		nx, nz := x+d.dx, z+d.dz
@@ -1943,14 +1945,14 @@ func (c *Cache) connectedWireNeighbors(x, y, z int) []BlockPos {
 			n++
 		}
 		// Step up to (nx, y+1, nz) if not blocked above (x, y, z).
-		if !aboveBlocked && y+1 < MinY+WorldHeight {
+		if !aboveBlocked && y+1 < maxY {
 			if isBlockNamed(c.GetBlock(nx, y+1, nz), "minecraft:redstone_wire") {
 				out[n] = BlockPos{X: nx, Y: y + 1, Z: nz}
 				n++
 			}
 		}
 		// Step down to (nx, y-1, nz) if (nx, y, nz) is not a solid conductive block.
-		if y > MinY && !isConductiveSolidBlock(horizState) {
+		if y > minY && !isConductiveSolidBlock(horizState) {
 			if isBlockNamed(c.GetBlock(nx, y-1, nz), "minecraft:redstone_wire") {
 				out[n] = BlockPos{X: nx, Y: y - 1, Z: nz}
 				n++
@@ -1966,7 +1968,7 @@ func (c *Cache) externalPowerForWire(x, y, z int) int {
 	best := 0
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if !c.inYBounds(ny) {
 			continue
 		}
 		nState := c.GetBlock(nx, ny, nz)
@@ -1992,14 +1994,15 @@ func (c *Cache) externalPowerForWire(x, y, z int) int {
 // computeWireConnections computes the north, south, east, west connection
 // properties ("none", "side", or "up") for a redstone_wire at (x, y, z).
 func (c *Cache) computeWireConnections(x, y, z int) (north, south, east, west string) {
-	aboveBlocked := y+1 < MinY+WorldHeight && isConductiveSolidBlock(c.GetBlock(x, y+1, z))
+	minY, maxY := c.yBounds()
+	aboveBlocked := y+1 < maxY && isConductiveSolidBlock(c.GetBlock(x, y+1, z))
 	conns := [4]string{"none", "none", "none", "none"}
 
 	for i, d := range cardinalDirs {
 		nx, nz := x+d.dx, z+d.dz
 		horizState := c.GetBlock(nx, y, nz)
 
-		if !aboveBlocked && y+1 < MinY+WorldHeight && isBlockNamed(c.GetBlock(nx, y+1, nz), "minecraft:redstone_wire") {
+		if !aboveBlocked && y+1 < maxY && isBlockNamed(c.GetBlock(nx, y+1, nz), "minecraft:redstone_wire") {
 			if isSturdySupportBlock(horizState) {
 				conns[i] = "up"
 			} else {
@@ -2011,7 +2014,7 @@ func (c *Cache) computeWireConnections(x, y, z int) (north, south, east, west st
 			conns[i] = "side"
 			continue
 		}
-		if !isConductiveSolidBlock(horizState) && y > MinY && isBlockNamed(c.GetBlock(nx, y-1, nz), "minecraft:redstone_wire") {
+		if !isConductiveSolidBlock(horizState) && y > minY && isBlockNamed(c.GetBlock(nx, y-1, nz), "minecraft:redstone_wire") {
 			conns[i] = "side"
 		}
 	}
@@ -2067,8 +2070,9 @@ func canWireConnectHorizontally(neighborState uint16, dirFromWireToNeighbor stri
 func (c *Cache) collectMechanismCandidates(seeds []BlockPos) []BlockPos {
 	seen := make(map[BlockPos]bool, len(seeds)*16)
 	var out []BlockPos
+	minY, maxY := c.yBounds()
 	add := func(p BlockPos) {
-		if p.Y < MinY || p.Y >= MinY+WorldHeight || seen[p] {
+		if p.Y < minY || p.Y >= maxY || seen[p] {
 			return
 		}
 		seen[p] = true
@@ -2099,7 +2103,7 @@ func (c *Cache) isTorchSupportPowered(x, y, z int, info stateName) bool {
 	} else {
 		sup = BlockPos{X: x, Y: y - 1, Z: z}
 	}
-	if sup.Y < MinY || sup.Y >= MinY+WorldHeight {
+	if !c.inYBounds(sup.Y) {
 		return false
 	}
 	// If the support block itself emits signal into the torch (e.g. a target block,
@@ -2145,7 +2149,7 @@ func (c *Cache) evaluateRedstoneTorchAt(x, y, z int, state uint16, info stateNam
 func (c *Cache) repeaterInputSignal(x, y, z int, facing string) int {
 	inDX, inDZ := RepeaterInputOffset(facing)
 	ix, iy, iz := x+inDX, y, z+inDZ
-	if iy < MinY || iy >= MinY+WorldHeight {
+	if !c.inYBounds(iy) {
 		return 0
 	}
 	inState := c.GetBlock(ix, iy, iz)
@@ -2214,7 +2218,7 @@ func (c *Cache) evaluateDoorRedstone(x, y, z int, state uint16, info stateName, 
 		lowerY = y - 1
 		upperY = y
 	}
-	if lowerY < MinY || upperY >= MinY+WorldHeight {
+	if lowerY < c.minY() || upperY >= c.maxY() {
 		return
 	}
 	powered := c.IsBlockPowered(x, lowerY, z) || c.IsBlockPowered(x, upperY, z)
@@ -2237,7 +2241,7 @@ func (c *Cache) setDoorOpenAndPowered(x, y, z int, info stateName, openStr, powe
 		upperY = y
 	}
 	for _, dy := range []int{lowerY, upperY} {
-		if dy < MinY || dy >= MinY+WorldHeight {
+		if !c.inYBounds(dy) {
 			continue
 		}
 		st := c.GetBlock(x, dy, z)
@@ -2332,7 +2336,7 @@ func ComputeTargetBlockHitPower(face string, hitX, hitY, hitZ float64) int {
 // isPersistentProjectile=true) or 8 ticks (for other projectiles).
 func (c *Cache) HitTargetBlock(x, y, z int, face string, hitX, hitY, hitZ float64, isPersistentProjectile bool) (int, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -2361,7 +2365,7 @@ func (c *Cache) HitTargetBlock(x, y, z int, face string, hitX, hitY, hitZ float6
 // updates around the rod and its attached support block.
 func (c *Cache) StrikeLightningRod(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -2593,7 +2597,7 @@ func (c *Cache) UpdateDaylightDetectorsInColumn(x, z int) BlockUpdateResult {
 // `minecraft:daylight_detector` at (x, y, z) using the given sky time and weather.
 func (c *Cache) UpdateDaylightDetectorAt(x, y, z int, timeOfDay int64, isRaining, isThundering bool) (int, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -2623,7 +2627,7 @@ func (c *Cache) UpdateDaylightDetectorAt(x, y, z int, timeOfDay int64, isRaining
 // emitted signal.
 func (c *Cache) ToggleDaylightDetector(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -2702,7 +2706,7 @@ func (c *Cache) hasEntityOnTripwire(x, y, z int) bool {
 }
 
 func (c *Cache) updateTripwireHorizontalConnections(x, y, z int, res *BlockUpdateResult) {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return
 	}
 	state := c.GetBlock(x, y, z)
@@ -2737,7 +2741,7 @@ func (c *Cache) updateTripwireHorizontalConnections(x, y, z int, res *BlockUpdat
 }
 
 func (c *Cache) recalculateTripwireLineFromHook(hx, hy, hz int, forcePulse bool, res *BlockUpdateResult) {
-	if hy < MinY || hy >= MinY+WorldHeight {
+	if !c.inYBounds(hy) {
 		return
 	}
 	hookState := c.GetBlock(hx, hy, hz)
@@ -2839,7 +2843,7 @@ func (c *Cache) recalculateTripwireLineFromHook(hx, hy, hz int, forcePulse bool,
 }
 
 func (c *Cache) recalculateTripwireAround(x, y, z int, oldState, newState uint16, res *BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	oldInfo, oldOK := stateByID(oldState)
@@ -2927,7 +2931,7 @@ func (c *Cache) StepOnTripwire(x, y, z int) (bool, BlockUpdateResult) {
 // any attached `minecraft:tripwire_hook` pair.
 func (c *Cache) UpdateTripwireEntities(x, y, z int, hasEntities bool) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -2963,7 +2967,7 @@ func (c *Cache) UpdateTripwireEntities(x, y, z int, hasEntities bool) (bool, Blo
 // pulse. When `withShears` is false, attached hooks emit a 10-tick pulse.
 func (c *Cache) BreakTripwireAt(x, y, z int, withShears bool) BlockUpdateResult {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return res
 	}
 	state := c.GetBlock(x, y, z)
@@ -3146,7 +3150,7 @@ func BlockStateIDByProperties(name string, props map[string]string) (uint16, boo
 // vibration frequencies (1..15); when it is 1..15, only vibrations of that
 // exact frequency are accepted.
 func (c *Cache) CalibratedSculkSensorInputPower(x, y, z int) int {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
@@ -3160,7 +3164,7 @@ func (c *Cache) CalibratedSculkSensorInputPower(x, y, z int) int {
 	}
 	inDX, inDZ := RepeaterOutputOffset(facing)
 	ix, iy, iz := x+inDX, y, z+inDZ
-	if iy < MinY || iy >= MinY+WorldHeight {
+	if !c.inYBounds(iy) {
 		return 0
 	}
 	sig := c.signalFromNeighborExcluding(ix, iy, iz, x, y, z, BlockPos{X: x, Y: y, Z: z}, true)
@@ -3172,7 +3176,7 @@ func (c *Cache) CalibratedSculkSensorInputPower(x, y, z int) int {
 // power and comparator updates to connected wires and mechanisms.
 func (c *Cache) ApplySculkSensorRedstoneState(x, y, z int, nextState uint16) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	oldState := c.GetBlock(x, y, z)
@@ -3200,13 +3204,13 @@ func IsDispenserOrDropper(state uint16) bool {
 // receives redstone power directly or via quasi-connectivity from (x, y+1, z),
 // matching vanilla DispenserBlock.neighborChanged.
 func (c *Cache) IsDispenserPowered(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	if c.IsBlockPowered(x, y, z) {
 		return true
 	}
-	if y+1 < MinY+WorldHeight && c.IsBlockPowered(x, y+1, z) {
+	if y+1 < c.maxY() && c.IsBlockPowered(x, y+1, z) {
 		return true
 	}
 	return false
@@ -3269,7 +3273,7 @@ func (c *Cache) isRailAffectedBySeeds(pos BlockPos, seeds []BlockPos) bool {
 			for _, off := range sixNeighborOffsets {
 				mx, my, mz := pos.X+off[0], pos.Y+off[1], pos.Z+off[2]
 				if absInt(mx-s.X)+absInt(my-s.Y)+absInt(mz-s.Z) == 1 {
-					if my >= MinY && my < MinY+WorldHeight && isConductiveSolidBlock(c.GetBlock(mx, my, mz)) {
+					if c.inYBounds(my) && isConductiveSolidBlock(c.GetBlock(mx, my, mz)) {
 						return true
 					}
 				}
@@ -3297,7 +3301,7 @@ func (c *Cache) evaluateRailRedstone(x, y, z int, state uint16, info stateName, 
 // IsHopperEnabledAt reports whether a `minecraft:hopper` at (x, y, z) is
 // enabled (not locked by redstone power).
 func (c *Cache) IsHopperEnabledAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	state := c.GetBlock(x, y, z)
@@ -3314,7 +3318,7 @@ func (c *Cache) IsHopperEnabledAt(x, y, z int) bool {
 // IsCrafterPowered reports whether a `minecraft:crafter` at (x, y, z) receives
 // redstone power from any neighbor (matching vanilla CrafterBlock.neighborChanged).
 func (c *Cache) IsCrafterPowered(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	return c.IsBlockPowered(x, y, z)
@@ -3367,15 +3371,18 @@ func (c *Cache) RecoverChunkActiveBlockTicks(cx, cz int32) int {
 	baseX := int(cx) * 16
 	baseZ := int(cz) * 16
 
+	minY, maxY := c.yBounds()
 	ch.mu.RLock()
-	for secIdx, sec := range ch.sections {
+	startSec, endSec := ch.sectionBounds()
+	for secIdx := startSec; secIdx < endSec; secIdx++ {
+		sec := ch.sections[secIdx]
 		if sec == nil {
 			continue
 		}
 		secBaseY := MinY + secIdx*16
 		for ly := 0; ly < 16; ly++ {
 			y := secBaseY + ly
-			if y < MinY || y >= MinY+WorldHeight {
+			if y < minY || y >= maxY {
 				continue
 			}
 			for lz := 0; lz < 16; lz++ {
@@ -3505,7 +3512,7 @@ func (c *Cache) RecoverChunkActiveBlockTicks(cx, cz int32) int {
 			} else if kind, lvl, isFluid := isStandaloneFluidBlock(cb.state); isFluid {
 				needsTick := lvl > 0
 				if !needsTick {
-					if cb.y > MinY && c.GetBlock(cb.x, cb.y-1, cb.z) == 0 {
+					if cb.y > minY && c.GetBlock(cb.x, cb.y-1, cb.z) == 0 {
 						needsTick = true
 					} else {
 						for _, d := range cardinalDirs {
@@ -3690,7 +3697,7 @@ func sameChestFamily(a, b uint16) bool {
 // blocked from opening by a redstone-conductive solid block at (x, y+1, z),
 // matching vanilla ChestBlock.isBlockedChestByBlock.
 func (c *Cache) IsChestBlockedAbove(x, y, z int) bool {
-	if c == nil || y+1 < MinY || y+1 >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y+1) {
 		return false
 	}
 	return isConductiveSolidBlock(c.GetBlock(x, y+1, z))
@@ -3736,7 +3743,7 @@ func DoubleChestConnectedOffset(facing, chestType string) (dx, dz int, thisFirst
 // a matching partner half. thisFirst is true when (x, y, z) is the first 27
 // slots (type="right" in vanilla ChestBlock.getBlockType).
 func (c *Cache) DoubleChestPartnerAt(x, y, z int) (px, py, pz int, thisFirst bool, ok bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, 0, 0, false, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -3796,7 +3803,7 @@ func (c *Cache) ResolveChestPlacementStateAt(
 	if st, ok := WithBlockProperty(placedState, "type", "single"); ok {
 		placedState = st
 	}
-	if c == nil || sneaking || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || sneaking || !c.inYBounds(y) {
 		return placedState, BlockPos{}, 0, false
 	}
 	for _, candidateType := range []string{"left", "right"} {
@@ -3829,7 +3836,7 @@ func (c *Cache) ResolveChestPlacementStateAt(
 // TrappedChestOpenCountAt returns the current viewer count for a trapped_chest
 // at (x, y, z) (or 0 if none / not a trapped_chest).
 func (c *Cache) TrappedChestOpenCountAt(x, y, z int) int {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0
 	}
 	if !IsTrappedChestBlock(c.GetBlock(x, y, z)) {
@@ -3849,7 +3856,7 @@ func (c *Cache) TrappedChestOpenCountAt(x, y, z int) int {
 // TrappedChestBlockEntity.signalOpenCount in vanilla 26.1.2.
 func (c *Cache) SetTrappedChestOpenCount(x, y, z, count int) BlockUpdateResult {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return res
 	}
 	if count < 0 {
@@ -3864,7 +3871,7 @@ func (c *Cache) SetTrappedChestOpenCount(x, y, z, count int) BlockUpdateResult {
 		}
 		st := c.GetBlock(tx, ty, tz)
 		c.propagateRedstoneAround(tx, ty, tz, st, st, &res)
-		if ty-1 >= MinY {
+		if ty-1 >= c.minY() {
 			belowSt := c.GetBlock(tx, ty-1, tz)
 			c.propagateRedstoneAround(tx, ty-1, tz, belowSt, belowSt, &res)
 		}

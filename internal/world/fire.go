@@ -436,7 +436,8 @@ func IsFlammableBlock(state uint16) bool {
 // CanSoulFireSurviveAt reports whether minecraft:soul_fire can survive at (x, y, z)
 // (requires soul_sand or soul_soil at (x, y-1, z)).
 func (c *Cache) CanSoulFireSurviveAt(x, y, z int) bool {
-	if c == nil || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y >= maxY {
 		return false
 	}
 	return IsSoulFireBaseBlock(c.GetBlock(x, y-1, z))
@@ -447,9 +448,10 @@ func (c *Cache) HasFlammableNeighbor(x, y, z int) bool {
 	if c == nil {
 		return false
 	}
+	minY, maxY := c.yBounds()
 	for _, off := range sixNeighborOffsets {
 		ny := y + off[1]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		if IsFlammableBlock(c.GetBlock(x+off[0], ny, z+off[2])) {
@@ -463,10 +465,11 @@ func (c *Cache) HasFlammableNeighbor(x, y, z int) bool {
 // either the block below (x, y-1, z) has a sturdy top face (or is an infinite burn
 // block), or at least one of the 6 neighboring blocks is flammable.
 func (c *Cache) CanFireSurviveAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return false
 	}
-	if y > MinY {
+	if y > minY {
 		below := c.GetBlock(x, y-1, z)
 		if isSturdySupportBlock(below) || IsInfiniteBurnBlock(below, c.FireDimension()) {
 			return true
@@ -488,13 +491,14 @@ func (c *Cache) ResolveFireBlockStateAt(x, y, z int, age int) uint16 {
 		return FireBlockState(age, false, false, false, false, false)
 	}
 	var below uint16
-	if y > MinY {
+	minY, maxY := c.yBounds()
+	if y > minY {
 		below = c.GetBlock(x, y-1, z)
 	}
 	if IsFlammableBlock(below) || isSturdySupportBlock(below) {
 		return FireBlockState(age, false, false, false, false, false)
 	}
-	up := y+1 < MinY+WorldHeight && IsFlammableBlock(c.GetBlock(x, y+1, z))
+	up := y+1 < maxY && IsFlammableBlock(c.GetBlock(x, y+1, z))
 	north := IsFlammableBlock(c.GetBlock(x, y, z-1))
 	south := IsFlammableBlock(c.GetBlock(x, y, z+1))
 	east := IsFlammableBlock(c.GetBlock(x+1, y, z))
@@ -505,7 +509,7 @@ func (c *Cache) ResolveFireBlockStateAt(x, y, z int, age int) uint16 {
 // ResolveFireStateForPlacement determines the fire block state to place at (x, y, z)
 // with initial age, returning (state, true) if fire or soul_fire can survive there.
 func (c *Cache) ResolveFireStateForPlacement(x, y, z int, age int) (uint16, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false
 	}
 	if c.CanSoulFireSurviveAt(x, y, z) {
@@ -523,7 +527,7 @@ func (c *Cache) ResolveFireStateForPlacement(x, y, z int, age int) (uint16, bool
 // weather rain is active in an Overworld-like dimension and there is no motion-blocking
 // roof block above (x, y, z).
 func (c *Cache) IsRainingAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	fs := c.fireState()
@@ -540,7 +544,8 @@ func (c *Cache) IsRainingAt(x, y, z int) bool {
 	if !raining || (dim != "" && dim != DimensionOverworld) {
 		return false
 	}
-	for checkY := y + 1; checkY < MinY+WorldHeight; checkY++ {
+	maxY := c.maxY()
+	for checkY := y + 1; checkY < maxY; checkY++ {
 		st := c.GetBlock(x, checkY, z)
 		if !isAirState(st) && !IsAnyFireBlock(st) && (blocksMotionOrFluid(st) || isSolidState(st) || isLeafBlock(st)) {
 			return false
@@ -566,16 +571,17 @@ func (c *Cache) IsRainingAroundFire(x, y, z int) bool {
 // MaxNeighborIgniteOdds returns the highest igniteOdds among the 6 neighbors of
 // an air cell at (x, y, z) (or 0 if (x, y, z) is not air).
 func (c *Cache) MaxNeighborIgniteOdds(x, y, z int) int {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0
 	}
 	if !isAirState(c.GetBlock(x, y, z)) {
 		return 0
 	}
 	best := 0
+	minY, maxY := c.yBounds()
 	for _, off := range sixNeighborOffsets {
 		ny := y + off[1]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		if odds := BlockIgniteOdds(c.GetBlock(x+off[0], ny, z+off[2])); odds > best {
@@ -587,7 +593,7 @@ func (c *Cache) MaxNeighborIgniteOdds(x, y, z int) int {
 
 // ExtinguishFireAt extinguishes a minecraft:fire or minecraft:soul_fire block at (x, y, z).
 func (c *Cache) ExtinguishFireAt(x, y, z int) (bool, BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, BlockUpdateResult{}
 	}
 	if !IsAnyFireBlock(c.GetBlock(x, y, z)) {
@@ -605,7 +611,7 @@ func (c *Cache) ExtinguishFireAt(x, y, z int) (bool, BlockUpdateResult) {
 //     spreads to nearby air cells within [-1..1] x [-1..4] x [-1..1].
 func (c *Cache) TickFireAt(x, y, z int, rng *rand.Rand) BlockUpdateResult {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return res
 	}
 	c.stepFireWithRand(x, y, z, rng, &res)
@@ -650,7 +656,8 @@ func (c *Cache) stepFireWithRand(x, y, z int, rng *rand.Rand, res *BlockUpdateRe
 	}
 
 	var below uint16
-	if y > MinY {
+	minY, maxY := c.yBounds()
+	if y > minY {
 		below = c.GetBlock(x, y-1, z)
 	}
 	infiniBurn := IsInfiniteBurnBlock(below, c.FireDimension())
@@ -684,7 +691,7 @@ func (c *Cache) stepFireWithRand(x, y, z int, rng *rand.Rand, res *BlockUpdateRe
 
 	if !infiniBurn {
 		if !c.HasFlammableNeighbor(x, y, z) {
-			if y <= MinY || !isSturdySupportBlock(below) || age > 3 {
+			if y <= minY || !isSturdySupportBlock(below) || age > 3 {
 				if c.setBlockRecorded(x, y, z, StateAir, res) {
 					c.runNeighborSupportPass(x, y, z, res)
 					c.scheduleAround(x, y, z)
@@ -709,7 +716,7 @@ func (c *Cache) stepFireWithRand(x, y, z int, rng *rand.Rand, res *BlockUpdateRe
 	}
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		bound := 300 + burnPenalty
@@ -727,7 +734,7 @@ func (c *Cache) stepFireWithRand(x, y, z int, rng *rand.Rand, res *BlockUpdateRe
 					continue
 				}
 				tx, ty, tz := x+dx, y+dy, z+dz
-				if ty < MinY || ty >= MinY+WorldHeight {
+				if ty < minY || ty >= maxY {
 					continue
 				}
 				igniteOdds := c.MaxNeighborIgniteOdds(tx, ty, tz)
@@ -822,7 +829,7 @@ func (c *Cache) tryBurnOutNeighbor(x, y, z int, bound int, sourceFireAge int, rn
 //     - If n == 0: makes 3 attempts at (x+dx, y, z+dz) in [-1..1]x[-1..1] to
 //       ignite the air cell directly above a flammable block at y.
 func (c *Cache) RandomTickLavaAt(x, y, z int, rng *rand.Rand) (ignited bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight || !c.DoFireTick() {
+	if c == nil || !c.inYBounds(y) || !c.DoFireTick() {
 		return false, res
 	}
 	if !isLavaBlock(c.GetBlock(x, y, z)) {
@@ -838,7 +845,7 @@ func (c *Cache) RandomTickLavaAt(x, y, z int, rng *rand.Rand) (ignited bool, res
 			px += rng.Intn(3) - 1
 			py++
 			pz += rng.Intn(3) - 1
-			if py >= MinY+WorldHeight {
+			if py >= c.maxY() {
 				return ignited, res
 			}
 			st := c.GetBlock(px, py, pz)
@@ -861,7 +868,7 @@ func (c *Cache) RandomTickLavaAt(x, y, z int, rng *rand.Rand) (ignited bool, res
 	for k := 0; k < 3; k++ {
 		tx := x + rng.Intn(3) - 1
 		tz := z + rng.Intn(3) - 1
-		if y+1 >= MinY+WorldHeight {
+		if y+1 >= c.maxY() {
 			continue
 		}
 		if isAirState(c.GetBlock(tx, y+1, tz)) && IsFlammableBlock(c.GetBlock(tx, y, tz)) && !c.IsRainingAroundFire(tx, y+1, tz) {

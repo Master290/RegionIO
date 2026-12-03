@@ -425,14 +425,15 @@ func (c *Cache) ResolveNoteBlockInstrumentAt(x, y, z int) string {
 	if c == nil {
 		return NoteInstrumentHarp
 	}
-	if y+1 < MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if y+1 < maxY {
 		aboveState := c.GetBlock(x, y+1, z)
 		aboveInst := NoteInstrumentForBlock(aboveState)
 		if IsMobHeadNoteInstrument(aboveInst) {
 			return aboveInst
 		}
 	}
-	if y-1 >= MinY {
+	if y-1 >= minY {
 		belowState := c.GetBlock(x, y-1, z)
 		belowInst := NoteInstrumentForBlock(belowState)
 		if !IsMobHeadNoteInstrument(belowInst) {
@@ -446,14 +447,14 @@ func (c *Cache) ResolveNoteBlockInstrumentAt(x, y, z int) string {
 // emit sound when triggered: true if the block above (y+1) is air OR if the
 // note block's instrument is a mob head above it (matching vanilla NoteBlock.playNote).
 func (c *Cache) CanNoteBlockPlayAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	inst := c.ResolveNoteBlockInstrumentAt(x, y, z)
 	if IsMobHeadNoteInstrument(inst) {
 		return true
 	}
-	if y+1 >= MinY+WorldHeight {
+	if y+1 >= c.maxY() {
 		return true
 	}
 	return isAirState(c.GetBlock(x, y+1, z))
@@ -462,7 +463,7 @@ func (c *Cache) CanNoteBlockPlayAt(x, y, z int) bool {
 // NoteBlockPropertiesAt returns the current (instrument, note, powered, ok)
 // properties of a minecraft:note_block at (x, y, z).
 func (c *Cache) NoteBlockPropertiesAt(x, y, z int) (instrument string, note int, powered bool, ok bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return "", 0, false, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -492,7 +493,7 @@ func (c *Cache) SyncNoteBlockInstrumentAt(x, y, z int) (bool, BlockUpdateResult)
 }
 
 func (c *Cache) syncNoteBlockInstrumentRecorded(x, y, z int, res *BlockUpdateResult) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	state := c.GetBlock(x, y, z)
@@ -515,10 +516,11 @@ func (c *Cache) syncVerticalNoteBlocksAt(x, y, z int, res *BlockUpdateResult) {
 	if c == nil {
 		return
 	}
-	if y+1 < MinY+WorldHeight && IsNoteBlock(c.GetBlock(x, y+1, z)) {
+	minY, maxY := c.yBounds()
+	if y+1 < maxY && IsNoteBlock(c.GetBlock(x, y+1, z)) {
 		c.syncNoteBlockInstrumentRecorded(x, y+1, z, res)
 	}
-	if y-1 >= MinY && IsNoteBlock(c.GetBlock(x, y-1, z)) {
+	if y-1 >= minY && IsNoteBlock(c.GetBlock(x, y-1, z)) {
 		c.syncNoteBlockInstrumentRecorded(x, y-1, z, res)
 	}
 }
@@ -546,7 +548,7 @@ func (c *Cache) PlayNoteBlockAt(x, y, z int) (note int, instrument string, playe
 // increments its note property modulo 25 (0..24), refreshes its instrument from
 // neighboring vertical blocks, and plays the note if unblocked above.
 func (c *Cache) TuneNoteBlock(x, y, z int) (note int, instrument string, played bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, "", false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -577,7 +579,7 @@ func (c *Cache) TuneNoteBlock(x, y, z int) (note int, instrument string, played 
 // (x, y, z): refreshes its instrument if needed and plays the current note
 // without advancing the note counter.
 func (c *Cache) AttackNoteBlock(x, y, z int) (note int, instrument string, played bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, "", false, res
 	}
 	if !IsNoteBlock(c.GetBlock(x, y, z)) {

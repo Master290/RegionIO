@@ -256,7 +256,7 @@ func (c *Cache) ScheduleBlockUpdate(x, y, z int, kind BlockUpdateKind, delayTick
 // schedules for the same position and kind keep the earliest due tick (upgrading
 // priority when scheduled for the same due tick with a higher priority).
 func (c *Cache) ScheduleBlockUpdateWithPriority(x, y, z int, kind BlockUpdateKind, delayTicks int, priority TickPriority) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	if delayTicks < 1 {
@@ -303,7 +303,7 @@ func (c *Cache) RescheduleBlockUpdate(x, y, z int, kind BlockUpdateKind, delayTi
 // (x, y, z) to execute after delayTicks game ticks (minimum 1) with the given
 // TickPriority, overwriting any existing due tick for the same position and kind.
 func (c *Cache) RescheduleBlockUpdateWithPriority(x, y, z int, kind BlockUpdateKind, delayTicks int, priority TickPriority) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	if delayTicks < 1 {
@@ -403,7 +403,7 @@ func (c *Cache) ApplyBlockWithUpdates(x, y, z int, state uint16) (bool, BlockUpd
 // blocks with source water and ordinary blocks with air, then propagates all
 // neighbor support cascades and schedules gravity and fluid updates.
 func (c *Cache) BreakBlockWithUpdates(x, y, z int) (bool, BlockUpdateResult) {
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return false, BlockUpdateResult{}
 	}
 	oldState := c.GetBlock(x, y, z)
@@ -422,7 +422,7 @@ func (c *Cache) BreakBlockWithUpdates(x, y, z int) (bool, BlockUpdateResult) {
 // (x, y, z) itself.
 func (c *Cache) UpdateNeighbors(x, y, z int) BlockUpdateResult {
 	var res BlockUpdateResult
-	if y < MinY || y >= MinY+WorldHeight {
+	if !c.inYBounds(y) {
 		return res
 	}
 	state := c.GetBlock(x, y, z)
@@ -974,7 +974,7 @@ func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16,
 		if info.Properties["extended"] == "true" {
 			if dx, dy, dz, ok := directionOffset3D(info.Properties["facing"]); ok {
 				hx, hy, hz := x+dx, y+dy, z+dz
-				if hy >= MinY && hy < MinY+WorldHeight {
+				if c.inYBounds(hy) {
 					hState := c.GetBlock(hx, hy, hz)
 					if hInfo, ok := stateByID(hState); ok &&
 						(hInfo.Name == "minecraft:piston_head" || hInfo.Name == "minecraft:moving_piston") &&
@@ -994,7 +994,7 @@ func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16,
 		}
 		if dx, dy, dz, ok := directionOffset3D(info.Properties["facing"]); ok {
 			bx, by, bz := x-dx, y-dy, z-dz
-			if by >= MinY && by < MinY+WorldHeight {
+			if c.inYBounds(by) {
 				bState := c.GetBlock(bx, by, bz)
 				if bInfo, ok := stateByID(bState); ok &&
 					(bInfo.Name == "minecraft:piston" || bInfo.Name == "minecraft:sticky_piston") &&
@@ -1012,7 +1012,7 @@ func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16,
 	if IsPairableChestBlock(brokenState) {
 		trappedChestOpenCounts.Delete(trappedChestOpenKey{c: c, x: x, y: y, z: z})
 		copperChestOpenCounts.Delete(copperChestOpenKey{c: c, x: x, y: y, z: z})
-		if info.Name == "minecraft:trapped_chest" && y-1 >= MinY {
+		if info.Name == "minecraft:trapped_chest" && y-1 >= c.minY() {
 			belowSt := c.GetBlock(x, y-1, z)
 			c.propagateRedstoneAround(x, y-1, z, belowSt, belowSt, res)
 		}
@@ -1072,7 +1072,7 @@ func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16,
 		partnerY = y - 1
 		wantPartnerHalf = "lower"
 	}
-	if partnerY < MinY || partnerY >= MinY+WorldHeight {
+	if !c.inYBounds(partnerY) {
 		return
 	}
 	partnerState := c.GetBlock(x, partnerY, z)
@@ -1097,7 +1097,7 @@ func (c *Cache) runNeighborSupportPass(x, y, z int, res *BlockUpdateResult) {
 	enqueueAround := func(px, py, pz int) {
 		for _, off := range sixNeighborOffsets {
 			np := BlockPos{X: px + off[0], Y: py + off[1], Z: pz + off[2]}
-			if np.Y < MinY || np.Y >= MinY+WorldHeight {
+			if !c.inYBounds(np.Y) {
 				continue
 			}
 			if !seen[np] {
@@ -1241,7 +1241,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 	if name == "minecraft:campfire" || name == "minecraft:soul_campfire" {
 		cur := state
 		wantSignal := "false"
-		if y > MinY && isBlockNamed(c.GetBlock(x, y-1, z), "minecraft:hay_block") {
+		if y > c.minY() && isBlockNamed(c.GetBlock(x, y-1, z), "minecraft:hay_block") {
 			wantSignal = "true"
 		}
 		if props["signal_fire"] != wantSignal {
@@ -1341,9 +1341,11 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 		return state, true
 	}
 
+	minY, maxY := c.yBounds()
+
 	// 1. Wall-mounted blocks (wall_torch, ladder, wall_sign, wall_banner, button/lever on wall, etc.)
 	if supportPos, isWallMounted := wallSupportPos(x, y, z, name, props); isWallMounted {
-		if supportPos.Y < MinY || supportPos.Y >= MinY+WorldHeight {
+		if supportPos.Y < minY || supportPos.Y >= maxY {
 			return replacement, false
 		}
 		support := c.GetBlock(supportPos.X, supportPos.Y, supportPos.Z)
@@ -1355,7 +1357,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 
 	// 2. Ceiling-mounted blocks (hanging lantern, hanging_roots, spore_blossom, cave_vines, weeping_vines, ceiling button/pointed_dripstone)
 	if requiresCeilingSupport(name, props) {
-		if y+1 >= MinY+WorldHeight {
+		if y+1 >= maxY {
 			return replacement, false
 		}
 		above := c.GetBlock(x, y+1, z)
@@ -1384,7 +1386,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 
 	// 3. Cactus: requires sand/red_sand/cactus below and no solid/lava horizontal neighbors.
 	if name == "minecraft:cactus" {
-		if y <= MinY {
+		if y <= minY {
 			return StateAir, false
 		}
 		below := c.GetBlock(x, y-1, z)
@@ -1402,7 +1404,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 
 	// 4. Sugar cane: requires sugar_cane below, or grass/dirt/sand/podzol/mud with adjacent water/frosted_ice at y-1.
 	if name == "minecraft:sugar_cane" {
-		if y <= MinY {
+		if y <= minY {
 			return StateAir, false
 		}
 		below := c.GetBlock(x, y-1, z)
@@ -1423,7 +1425,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 
 	// 5. Kelp / Kelp plant: requires water/solid below; kelp_plant converts to kelp tip if block above is not kelp.
 	if name == "minecraft:kelp" || name == "minecraft:kelp_plant" {
-		if y <= MinY {
+		if y <= minY {
 			return StateWater, false
 		}
 		below := c.GetBlock(x, y-1, z)
@@ -1446,7 +1448,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 	if isDoubleHeightBlock(name) {
 		half := props["half"]
 		if half == "upper" {
-			if y <= MinY {
+			if y <= minY {
 				return replacement, false
 			}
 			below := c.GetBlock(x, y-1, z)
@@ -1465,7 +1467,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			return state, true
 		}
 		if half == "lower" {
-			if y <= MinY {
+			if y <= minY {
 				return replacement, false
 			}
 			below := c.GetBlock(x, y-1, z)
@@ -1485,7 +1487,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 		half := props["half"]
 		age, _ := strconv.Atoi(props["age"])
 		if half == "upper" {
-			if age < 3 || y <= MinY {
+			if age < 3 || y <= minY {
 				return replacement, false
 			}
 			bInfo, ok := stateByID(c.GetBlock(x, y-1, z))
@@ -1494,11 +1496,11 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			}
 			return state, true
 		}
-		if y <= MinY || !isBlockNamed(c.GetBlock(x, y-1, z), "minecraft:farmland") {
+		if y <= minY || !isBlockNamed(c.GetBlock(x, y-1, z), "minecraft:farmland") {
 			return replacement, false
 		}
 		if age >= 3 {
-			if y+1 >= MinY+WorldHeight {
+			if y+1 >= maxY {
 				return replacement, false
 			}
 			uInfo, ok := stateByID(c.GetBlock(x, y+1, z))
@@ -1511,7 +1513,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 
 	// 7. Floor-supported plants & flora (short_grass, fern, flowers, saplings, mushrooms, crops, dead_bush, lily_pad, bamboo, etc.).
 	if isPlantRequiringSoil(name) {
-		if y <= MinY {
+		if y <= minY {
 			return replacement, false
 		}
 		below := c.GetBlock(x, y-1, z)
@@ -1554,7 +1556,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 
 	// 8. Floor-supported non-plant blocks (torches, standing signs/banners, carpets, snow layers, rails, pressure plates, redstone wire/diodes, floor buttons, upright pointed_dripstone, twisting_vines).
 	if requiresFloorSupport(name, props) {
-		if y <= MinY {
+		if y <= minY {
 			return replacement, false
 		}
 		below := c.GetBlock(x, y-1, z)
@@ -2984,8 +2986,9 @@ func (c *Cache) ImportScheduledBlockTicks(entries []ScheduledBlockTickEntry) int
 		s.fallDist = make(map[BlockPos]int)
 	}
 	imported := 0
+	minY, maxY := c.yBounds()
 	for _, e := range entries {
-		if e.Y < MinY || e.Y >= MinY+WorldHeight {
+		if e.Y < minY || e.Y >= maxY {
 			continue
 		}
 		delay := e.Delay

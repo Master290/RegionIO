@@ -269,7 +269,8 @@ func SnowLayerBlockState(layers int) uint16 {
 // (x, y, z) by 1 (up to 8), or places `layers="1"` if (x, y, z) is air and has
 // valid floor support below.
 func (c *Cache) StackSnowLayerAt(x, y, z int) (newState uint16, res BlockUpdateResult, stacked bool) {
-	if c == nil || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y >= maxY {
 		return StateAir, res, false
 	}
 	cur := c.GetBlock(x, y, z)
@@ -318,7 +319,7 @@ func (c *Cache) BlockLightAt(x, y, z int) int {
 // RandomTickSnowLayerAt melts a `minecraft:snow` block at (x, y, z) into
 // `StateAir` when block light at (x, y, z) is >= 12 (vanilla `light > 11`).
 func (c *Cache) RandomTickSnowLayerAt(x, y, z int) (melted bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	if !IsSnowLayerBlock(c.GetBlock(x, y, z)) {
@@ -401,12 +402,13 @@ func (c *Cache) EffectiveFrictionAt(x, y, z float64) (bx, by, bz int, slipperine
 	bx = int(math.Floor(x))
 	by = int(math.Floor(y - 0.5000001))
 	bz = int(math.Floor(z))
-	if c == nil || by < MinY || by >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || by < minY || by >= maxY {
 		return bx, by, bz, DefaultBlockSlipperiness
 	}
 	st := c.GetBlock(bx, by, bz)
 	slip := BlockSlipperiness(st)
-	if by > MinY {
+	if by > minY {
 		if info, ok := stateByID(st); ok {
 			switch info.Name {
 			case "minecraft:soul_sand", "minecraft:mud", "minecraft:dirt_path", "minecraft:farmland", "minecraft:snow":
@@ -467,14 +469,15 @@ func IceMeltTargetState(dim string) uint16 {
 //   - In the Overworld/End, becomes `StateWater` if the block at `(x, y-1, z)`
 //     blocks motion or is a fluid; otherwise becomes `StateAir`.
 func (c *Cache) BreakIceWithoutSilkTouchAt(dim string, x, y, z int) (replacement uint16, res BlockUpdateResult, broken bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return StateAir, res, false
 	}
 	if !IsIceBlock(c.GetBlock(x, y, z)) {
 		return c.GetBlock(x, y, z), res, false
 	}
 	replacement = StateAir
-	if !isNetherDimName(dim) && !c.IsWaterEvaporatingDimension() && y > MinY {
+	if !isNetherDimName(dim) && !c.IsWaterEvaporatingDimension() && y > minY {
 		below := c.GetBlock(x, y-1, z)
 		if isSolidState(below) || blocksMotionOrFluid(below) || hasWaterFluid(below) || isLavaBlock(below) {
 			replacement = StateWater
@@ -487,7 +490,7 @@ func (c *Cache) BreakIceWithoutSilkTouchAt(dim string, x, y, z int) (replacement
 // RandomTickIceAt melts `minecraft:ice` at (x, y, z) into `StateWater` (or
 // `StateAir` in the Nether) when block light at (x, y, z) is >= 12.
 func (c *Cache) RandomTickIceAt(dim string, x, y, z int) (melted bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	if !IsIceBlock(c.GetBlock(x, y, z)) {
@@ -511,9 +514,10 @@ func (c *Cache) CountAdjacentFrostedIce(x, y, z int) int {
 		return 0
 	}
 	count := 0
+	minY, maxY := c.yBounds()
 	for _, off := range sixNeighborOffsets {
 		ny := y + off[1]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		if IsFrostedIceBlock(c.GetBlock(x+off[0], ny, z+off[2])) {
@@ -617,7 +621,7 @@ func (c *Cache) slightlyMeltFrostedIceAt(dim string, x, y, z int, res *BlockUpda
 //   - When a `frosted_ice` block reaches age 3 and melts into water, cascades
 //     `slightlyMelt` to any adjacent `frosted_ice` with fewer than 2 `frosted_ice` neighbors.
 func (c *Cache) StepFrostedIceAt(dim string, x, y, z int, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -640,9 +644,10 @@ func (c *Cache) StepFrostedIceAt(dim string, x, y, z int, rng *rand.Rand) (chang
 	if !wasMax {
 		c.ScheduleFrostedIceTickAt(x, y, z, rng)
 	} else {
+		minY, maxY := c.yBounds()
 		for _, off := range sixNeighborOffsets {
 			nx, ny, nz := x+off[0], y+off[1], z+off[2]
-			if ny < MinY || ny >= MinY+WorldHeight {
+			if ny < minY || ny >= maxY {
 				continue
 			}
 			if IsFrostedIceBlock(c.GetBlock(nx, ny, nz)) && c.CountAdjacentFrostedIce(nx, ny, nz) < 2 {
@@ -661,7 +666,8 @@ func (c *Cache) StepFrostedIceAt(dim string, x, y, z int, rng *rand.Rand) (chang
 // `minecraft:frosted_ice[age=0]` and schedules each block's initial 20..40 tick
 // melt update, matching the vanilla Frost Walker enchantment.
 func (c *Cache) ApplyFrostWalkerAround(x, y, z int, level int) (placed int, res BlockUpdateResult) {
-	if c == nil || level <= 0 || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || level <= 0 || y <= minY || y >= maxY {
 		return 0, res
 	}
 	radius := 2 + level
@@ -862,7 +868,7 @@ func StepPowderSnowFreezing(inPowderSnow, hasLeatherArmor bool, currentTicksFroz
 // at (x, y, z) into `StateAir` when a burning entity enters it (matching
 // vanilla `PowderSnowBlock.entityInside`).
 func (c *Cache) ExtinguishBurningEntityInPowderSnowAt(x, y, z int, entityOnFire, canDestroyBlock bool) (melted bool, res BlockUpdateResult) {
-	if c == nil || !entityOnFire || !canDestroyBlock || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !entityOnFire || !canDestroyBlock || !c.inYBounds(y) {
 		return false, res
 	}
 	if !IsPowderSnowBlock(c.GetBlock(x, y, z)) {
@@ -876,7 +882,7 @@ func (c *Cache) ExtinguishBurningEntityInPowderSnowAt(x, y, z int, entityOnFire,
 // emptying a `minecraft:powder_snow_bucket`) when the target cell is air or
 // fluid-replaceable.
 func (c *Cache) PlacePowderSnowAt(x, y, z int) (placed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -897,7 +903,7 @@ func (c *Cache) PlacePowderSnowAt(x, y, z int) (placed bool, res BlockUpdateResu
 // PickupPowderSnowAt collects a `minecraft:powder_snow` block at (x, y, z)
 // into a `"minecraft:powder_snow_bucket"`, replacing the block with `StateAir`.
 func (c *Cache) PickupPowderSnowAt(x, y, z int) (bucketItem string, ok bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return "", false, res
 	}
 	if !IsPowderSnowBlock(c.GetBlock(x, y, z)) {
@@ -941,7 +947,7 @@ func isRemovableAquaticPlant(state uint16) bool {
 // waterlogged, and kelp/seagrass blocks within BFS depth 6 and converting the
 // sponge into `minecraft:wet_sponge`.
 func (c *Cache) SpongeAbsorbWaterAt(x, y, z int) (absorbedCount int, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, res
 	}
 	if !IsSpongeBlock(c.GetBlock(x, y, z)) {
@@ -954,7 +960,7 @@ func (c *Cache) SpongeAbsorbWaterAt(x, y, z int) (absorbedCount int, res BlockUp
 // DryWetSpongeInNetherAt immediately converts a `minecraft:wet_sponge` at
 // (x, y, z) into a dry `minecraft:sponge` when placed in the Nether.
 func (c *Cache) DryWetSpongeInNetherAt(dim string, x, y, z int) (dried bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	if !isNetherDimName(dim) && !isNetherDimName(c.FireDimension()) && !c.IsWaterEvaporatingDimension() {
@@ -1040,7 +1046,7 @@ func CanBiomeSnowOrFreeze(biomeName string, y int) bool {
 // vanilla `Biome.shouldFreeze(..., mustBeAtEdge=true)` so water freezes from
 // shoreline edges inward.
 func (c *Cache) HasNonWaterHorizontalNeighborAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	for _, off := range horizontalOffsets {
@@ -1057,7 +1063,8 @@ func (c *Cache) HasNonWaterHorizontalNeighborAt(x, y, z int) bool {
 // `BlockLightAt(x, y, z) < 10`, and optionally `HasNonWaterHorizontalNeighborAt`
 // when `mustBeAtEdge` is true).
 func (c *Cache) CanWaterFreezeAt(x, y, z int, biomeName string, mustBeAtEdge bool) bool {
-	if c == nil || y < MinY || y+1 >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y+1 >= maxY {
 		return false
 	}
 	if !CanBiomeSnowOrFreeze(biomeName, y+1) {
@@ -1089,7 +1096,8 @@ func (c *Cache) CanWaterFreezeAt(x, y, z int, biomeName string, mustBeAtEdge boo
 //     up to `c.SnowAccumulationHeight()`) at `(x, y, z)` when block light at
 //     `(x, y, z)` is < 10 and `(x, y-1, z)` can support snow.
 func (c *Cache) TryWeatherSnowAndFreezeAt(x, y, z int, biomeName string) (changed bool, res BlockUpdateResult) {
-	if c == nil || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y >= maxY {
 		return false, res
 	}
 	if !CanBiomeSnowOrFreeze(biomeName, y) {
@@ -1207,7 +1215,8 @@ func DoesSnowGolemMeltInBiome(dim, biomeName string, y int) bool {
 // `mobGriefing`, `BiomeTemperatureAt(biomeName, y) < 0.8`, air at `(x, y, z)`,
 // and `CanBlockSupportSnowLayer` at `(x, y-1, z)`).
 func (c *Cache) CanSnowGolemPlaceSnowAt(x, y, z int, biomeName string, mobGriefing bool) bool {
-	if c == nil || !mobGriefing || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || !mobGriefing || y <= minY || y >= maxY {
 		return false
 	}
 	if BiomeTemperatureAt(biomeName, y) >= 0.8 {
@@ -1227,7 +1236,8 @@ func (c *Cache) PlaceSnowGolemTrailAt(x, y, z float64, biomeName string, mobGrie
 		return 0, res
 	}
 	by := int(math.Floor(y))
-	if by <= MinY || by >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if by <= minY || by >= maxY {
 		return 0, res
 	}
 	snow1 := SnowLayerBlockState(1)

@@ -272,7 +272,7 @@ func EvaluateArchaeologyLoot(lootTable string, seed int64) ItemStack {
 // scheduled reset tick fires, and schedules the next reset tick (in 4 ticks) if
 // the new `dusted` stage is still > 0.
 func (c *Cache) DecayBrushableBlockAt(x, y, z int, res *BlockUpdateResult) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	state := c.GetBlock(x, y, z)
@@ -317,7 +317,7 @@ func (c *Cache) CanNyliumSurviveAt(x, y, z int) bool {
 // RandomTickNyliumAt decays `crimson_nylium` or `warped_nylium` at (x, y, z) into
 // `minecraft:netherrack` when covered by an opaque or fluid block above.
 func (c *Cache) RandomTickNyliumAt(x, y, z int, res *BlockUpdateResult) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	state := c.GetBlock(x, y, z)
@@ -338,7 +338,7 @@ func (c *Cache) RandomTickNyliumAt(x, y, z int, res *BlockUpdateResult) bool {
 // can be bone-mealed into nylium (requires a non-opaque/air cell at y+1 and at
 // least one `crimson_nylium` or `warped_nylium` in the 3x3x3 neighborhood).
 func (c *Cache) CanBoneMealNetherrackAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	if !isBlockNamed(c.GetBlock(x, y, z), "minecraft:netherrack") {
@@ -347,9 +347,10 @@ func (c *Cache) CanBoneMealNetherrackAt(x, y, z int) bool {
 	if !c.CanNyliumSurviveAt(x, y, z) {
 		return false
 	}
+	minY, maxY := c.yBounds()
 	for dy := -1; dy <= 1; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		for dx := -1; dx <= 1; dx++ {
@@ -371,9 +372,10 @@ func (c *Cache) BoneMealNetherrackAt(x, y, z int, rng *rand.Rand, res *BlockUpda
 		return false
 	}
 	var hasCrimson, hasWarped bool
+	minY, maxY := c.yBounds()
 	for dy := -1; dy <= 1; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		for dx := -1; dx <= 1; dx++ {
@@ -412,7 +414,8 @@ func (c *Cache) BoneMealNetherrackAt(x, y, z int, rng *rand.Rand, res *BlockUpda
 // BoneMealNyliumAt populates Nether forest vegetation across the 5x5 area above
 // `crimson_nylium` or `warped_nylium` at (x, y, z), matching NyliumBlock.performBonemeal.
 func (c *Cache) BoneMealNyliumAt(x, y, z int, nyliumName string, rng *rand.Rand, res *BlockUpdateResult) bool {
-	if c == nil || y < MinY || y+1 >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y+1 >= maxY {
 		return false
 	}
 	if !isAirState(c.GetBlock(x, y+1, z)) {
@@ -426,7 +429,7 @@ func (c *Cache) BoneMealNyliumAt(x, y, z int, nyliumName string, rng *rand.Rand,
 		tx := x + rng.Intn(5) - 2
 		ty := y + 1 + rng.Intn(3) - 1
 		tz := z + rng.Intn(5) - 2
-		if ty <= MinY || ty >= MinY+WorldHeight {
+		if ty <= minY || ty >= maxY {
 			continue
 		}
 		if !isAirState(c.GetBlock(tx, ty, tz)) {
@@ -494,7 +497,8 @@ func isMossReplaceableBlock(state uint16) bool {
 // from (x, y, z) across a 7x7 patch (`rx, rz in 2..3`, excluding corners) onto
 // replaceable stone/dirt/deepslate/tuff surface blocks and grows moss flora on top.
 func (c *Cache) BoneMealMossBlockAt(x, y, z int, mossBlockName string, rng *rand.Rand, res *BlockUpdateResult) bool {
-	if c == nil || y < MinY || y+1 >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y+1 >= maxY {
 		return false
 	}
 	if !isAirState(c.GetBlock(x, y+1, z)) {
@@ -533,7 +537,7 @@ func (c *Cache) BoneMealMossBlockAt(x, y, z int, mossBlockName string, rng *rand
 			surfaceY := -9999
 			cur := c.GetBlock(tx, y, tz)
 			if isAirState(cur) {
-				for step := 1; step <= 5 && y-step >= MinY; step++ {
+				for step := 1; step <= 5 && y-step >= minY; step++ {
 					cand := c.GetBlock(tx, y-step, tz)
 					if !isAirState(cand) {
 						if isAirState(c.GetBlock(tx, y-step+1, tz)) {
@@ -543,14 +547,14 @@ func (c *Cache) BoneMealMossBlockAt(x, y, z int, mossBlockName string, rng *rand
 					}
 				}
 			} else {
-				for step := 0; step <= 4 && y+step+1 < MinY+WorldHeight; step++ {
+				for step := 0; step <= 4 && y+step+1 < maxY; step++ {
 					if isAirState(c.GetBlock(tx, y+step+1, tz)) {
 						surfaceY = y + step
 						break
 					}
 				}
 			}
-			if surfaceY < MinY || surfaceY+1 >= MinY+WorldHeight {
+			if surfaceY < minY || surfaceY+1 >= maxY {
 				continue
 			}
 			surfState := c.GetBlock(tx, surfaceY, tz)
@@ -570,7 +574,8 @@ func (c *Cache) BoneMealMossBlockAt(x, y, z int, mossBlockName string, rng *rand
 }
 
 func (c *Cache) placeMossPatchFoliageAt(x, y, z int, mossBlockName string, rng *rand.Rand, res *BlockUpdateResult) {
-	if y < MinY || y >= MinY+WorldHeight || !isAirState(c.GetBlock(x, y, z)) {
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY || !isAirState(c.GetBlock(x, y, z)) {
 		return
 	}
 	roll := rng.Intn(100)
@@ -595,7 +600,7 @@ func (c *Cache) placeMossPatchFoliageAt(x, y, z int, mossBlockName string, rng *
 		default:
 			tallL, okL := nameToStateID("minecraft:tall_grass", map[string]string{"half": "lower"})
 			tallU, okU := nameToStateID("minecraft:tall_grass", map[string]string{"half": "upper"})
-			if okL && okU && y+1 < MinY+WorldHeight && isAirState(c.GetBlock(x, y+1, z)) {
+			if okL && okU && y+1 < maxY && isAirState(c.GetBlock(x, y+1, z)) {
 				c.setBlockRecorded(x, y, z, tallL, res)
 				c.setBlockRecorded(x, y+1, z, tallU, res)
 			}
@@ -617,7 +622,7 @@ func (c *Cache) placeMossPatchFoliageAt(x, y, z int, mossBlockName string, rng *
 	case roll < 85:
 		tallL, okL := nameToStateID("minecraft:tall_grass", map[string]string{"half": "lower"})
 		tallU, okU := nameToStateID("minecraft:tall_grass", map[string]string{"half": "upper"})
-		if okL && okU && y+1 < MinY+WorldHeight && isAirState(c.GetBlock(x, y+1, z)) {
+		if okL && okU && y+1 < maxY && isAirState(c.GetBlock(x, y+1, z)) {
 			c.setBlockRecorded(x, y, z, tallL, res)
 			c.setBlockRecorded(x, y+1, z, tallU, res)
 		} else if st, ok := nameToStateID("minecraft:short_grass", nil); ok {
@@ -637,7 +642,8 @@ func (c *Cache) placeMossPatchFoliageAt(x, y, z int, mossBlockName string, rng *
 // BoneMealRootedDirtAt places `minecraft:hanging_roots` at (x, y-1, z) when
 // `minecraft:rooted_dirt` at (x, y, z) has air or water directly below it.
 func (c *Cache) BoneMealRootedDirtAt(x, y, z int, res *BlockUpdateResult) bool {
-	if c == nil || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y >= maxY {
 		return false
 	}
 	if !isBlockNamed(c.GetBlock(x, y, z), "minecraft:rooted_dirt") {
@@ -660,7 +666,8 @@ func (c *Cache) BoneMealRootedDirtAt(x, y, z int, res *BlockUpdateResult) bool {
 // GrowHugeFungusAt grows a `minecraft:crimson_fungus` (on `crimson_nylium`) or
 // `minecraft:warped_fungus` (on `warped_nylium`) at (x, y, z) into a Huge Fungus.
 func (c *Cache) GrowHugeFungusAt(x, y, z int, fungusName string, rng *rand.Rand, res *BlockUpdateResult) bool {
-	if c == nil || y <= MinY || y+6 >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y+6 >= maxY {
 		return false
 	}
 	below := c.GetBlock(x, y-1, z)
@@ -685,7 +692,7 @@ func (c *Cache) GrowHugeFungusAt(x, y, z int, fungusName string, rng *rand.Rand,
 		rng = rand.New(rand.NewSource(int64(x*3129871 ^ z*116129781 ^ y)))
 	}
 	height := 4 + rng.Intn(5)
-	if y+height >= MinY+WorldHeight {
+	if y+height >= maxY {
 		return false
 	}
 	stemState, okS := nameToStateID(stemName, map[string]string{"axis": "y"})
@@ -749,7 +756,7 @@ func CanConvertToMudWithWaterBottle(state uint16) bool {
 // bottle on dirt interaction).
 func (c *Cache) ConvertDirtToMudAt(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -769,7 +776,7 @@ func (c *Cache) ConvertDirtToMudAt(x, y, z int) (bool, BlockUpdateResult) {
 // into `minecraft:muddy_mangrove_roots[axis="y"]`.
 func (c *Cache) CombineMudAndMangroveRootsAt(x, y, z int, axis string) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -860,9 +867,10 @@ func (c *Cache) EvaluateSculkVeinSupportAt(x, y, z int, state uint16) (newState 
 	}
 	props := info.Properties
 	waterlogged := props["waterlogged"] == "true"
+	minY, maxY := c.yBounds()
 
-	down := props["down"] == "true" && y > MinY && isSturdySupportBlock(c.GetBlock(x, y-1, z))
-	up := props["up"] == "true" && y+1 < MinY+WorldHeight && isSturdySupportBlock(c.GetBlock(x, y+1, z))
+	down := props["down"] == "true" && y > minY && isSturdySupportBlock(c.GetBlock(x, y-1, z))
+	up := props["up"] == "true" && y+1 < maxY && isSturdySupportBlock(c.GetBlock(x, y+1, z))
 	north := props["north"] == "true" && isSturdySupportBlock(c.GetBlock(x, y, z-1))
 	south := props["south"] == "true" && isSturdySupportBlock(c.GetBlock(x, y, z+1))
 	east := props["east"] == "true" && isSturdySupportBlock(c.GetBlock(x+1, y, z))
@@ -933,7 +941,8 @@ func MergeMultifaceStates(existing, incoming uint16) (uint16, bool) {
 // and preserving waterlogging.
 func (c *Cache) PlaceMultifaceFaceAt(x, y, z int, blockName, face string) (uint16, BlockUpdateResult, bool) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return StateAir, res, false
 	}
 	norm := normalizeResourceID(blockName)
@@ -942,12 +951,12 @@ func (c *Cache) PlaceMultifaceFaceAt(x, y, z int, blockName, face string) (uint1
 		return StateAir, res, false
 	}
 	dx, dy, dz, ok := directionOffset3D(face)
-	if !ok || y+dy < MinY || y+dy >= MinY+WorldHeight {
+	if !ok || y+dy < minY || y+dy >= maxY {
 		return StateAir, res, false
 	}
 	support := c.GetBlock(x+dx, y+dy, z+dz)
 	if norm == "minecraft:vine" {
-		if !canVineAttachToBlock(support) && !(face != "up" && y+1 < MinY+WorldHeight && IsVineBlock(c.GetBlock(x, y+1, z)) && stateProperty(c.GetBlock(x, y+1, z), face) == "true") {
+		if !canVineAttachToBlock(support) && !(face != "up" && y+1 < maxY && IsVineBlock(c.GetBlock(x, y+1, z)) && stateProperty(c.GetBlock(x, y+1, z), face) == "true") {
 			return StateAir, res, false
 		}
 	} else if !isSturdySupportBlock(support) {

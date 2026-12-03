@@ -924,7 +924,7 @@ func MakeLightBlockState(level int, waterlogged bool) uint16 {
 // block at (x, y, z) (`(level + 1) % 16`: 0 -> 1 -> ... -> 15 -> 0), matching
 // vanilla 26.1.2 `LightBlock.useWithoutItem`, and updates block lighting.
 func (c *Cache) CycleLightBlockLevelAt(x, y, z int) (newLevel int, newState uint16, ok bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, StateAir, false, res
 	}
 	state := c.GetBlock(x, y, z)

@@ -1228,7 +1228,9 @@ func (c *Cache) LoadedChunkMatchingBlocks(cx, cz int32, match func(state uint16)
 	baseX, baseZ := int(cx)<<4, int(cz)<<4
 	var out [][4]int
 	ch.mu.RLock()
-	for si, sec := range ch.sections {
+	startSec, endSec := ch.sectionBounds()
+	for si := startSec; si < endSec; si++ {
+		sec := ch.sections[si]
 		if sec == nil {
 			continue
 		}

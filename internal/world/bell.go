@@ -215,7 +215,7 @@ func canSupportCeilingBell(above uint16) bool {
 // matching vanilla BellBlock.getStateForPlacement. Returns (StateAir, false)
 // if the bell cannot survive at (x, y, z).
 func (c *Cache) ResolveBellPlacementState(x, y, z int, clickedFace, playerFacing string) (uint16, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false
 	}
 	face := strings.ToLower(strings.TrimSpace(clickedFace))
@@ -227,19 +227,20 @@ func (c *Cache) ResolveBellPlacementState(x, y, z int, clickedFace, playerFacing
 	}
 	powered := c.IsBlockPowered(x, y, z)
 
+	minY, maxY := c.yBounds()
 	switch face {
 	case "down":
-		if y+1 < MinY+WorldHeight && canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
+		if y+1 < maxY && canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
 			return BellBlockState(BellAttachCeiling, pFace, powered), true
 		}
-		if y > MinY && isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
+		if y > minY && isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
 			return BellBlockState(BellAttachFloor, pFace, powered), true
 		}
 	case "up":
-		if y > MinY && isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
+		if y > minY && isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
 			return BellBlockState(BellAttachFloor, pFace, powered), true
 		}
-		if y+1 < MinY+WorldHeight && canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
+		if y+1 < maxY && canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
 			return BellBlockState(BellAttachCeiling, pFace, powered), true
 		}
 	case "north", "south", "west", "east":
@@ -255,10 +256,10 @@ func (c *Cache) ResolveBellPlacementState(x, y, z int, clickedFace, playerFacing
 			}
 			return BellBlockState(att, wallDir, powered), true
 		}
-		if y > MinY && isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
+		if y > minY && isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
 			return BellBlockState(BellAttachFloor, pFace, powered), true
 		}
-		if y+1 < MinY+WorldHeight && canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
+		if y+1 < maxY && canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
 			return BellBlockState(BellAttachCeiling, pFace, powered), true
 		}
 	}
@@ -281,15 +282,16 @@ func (c *Cache) EvaluateBellSurvivalAt(x, y, z int, state uint16) (newState uint
 	}
 	powered := info.Properties["powered"] == "true"
 
+	minY, maxY := c.yBounds()
 	switch att {
 	case BellAttachFloor:
-		if y <= MinY || !isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
+		if y <= minY || !isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
 			return StateAir, false
 		}
 		return state, true
 
 	case BellAttachCeiling:
-		if y+1 >= MinY+WorldHeight || !canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
+		if y+1 >= maxY || !canSupportCeilingBell(c.GetBlock(x, y+1, z)) {
 			return StateAir, false
 		}
 		return state, true
@@ -334,9 +336,10 @@ func (c *Cache) evaluateBellRedstone(x, y, z int, state uint16, info stateName, 
 }
 
 func (c *Cache) checkBellsAround(x, y, z int, res *BlockUpdateResult) {
+	minY, maxY := c.yBounds()
 	for dy := -2; dy <= 2; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		for dz := -2; dz <= 2; dz++ {

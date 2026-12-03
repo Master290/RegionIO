@@ -77,7 +77,7 @@ func ItemForPottedBlock(state uint16) (string, bool) {
 //   - If the block is `minecraft:potted_*` and `heldItemID` is not pottable (or empty),
 //     replaces it with `minecraft:flower_pot` and returns `extractedItem = "<plant>"`.
 func (c *Cache) InteractFlowerPotAt(x, y, z int, heldItemID string) (newState uint16, planted bool, extractedItem string, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, false, "", res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -112,7 +112,7 @@ func (c *Cache) InteractFlowerPotAt(x, y, z int, heldItemID string) (newState ui
 // in a natural dimension (Overworld), open eyeblossom closes during the day and
 // closed eyeblossom opens at night.
 func (c *Cache) RandomTickPottedEyeblossomAt(x, y, z int, isNight bool) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -182,7 +182,7 @@ func (c *Cache) canTakeStairShape(x, y, z int, facing, half, neighborDir string)
 // ("bottom" or "top"), returning one of:
 // `"straight"`, `"inner_left"`, `"inner_right"`, `"outer_left"`, `"outer_right"`.
 func (c *Cache) ComputeStairsShapeAt(x, y, z int, facing, half string) string {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return "straight"
 	}
 	axis := horizontalAxis(facing)
@@ -270,7 +270,7 @@ func (c *Cache) ResolveStairsPlacementAt(x, y, z int, baseState uint16, horizFac
 		half = "top"
 	}
 	waterlogged := "false"
-	if c != nil && y >= MinY && y < MinY+WorldHeight {
+	if c != nil && c.inYBounds(y) {
 		if isStandaloneWaterSourceOrBubble(c.GetBlock(x, y, z)) && !c.IsWaterEvaporatingDimension() {
 			waterlogged = "true"
 		}
@@ -308,7 +308,7 @@ func (c *Cache) ResolveSlabPlacementAt(x, y, z int, baseState uint16, clickedFac
 	if !ok || !strings.HasSuffix(info.Name, "_slab") {
 		return baseState, false
 	}
-	if c != nil && y >= MinY && y < MinY+WorldHeight {
+	if c != nil && c.inYBounds(y) {
 		existing := c.GetBlock(x, y, z)
 		if exInfo, ok := stateByID(existing); ok && exInfo.Name == info.Name {
 			exType := exInfo.Properties["type"]
@@ -327,7 +327,7 @@ func (c *Cache) ResolveSlabPlacementAt(x, y, z int, baseState uint16, clickedFac
 		slabType = "top"
 	}
 	waterlogged := "false"
-	if c != nil && y >= MinY && y < MinY+WorldHeight {
+	if c != nil && c.inYBounds(y) {
 		if isStandaloneWaterSourceOrBubble(c.GetBlock(x, y, z)) && !c.IsWaterEvaporatingDimension() {
 			waterlogged = "true"
 		}
@@ -562,7 +562,7 @@ func (c *Cache) ResolveWallStateAt(x, y, z int, state uint16) uint16 {
 		return state
 	}
 	var aboveState uint16 = StateAir
-	if y+1 < MinY+WorldHeight {
+	if y+1 < c.maxY() {
 		aboveState = c.GetBlock(x, y+1, z)
 	}
 	sideHeight := func(nx, nz int, dir string) string {
@@ -712,7 +712,7 @@ func (c *Cache) ResolveSkullPlacementAt(x, y, z int, baseState uint16, clickedFa
 		return baseState
 	}
 	powered := "false"
-	if c != nil && y >= MinY && y < MinY+WorldHeight && c.IsBlockPowered(x, y, z) {
+	if c != nil && c.inYBounds(y) && c.IsBlockPowered(x, y, z) {
 		powered = "true"
 	}
 	face := strings.ToLower(strings.TrimSpace(clickedFace))

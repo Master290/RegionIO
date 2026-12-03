@@ -124,7 +124,7 @@ func (c *Cache) notifyObserversOfChangeAt(x, y, z int, oldState, newState uint16
 	}
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if !c.inYBounds(ny) {
 			continue
 		}
 		nState := c.GetBlock(nx, ny, nz)
@@ -241,8 +241,9 @@ func (c *Cache) ImportObserverRuntimeEntries(entries []ObserverRuntimeSnapshot) 
 	tr.mu.Lock()
 	var toSchedule []BlockPos
 	imported := 0
+	minY, maxY := c.yBounds()
 	for _, snap := range entries {
-		if snap.Y < MinY || snap.Y >= MinY+WorldHeight || !snap.RetriggerOnFinish {
+		if snap.Y < minY || snap.Y >= maxY || !snap.RetriggerOnFinish {
 			continue
 		}
 		pos := BlockPos{X: snap.X, Y: snap.Y, Z: snap.Z}

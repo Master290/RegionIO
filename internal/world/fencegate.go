@@ -48,7 +48,7 @@ func FenceGateBlockState(gateName, facing string, open, powered, inWall bool) ui
 }
 
 func (c *Cache) isFenceGateAdjacentToWall(x, y, z int, facing string) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	// A gate facing north/south extends along the X axis (east/west neighbors);
@@ -90,7 +90,7 @@ func (c *Cache) ResolveFenceGateStateAt(x, y, z int, state uint16) uint16 {
 // "west", "east"), setting `in_wall` if adjacent to a wall and `open`/`powered`
 // if receiving redstone power.
 func (c *Cache) ResolveFenceGatePlacementAt(x, y, z int, gateName, playerFacing string) (uint16, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false
 	}
 	dir := strings.ToLower(strings.TrimSpace(playerFacing))
@@ -113,7 +113,7 @@ func (c *Cache) ResolveFenceGatePlacementAt(x, y, z int, gateName, playerFacing 
 // gate's current `facing`, the gate's `facing` is flipped to `playerFacing` so
 // it always opens away from the player (matching vanilla FenceGateBlock.useWithoutItem).
 func (c *Cache) ToggleFenceGate(x, y, z int, playerFacing string) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -165,9 +165,10 @@ func (c *Cache) evaluateFenceGateRedstone(x, y, z int, state uint16, info stateN
 }
 
 func (c *Cache) checkFenceGatesAround(x, y, z int, res *BlockUpdateResult) {
+	minY, maxY := c.yBounds()
 	for dy := -2; dy <= 2; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		for dz := -2; dz <= 2; dz++ {
@@ -194,7 +195,7 @@ func (c *Cache) checkFenceGatesAround(x, y, z int, res *BlockUpdateResult) {
 // adjacent to the door at (x, y, z) if one exists (same door block type, same
 // `facing`, opposite `hinge` on the matching side).
 func (c *Cache) PartnerDoubleDoorPos(x, y, z int) (BlockPos, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return BlockPos{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -206,7 +207,7 @@ func (c *Cache) PartnerDoubleDoorPos(x, y, z int) (BlockPos, bool) {
 	if info.Properties["half"] == "upper" {
 		lowerY = y - 1
 	}
-	if lowerY < MinY || lowerY+1 >= MinY+WorldHeight {
+	if lowerY < c.minY() || lowerY+1 >= c.maxY() {
 		return BlockPos{}, false
 	}
 	facing := info.Properties["facing"]
@@ -239,7 +240,7 @@ func (c *Cache) PartnerDoubleDoorPos(x, y, z int) (BlockPos, bool) {
 // door of `doorName` placed at lower position (x, y, z) with `facing`, pairing
 // automatically with an adjacent matching door or falling back to click offset.
 func (c *Cache) ResolveDoorPlacementHingeAt(x, y, z int, doorName, facing string, clickLocalX, clickLocalZ float64) string {
-	if c != nil && y >= MinY && y < MinY+WorldHeight {
+	if c != nil && c.inYBounds(y) {
 		ccwDir := horizontalCounterClockWise(facing)
 		cwDir := horizontalClockWise(facing)
 		ccwDX, ccwDZ := facingOffset(ccwDir)
@@ -296,7 +297,7 @@ func IsWoodenButtonBlock(state uint16) bool {
 // PressWoodenButtonWithArrowAt presses a wooden button at (x, y, z) when struck
 // by an arrow; stone and polished_blackstone buttons ignore arrows.
 func (c *Cache) PressWoodenButtonWithArrowAt(x, y, z int) (pressed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	if !IsWoodenButtonBlock(c.GetBlock(x, y, z)) {
@@ -315,7 +316,7 @@ func (c *Cache) PressWoodenButtonWithArrowAt(x, y, z int) (pressed bool, res Blo
 //   - Fence gate: toggled.
 //   - Bell: rung.
 func (c *Cache) ActivateBlockByWindChargeAt(x, y, z int) (activated bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)

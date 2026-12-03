@@ -259,7 +259,7 @@ func CandleLightEmission(state uint16) int {
 // `candleItemName` on it.
 func (c *Cache) PlaceCandleOnCakeAt(x, y, z int, candleItemName string) (uint16, bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -286,7 +286,7 @@ func (c *Cache) PlaceCandleOnCakeAt(x, y, z int, candleItemName string) (uint16,
 // candle block at (x, y, z) when a player uses the same `candleItemName` on it.
 func (c *Cache) AddCandleAt(x, y, z int, candleItemName string) (uint16, bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false, res
 	}
 	norm := strings.ToLower(strings.TrimSpace(candleItemName))
@@ -322,7 +322,7 @@ func (c *Cache) AddCandleAt(x, y, z int, candleItemName string) (uint16, bool, B
 // candle_cake at (x, y, z).
 func (c *Cache) LightCandleOrCandleCakeAt(x, y, z int) (uint16, bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -346,7 +346,7 @@ func (c *Cache) LightCandleOrCandleCakeAt(x, y, z int) (uint16, bool, BlockUpdat
 // ExtinguishCandleOrCandleCakeAt extinguishes a lit candle or candle_cake at (x, y, z).
 func (c *Cache) ExtinguishCandleOrCandleCakeAt(x, y, z int) (uint16, bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -371,7 +371,7 @@ func (c *Cache) ExtinguishCandleOrCandleCakeAt(x, y, z int) (uint16, bool, Block
 //   - If the block is `minecraft:cake[bites=0..5]`, it increments `bites` by 1.
 //   - If the block is `minecraft:cake[bites=6]`, it removes the block (`StateAir`).
 func (c *Cache) EatCakeOrCandleCakeAt(x, y, z int) (newState uint16, droppedCandle string, ok bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, "", false, res
 	}
 	cur := c.GetBlock(x, y, z)
@@ -430,7 +430,7 @@ func MakeComposterBlockState(level int) uint16 {
 }
 
 func (c *Cache) stepComposterUpdate(x, y, z int, res *BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	state := c.GetBlock(x, y, z)
@@ -515,7 +515,7 @@ func CompostChanceForItem(itemID string) float32 {
 //   - At `level 1..6`, increments to `level + 1` with probability `CompostChanceForItem(itemID)`.
 //   - When reaching `level == 7`, schedules a 20-tick block update to mature to `level == 8`.
 func (c *Cache) CompostItemAt(x, y, z int, itemID string, rng *rand.Rand) (consumed bool, increased bool, newLevel int, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, false, 0, res
 	}
 	chance := CompostChanceForItem(itemID)
@@ -552,7 +552,7 @@ func (c *Cache) CompostItemAt(x, y, z int, itemID string, rng *rand.Rand) (consu
 // `minecraft:composter[level=8]` at (x, y, z) and resets its `level` to `0`
 // (`ComposterBlock.extractProduce`).
 func (c *Cache) ExtractComposterAt(x, y, z int) (boneMeal ItemStack, ok bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return ItemStack{}, false, res
 	}
 	cur := c.GetBlock(x, y, z)

@@ -15,6 +15,8 @@ type lightVolume struct {
 	minX, minZ int
 	width      int
 	depth      int
+	minY, maxY int
+	boundsSet  bool
 	noSky      bool
 	maxBlockY  int
 	blocks     []uint16
@@ -43,6 +45,9 @@ func acquireLightVolume3x3(minCX, minCZ int) *lightVolume {
 	v.minZ = minCZ * 16
 	v.width = 48
 	v.depth = 48
+	v.minY = MinY
+	v.maxY = MinY + WorldHeight
+	v.boundsSet = false
 	v.noSky = false
 	v.maxBlockY = MinY - 1
 	clear(v.blocks)
@@ -52,6 +57,12 @@ func acquireLightVolume3x3(minCX, minCZ int) *lightVolume {
 }
 
 func (v *lightVolume) loadChunkBlocks(chunk *Chunk) {
+	if !v.boundsSet {
+		v.minY = chunk.minY()
+		v.maxY = chunk.maxY()
+		v.maxBlockY = v.minY - 1
+		v.boundsSet = true
+	}
 	if chunk.noSkylight {
 		v.noSky = true
 	}
@@ -59,7 +70,8 @@ func (v *lightVolume) loadChunkBlocks(chunk *Chunk) {
 	baseZ := int(chunk.Z)*16 - v.minZ
 	strideY := v.depth * v.width
 	strideZ := v.width
-	for si := 0; si < SectionCount; si++ {
+	startSec, endSec := chunk.sectionBounds()
+	for si := startSec; si < endSec; si++ {
 		sec := chunk.sections[si]
 		if sec == nil {
 			continue
@@ -102,12 +114,23 @@ var lightDirections = [...]lightNode{
 }
 
 func newLightVolume(minCX, minCZ, chunksWide, chunksDeep int, chunks map[[2]int32]*Chunk) *lightVolume {
+	vMinY, vMaxY := MinY, MinY+WorldHeight
+	for _, chunk := range chunks {
+		if chunk != nil {
+			vMinY = chunk.minY()
+			vMaxY = chunk.maxY()
+			break
+		}
+	}
 	v := &lightVolume{
 		minX:      minCX * 16,
 		minZ:      minCZ * 16,
 		width:     chunksWide * 16,
 		depth:     chunksDeep * 16,
-		maxBlockY: MinY + WorldHeight - 1,
+		minY:      vMinY,
+		maxY:      vMaxY,
+		boundsSet: true,
+		maxBlockY: vMaxY - 1,
 	}
 	count := v.width * WorldHeight * v.depth
 	v.blocks = make([]uint16, count)
@@ -119,7 +142,7 @@ func newLightVolume(minCX, minCZ, chunksWide, chunksDeep int, chunks map[[2]int3
 		}
 		baseX := int(key[0])*16 - v.minX
 		baseZ := int(key[1])*16 - v.minZ
-		for y := MinY; y < MinY+WorldHeight; y++ {
+		for y := v.minY; y < v.maxY; y++ {
 			for z := 0; z < 16; z++ {
 				for x := 0; x < 16; x++ {
 					idx := v.indexLocal(baseX+x, y, baseZ+z)
@@ -142,7 +165,7 @@ func (v *lightVolume) indexLocal(x, y, z int) int {
 }
 
 func (v *lightVolume) inside(x, y, z int) bool {
-	return x >= 0 && x < v.width && z >= 0 && z < v.depth && y >= MinY && y < MinY+WorldHeight
+	return x >= 0 && x < v.width && z >= 0 && z < v.depth && y >= v.minY && y < v.maxY
 }
 
 func (v *lightVolume) calculate() {
@@ -156,15 +179,16 @@ func (v *lightVolume) calculateSky() {
 	if v.noSky {
 		return
 	}
-	topWorldY := MinY + WorldHeight - 1
+	topWorldY := v.maxY - 1
 	scanStartY := topWorldY
-	if v.maxBlockY >= MinY-1 && v.maxBlockY+1 < scanStartY {
+	if v.maxBlockY >= v.minY-1 && v.maxBlockY+1 < scanStartY {
 		scanStartY = v.maxBlockY + 1
 	}
 	// Above scanStartY every block in the volume is StateAir with sky light 15.
 	if scanStartY < topWorldY {
 		firstLayerStart := (scanStartY + 1 - MinY) * v.depth * v.width
-		topSlice := v.sky[firstLayerStart:]
+		lastLayerEnd := (v.maxY - MinY) * v.depth * v.width
+		topSlice := v.sky[firstLayerStart:lastLayerEnd]
 		for i := range topSlice {
 			topSlice[i] = 15
 		}
@@ -183,9 +207,9 @@ func (v *lightVolume) calculateSky() {
 		zOff := z * v.width
 		for x := 0; x < v.width; x++ {
 			from := StateAir
-			colStop := MinY
+			colStop := v.minY
 			colOff := zOff + x
-			for y := scanStartY; y >= MinY; y-- {
+			for y := scanStartY; y >= v.minY; y-- {
 				idx := (y-MinY)*strideY + colOff
 				state := v.blocks[idx]
 				if state != StateAir && (lightOpacity(state) != 0 || lightShapeOccludes(from, state, 0)) {
@@ -242,14 +266,17 @@ func (v *lightVolume) calculateSky() {
 
 func (v *lightVolume) calculateBlock() {
 	queue := v.queue[:0]
-	limit := len(v.blocks)
-	if v.maxBlockY < MinY {
+	if v.maxBlockY < v.minY {
 		return
 	}
-	if v.maxBlockY < MinY+WorldHeight-1 {
-		limit = (v.maxBlockY - MinY + 1) * v.depth * v.width
+	topY := v.maxBlockY
+	if topY > v.maxY-1 {
+		topY = v.maxY - 1
 	}
-	for idx, state := range v.blocks[:limit] {
+	startIdx := (v.minY - MinY) * v.depth * v.width
+	limit := (topY - MinY + 1) * v.depth * v.width
+	for idx := startIdx; idx < limit; idx++ {
+		state := v.blocks[idx]
 		if state != StateAir {
 			if emission := lightEmission(state); emission > 0 {
 				v.block[idx] = emission
@@ -318,8 +345,8 @@ func (v *lightVolume) relaxBlockChange(x, y, z int) {
 	}
 
 	skySources := v.skySources()
-	skySeeds := make([]int, 0, WorldHeight*2)
-	for sy := MinY; sy < MinY+WorldHeight; sy++ {
+	skySeeds := make([]int, 0, (v.maxY-v.minY)*2)
+	for sy := v.minY; sy < v.maxY; sy++ {
 		idx := v.indexLocal(x, sy, z)
 		skySeeds = append(skySeeds, idx)
 		for _, direction := range []int{4, 5, 2, 3} {
@@ -337,7 +364,7 @@ func (v *lightVolume) skySources() []bool {
 	for z := 0; z < v.depth; z++ {
 		for x := 0; x < v.width; x++ {
 			from := StateAir
-			for y := MinY + WorldHeight - 1; y >= MinY; y-- {
+			for y := v.maxY - 1; y >= v.minY; y-- {
 				idx := v.indexLocal(x, y, z)
 				state := v.blocks[idx]
 				if lightOpacity(state) != 0 || lightShapeOccludes(from, state, 0) {
@@ -418,7 +445,7 @@ func (v *lightVolume) desiredLight(levels []byte, sources []bool, idx int) byte 
 
 func (c *Chunk) getLight(block bool, x, y, z int) byte {
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return 0
 	}
 	layers := &c.skyLight
@@ -439,7 +466,7 @@ func (c *Chunk) getLight(block bool, x, y, z int) byte {
 
 func (c *Chunk) setLight(block bool, x, y, z int, value byte) bool {
 	si := (y - MinY) >> 4
-	if si < 0 || si >= SectionCount {
+	if !c.inSectionBounds(si) {
 		return false
 	}
 	layers := &c.skyLight
@@ -479,7 +506,8 @@ func (c *Chunk) installLight(v *lightVolume) bool {
 	baseZ := int(c.Z)*16 - v.minZ
 	strideY := v.depth * v.width
 	strideZ := v.width
-	for si := 0; si < SectionCount; si++ {
+	startSec, endSec := c.sectionBounds()
+	for si := startSec; si < endSec; si++ {
 		var skySec *[2048]byte
 		var blockSec *[2048]byte
 		yBase := si << 4

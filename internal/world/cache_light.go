@@ -119,6 +119,10 @@ func (c *Cache) copyLightInputBlocks(cx, cz int32, volume *lightVolume) error {
 		if generated == nil {
 			return fmt.Errorf("world: generator returned nil light neighbor (%d,%d)", cx, cz)
 		}
+		c.mu.Lock()
+		dt := c.dimType
+		c.mu.Unlock()
+		applyDimensionTypeToChunk(generated, dt)
 		generated.mu.RLock()
 		volume.loadChunkBlocks(generated)
 		generated.mu.RUnlock()
@@ -177,6 +181,10 @@ func (c *Cache) lightInputSnapshot(cx, cz int32) (*Chunk, error) {
 		if generated == nil {
 			return nil, fmt.Errorf("world: generator returned nil light neighbor (%d,%d)", cx, cz)
 		}
+		c.mu.Lock()
+		dt := c.dimType
+		c.mu.Unlock()
+		applyDimensionTypeToChunk(generated, dt)
 		snapshot, _ := generated.snapshot()
 		return snapshot, nil
 	}

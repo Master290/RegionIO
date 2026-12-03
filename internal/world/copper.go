@@ -496,7 +496,7 @@ func init() {
 // (x, y, z) (and its paired double-chest partner, if any), matching vanilla
 // WeatheringCopperChestBlock.randomTick's `getEntitiesWithContainerOpen().isEmpty()` check.
 func (c *Cache) SetCopperChestOpenCount(x, y, z, count int) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	if count < 0 {
@@ -545,7 +545,8 @@ func (c *Cache) IsCopperChestOpenAt(x, y, z int) bool {
 //     computes `f = float32(older+1) / float32(older+same+1)` and returns `f * f * m`
 //     where `m = 0.75f` for UNAFFECTED (stage 0) and `1.0f` for EXPOSED/WEATHERED.
 func ComputeCopperOxidationChance(c *Cache, x, y, z int) float64 {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
@@ -559,7 +560,7 @@ func ComputeCopperOxidationChance(c *Cache, x, y, z int) float64 {
 
 	for dy := -CopperOxidationScanDistance; dy <= CopperOxidationScanDistance; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		remY := CopperOxidationScanDistance - absInt(dy)
@@ -603,7 +604,7 @@ func ComputeCopperOxidationChance(c *Cache, x, y, z int) float64 {
 // oxidation stage (updating both halves if it is a copper door, or both halves
 // of a paired copper chest) and records all block & lighting changes.
 func (c *Cache) OxidizeCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, BlockUpdateResult{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -646,7 +647,7 @@ func (c *Cache) StepCopperOxidationNeighborhood(x, y, z int, rng *rand.Rand) (ui
 //  2. Rolls the 0.05688889f (64/1125) pre-roll.
 //  3. Evaluates the 4-block Manhattan neighborhood formula and advances the stage on success.
 func (c *Cache) TryOxidizeCopperOnRandomTick(x, y, z int, rng *rand.Rand) (uint16, BlockUpdateResult, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, BlockUpdateResult{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -683,7 +684,7 @@ func (c *Cache) TryOxidizeCopperOnRandomTick(x, y, z int, rng *rand.Rand) (uint1
 // WaxCopperAt waxes the unwaxed copper block at (x, y, z) (updating both halves
 // if it is a copper door).
 func (c *Cache) WaxCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, BlockUpdateResult{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -701,7 +702,7 @@ func (c *Cache) WaxCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
 // UnwaxCopperAt removes wax from the waxed copper block at (x, y, z) (updating
 // both halves if it is a copper door).
 func (c *Cache) UnwaxCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, BlockUpdateResult{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -719,7 +720,7 @@ func (c *Cache) UnwaxCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
 // ScrapeCopperAt scrapes one oxidation stage off the unwaxed copper block at
 // (x, y, z) (updating both halves if it is a copper door).
 func (c *Cache) ScrapeCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, BlockUpdateResult{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -738,7 +739,7 @@ func (c *Cache) ScrapeCopperAt(x, y, z int) (uint16, BlockUpdateResult, bool) {
 //   - If waxed, removes the wax (`CopperAxeActionUnwax`).
 //   - Else if oxidized (stage > 0), scrapes one oxidation stage (`CopperAxeActionScrape`).
 func (c *Cache) UseAxeOnCopperAt(x, y, z int) (uint16, CopperAxeAction, BlockUpdateResult, bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0, CopperAxeActionNone, BlockUpdateResult{}, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -769,7 +770,8 @@ func (c *Cache) UseAxeOnCopperAt(x, y, z int) (uint16, CopperAxeAction, BlockUpd
 //     encountered along the walks.
 func (c *Cache) CleanCopperOnLightningStrike(x, y, z int, rng *rand.Rand) ([]BlockPos, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return nil, res
 	}
 	if rng == nil {
@@ -791,7 +793,7 @@ func (c *Cache) CleanCopperOnLightningStrike(x, y, z int, rng *rand.Rand) ([]Blo
 					py = p.Y - 1
 				}
 				partner := BlockPos{X: p.X, Y: py, Z: p.Z}
-				if py >= MinY && py < MinY+WorldHeight && IsCopperDoorBlock(c.GetBlock(partner.X, partner.Y, partner.Z)) && !cleanedSet[partner] {
+				if py >= minY && py < maxY && IsCopperDoorBlock(c.GetBlock(partner.X, partner.Y, partner.Z)) && !cleanedSet[partner] {
 					cleanedSet[partner] = true
 					cleaned = append(cleaned, partner)
 				}
@@ -823,12 +825,12 @@ func (c *Cache) CleanCopperOnLightningStrike(x, y, z int, rng *rand.Rand) ([]Blo
 
 		if info, ok := stateByID(curRod); ok {
 			if dx, dy, dz, ok := directionOffset3D(oppositeDirection(info.Properties["facing"])); ok {
-				if y+dy >= MinY && y+dy < MinY+WorldHeight {
+				if y+dy >= minY && y+dy < maxY {
 					startPos = BlockPos{X: x + dx, Y: y + dy, Z: z + dz}
 				}
 			}
 		}
-	} else if !IsUnwaxedCopperBlock(strikeState) && y > MinY && IsUnwaxedCopperBlock(c.GetBlock(x, y-1, z)) {
+	} else if !IsUnwaxedCopperBlock(strikeState) && y > minY && IsUnwaxedCopperBlock(c.GetBlock(x, y-1, z)) {
 		startPos = BlockPos{X: x, Y: y - 1, Z: z}
 	}
 
@@ -850,7 +852,7 @@ func (c *Cache) CleanCopperOnLightningStrike(x, y, z int, rng *rand.Rand) ([]Blo
 				nx := cur.X + rng.Intn(3) - 1
 				ny := cur.Y + rng.Intn(3) - 1
 				nz := cur.Z + rng.Intn(3) - 1
-				if ny < MinY || ny >= MinY+WorldHeight {
+				if ny < minY || ny >= maxY {
 					continue
 				}
 				if nx == cur.X && ny == cur.Y && nz == cur.Z {
@@ -925,7 +927,7 @@ func CopperBulbComparatorSignal(state uint16) int {
 //   - On a rising edge (powered: false -> true), flips `lit` and sets `powered="true"`.
 //   - On a falling edge (powered: true -> false), keeps `lit` unchanged and sets `powered="false"`.
 func (c *Cache) EvaluateCopperBulbRedstoneAt(x, y, z int) (toggledLit bool, nowPowered bool, res BlockUpdateResult, changed bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, false, res, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -1010,7 +1012,8 @@ func IsCopperTrapdoorBlock(state uint16) bool {
 // of a copper door variant (`doorName`, e.g. "minecraft:copper_door").
 func (c *Cache) PlaceCopperDoorAt(x, y, z int, doorName, facing, hinge string) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y+1 >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y+1 >= maxY {
 		return false, res
 	}
 	if !strings.HasPrefix(doorName, "minecraft:") {
@@ -1056,7 +1059,7 @@ func (c *Cache) PlaceCopperDoorAt(x, y, z int, doorName, facing, hinge string) (
 // ToggleCopperDoorOrTrapdoor toggles the open state of a copper door (updating
 // both halves) or a copper trapdoor at (x, y, z) on player interaction.
 func (c *Cache) ToggleCopperDoorOrTrapdoor(x, y, z int) (open bool, res BlockUpdateResult, ok bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -1273,7 +1276,7 @@ func CopperGolemStatueComparatorSignal(state uint16) int {
 // and updates any adjacent redstone comparators.
 func (c *Cache) CycleCopperGolemStatuePoseAt(x, y, z int) (string, BlockUpdateResult, bool) {
 	var res BlockUpdateResult
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return "", res, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -1395,7 +1398,7 @@ func IsCopperWaterloggableBlock(state uint16) bool {
 // CopperBlockComparatorSignalAt returns the intrinsic comparator signal of a
 // copper block at (x, y, z) (15 for lit copper_bulb, 1..4 for copper_golem_statue).
 func (c *Cache) CopperBlockComparatorSignalAt(x, y, z int) int {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
@@ -1436,7 +1439,7 @@ func (c *Cache) syncCopperDoorPartner(x, y, z int, newState uint16, res *BlockUp
 		partnerY = y - 1
 		wantHalf = "lower"
 	}
-	if partnerY < MinY || partnerY >= MinY+WorldHeight {
+	if !c.inYBounds(partnerY) {
 		return
 	}
 	pState := c.GetBlock(x, partnerY, z)
@@ -1463,7 +1466,7 @@ func (c *Cache) syncCopperChestPartner(x, y, z int, newState uint16, res *BlockU
 		return
 	}
 	partnerPos, ok := PartnerCopperChestPos(x, y, z, newState)
-	if !ok || partnerPos.Y < MinY || partnerPos.Y >= MinY+WorldHeight {
+	if !ok || !c.inYBounds(partnerPos.Y) {
 		return
 	}
 	pState := c.GetBlock(partnerPos.X, partnerPos.Y, partnerPos.Z)
@@ -1484,9 +1487,10 @@ func (c *Cache) checkCopperBulbsAround(x, y, z int, res *BlockUpdateResult) {
 		return
 	}
 	c.ensureCopperComparatorProvider()
+	minY, maxY := c.yBounds()
 	for dy := -2; dy <= 2; dy++ {
 		ny := y + dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		for dz := -2; dz <= 2; dz++ {
@@ -1536,7 +1540,7 @@ func (c *Cache) checkCopperBulbsAround(x, y, z int, res *BlockUpdateResult) {
 }
 
 func (c *Cache) syncComparatorsAroundCopperBlock(bx, by, bz int, res *BlockUpdateResult) {
-	if c == nil || by < MinY || by >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(by) {
 		return
 	}
 	c.ensureCopperComparatorProvider()
@@ -1582,7 +1586,7 @@ func (c *Cache) syncComparatorsAroundCopperBlock(bx, by, bz int, res *BlockUpdat
 }
 
 func (c *Cache) stepCopperRedstoneUpdate(x, y, z int, res *BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return
 	}
 	state := c.GetBlock(x, y, z)

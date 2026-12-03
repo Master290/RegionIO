@@ -98,23 +98,55 @@ func (c *Cache) DimensionType() DimensionType {
 }
 
 func (c *Cache) minY() int {
-	c.mu.Lock()
-	dt := c.dimType
-	c.mu.Unlock()
-	if dt != nil {
-		return int(dt.MinY)
-	}
-	return MinY
+	minY, _ := c.yBounds()
+	return minY
 }
 
 func (c *Cache) maxY() int {
+	_, maxY := c.yBounds()
+	return maxY
+}
+
+// MinY returns the inclusive minimum build Y coordinate for this cache's dimension.
+func (c *Cache) MinY() int {
+	minY, _ := c.yBounds()
+	return minY
+}
+
+// MaxY returns the exclusive maximum build Y coordinate for this cache's dimension.
+func (c *Cache) MaxY() int {
+	_, maxY := c.yBounds()
+	return maxY
+}
+
+func (c *Cache) yBounds() (minY, maxY int) {
+	if c == nil {
+		return MinY, MinY + WorldHeight
+	}
 	c.mu.Lock()
 	dt := c.dimType
 	c.mu.Unlock()
-	if dt != nil {
-		return int(dt.MinY + dt.Height)
+	if dt != nil && dt.Height > 0 {
+		return int(dt.MinY), int(dt.MinY + dt.Height)
 	}
-	return MinY + WorldHeight
+	return MinY, MinY + WorldHeight
+}
+
+func (c *Cache) inYBounds(y int) bool {
+	minY, maxY := c.yBounds()
+	return y >= minY && y < maxY
+}
+
+func applyDimensionTypeToChunk(ch *Chunk, dt *DimensionType) {
+	if ch == nil || dt == nil {
+		return
+	}
+	if dt.Height > 0 && (int(dt.MinY) != MinY || int(dt.Height) != WorldHeight) {
+		ch.customBounds = true
+		ch.dimMinY = int(dt.MinY)
+		ch.dimHeight = int(dt.Height)
+	}
+	ch.noSkylight = !dt.HasSkylight
 }
 
 // SetBatchGenerator enables optional batch generation. It must be called before
@@ -377,12 +409,7 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 
 	c.mu.Lock()
 	if loadErr == nil && ch != nil && c.dimType != nil {
-		if int(c.dimType.MinY) != MinY || int(c.dimType.Height) != WorldHeight {
-			ch.customBounds = true
-			ch.dimMinY = int(c.dimType.MinY)
-			ch.dimHeight = int(c.dimType.Height)
-		}
-		ch.noSkylight = !c.dimType.HasSkylight
+		applyDimensionTypeToChunk(ch, c.dimType)
 	}
 	if c.loads[key] != pending {
 		// An overlapping batch completed this target while its own generation was
@@ -395,6 +422,9 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 		for batchKey, batchChunk := range generatedBatch {
 			if batchKey == key || batchChunk == nil || batchChunk.X != batchKey[0] || batchChunk.Z != batchKey[1] {
 				continue
+			}
+			if c.dimType != nil {
+				applyDimensionTypeToChunk(batchChunk, c.dimType)
 			}
 			if _, exists := c.chunks[batchKey]; !exists {
 				c.chunks[batchKey] = batchChunk

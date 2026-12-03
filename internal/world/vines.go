@@ -92,7 +92,7 @@ func canVineAttachToBlock(state uint16) bool {
 
 func (c *Cache) isVineFaceSupported(x, y, z int, dir string, aboveState uint16, aboveIsVine bool, aboveProps map[string]string) bool {
 	if dir == "up" {
-		return y+1 < MinY+WorldHeight && canVineAttachToBlock(aboveState)
+		return y+1 < c.maxY() && canVineAttachToBlock(aboveState)
 	}
 	dx, dz := facingOffset(dir)
 	if canVineAttachToBlock(c.GetBlock(x+dx, y, z+dz)) {
@@ -114,7 +114,7 @@ func (c *Cache) EvaluateVineSupportAt(x, y, z int, state uint16) (newState uint1
 	var aboveState uint16
 	var aboveIsVine bool
 	var aboveProps map[string]string
-	if y+1 < MinY+WorldHeight {
+	if y+1 < c.maxY() {
 		aboveState = c.GetBlock(x, y+1, z)
 		if aInfo, ok := stateByID(aboveState); ok && aInfo.Name == "minecraft:vine" {
 			aboveIsVine = true
@@ -154,9 +154,10 @@ func (c *Cache) CountVinesInNeighborhood(x, y, z int) int {
 	count := 0
 	for dx := -4; dx <= 4; dx++ {
 		for dz := -4; dz <= 4; dz++ {
+			minY, maxY := c.yBounds()
 			for dy := -1; dy <= 1; dy++ {
 				ny := y + dy
-				if ny < MinY || ny >= MinY+WorldHeight {
+				if ny < minY || ny >= maxY {
 					continue
 				}
 				if IsVineBlock(c.GetBlock(x+dx, ny, z+dz)) {
@@ -189,7 +190,8 @@ func horizontalCounterClockWise(dir string) string {
 // RandomTickVineAt executes one vanilla `VineBlock.randomTick` step at (x, y, z)
 // using `rng` (or a default RNG if nil).
 func (c *Cache) RandomTickVineAt(x, y, z int, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -217,7 +219,7 @@ func (c *Cache) RandomTickVineAt(x, y, z int, rng *rand.Rand) (changed bool, res
 
 	switch dir {
 	case "up":
-		if y+1 >= MinY+WorldHeight || !isAirState(c.GetBlock(x, y+1, z)) {
+		if y+1 >= maxY || !isAirState(c.GetBlock(x, y+1, z)) {
 			return false, res
 		}
 		if c.CountVinesInNeighborhood(x, y, z) >= MaxVinesInNeighborhood {
@@ -227,7 +229,7 @@ func (c *Cache) RandomTickVineAt(x, y, z int, rng *rand.Rand) (changed bool, res
 		nSouth := south && rng.Intn(2) == 0 && canVineAttachToBlock(c.GetBlock(x, y+1, z+1))
 		nEast := east && rng.Intn(2) == 0 && canVineAttachToBlock(c.GetBlock(x+1, y+1, z))
 		nWest := west && rng.Intn(2) == 0 && canVineAttachToBlock(c.GetBlock(x-1, y+1, z))
-		nUp := y+2 < MinY+WorldHeight && canVineAttachToBlock(c.GetBlock(x, y+2, z))
+		nUp := y+2 < maxY && canVineAttachToBlock(c.GetBlock(x, y+2, z))
 		newVine := VineBlockState(nNorth, nSouth, nEast, nWest, nUp)
 		if newVine == StateAir {
 			return false, res
@@ -236,7 +238,7 @@ func (c *Cache) RandomTickVineAt(x, y, z int, rng *rand.Rand) (changed bool, res
 		return applied, upd
 
 	case "down":
-		if y <= MinY {
+		if y <= minY {
 			return false, res
 		}
 		below := c.GetBlock(x, y-1, z)
@@ -301,7 +303,7 @@ func (c *Cache) RandomTickVineAt(x, y, z int, rng *rand.Rand) (changed bool, res
 			newFaces[cw] = true
 		} else if faceMap[ccw] && canVineAttachToBlock(c.GetBlock(nx+ccwDX, y, nz+ccwDZ)) {
 			newFaces[ccw] = true
-		} else if y+1 < MinY+WorldHeight && canVineAttachToBlock(c.GetBlock(nx, y+1, nz)) {
+		} else if y+1 < maxY && canVineAttachToBlock(c.GetBlock(nx, y+1, nz)) {
 			newFaces["up"] = true
 		}
 		newVine := VineBlockState(newFaces["north"], newFaces["south"], newFaces["east"], newFaces["west"], newFaces["up"])
@@ -363,7 +365,7 @@ func CaveVinesPlantBlockState(berries bool) uint16 {
 // or `minecraft:cave_vines_plant` at (x, y, z) when `berries="true"`, setting
 // `berries="false"` and updating block lighting (from 14 to 0).
 func (c *Cache) HarvestCaveVinesBerriesAt(x, y, z int) (newState uint16, res BlockUpdateResult, harvested bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, res, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -385,7 +387,7 @@ func (c *Cache) HarvestCaveVinesBerriesAt(x, y, z int) (newState uint16, res Blo
 // `minecraft:cave_vines_plant` at (x, y, z), setting `berries="true"` if it did
 // not already have berries.
 func (c *Cache) BoneMealCaveVinesAt(x, y, z int) (newState uint16, res BlockUpdateResult, grown bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, res, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -409,7 +411,8 @@ func (c *Cache) BoneMealCaveVinesAt(x, y, z int) (newState uint16, res BlockUpda
 // and places a new `minecraft:cave_vines` tip at `(x, y-1, z)` with `age+1` and
 // a 1-in-9 chance of `berries="true"`.
 func (c *Cache) RandomTickCaveVinesAt(x, y, z int, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y >= maxY {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -461,7 +464,7 @@ func IsGrowingPlantTip(state uint16) bool {
 // `weeping_vines`, `twisting_vines`, or `kelp`) at (x, y, z) when `age < 25`,
 // setting `age="25"` to prevent further natural growth.
 func (c *Cache) ShearGrowingPlantTipAt(x, y, z int) (newState uint16, res BlockUpdateResult, sheared bool) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return StateAir, res, false
 	}
 	state := c.GetBlock(x, y, z)
@@ -488,7 +491,8 @@ func (c *Cache) ShearGrowingPlantTipAt(x, y, z int) (newState uint16, res BlockU
 // `minecraft:weeping_vines` tip at (x, y, z) (10% chance when `age < 25` and
 // `(x, y-1, z)` is air).
 func (c *Cache) RandomTickWeepingVinesAt(x, y, z int, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y <= MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y <= minY || y >= maxY {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -521,7 +525,8 @@ func (c *Cache) RandomTickWeepingVinesAt(x, y, z int, rng *rand.Rand) (changed b
 // `minecraft:twisting_vines` tip at (x, y, z) (10% chance when `age < 25` and
 // `(x, y+1, z)` is air).
 func (c *Cache) RandomTickTwistingVinesAt(x, y, z int, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y+1 >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y+1 >= maxY {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -554,7 +559,8 @@ func (c *Cache) RandomTickTwistingVinesAt(x, y, z int, rng *rand.Rand) (changed 
 // downward or a `twisting_vines`/`twisting_vines_plant` column upward by
 // `steps` blocks (if `steps <= 0`, chooses 1..3 via `rng`).
 func (c *Cache) BoneMealNetherVinesAt(x, y, z int, steps int, rng *rand.Rand) (grown int, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return 0, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -573,7 +579,7 @@ func (c *Cache) BoneMealNetherVinesAt(x, y, z int, steps int, rng *rand.Rand) (g
 	switch info.Name {
 	case "minecraft:weeping_vines", "minecraft:weeping_vines_plant":
 		tipY := y
-		for tipY > MinY && isBlockNamed(c.GetBlock(x, tipY, z), "minecraft:weeping_vines_plant") {
+		for tipY > minY && isBlockNamed(c.GetBlock(x, tipY, z), "minecraft:weeping_vines_plant") {
 			tipY--
 		}
 		tState := c.GetBlock(x, tipY, z)
@@ -586,7 +592,7 @@ func (c *Cache) BoneMealNetherVinesAt(x, y, z int, steps int, rng *rand.Rand) (g
 		if !okP {
 			return 0, res
 		}
-		for i := 0; i < steps && age < MaxGrowingPlantAge && tipY > MinY && isAirState(c.GetBlock(x, tipY-1, z)); i++ {
+		for i := 0; i < steps && age < MaxGrowingPlantAge && tipY > minY && isAirState(c.GetBlock(x, tipY-1, z)); i++ {
 			age++
 			tipState, okT := nameToStateID("minecraft:weeping_vines", map[string]string{"age": strconv.Itoa(age)})
 			if !okT {
@@ -602,7 +608,7 @@ func (c *Cache) BoneMealNetherVinesAt(x, y, z int, steps int, rng *rand.Rand) (g
 
 	case "minecraft:twisting_vines", "minecraft:twisting_vines_plant":
 		tipY := y
-		for tipY+1 < MinY+WorldHeight && isBlockNamed(c.GetBlock(x, tipY, z), "minecraft:twisting_vines_plant") {
+		for tipY+1 < maxY && isBlockNamed(c.GetBlock(x, tipY, z), "minecraft:twisting_vines_plant") {
 			tipY++
 		}
 		tState := c.GetBlock(x, tipY, z)
@@ -615,7 +621,7 @@ func (c *Cache) BoneMealNetherVinesAt(x, y, z int, steps int, rng *rand.Rand) (g
 		if !okP {
 			return 0, res
 		}
-		for i := 0; i < steps && age < MaxGrowingPlantAge && tipY+1 < MinY+WorldHeight && isAirState(c.GetBlock(x, tipY+1, z)); i++ {
+		for i := 0; i < steps && age < MaxGrowingPlantAge && tipY+1 < maxY && isAirState(c.GetBlock(x, tipY+1, z)); i++ {
 			age++
 			tipState, okT := nameToStateID("minecraft:twisting_vines", map[string]string{"age": strconv.Itoa(age)})
 			if !okT {
@@ -652,24 +658,26 @@ func PaleHangingMossBlockState(tip bool) uint16 {
 // `minecraft:pale_hanging_moss` block at (x, y, z) and updates its `tip`
 // property (`tip="false"` when another `pale_hanging_moss` is below it, else `"true"`).
 func (c *Cache) EvaluatePaleHangingMossAt(x, y, z int, state uint16) (newState uint16, survives bool) {
-	if y+1 >= MinY+WorldHeight || !canSupportHangingBlock("minecraft:pale_hanging_moss", c.GetBlock(x, y+1, z)) {
+	minY, maxY := c.yBounds()
+	if y+1 >= maxY || !canSupportHangingBlock("minecraft:pale_hanging_moss", c.GetBlock(x, y+1, z)) {
 		return StateAir, false
 	}
-	hasMossBelow := y > MinY && IsPaleHangingMossBlock(c.GetBlock(x, y-1, z))
+	hasMossBelow := y > minY && IsPaleHangingMossBlock(c.GetBlock(x, y-1, z))
 	return PaleHangingMossBlockState(!hasMossBelow), true
 }
 
 // BoneMealPaleHangingMossAt extends the `minecraft:pale_hanging_moss` column
 // containing (x, y, z) downward by 1 block into air.
 func (c *Cache) BoneMealPaleHangingMossAt(x, y, z int) (grown bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight || !IsPaleHangingMossBlock(c.GetBlock(x, y, z)) {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY || !IsPaleHangingMossBlock(c.GetBlock(x, y, z)) {
 		return false, res
 	}
 	tipY := y
-	for tipY > MinY && IsPaleHangingMossBlock(c.GetBlock(x, tipY-1, z)) {
+	for tipY > minY && IsPaleHangingMossBlock(c.GetBlock(x, tipY-1, z)) {
 		tipY--
 	}
-	if tipY <= MinY || !isAirState(c.GetBlock(x, tipY-1, z)) {
+	if tipY <= minY || !isAirState(c.GetBlock(x, tipY-1, z)) {
 		return false, res
 	}
 	_, u1 := c.ApplyBlockWithUpdates(x, tipY, z, PaleHangingMossBlockState(false))
@@ -719,9 +727,10 @@ func (c *Cache) EvaluateGlowLichenSupportAt(x, y, z int, state uint16) (newState
 	}
 	props := info.Properties
 	waterlogged := props["waterlogged"] == "true"
+	minY, maxY := c.yBounds()
 
-	down := props["down"] == "true" && y > MinY && isSturdySupportBlock(c.GetBlock(x, y-1, z))
-	up := props["up"] == "true" && y+1 < MinY+WorldHeight && isSturdySupportBlock(c.GetBlock(x, y+1, z))
+	down := props["down"] == "true" && y > minY && isSturdySupportBlock(c.GetBlock(x, y-1, z))
+	up := props["up"] == "true" && y+1 < maxY && isSturdySupportBlock(c.GetBlock(x, y+1, z))
 	north := props["north"] == "true" && isSturdySupportBlock(c.GetBlock(x, y, z-1))
 	south := props["south"] == "true" && isSturdySupportBlock(c.GetBlock(x, y, z+1))
 	east := props["east"] == "true" && isSturdySupportBlock(c.GetBlock(x+1, y, z))
@@ -740,7 +749,8 @@ func (c *Cache) EvaluateGlowLichenSupportAt(x, y, z int, state uint16) (newState
 // new sturdy face (either an unattached sturdy face of the same block or a new
 // `glow_lichen` in an adjacent air/water cell attached to a sturdy neighbor).
 func (c *Cache) BoneMealGlowLichenAt(x, y, z int) (spread bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	minY, maxY := c.yBounds()
+	if c == nil || y < minY || y >= maxY {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -767,7 +777,7 @@ func (c *Cache) BoneMealGlowLichenAt(x, y, z int) (spread bool, res BlockUpdateR
 			continue
 		}
 		ny := y + fc.dy
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		if isSturdySupportBlock(c.GetBlock(x+fc.dx, ny, z+fc.dz)) {
@@ -781,7 +791,7 @@ func (c *Cache) BoneMealGlowLichenAt(x, y, z int) (spread bool, res BlockUpdateR
 	// 2. Otherwise spread into an adjacent air or water cell that borders a sturdy face.
 	for _, fc := range faceChecks {
 		nx, ny, nz := x+fc.dx, y+fc.dy, z+fc.dz
-		if ny < MinY || ny >= MinY+WorldHeight {
+		if ny < minY || ny >= maxY {
 			continue
 		}
 		nState := c.GetBlock(nx, ny, nz)
@@ -791,7 +801,7 @@ func (c *Cache) BoneMealGlowLichenAt(x, y, z int) (spread bool, res BlockUpdateR
 		}
 		for _, support := range faceChecks {
 			sy := ny + support.dy
-			if sy < MinY || sy >= MinY+WorldHeight {
+			if sy < minY || sy >= maxY {
 				continue
 			}
 			if isSturdySupportBlock(c.GetBlock(nx+support.dx, sy, nz+support.dz)) {
@@ -820,7 +830,7 @@ func (c *Cache) BoneMealGlowLichenAt(x, y, z int) (spread bool, res BlockUpdateR
 // `minecraft:cave_vines`, `minecraft:weeping_vines`, or `minecraft:twisting_vines`
 // at (x, y, z).
 func (c *Cache) RandomTickVinesAndFloraAt(x, y, z int, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)

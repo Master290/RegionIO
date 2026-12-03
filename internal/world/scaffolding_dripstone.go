@@ -472,7 +472,8 @@ func (c *Cache) stepScaffoldingTick(x, y, z int, state uint16, res *BlockUpdateR
 
 func (c *Cache) findFallingLandingY(x, startY, z int) int {
 	landY := startY
-	for landY > MinY && isFreeToFallThrough(c.GetBlock(x, landY-1, z)) {
+	minY := c.minY()
+	for landY > minY && isFreeToFallThrough(c.GetBlock(x, landY-1, z)) {
 		landY--
 	}
 	return landY
@@ -1513,7 +1514,7 @@ func IsVerticalChainBlock(state uint16) bool {
 // automatically setting `waterlogged="true"` if placed in water and flipping
 // `hanging` if only one of floor/ceiling support is available at (x, y, z).
 func (c *Cache) ResolveLanternPlacementAt(x, y, z int, state uint16) uint16 {
-	if !IsLanternBlock(state) || c == nil || y < MinY || y >= MinY+WorldHeight {
+	if !IsLanternBlock(state) || c == nil || !c.inYBounds(y) {
 		return state
 	}
 	info, ok := stateByID(state)
@@ -1526,8 +1527,9 @@ func (c *Cache) ResolveLanternPlacementAt(x, y, z int, state uint16) uint16 {
 		}
 	}
 	hanging := info.Properties["hanging"] == "true"
-	canHang := y+1 < MinY+WorldHeight && canSupportHangingBlock(info.Name, c.GetBlock(x, y+1, z))
-	canStand := y > MinY && canSupportFloorBlock(info.Name, c.GetBlock(x, y-1, z))
+	minY, maxY := c.yBounds()
+	canHang := y+1 < maxY && canSupportHangingBlock(info.Name, c.GetBlock(x, y+1, z))
+	canStand := y > minY && canSupportFloorBlock(info.Name, c.GetBlock(x, y-1, z))
 	if hanging && !canHang && canStand {
 		if updated, ok := withStateProperty(state, "hanging", "false"); ok {
 			state = updated
@@ -1576,7 +1578,7 @@ func IsClimbableBlock(state uint16) bool {
 //     at (x, y-1, z) whose `facing` matches the trapdoor's `facing`
 //     (`LivingEntity.trapDoorUsableAsLadder`).
 func (c *Cache) IsClimbableAt(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	state := c.GetBlock(x, y, z)
@@ -1587,7 +1589,7 @@ func (c *Cache) IsClimbableAt(x, y, z int) bool {
 	if !ok || !strings.HasSuffix(info.Name, "_trapdoor") || info.Properties["open"] != "true" {
 		return false
 	}
-	if y <= MinY {
+	if y <= c.minY() {
 		return false
 	}
 	belowInfo, ok := stateByID(c.GetBlock(x, y-1, z))

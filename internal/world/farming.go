@@ -1125,10 +1125,11 @@ func (c *Cache) GrowTreeFromSapling(x, y, z int, rng *rand.Rand, res *BlockUpdat
 						newState uint16
 					}
 					var diffs []diffCell
+					minY, maxY := c.yBounds()
 					for _, working := range chunks {
 						before := origSnapshots[[2]int32{working.X, working.Z}]
 						baseX, baseZ := int(working.X)*16, int(working.Z)*16
-						for sy := Max(MinY, y-2); sy < Min(MinY+WorldHeight, y+36); sy++ {
+						for sy := Max(minY, y-2); sy < Min(maxY, y+36); sy++ {
 							for lz := 0; lz < 16; lz++ {
 								for lx := 0; lx < 16; lx++ {
 									oldSt := before.getBlock(lx, sy, lz)
@@ -1991,10 +1992,11 @@ func (c *Cache) growHugeMushroom(x, y, z int, mushroomName string, rng *rand.Ran
 	_ = region.placeConfiguredVegetation(set, wRng, worldgen.FeaturePosition{X: x, Y: y, Z: z}, featureName, worldgen.PlacementContext{})
 
 	placed := 0
+	minY, maxY := c.yBounds()
 	for _, working := range chunks {
 		before := origSnapshots[[2]int32{working.X, working.Z}]
 		baseX, baseZ := int(working.X)*16, int(working.Z)*16
-		for sy := Max(MinY, y); sy < Min(MinY+WorldHeight, y+16); sy++ {
+		for sy := Max(minY, y); sy < Min(maxY, y+16); sy++ {
 			for lz := 0; lz < 16; lz++ {
 				for lx := 0; lx < 16; lx++ {
 					if working.getBlock(lx, sy, lz) != before.getBlock(lx, sy, lz) && working.getBlock(lx, sy, lz) != StateAir {
@@ -2012,7 +2014,7 @@ func (c *Cache) growHugeMushroom(x, y, z int, mushroomName string, rng *rand.Ran
 	for _, working := range chunks {
 		before := origSnapshots[[2]int32{working.X, working.Z}]
 		baseX, baseZ := int(working.X)*16, int(working.Z)*16
-		for sy := Max(MinY, y); sy < Min(MinY+WorldHeight, y+16); sy++ {
+		for sy := Max(minY, y); sy < Min(maxY, y+16); sy++ {
 			for lz := 0; lz < 16; lz++ {
 				for lx := 0; lx < 16; lx++ {
 					newSt := working.getBlock(lx, sy, lz)

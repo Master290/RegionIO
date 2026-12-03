@@ -133,7 +133,7 @@ func (c *Cache) allowChainedNeighborUpdate() bool {
 // the block space directly above at (x, y+1, z) (matching vanilla
 // DispenserBlock, DropperBlock, and PistonBaseBlock).
 func (c *Cache) IsBlockQuasiPowered(x, y, z int) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	info, ok := stateByID(c.GetBlock(x, y, z))
@@ -163,7 +163,7 @@ func IsDiodeBlock(state uint16) bool {
 // or `minecraft:comparator`) that is NOT facing directly back toward (x, y, z),
 // matching vanilla `DiodeBlock.shouldPrioritize(BlockGetter, BlockPos, BlockState)`.
 func (c *Cache) DiodeShouldPrioritize(x, y, z int, facing string) bool {
-	if c == nil || y < MinY || y >= MinY+WorldHeight {
+	if c == nil || !c.inYBounds(y) {
 		return false
 	}
 	outDX, outDZ := RepeaterOutputOffset(facing)
