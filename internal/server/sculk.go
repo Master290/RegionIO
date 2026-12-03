@@ -2518,6 +2518,28 @@ func (s *Server) SpreadSculkCharge(dim string, originX, originY, originZ, charge
 	return converted
 }
 
+type lockedRandSource struct {
+	mu  sync.Mutex
+	src rand.Source
+}
+
+func newLockedRand(seed int64) *rand.Rand {
+	return rand.New(&lockedRandSource{src: rand.NewSource(seed)})
+}
+
+func (l *lockedRandSource) Int63() int64 {
+	l.mu.Lock()
+	v := l.src.Int63()
+	l.mu.Unlock()
+	return v
+}
+
+func (l *lockedRandSource) Seed(seed int64) {
+	l.mu.Lock()
+	l.src.Seed(seed)
+	l.mu.Unlock()
+}
+
 func (s *Server) tickSingleSculkCatalyst(k brewingKey) bool {
 	cache := s.DimensionChunks(k.dim)
 	if cache == nil {
@@ -2541,9 +2563,9 @@ func (s *Server) tickSingleSculkCatalyst(k brewingKey) bool {
 		return false
 	}
 	if be.rng == nil {
-		be.rng = rand.New(rand.NewSource(int64(k.x)*341873128712 + int64(k.z)*132897987541 + int64(k.y) + 0x5DEECE66D))
+		be.rng = newLockedRand(int64(k.x)*341873128712 + int64(k.z)*132897987541 + int64(k.y) + 0x5DEECE66D)
 	}
-	rng := rand.New(rand.NewSource(be.rng.Int63()))
+	rng := be.rng
 	cursorsIn := make([]world.SculkChargeCursor, len(be.Cursors))
 	for i := range be.Cursors {
 		cursorsIn[i] = be.Cursors[i].Clone()
