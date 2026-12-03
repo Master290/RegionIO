@@ -1256,13 +1256,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 					math.IsInf(float64(yaw), 0) || math.IsInf(float64(pitch), 0) {
 					return errors.New("use_item: invalid packet fields")
 				}
-				invSlot := h.session.HeldInventorySlot()
-				if hand == server.HandOffHand {
-					invSlot = server.OffHandContainerSlot
-				}
-				if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-					h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-				}
+				_ = h.syncHeldHandSlot(hand)
 				if _, handled := h.srv.UseEmptyBucketInAir(h.session, hand); handled {
 					h.syncHotbarFromSession()
 					return h.sendBlockChangedAck(seq)
@@ -1773,6 +1767,33 @@ func (h *handler) syncHotbarFromSession() {
 	}
 }
 
+// syncHeldHandSlot resolves the player inventory slot index for hand (main
+// hand or off-hand) and mirrors a locally tracked creative hotbar item into
+// the session slot when the main-hand session slot is empty.
+func (h *handler) syncHeldHandSlot(hand int32) int {
+	if h.session == nil {
+		return -1
+	}
+	invSlot := h.session.HeldInventorySlot()
+	if hand == server.HandOffHand {
+		invSlot = server.OffHandContainerSlot
+	}
+	if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == server.HandMain &&
+		h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
+		h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
+	}
+	return invSlot
+}
+
+// syncInventorySlot sends the session's current item stack for slot back to
+// this client when slot is a valid player inventory slot.
+func (h *handler) syncInventorySlot(slot int) {
+	if h.session == nil || h.conn == nil || slot < 0 || slot >= world.PlayerInventorySlots {
+		return
+	}
+	_ = h.sendContainerSetSlot(slot, h.session.InventorySlot(slot))
+}
+
 func (h *handler) handleClientCommand(pkt protocol.Packet) error {
 	action, err := pkt.Body().VarInt()
 	if err != nil {
@@ -1880,10 +1901,7 @@ func (h *handler) handlePlayerAction(pkt protocol.Packet) error {
 		}
 	case server.PlayerActionDropAllItems, server.PlayerActionDropItem:
 		if h.srv != nil && h.session != nil {
-			invSlot := h.session.HeldInventorySlot()
-			if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-				h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-			}
+			_ = h.syncHeldHandSlot(server.HandMain)
 			h.srv.DropSelectedItem(h.session, status == server.PlayerActionDropAllItems)
 			h.syncHotbarFromSession()
 		}
@@ -1892,10 +1910,7 @@ func (h *handler) handlePlayerAction(pkt protocol.Packet) error {
 		}
 	case server.PlayerActionSwapItemWithOffHand:
 		if h.srv != nil && h.session != nil {
-			invSlot := h.session.HeldInventorySlot()
-			if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-				h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-			}
+			_ = h.syncHeldHandSlot(server.HandMain)
 			h.srv.SwapHeldWithOffhand(h.session)
 			h.syncHotbarFromSession()
 		}
@@ -2072,10 +2087,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 		if cache := h.srv.PlayerChunks(h.session); cache != nil {
 			clickedState := cache.GetBlock(x, y, z)
 			if !isAdventure && server.IsChiseledBookshelfBlock(clickedState) && !h.session.IsSneaking() {
-				invSlot := h.session.HeldInventorySlot()
-				if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-					h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-				}
+				_ = h.syncHeldHandSlot(hand)
 				if handled, _ := h.srv.InteractChiseledBookshelf(h.session, h.session.Dimension(), x, y, z, server.BlockFaceDirectionName(face), float64(cursorX), float64(cursorY), float64(cursorZ)); handled {
 					h.syncHotbarFromSession()
 					return h.sendBlockChangedAck(seq)
@@ -2094,10 +2106,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				}
 			}
 			if server.IsJukeboxBlock(clickedState) {
-				invSlot := h.session.HeldInventorySlot()
-				if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-					h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-				}
+				_ = h.syncHeldHandSlot(hand)
 				if handled, res := h.srv.InteractJukebox(h.session, hand, x, y, z); handled {
 					h.broadcastBlockChanges(h.session.Dimension(), cache, res)
 					h.syncHotbarFromSession()
@@ -2111,13 +2120,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				}
 			}
 			if server.IsCauldronBlock(clickedState) {
-				invSlot := h.session.HeldInventorySlot()
-				if hand == server.HandOffHand {
-					invSlot = server.OffHandContainerSlot
-				}
-				if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-					h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-				}
+				invSlot := h.syncHeldHandSlot(hand)
 				var prevItem string
 				var prevHasDyed bool
 				if invSlot >= 0 {
@@ -2127,9 +2130,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				if handled, _ := h.srv.InteractCauldronAtInDim(h.session, h.session.Dimension(), x, y, z, invSlot); handled {
 					h.srv.RecordCauldronInteractionStat(h.session, prevItem, prevHasDyed, clickedState)
 					h.syncHotbarFromSession()
-					if invSlot >= 0 && invSlot < world.PlayerInventorySlots && h.conn != nil {
-						_ = h.sendContainerSetSlot(invSlot, h.session.InventorySlot(invSlot))
-					}
+					h.syncInventorySlot(invSlot)
 					return h.sendBlockChangedAck(seq)
 				}
 				if world.BlockName(clickedState) == "minecraft:water_cauldron" {
@@ -2144,13 +2145,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 			if dim == "" {
 				dim = world.DimensionOverworld
 			}
-			invSlot := h.session.HeldInventorySlot()
-			if hand == server.HandOffHand {
-				invSlot = server.OffHandContainerSlot
-			}
-			if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-				h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-			}
+			invSlot := h.syncHeldHandSlot(hand)
 			var heldStack world.ItemStack
 			var heldMeta server.ItemMeta
 			if invSlot >= 0 {
@@ -2194,9 +2189,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					if newStack, grown := h.srv.BoneMealHangingFloraAt(dim, x, y, z, heldStack, creative, nil); grown {
 						if invSlot >= 0 {
 							h.session.SetInventorySlot(invSlot, newStack)
-							if invSlot < world.PlayerInventorySlots && h.conn != nil {
-								_ = h.sendContainerSetSlot(invSlot, newStack)
-							}
+							h.syncInventorySlot(invSlot)
 						}
 						h.syncHotbarFromSession()
 						return h.sendBlockChangedAck(seq)
@@ -2207,9 +2200,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 						if invSlot >= 0 {
 							h.session.SetInventorySlot(invSlot, newStack)
 							server.SetSlotItemMeta(h.session, invSlot, newMeta)
-							if invSlot < world.PlayerInventorySlots && h.conn != nil {
-								_ = h.sendContainerSetSlot(invSlot, newStack)
-							}
+							h.syncInventorySlot(invSlot)
 						}
 						h.syncHotbarFromSession()
 						return h.sendBlockChangedAck(seq)
@@ -2219,9 +2210,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					if invSlot >= 0 {
 						h.session.SetInventorySlot(invSlot, newStack)
 						server.SetSlotItemMeta(h.session, invSlot, newMeta)
-						if invSlot < world.PlayerInventorySlots && h.conn != nil {
-							_ = h.sendContainerSetSlot(invSlot, newStack)
-						}
+						h.syncInventorySlot(invSlot)
 					}
 					if soundEvent != "" {
 						h.srv.BroadcastDimensionChunk(dim, int32(x>>4), int32(z>>4), server.PlaySoundPacketID,
@@ -2273,13 +2262,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				return h.sendBlockChangedAck(seq)
 			}
 			if h.session != nil && !h.session.IsDead() {
-				invSlot := h.session.HeldInventorySlot()
-				if hand == server.HandOffHand {
-					invSlot = server.OffHandContainerSlot
-				}
-				if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-					h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-				}
+				invSlot := h.syncHeldHandSlot(hand)
 				heldItem := h.session.InventorySlot(invSlot)
 				switch heldItem.ResolvedID() {
 				case "minecraft:bucket", "minecraft:water_bucket", "minecraft:lava_bucket":
@@ -2290,13 +2273,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				}
 			}
 			if !isAdventure && h.session != nil && !h.session.IsDead() {
-				invSlot := h.session.HeldInventorySlot()
-				if hand == server.HandOffHand {
-					invSlot = server.OffHandContainerSlot
-				}
-				if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-					h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-				}
+				invSlot := h.syncHeldHandSlot(hand)
 				heldItem := h.session.InventorySlot(invSlot)
 				if world.IsSnowLayerBlock(cache.GetBlock(x, y, z)) && heldItem.ResolvedID() == "minecraft:snow" {
 					creative := h.session.Snapshot().GameMode == server.GameModeCreative
@@ -2377,13 +2354,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 
 	if face >= 0 && int(face) < len(faceOffsets) && (h.session == nil || !h.session.IsDead()) {
 		if h.srv != nil && h.session != nil {
-			invSlot := h.session.HeldInventorySlot()
-			if hand == server.HandOffHand {
-				invSlot = server.OffHandContainerSlot
-			}
-			if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-				h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-			}
+			invSlot := h.syncHeldHandSlot(hand)
 			heldStack := h.session.InventorySlot(invSlot)
 			itemID := heldStack.ResolvedID()
 			if itemID == "minecraft:flint_and_steel" || itemID == "minecraft:fire_charge" {
@@ -2413,13 +2384,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 			}
 		}
 		if h.srv != nil && h.session != nil {
-			invSlot := h.session.HeldInventorySlot()
-			if hand == server.HandOffHand {
-				invSlot = server.OffHandContainerSlot
-			}
-			if invSlot >= 0 && h.session.InventorySlot(invSlot).IsEmpty() && hand == 0 && h.heldSlot >= 0 && int(h.heldSlot) < len(h.hotbar) && h.hotbar[h.heldSlot] > 0 {
-				h.session.SetInventorySlot(invSlot, world.NewItemStack(h.hotbar[h.heldSlot], 1))
-			}
+			invSlot := h.syncHeldHandSlot(hand)
 			if rocketID, launched := h.srv.UseFireworkRocketOnBlock(h.session, hand, x, y, z, face, cursorX, cursorY, cursorZ); launched {
 				snap := h.session.Snapshot()
 				h.srv.EmitVibration(server.VibrationEvent{

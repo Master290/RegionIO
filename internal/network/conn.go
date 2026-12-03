@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	networkWriteTimeout = 30 * time.Second
-	outboundQueueSize   = 256
-	maxOutboundBytes    = 8 * 1024 * 1024
+	networkWriteTimeout  = 30 * time.Second
+	outboundQueueSize    = 256
+	maxOutboundBytes     = 8 * 1024 * 1024
+	maxRetainedEncBufCap = 64 * 1024
 )
 
 var ErrOutboundFull = errors.New("network: outbound queue full")
@@ -232,10 +233,20 @@ func (c *Conn) writeLoop() {
 func (c *Conn) writeFrame(frame []byte) error {
 	c.encMu.Lock()
 	if c.enc != nil {
-		if len(c.encBuf) < len(frame) {
-			c.encBuf = make([]byte, len(frame))
+		var buf []byte
+		if len(frame) <= maxRetainedEncBufCap {
+			if cap(c.encBuf) < len(frame) {
+				c.encBuf = make([]byte, len(frame))
+			}
+			buf = c.encBuf[:len(frame)]
+		} else {
+			// Avoid pinning multi-megabyte spike buffers for the lifetime of
+			// the connection; encrypt oversized frames into a one-shot slice.
+			buf = make([]byte, len(frame))
+			if cap(c.encBuf) > maxRetainedEncBufCap {
+				c.encBuf = nil
+			}
 		}
-		buf := c.encBuf[:len(frame)]
 		c.enc.XORKeyStream(buf, frame)
 		frame = buf
 	}

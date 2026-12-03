@@ -1555,6 +1555,118 @@ func TestHandleChatCommandRateLimit(t *testing.T) {
 	if err := h.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommand, Data: w.Bytes()}); !errors.Is(err, ErrChatSpamDisconnect) {
 		t.Fatalf("11th rapid command err = %v, want ErrChatSpamDisconnect", err)
 	}
+
+	// Signed chat commands must enforce the exact same chat rate limit.
+	hSigned := &handler{
+		conn:          conn,
+		srv:           srv,
+		session:       sess,
+		chatRateLimit: true,
+	}
+	buildSignedSeed := func() []byte {
+		sw := protocol.NewWriter(32)
+		sw.String("seed")
+		sw.Int64(1)  // timestamp
+		sw.Int64(0)  // salt
+		sw.VarInt(0) // argument signatures
+		sw.VarInt(0) // message count
+		sw.Raw([]byte{0, 0, 0})
+		sw.Byte(0) // checksum
+		return sw.Bytes()
+	}
+	for i := 0; i < 10; i++ {
+		if err := hSigned.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommandSigned, Data: buildSignedSeed()}); err != nil {
+			t.Fatalf("signed command #%d unexpectedly rejected: %v", i+1, err)
+		}
+	}
+	if err := hSigned.handleChatCommand(protocol.Packet{ID: protocol.PlayChatCommandSigned, Data: buildSignedSeed()}); !errors.Is(err, ErrChatSpamDisconnect) {
+		t.Fatalf("11th signed rapid command err = %v, want ErrChatSpamDisconnect", err)
+	}
+}
+
+func TestCommandTreeDispatchAndSuggestionsSync(t *testing.T) {
+	nodes, rootIdx := DefaultCommandTree()
+	if rootIdx < 0 || int(rootIdx) >= len(nodes) {
+		t.Fatalf("rootIdx = %d out of range [0, %d)", rootIdx, len(nodes))
+	}
+	root := nodes[rootIdx]
+
+	// Verify allVanillaCommandNames is sorted and duplicate-free.
+	avnSet := make(map[string]bool, len(allVanillaCommandNames))
+	for i, name := range allVanillaCommandNames {
+		if avnSet[name] {
+			t.Fatalf("duplicate entry %q in allVanillaCommandNames", name)
+		}
+		if i > 0 && allVanillaCommandNames[i-1] >= name {
+			t.Fatalf("allVanillaCommandNames not strictly sorted at %q -> %q", allVanillaCommandNames[i-1], name)
+		}
+		avnSet[name] = true
+	}
+
+	// Verify DefaultCommandTree root literals match allVanillaCommandNames 1:1.
+	treeSet := make(map[string]bool, len(root.Children))
+	for _, childIdx := range root.Children {
+		if childIdx < 0 || int(childIdx) >= len(nodes) {
+			t.Fatalf("root child index %d out of range", childIdx)
+		}
+		child := nodes[childIdx]
+		if child.Flags&CommandNodeTypeMask != CommandNodeLiteral {
+			t.Fatalf("root child %d (%q) is not a literal node (flags=%#x)", childIdx, child.Name, child.Flags)
+		}
+		if treeSet[child.Name] {
+			t.Fatalf("duplicate root command literal %q in DefaultCommandTree", child.Name)
+		}
+		treeSet[child.Name] = true
+		if !avnSet[child.Name] {
+			t.Errorf("command %q is in DefaultCommandTree but missing from allVanillaCommandNames", child.Name)
+		}
+	}
+	for _, name := range allVanillaCommandNames {
+		if !treeSet[name] {
+			t.Errorf("command %q is in allVanillaCommandNames but missing from DefaultCommandTree", name)
+		}
+	}
+
+	cfg := server.DefaultConfig()
+	cfg.WorldDir = ""
+	srv, err := server.NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := srv.RegisterPlayer(server.Profile{Name: "TreeAuditOp", UUID: server.OfflineUUID("TreeAuditOp")}, func(int32, []byte) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.UnregisterPlayer(op)
+	if err := srv.GrantOp(op.Profile); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify root suggestions and /help suggestions match allVanillaCommandNames.
+	_, _, rootSugg := ComputeCommandSuggestions(srv, op, "/")
+	if len(rootSugg) != len(allVanillaCommandNames) {
+		t.Fatalf("ComputeCommandSuggestions('/') returned %d entries, want %d", len(rootSugg), len(allVanillaCommandNames))
+	}
+	for i, name := range allVanillaCommandNames {
+		if rootSugg[i] != name {
+			t.Fatalf("rootSugg[%d] = %q, want %q", i, rootSugg[i], name)
+		}
+	}
+	_, _, helpSugg := ComputeCommandSuggestions(srv, op, "/help ")
+	if len(helpSugg) != len(allVanillaCommandNames) {
+		t.Fatalf("ComputeCommandSuggestions('/help ') returned %d entries, want %d", len(helpSugg), len(allVanillaCommandNames))
+	}
+
+	// Verify every command advertised in DefaultCommandTree is dispatched by
+	// ExecuteCommandWithContext (never falls through to "Unknown command:").
+	for _, name := range allVanillaCommandNames {
+		reply := ExecuteCommand(srv, op, "/"+name)
+		if strings.HasPrefix(reply, "Unknown command:") {
+			t.Errorf("advertised command /%s fell through to unknown command: %q", name, reply)
+		}
+	}
 }
 
 

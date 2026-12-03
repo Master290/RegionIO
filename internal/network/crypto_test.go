@@ -161,6 +161,80 @@ func TestConnEncryptedSendFramedDoesNotMutateSharedBuffer(t *testing.T) {
 	}
 }
 
+// TestConnEncryptedLargeFrameCapsEncBufRetention verifies that sending an
+// oversized (>64 KiB) encrypted frame produces byte-exact ciphertext without
+// pinning an oversized c.encBuf for the lifetime of the connection, while
+// normal small frames still reuse a bounded buffer.
+func TestConnEncryptedLargeFrameCapsEncBufRetention(t *testing.T) {
+	raw := &recordingConn{}
+	conn := NewConn(raw)
+	defer conn.Close()
+
+	secret := []byte("0123456789abcdef")
+	if err := conn.EnableEncryption(secret); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed an oversized buffer to verify even an existing oversized slice
+	// is released after an oversized send.
+	conn.encMu.Lock()
+	conn.encBuf = make([]byte, maxRetainedEncBufCap*2)
+	conn.encMu.Unlock()
+
+	largePayload := make([]byte, maxRetainedEncBufCap+32*1024)
+	for i := range largePayload {
+		largePayload[i] = byte((i*31 + 7) & 0xff)
+	}
+	largeFrame := protocol.AppendPacket(nil, -1, 0x2d, largePayload)
+	largeOrig := append([]byte(nil), largeFrame...)
+	if err := conn.SendFramed(largeFrame); err != nil {
+		t.Fatalf("SendFramed(large): %v", err)
+	}
+	if !bytes.Equal(largeFrame, largeOrig) {
+		t.Fatal("SendFramed(large) mutated caller buffer")
+	}
+
+	conn.encMu.Lock()
+	afterLargeCap := cap(conn.encBuf)
+	conn.encMu.Unlock()
+	if afterLargeCap > maxRetainedEncBufCap {
+		t.Fatalf("cap(encBuf) after large frame = %d, want <= %d", afterLargeCap, maxRetainedEncBufCap)
+	}
+
+	// Subsequent small frame must reuse/grow within cap and decrypt cleanly on
+	// the same continuous CFB8 stream.
+	smallPayload := bytes.Repeat([]byte{0x5a}, 1024)
+	smallFrame := protocol.AppendPacket(nil, -1, 0x2d, smallPayload)
+	if err := conn.SendFramed(smallFrame); err != nil {
+		t.Fatalf("SendFramed(small): %v", err)
+	}
+
+	conn.encMu.Lock()
+	afterSmallCap := cap(conn.encBuf)
+	conn.encMu.Unlock()
+	if afterSmallCap == 0 || afterSmallCap > maxRetainedEncBufCap {
+		t.Fatalf("cap(encBuf) after small frame = %d, want in (0, %d]", afterSmallCap, maxRetainedEncBufCap)
+	}
+
+	raw.mu.Lock()
+	wire := append([]byte(nil), raw.buf.Bytes()...)
+	raw.mu.Unlock()
+
+	wantPlain := append(append([]byte(nil), largeOrig...), smallFrame...)
+	if len(wire) != len(wantPlain) {
+		t.Fatalf("wire length = %d, want %d", len(wire), len(wantPlain))
+	}
+	block, err := aes.NewCipher(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted := make([]byte, len(wire))
+	newCFB8Decrypter(block, secret).XORKeyStream(decrypted, wire)
+	if !bytes.Equal(decrypted, wantPlain) {
+		t.Fatal("decrypted stream mismatch after large + small encrypted frames")
+	}
+}
+
 // TestOnlineModeLoginHandshakeWithFakeSessionServer drives a complete online-mode
 // login handshake against an httptest session server, including RSA key exchange,
 // AES/CFB8 stream activation, compression negotiation, and Login Success with
