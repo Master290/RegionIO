@@ -7,6 +7,8 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 
 	"regionio/internal/world"
@@ -412,13 +414,17 @@ func isInland(c *world.Chunk) bool {
 }
 
 func crossSection(c *world.Chunk) {
+	writeCrossSection(os.Stdout, c)
+}
+
+func writeCrossSection(w io.Writer, c *world.Chunk) {
 	// vertical band from y=40..136
 	for wy := 130; wy >= 40; wy-- {
 		row := fmt.Sprintf("%4d ", wy)
 		for lx := 0; lx < 16; lx++ {
 			row += glyph(c.GetBlock(lx, wy, 8))
 		}
-		fmt.Println(row)
+		fmt.Fprintln(w, row)
 	}
 }
 
@@ -450,6 +456,10 @@ func glyph(b uint16) string {
 }
 
 func printSorted(m map[string]int) {
+	writeSorted(os.Stdout, m)
+}
+
+func writeSorted(w io.Writer, m map[string]int) {
 	type kv struct {
 		k string
 		v int
@@ -458,13 +468,22 @@ func printSorted(m map[string]int) {
 	for k, v := range m {
 		s = append(s, kv{k, v})
 	}
-	sort.Slice(s, func(i, j int) bool { return s[i].v > s[j].v })
+	sort.Slice(s, func(i, j int) bool {
+		if s[i].v != s[j].v {
+			return s[i].v > s[j].v
+		}
+		return s[i].k < s[j].k
+	})
 	for _, e := range s {
-		fmt.Printf("  %-40s %d\n", e.k, e.v)
+		fmt.Fprintf(w, "  %-40s %d\n", e.k, e.v)
 	}
 }
 
 func printSortedU(m map[uint16]int) {
+	writeSortedU(os.Stdout, m)
+}
+
+func writeSortedU(w io.Writer, m map[uint16]int) {
 	type kv struct {
 		k uint16
 		v int
@@ -473,8 +492,13 @@ func printSortedU(m map[uint16]int) {
 	for k, v := range m {
 		s = append(s, kv{k, v})
 	}
-	sort.Slice(s, func(i, j int) bool { return s[i].v > s[j].v })
+	sort.Slice(s, func(i, j int) bool {
+		if s[i].v != s[j].v {
+			return s[i].v > s[j].v
+		}
+		return s[i].k < s[j].k
+	})
 	for _, e := range s {
-		fmt.Printf("  id=%-6d %-32s %d\n", e.k, world.BlockName(e.k), e.v)
+		fmt.Fprintf(w, "  id=%-6d %-32s %d\n", e.k, world.BlockName(e.k), e.v)
 	}
 }

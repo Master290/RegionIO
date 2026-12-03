@@ -21,39 +21,18 @@ func main() {
 		Level: slog.LevelDebug,
 	}))
 
-	cfg := server.DefaultConfig()
-	cfg.OpsFile = "ops.json"
-	cfg.WhitelistFile = "whitelist.json"
-	if loaded, err := server.LoadPropertiesFile("server.properties", cfg); err != nil {
+	cfg, err := loadServerConfig("server.properties")
+	if err != nil {
 		log.Error("failed to load server.properties", "err", err)
 		os.Exit(1)
-	} else {
-		cfg = loaded
 	}
 
-	// World seed: -seed flag takes precedence, then REGIONIO_SEED env, then the
-	// default (0). Accepted formats: decimal, or "0x" hex. An invalid value is
-	// fatal — a wrong seed silently generates a different world than intended.
-	seedFlag := flag.Int64("seed", parseSeedEnv(os.Getenv("REGIONIO_SEED"), cfg.WorldSeed, log),
-		"world seed (overrides REGIONIO_SEED)")
-	port := flag.Int("port", cfg.Port, "TCP listen port")
-	worldDir := flag.String("world", cfg.WorldDir, "world directory (empty = in-memory only)")
-	maxCache := flag.Int("maxcache", cfg.MaxCachedChunks, "max cached chunks, LRU eviction (0 = unbounded)")
-	viewDistance := flag.Int("viewdistance", cfg.MaxViewDistance, "maximum client chunk view radius (2-16)")
-	workers := flag.Int("workers", world.DefaultGeneratorWorkers(), "parallel chunk generation workers (default = CPU cores - 1)")
-	online := flag.Bool("online", cfg.OnlineMode, "enable Mojang authentication and link encryption (online mode)")
-	pregenerate := flag.Int("pregenerate", 0, "pregenerate spawn chunk radius before listening (0 = disabled)")
+	applyFlags := registerFlags(flag.CommandLine, os.Getenv("REGIONIO_SEED"), cfg, log)
 	flag.Parse()
-	cfg.WorldSeed = *seedFlag
-	cfg.Port = *port
-	cfg.WorldDir = *worldDir
-	cfg.MaxCachedChunks = *maxCache
-	cfg.MaxViewDistance = *viewDistance
-	cfg.GenWorkers = *workers
-	cfg.OnlineMode = *online
+	cfg, pregenerate := applyFlags()
 	log.Info("using world seed", "seed", cfg.WorldSeed, "worldDir", cfg.WorldDir,
 		"maxcache", cfg.MaxCachedChunks, "viewdistance", cfg.MaxViewDistance,
-		"workers", cfg.GenWorkers, "online", cfg.OnlineMode, "pregenerate", *pregenerate)
+		"workers", cfg.GenWorkers, "online", cfg.OnlineMode, "pregenerate", pregenerate)
 
 	srv, err := server.New(cfg)
 	if err != nil {
@@ -67,14 +46,14 @@ func main() {
 	srv.SetStopFunc(saveStop)
 	autosaveDone := srv.Chunks().StartAutosave(saveCtx, log, 30*time.Second)
 
-	if *pregenerate > 0 {
+	if pregenerate > 0 {
 		start := time.Now()
-		log.Info("pregenerating spawn chunks", "radius", *pregenerate)
-		if err := srv.Chunks().Pregenerate(saveCtx, 0, 0, *pregenerate); err != nil {
-			log.Error("failed to pregenerate spawn chunks", "radius", *pregenerate, "err", err)
+		log.Info("pregenerating spawn chunks", "radius", pregenerate)
+		if err := srv.Chunks().Pregenerate(saveCtx, 0, 0, pregenerate); err != nil {
+			log.Error("failed to pregenerate spawn chunks", "radius", pregenerate, "err", err)
 			os.Exit(1)
 		}
-		log.Info("pregeneration complete", "radius", *pregenerate, "elapsed", time.Since(start))
+		log.Info("pregeneration complete", "radius", pregenerate, "elapsed", time.Since(start))
 	}
 
 	spawnX, spawnY, spawnZ, _ := srv.WorldSpawn()
@@ -100,6 +79,43 @@ func main() {
 	srv.Close()
 	if srv.Store() != nil {
 		srv.Store().Close()
+	}
+}
+
+// loadServerConfig constructs the default server configuration and overlays
+// values from propsPath if present.
+func loadServerConfig(propsPath string) (server.Config, error) {
+	cfg := server.DefaultConfig()
+	cfg.OpsFile = "ops.json"
+	cfg.WhitelistFile = "whitelist.json"
+	return server.LoadPropertiesFile(propsPath, cfg)
+}
+
+// registerFlags binds the regionio CLI flags onto fs and returns a closure
+// that applies the parsed flag values onto cfg and returns the updated config
+// plus the requested pregeneration radius.
+func registerFlags(fs *flag.FlagSet, envSeed string, cfg server.Config, log *slog.Logger) func() (server.Config, int) {
+	// World seed: -seed flag takes precedence, then REGIONIO_SEED env, then the
+	// default (0). Accepted formats: decimal, or "0x" hex.
+	seedFlag := fs.Int64("seed", parseSeedEnv(envSeed, cfg.WorldSeed, log),
+		"world seed (overrides REGIONIO_SEED)")
+	port := fs.Int("port", cfg.Port, "TCP listen port")
+	worldDir := fs.String("world", cfg.WorldDir, "world directory (empty = in-memory only)")
+	maxCache := fs.Int("maxcache", cfg.MaxCachedChunks, "max cached chunks, LRU eviction (0 = unbounded)")
+	viewDistance := fs.Int("viewdistance", cfg.MaxViewDistance, "maximum client chunk view radius (2-16)")
+	workers := fs.Int("workers", world.DefaultGeneratorWorkers(), "parallel chunk generation workers (default = CPU cores - 1)")
+	online := fs.Bool("online", cfg.OnlineMode, "enable Mojang authentication and link encryption (online mode)")
+	pregenerate := fs.Int("pregenerate", 0, "pregenerate spawn chunk radius before listening (0 = disabled)")
+
+	return func() (server.Config, int) {
+		cfg.WorldSeed = *seedFlag
+		cfg.Port = *port
+		cfg.WorldDir = *worldDir
+		cfg.MaxCachedChunks = *maxCache
+		cfg.MaxViewDistance = *viewDistance
+		cfg.GenWorkers = *workers
+		cfg.OnlineMode = *online
+		return cfg, *pregenerate
 	}
 }
 
