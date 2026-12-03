@@ -20,6 +20,7 @@ go run ./cmd/regionio -seed 12345            # serves on 0.0.0.0:25565 (reads se
 go run ./cmd/regionio -seed 12345 -world ""  # in-memory world, nothing read from or written to disk
 go run ./cmd/gendump                         # client-free generator diagnostics
 go run ./cmd/genfeatures -server server.jar  # extracts internal/worldgen/feature_data.zip from server.jar
+go run ./cmd/genassets -server server.jar -items generated/reports/registries.json  # regenerates structure_data.zip, recipe_data.zip, and internal/worldgen/data/
 go run ./cmd/vanillacapture                  # regenerate vanilla block parity fixture (Java 25)
 ```
 
@@ -129,6 +130,7 @@ cmd/gendump/      client-free generator diagnostics — biome spread, surface bl
                   cross-section
 cmd/genblocks/    generates internal/worldgen/generated_blocks.go from the block report (sorted, deterministic)
 cmd/genfeatures/  extracts the embedded placed/configured feature + biome + tag archive from server.jar
+cmd/genassets/    extracts structure_data.zip, recipe_data.zip (plus optional -items), and internal/worldgen/data/ from server.jar (deterministic, -only filter)
 cmd/vanillacapture/ captures vanilla block/biome/heightmap fixtures from the official server (Java 25)
 tools/            Java dumpers run against the jar, plus their Go-side fixtures
 internal/protocol/  VarInt, framing, pooled zlib compression, packet IDs
