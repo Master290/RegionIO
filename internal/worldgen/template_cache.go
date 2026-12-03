@@ -7,7 +7,10 @@ var (
 	templatesOnce sync.Once
 )
 
-// GetTemplate loads and caches an NBT template from the embedded structure archive.
+// GetTemplate returns a cached legacy NBT template from the embedded structure
+// archive. Retained for the legacy PlaceStructures fallback and
+// TestDeduplicatedAssetsLoadFromArchives; production structure replay loads
+// templates via EmbeddedStructureTemplate and LoadResolvedTemplate*.
 func GetTemplate(name string) *Template {
 	templatesOnce.Do(func() {
 		// Preload known templates from the embedded structure archive on first use.

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"sort"
 
@@ -13,12 +14,16 @@ import (
 )
 
 func main() {
-	const seed = 12345
+	seedFlag := flag.Int64("seed", 12345, "world seed")
+	flag.Parse()
+	seed := *seedFlag
+
 	od, err := worldgen.LoadOverworldFinalDensity(seed)
 	if err != nil {
 		panic(err)
 	}
 	gen := world.NewVanillaGenerator(seed)
+	stateDeepslate := mustBlockStateID("minecraft:deepslate")
 
 	// 1) Biome distribution over a 16x16 chunk area (surface biome per column).
 	biomeCounts := map[string]int{}
@@ -32,8 +37,7 @@ func main() {
 			for lx := 0; lx < 16; lx += 4 {
 				for lz := 0; lz < 16; lz += 4 {
 					// surface biome
-					s2 := worldgen.SampleColumn2D(od, world.SeaLevel, int(cx)*16+lx, int(cz)*16+lz)
-					name := loadName(od, s2, int(cx)*16+lx, int(cz)*16+lz)
+					name := world.BiomeNameAt(od, int(cx)*16+lx, int(cz)*16+lz)
 					biomeCounts[name]++
 					// top solid block + height
 					for wy := world.MinY + world.WorldHeight - 1; wy >= world.MinY; wy-- {
@@ -57,9 +61,22 @@ func main() {
 	}
 
 	// Climate axis ranges across the sampled area.
-	type ax struct{ lo, hi, sum float64; n int }
+	type ax struct {
+		lo, hi, sum float64
+		n           int
+	}
 	axes := map[string]*ax{"temp": {lo: 1e9, hi: -1e9}, "humid": {lo: 1e9, hi: -1e9}, "cont": {lo: 1e9, hi: -1e9}, "ero": {lo: 1e9, hi: -1e9}, "weird": {lo: 1e9, hi: -1e9}}
-	upd := func(name string, v float64) { a := axes[name]; if v < a.lo { a.lo = v }; if v > a.hi { a.hi = v }; a.sum += v; a.n++ }
+	upd := func(name string, v float64) {
+		a := axes[name]
+		if v < a.lo {
+			a.lo = v
+		}
+		if v > a.hi {
+			a.hi = v
+		}
+		a.sum += v
+		a.n++
+	}
 	for cx := int32(-64); cx < 64; cx += 2 {
 		for cz := int32(-64); cz < 64; cz += 2 {
 			for lx := 0; lx < 16; lx += 8 {
@@ -80,7 +97,7 @@ func main() {
 		fmt.Printf("  %-6s min=%+.3f max=%+.3f avg=%+.3f\n", k, a.lo, a.hi, a.sum/float64(a.n))
 	}
 
-	fmt.Println("\n=== Surface biome distribution (seed 12345, 256 chunks sampled) ===")
+	fmt.Printf("\n=== Surface biome distribution (seed %d, 256 chunks sampled) ===\n", seed)
 	printSorted(biomeCounts)
 	fmt.Printf("\n=== Surface height: min=%d max=%d avg=%.1f (sea=%d) ===\n", minH, maxH, float64(sumH)/float64(nH), world.SeaLevel)
 	fmt.Println("\n=== Top surface block IDs ===")
@@ -97,7 +114,7 @@ func main() {
 					switch cc.GetBlock(lx, wy, lz) {
 					case world.StateStone:
 						stone++
-					case 27924: // minecraft:deepslate
+					case stateDeepslate:
 						deep++
 					case world.StateAir:
 					default:
@@ -156,7 +173,6 @@ func main() {
 	} else {
 		fmt.Println("  OK: bedrock band is fully solid")
 	}
-
 
 	// Caves are dry: the aquifer decides fluid per position, so the open volume
 	// underground is overwhelmingly air, with occasional aquifer pools and lava
@@ -230,7 +246,8 @@ func main() {
 	// Subsurface banding: find grass-topped land columns and print the top ~8
 	// blocks (grass cap → dirt band → stone) to confirm surfaceDepth widened the
 	// dirt band beyond a single block.
-	fmt.Println("\n=== Subsurface banding (grass columns: expect grass=9, dirt=10 band, stone=1) ===")
+	fmt.Printf("\n=== Subsurface banding (grass columns: expect grass=%d, dirt=%d band, stone=%d) ===\n",
+		world.StateGrass, world.StateDirt, world.StateStone)
 	found := 0
 	bandDepths := map[int]int{}
 	for cx := int32(-40); cx < 40 && found < 6; cx += 3 {
@@ -308,9 +325,21 @@ func main() {
 	// colours. The stand-in it replaced cycled four, so brown, red and light
 	// grey never appeared anywhere in the world.
 	fmt.Println("\n=== Badlands clay bands (expect several terracotta colours down a column) ===")
-	terracottas := map[uint16]string{
-		12912: "terracotta", 11444: "white", 11445: "orange", 11448: "yellow",
-		11452: "light_gray", 11456: "brown", 11458: "red",
+	terracottaSpecs := []struct {
+		block string
+		label string
+	}{
+		{"minecraft:terracotta", "terracotta"},
+		{"minecraft:white_terracotta", "white"},
+		{"minecraft:orange_terracotta", "orange"},
+		{"minecraft:yellow_terracotta", "yellow"},
+		{"minecraft:light_gray_terracotta", "light_gray"},
+		{"minecraft:brown_terracotta", "brown"},
+		{"minecraft:red_terracotta", "red"},
+	}
+	terracottas := make(map[uint16]string, len(terracottaSpecs))
+	for _, spec := range terracottaSpecs {
+		terracottas[mustBlockStateID(spec.block)] = spec.label
 	}
 	seenBands := map[uint16]int{}
 	badlandsCols := 0
@@ -336,8 +365,8 @@ func main() {
 	if badlandsCols == 0 {
 		fmt.Println("  (no badlands in the scan area)")
 	} else {
-		for id, label := range terracottas {
-			fmt.Printf("  %-11s %d\n", label, seenBands[id])
+		for _, spec := range terracottaSpecs {
+			fmt.Printf("  %-11s %d\n", spec.label, seenBands[mustBlockStateID(spec.block)])
 		}
 		if len(seenBands) < 6 {
 			fmt.Printf("  FAIL: only %d of 7 terracotta colours placed\n", len(seenBands))
@@ -352,8 +381,12 @@ func main() {
 	crossSection(c)
 }
 
-func loadName(od *worldgen.OverworldDensity, s2 worldgen.Sample2D, wx, wz int) string {
-	return world.BiomeNameAt(od, wx, wz)
+func mustBlockStateID(name string) uint16 {
+	id, ok := world.DefaultBlockStateID(name)
+	if !ok {
+		panic(fmt.Sprintf("gendump: unknown block %q", name))
+	}
+	return id
 }
 
 // isInland reports whether most of the chunk's columns break the surface above
@@ -442,6 +475,6 @@ func printSortedU(m map[uint16]int) {
 	}
 	sort.Slice(s, func(i, j int) bool { return s[i].v > s[j].v })
 	for _, e := range s {
-		fmt.Printf("  id=%-6d %d\n", e.k, e.v)
+		fmt.Printf("  id=%-6d %-32s %d\n", e.k, world.BlockName(e.k), e.v)
 	}
 }

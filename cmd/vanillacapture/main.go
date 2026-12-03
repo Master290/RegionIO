@@ -42,7 +42,12 @@ func main() {
 	disablePlaced := flag.String("disable-placed", "", "install a derived datapack overriding one placed feature with count 0, disabling exactly that feature while every other feature keeps its FeatureSorter index")
 	blocksOnly := flag.Bool("blocks-only", false, "write a blocks-only fixture (RIOBASE1) without biome cells or heightmaps")
 	port := flag.Int("port", 25565, "server listen port; change it when 25565 is taken on this host")
+	waitDuration := flag.Duration("wait", 20*time.Second, "duration to wait after forceload commands before saving")
 	flag.Parse()
+
+	if *waitDuration < 0 {
+		fatal(fmt.Errorf("wait duration must be non-negative: %s", *waitDuration))
+	}
 
 	chunks, err := parseChunks(*chunksFlag)
 	if err != nil {
@@ -89,7 +94,7 @@ func main() {
 	if err := prepareServer(work, *seed, *port); err != nil {
 		fatal(err)
 	}
-	if err := runServer(*java, jar, work, chunks); err != nil {
+	if err := runServer(*java, jar, work, chunks, *waitDuration); err != nil {
 		fatal(err)
 	}
 	overworld := filepath.Join(work, "world", "dimensions", "minecraft", "overworld")
@@ -126,7 +131,7 @@ func prepareServer(dir string, seed int64, port int) error {
 	return os.WriteFile(filepath.Join(dir, "server.properties"), []byte(properties), 0o644)
 }
 
-func runServer(java, jar, dir string, chunks []chunkPos) error {
+func runServer(java, jar, dir string, chunks []chunkPos, wait time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, java, "-Xms1G", "-Xmx2G", "-jar", jar, "nogui")
@@ -171,7 +176,9 @@ func runServer(java, jar, dir string, chunks []chunkPos) error {
 	}
 	// Force-load tickets are processed asynchronously by the server tick. Give
 	// terrain, decoration, and lighting time to reach FULL before flushing.
-	time.Sleep(20 * time.Second)
+	if wait > 0 {
+		time.Sleep(wait)
+	}
 	if _, err := io.WriteString(stdin, "save-all flush\n"); err != nil {
 		return err
 	}
@@ -441,7 +448,8 @@ func installDisablePlacedDatapack(jar, packsDir, placedName string) error {
 	// A "count" placement modifier at the head of the chain yields zero
 	// positions; everything downstream (and the shared decoration stream)
 	// never observes it.
-	doc["placement"] = append([]any{map[string]any{"type": "minecraft:count", "count": 0}}, doc["placement"].([]any)...)
+	existingPlacement, _ := doc["placement"].([]any)
+	doc["placement"] = append([]any{map[string]any{"type": "minecraft:count", "count": 0}}, existingPlacement...)
 	root := filepath.Join(packsDir, "regionio_disable_placed")
 	placedDir := filepath.Join(root, "data", "minecraft", "worldgen", "placed_feature")
 	if err := os.MkdirAll(placedDir, 0o755); err != nil {
@@ -469,10 +477,6 @@ func installDatapack(jar, packsDir string, stripStructures bool) error {
 	}
 	defer r.Close()
 
-	type source struct {
-		biomes map[string][]byte
-		sets   map[string][]byte
-	}
 	read := func(entries []*zip.File) (map[string][]byte, map[string][]byte, error) {
 		biomes := make(map[string][]byte)
 		sets := make(map[string][]byte)

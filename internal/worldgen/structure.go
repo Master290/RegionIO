@@ -5,38 +5,35 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
-	"os"
 
 	"regionio/internal/nbt"
 )
 
+// ChunkWriter is the minimal chunk block sink used by the legacy prototype
+// structure placement helpers (PlaceStructures and Template.Place).
 type ChunkWriter interface {
 	SetBlock(lx, y, lz int, state uint16)
 	GetBlock(lx, y, lz int) uint16
 }
 
-// Template represents a loaded NBT structure.
+// Template represents a loaded NBT structure for the legacy prototype structure
+// pass (PlaceStructures / GetTemplate). Production structure replay uses
+// LoadResolvedTemplate* in structure_template.go instead.
 type Template struct {
 	Size    [3]int
 	Blocks  []TemplateBlock
 	Palette []uint16 // mapped to global block IDs
 }
 
+// TemplateBlock is one palette-resolved block inside a legacy Template.
 type TemplateBlock struct {
 	Pos   [3]int
 	State uint16
 }
 
-// LoadTemplate reads a vanilla structure NBT file from disk.
-func LoadTemplate(path string) (*Template, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return LoadTemplateBytes(b)
-}
-
-// LoadTemplateBytes parses a vanilla structure NBT payload (raw or gzipped).
+// LoadTemplateBytes parses a vanilla structure NBT payload (raw or gzipped)
+// into a legacy Template. Production structures use LoadResolvedTemplateBytes
+// in structure_template.go.
 func LoadTemplateBytes(b []byte) (*Template, error) {
 	// NBT files are usually gzipped.
 	var r io.Reader = bytes.NewReader(b)
@@ -68,9 +65,14 @@ func LoadTemplateBytes(b []byte) (*Template, error) {
 
 	if tag, ok := comp.Get("size"); ok {
 		if sizeList, ok := tag.(nbt.List); ok && len(sizeList.Elems) == 3 {
-			tmpl.Size[0] = int(sizeList.Elems[0].(nbt.Int))
-			tmpl.Size[1] = int(sizeList.Elems[1].(nbt.Int))
-			tmpl.Size[2] = int(sizeList.Elems[2].(nbt.Int))
+			sx, ok0 := sizeList.Elems[0].(nbt.Int)
+			sy, ok1 := sizeList.Elems[1].(nbt.Int)
+			sz, ok2 := sizeList.Elems[2].(nbt.Int)
+			if ok0 && ok1 && ok2 {
+				tmpl.Size[0] = int(sx)
+				tmpl.Size[1] = int(sy)
+				tmpl.Size[2] = int(sz)
+			}
 		}
 	}
 
@@ -82,8 +84,15 @@ func LoadTemplateBytes(b []byte) (*Template, error) {
 				if !ok {
 					continue
 				}
-				nameTag, _ := stateComp.Get("Name")
-				name := string(nameTag.(nbt.String))
+				nameTag, ok := stateComp.Get("Name")
+				if !ok {
+					continue
+				}
+				nameVal, ok := nameTag.(nbt.String)
+				if !ok {
+					continue
+				}
+				name := string(nameVal)
 				props := make(map[string]string)
 
 				if propTag, ok := stateComp.Get("Properties"); ok {
@@ -116,15 +125,27 @@ func LoadTemplateBytes(b []byte) (*Template, error) {
 				if !ok {
 					continue
 				}
-				stateTag, _ := blockComp.Get("state")
-				stateIdx := int(stateTag.(nbt.Int))
+				stateTag, ok := blockComp.Get("state")
+				if !ok {
+					continue
+				}
+				stateVal, ok := stateTag.(nbt.Int)
+				if !ok {
+					continue
+				}
+				stateIdx := int(stateVal)
 
 				var pos [3]int
 				if posTag, ok := blockComp.Get("pos"); ok {
 					if posList, ok := posTag.(nbt.List); ok && len(posList.Elems) == 3 {
-						pos[0] = int(posList.Elems[0].(nbt.Int))
-						pos[1] = int(posList.Elems[1].(nbt.Int))
-						pos[2] = int(posList.Elems[2].(nbt.Int))
+						px, ok0 := posList.Elems[0].(nbt.Int)
+						py, ok1 := posList.Elems[1].(nbt.Int)
+						pz, ok2 := posList.Elems[2].(nbt.Int)
+						if ok0 && ok1 && ok2 {
+							pos[0] = int(px)
+							pos[1] = int(py)
+							pos[2] = int(pz)
+						}
 					}
 				}
 
@@ -151,6 +172,9 @@ func (t *Template) Place(cw ChunkWriter, cx, cz int32, originX, originY, originZ
 	maxX := minX + 15
 	maxZ := minZ + 15
 
+	structureVoidID := defaultBlockIDs["minecraft:structure_void"]
+	jigsawID := defaultBlockIDs["minecraft:jigsaw"]
+
 	for _, b := range t.Blocks {
 		wx := originX + b.Pos[0]
 		wy := originY + b.Pos[1]
@@ -159,9 +183,7 @@ func (t *Template) Place(cw ChunkWriter, cx, cz int32, originX, originY, originZ
 		if wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ {
 			lx := wx - minX
 			lz := wz - minZ
-			// 14851 = minecraft:structure_void
-			// 21736 = minecraft:jigsaw
-			if b.State == 14851 || b.State == 21736 {
+			if b.State == structureVoidID || b.State == jigsawID {
 				continue
 			}
 			cw.SetBlock(lx, wy, lz, b.State)
