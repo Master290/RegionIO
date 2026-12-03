@@ -58,6 +58,9 @@ type RecipeBook struct {
 	tags    map[string][]string
 	recipes []*CraftingRecipe
 	byName  map[string]*CraftingRecipe
+	// matchIndex narrows MatchGrid to the recipes that can possibly match a
+	// grid; nil (hand-built books) falls back to scanning every recipe.
+	matchIndex *craftMatchIndex
 }
 
 var (
@@ -65,58 +68,108 @@ var (
 	defaultBook     *RecipeBook
 )
 
-func init() {
-	// Ensure vanilla item IDs from the embedded datapack are registered early
-	// so world.NewNamedItemStack resolves tools, sticks, ingots, and food items.
-	_ = DefaultRecipeBook()
+const (
+	recipeTypeShaped    = "minecraft:crafting_shaped"
+	recipeTypeShapeless = "minecraft:crafting_shapeless"
+)
+
+// craftMatchIndex buckets recipes by (matched box width, box height, number of
+// non-empty stacks in the box). Every bucket keeps the recipes in the book's
+// original order, so the first match in a bucket is exactly the first match a
+// linear scan of the whole book would have found:
+//
+//   - a shaped recipe can only match a grid whose tight bounding box equals its
+//     Width x Height and whose non-empty stack count equals the number of
+//     non-empty pattern cells (empty cells demand empty slots);
+//   - a shapeless recipe can only match when its ingredient count equals the
+//     non-empty stack count, whatever the box.
+type craftMatchIndex struct {
+	buckets [craftIndexMaxDim + 1][craftIndexMaxDim + 1][craftIndexMaxStacks + 1][]*CraftingRecipe
 }
 
-// DefaultRecipeBook returns the singleton RecipeBook loaded from the embedded
-// vanilla 26.1.2 datapack archive.
-func DefaultRecipeBook() *RecipeBook {
-	defaultBookOnce.Do(func() {
-		book, err := LoadRecipeBookFromZip(embeddedRecipeData)
-		if err != nil {
-			panic(fmt.Sprintf("server: loading embedded recipe datapack: %v", err))
+const (
+	craftIndexMaxDim    = 3
+	craftIndexMaxStacks = 9
+)
+
+func buildCraftMatchIndex(recipes []*CraftingRecipe) *craftMatchIndex {
+	idx := &craftMatchIndex{}
+	for _, rec := range recipes {
+		switch rec.Type {
+		case recipeTypeShaped:
+			if rec.Width < 1 || rec.Width > craftIndexMaxDim || rec.Height < 1 || rec.Height > craftIndexMaxDim {
+				continue
+			}
+			n := 0
+			for _, ing := range rec.Pattern {
+				if !ing.IsEmpty() {
+					n++
+				}
+			}
+			if n < 1 || n > craftIndexMaxStacks {
+				continue
+			}
+			idx.buckets[rec.Width][rec.Height][n] = append(idx.buckets[rec.Width][rec.Height][n], rec)
+		case recipeTypeShapeless:
+			n := len(rec.Ingredients)
+			if n < 1 || n > craftIndexMaxStacks {
+				continue
+			}
+			for w := 1; w <= craftIndexMaxDim; w++ {
+				for h := 1; h <= craftIndexMaxDim; h++ {
+					if w*h >= n {
+						idx.buckets[w][h][n] = append(idx.buckets[w][h][n], rec)
+					}
+				}
+			}
 		}
-		defaultBook = book
-	})
-	return defaultBook
+	}
+	return idx
 }
 
-type rawTagFile struct {
-	Values []string `json:"values"`
+// ---- shared recipe_data.zip pack -------------------------------------------
+
+// recipePackEntry is one recipe JSON file of the datapack whose "type" is
+// handled by one of the recipe books.
+type recipePackEntry struct {
+	name      string // canonical-ish "minecraft:<path>" name, sorted ascending
+	rtype     string // canonical recipe type, "" when the header failed to parse
+	headerErr error
+	data      []byte
 }
 
-type rawRecipeResult struct {
-	ID    string `json:"id"`
-	Count int32  `json:"count"`
+// recipePack is the single-pass parse of a datapack zip shared by the crafting,
+// smelting, stonecutting and smithing books: items.json registered once, item
+// tags resolved once, and the recipe files classified by type and sorted by
+// name once. Entries of types no book consumes are dropped so their JSON is not
+// retained.
+type recipePack struct {
+	tags    map[string][]string
+	recipes []recipePackEntry
 }
 
-type rawRecipeFile struct {
-	Type        string                     `json:"type"`
-	Category    string                     `json:"category"`
-	Group       string                     `json:"group"`
-	Key         map[string]json.RawMessage `json:"key"`
-	Pattern     []string                   `json:"pattern"`
-	Ingredients []json.RawMessage          `json:"ingredients"`
-	Result      rawRecipeResult            `json:"result"`
+func isPackRecipeType(rtype string) bool {
+	switch rtype {
+	case recipeTypeShaped, recipeTypeShapeless,
+		"minecraft:smelting", "minecraft:blasting", "minecraft:smoking", "minecraft:campfire_cooking",
+		"minecraft:stonecutting",
+		"minecraft:smithing_transform", "minecraft:smithing_trim":
+		return true
+	}
+	return false
 }
 
-// LoadRecipeBookFromZip parses item IDs, item tags, and shaped/shapeless
-// crafting recipes from a zip archive structured like the vanilla datapack.
-func LoadRecipeBookFromZip(zipBytes []byte) (*RecipeBook, error) {
+// loadRecipePack scans zipBytes exactly once. It registers the item table from
+// data/minecraft/items.json as a side effect, like the per-book loaders it
+// replaces did.
+func loadRecipePack(zipBytes []byte) (*recipePack, error) {
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return nil, err
 	}
 
 	rawTags := make(map[string][]string, 256)
-	type rawRecipeEntry struct {
-		name string
-		data []byte
-	}
-	var recipeFiles []rawRecipeEntry
+	var recipeFiles []recipePackEntry
 
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".json") {
@@ -152,21 +205,116 @@ func LoadRecipeBookFromZip(zipBytes []byte) (*RecipeBook, error) {
 		case strings.HasPrefix(f.Name, "data/minecraft/recipe/"):
 			rel := strings.TrimPrefix(f.Name, "data/minecraft/recipe/")
 			recName := "minecraft:" + strings.TrimSuffix(path.Clean(rel), ".json")
-			recipeFiles = append(recipeFiles, rawRecipeEntry{name: recName, data: data})
+			var header struct {
+				Type string `json:"type"`
+			}
+			entry := recipePackEntry{name: recName, data: data}
+			if err := json.Unmarshal(data, &header); err != nil {
+				entry.headerErr = err
+			} else {
+				entry.rtype = canonicalResourceName(header.Type)
+				if !isPackRecipeType(entry.rtype) {
+					continue
+				}
+			}
+			recipeFiles = append(recipeFiles, entry)
 		}
 	}
 
-	resolvedTags := resolveAllItemTags(rawTags)
 	sort.Slice(recipeFiles, func(i, j int) bool { return recipeFiles[i].name < recipeFiles[j].name })
+	return &recipePack{
+		tags:    resolveAllItemTags(rawTags),
+		recipes: recipeFiles,
+	}, nil
+}
 
+var (
+	sharedRecipePackOnce sync.Once
+	sharedRecipePack     *recipePack
+	sharedRecipePackErr  error
+)
+
+// defaultRecipePack returns the singleton pack parsed from the embedded
+// recipe_data.zip; the archive is scanned at most once for all four books.
+func defaultRecipePack() (*recipePack, error) {
+	sharedRecipePackOnce.Do(func() {
+		sharedRecipePack, sharedRecipePackErr = loadRecipePack(embeddedRecipeData)
+	})
+	return sharedRecipePack, sharedRecipePackErr
+}
+
+func mustDefaultRecipePack(what string) *recipePack {
+	pack, err := defaultRecipePack()
+	if err != nil {
+		panic(fmt.Sprintf("server: loading embedded %s: %v", what, err))
+	}
+	return pack
+}
+
+func init() {
+	// Ensure vanilla item IDs from the embedded datapack are registered early
+	// so world.NewNamedItemStack resolves tools, sticks, ingots, and food items.
+	_ = DefaultRecipeBook()
+}
+
+// DefaultRecipeBook returns the singleton RecipeBook loaded from the embedded
+// vanilla 26.1.2 datapack archive.
+func DefaultRecipeBook() *RecipeBook {
+	defaultBookOnce.Do(func() {
+		pack := mustDefaultRecipePack("recipe datapack")
+		book, err := pack.buildRecipeBook()
+		if err != nil {
+			panic(fmt.Sprintf("server: loading embedded recipe datapack: %v", err))
+		}
+		defaultBook = book
+	})
+	return defaultBook
+}
+
+type rawTagFile struct {
+	Values []string `json:"values"`
+}
+
+type rawRecipeResult struct {
+	ID    string `json:"id"`
+	Count int32  `json:"count"`
+}
+
+type rawRecipeFile struct {
+	Type        string                     `json:"type"`
+	Category    string                     `json:"category"`
+	Group       string                     `json:"group"`
+	Key         map[string]json.RawMessage `json:"key"`
+	Pattern     []string                   `json:"pattern"`
+	Ingredients []json.RawMessage          `json:"ingredients"`
+	Result      rawRecipeResult            `json:"result"`
+}
+
+// LoadRecipeBookFromZip parses item IDs, item tags, and shaped/shapeless
+// crafting recipes from a zip archive structured like the vanilla datapack.
+func LoadRecipeBookFromZip(zipBytes []byte) (*RecipeBook, error) {
+	pack, err := loadRecipePack(zipBytes)
+	if err != nil {
+		return nil, err
+	}
+	return pack.buildRecipeBook()
+}
+
+func (p *recipePack) buildRecipeBook() (*RecipeBook, error) {
 	book := &RecipeBook{
-		tags:    resolvedTags,
-		recipes: make([]*CraftingRecipe, 0, len(recipeFiles)),
-		byName:  make(map[string]*CraftingRecipe, len(recipeFiles)),
+		tags:    p.tags,
+		recipes: make([]*CraftingRecipe, 0, len(p.recipes)),
+		byName:  make(map[string]*CraftingRecipe, len(p.recipes)),
 	}
 
-	for _, rf := range recipeFiles {
-		rec, ok, err := parseCraftingRecipe(rf.name, rf.data, resolvedTags)
+	for _, rf := range p.recipes {
+		if rf.headerErr != nil {
+			return nil, fmt.Errorf("recipe %s: %w", rf.name, rf.headerErr)
+		}
+		if rf.rtype != recipeTypeShaped && rf.rtype != recipeTypeShapeless {
+			continue
+		}
+		rec, ok, err := parseCraftingRecipe(rf.name, rf.data, p.tags)
 		if err != nil {
 			return nil, fmt.Errorf("recipe %s: %w", rf.name, err)
 		}
@@ -176,6 +324,7 @@ func LoadRecipeBookFromZip(zipBytes []byte) (*RecipeBook, error) {
 		book.recipes = append(book.recipes, rec)
 		book.byName[rec.Name] = rec
 	}
+	book.matchIndex = buildCraftMatchIndex(book.recipes)
 	return book, nil
 }
 
@@ -407,7 +556,12 @@ func (b *RecipeBook) MatchGrid(grid []world.ItemStack, width, height int) (world
 
 	minR, maxR := height, -1
 	minC, maxC := width, -1
-	var nonEmpty []world.ItemStack
+	var nonEmptyBuf [craftIndexMaxStacks]world.ItemStack
+	nonEmpty := nonEmptyBuf[:0]
+	// Resolved item IDs of nonEmpty, filled on first use by a shapeless
+	// candidate (len(nonEmpty) <= 9 whenever a shapeless recipe can match).
+	var idBuf [craftIndexMaxStacks]string
+	idsReady := false
 
 	for r := 0; r < height; r++ {
 		for c := 0; c < width; c++ {
@@ -437,8 +591,13 @@ func (b *RecipeBook) MatchGrid(grid []world.ItemStack, width, height int) (world
 	boxW := maxC - minC + 1
 	boxH := maxR - minR + 1
 
-	for _, rec := range b.recipes {
-		if rec.Type == "minecraft:crafting_shaped" {
+	candidates := b.recipes
+	if idx := b.matchIndex; idx != nil && boxW <= craftIndexMaxDim && boxH <= craftIndexMaxDim && len(nonEmpty) <= craftIndexMaxStacks {
+		candidates = idx.buckets[boxW][boxH][len(nonEmpty)]
+	}
+
+	for _, rec := range candidates {
+		if rec.Type == recipeTypeShaped {
 			if rec.Width != boxW || rec.Height != boxH {
 				continue
 			}
@@ -446,11 +605,17 @@ func (b *RecipeBook) MatchGrid(grid []world.ItemStack, width, height int) (world
 				(boxW > 1 && matchShapedBox(rec, grid, width, minR, minC, true)) {
 				return rec.Result, rec, true
 			}
-		} else if rec.Type == "minecraft:crafting_shapeless" {
+		} else if rec.Type == recipeTypeShapeless {
 			if len(rec.Ingredients) != len(nonEmpty) {
 				continue
 			}
-			if matchShapeless(rec.Ingredients, nonEmpty) {
+			if !idsReady {
+				for i := range nonEmpty {
+					idBuf[i] = nonEmpty[i].ResolvedID()
+				}
+				idsReady = true
+			}
+			if matchShapeless(rec.Ingredients, idBuf[:len(nonEmpty)]) {
 				return rec.Result, rec, true
 			}
 		}
@@ -475,27 +640,30 @@ func matchShapedBox(rec *CraftingRecipe, grid []world.ItemStack, gridW, minR, mi
 	return true
 }
 
-func matchShapeless(ings []Ingredient, stacks []world.ItemStack) bool {
-	var used [9]bool
-	var dfs func(idx int) bool
-	dfs = func(idx int) bool {
-		if idx == len(ings) {
+// matchShapeless reports whether every ingredient can be assigned a distinct
+// stack, where ids holds the resolved item ID of each non-empty stack. (A
+// non-empty stack satisfies an ingredient exactly when its ID is allowed.)
+func matchShapeless(ings []Ingredient, ids []string) bool {
+	var used [craftIndexMaxStacks]bool
+	return matchShapelessFrom(ings, ids, &used, 0)
+}
+
+func matchShapelessFrom(ings []Ingredient, ids []string, used *[craftIndexMaxStacks]bool, idx int) bool {
+	if idx == len(ings) {
+		return true
+	}
+	allowed := ings[idx].Allowed
+	for i := 0; i < len(ids); i++ {
+		if used[i] || !allowed[ids[i]] {
+			continue
+		}
+		used[i] = true
+		if matchShapelessFrom(ings, ids, used, idx+1) {
 			return true
 		}
-		ing := ings[idx]
-		for i := 0; i < len(stacks); i++ {
-			if used[i] || !ing.Matches(stacks[i]) {
-				continue
-			}
-			used[i] = true
-			if dfs(idx + 1) {
-				return true
-			}
-			used[i] = false
-		}
-		return false
+		used[i] = false
 	}
-	return dfs(0)
+	return false
 }
 
 // MatchCraftingGrid matches a 2x2 or 3x3 crafting grid against DefaultRecipeBook().

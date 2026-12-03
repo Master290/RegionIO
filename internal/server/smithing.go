@@ -1,16 +1,10 @@
 package server
 
 import (
-	"archive/zip"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"path"
-	"sort"
-	"strings"
 	"sync"
 
 	"regionio/internal/nbt"
@@ -642,8 +636,8 @@ var (
 // embedded vanilla 26.1.2 datapack archive.
 func DefaultSmithingBook() *SmithingBook {
 	defaultSmithingOnce.Do(func() {
-		_ = DefaultRecipeBook()
-		book, err := LoadSmithingBookFromZip(embeddedRecipeData)
+		pack := mustDefaultRecipePack("smithing recipes")
+		book, err := pack.buildSmithingBook()
 		if err != nil {
 			panic(fmt.Sprintf("server: loading embedded smithing recipes: %v", err))
 		}
@@ -672,75 +666,27 @@ type rawSmithingTrimFile struct {
 // `minecraft:smithing_trim` recipes from a zip archive structured like the
 // vanilla 26.1.2 datapack.
 func LoadSmithingBookFromZip(zipBytes []byte) (*SmithingBook, error) {
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	pack, err := loadRecipePack(zipBytes)
 	if err != nil {
 		return nil, err
 	}
+	return pack.buildSmithingBook()
+}
 
-	rawTags := make(map[string][]string, 256)
-	type rawEntry struct {
-		name string
-		data []byte
-	}
-	var recipeFiles []rawEntry
-
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".json") {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return nil, err
-		}
-
-		switch {
-		case f.Name == "data/minecraft/items.json":
-			var items map[string]int32
-			if err := json.Unmarshal(data, &items); err != nil {
-				return nil, fmt.Errorf("parsing items.json: %w", err)
-			}
-			world.RegisterItems(items)
-
-		case strings.HasPrefix(f.Name, "data/minecraft/tags/item/"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/tags/item/")
-			tagName := "minecraft:" + strings.TrimSuffix(rel, ".json")
-			var tf rawTagFile
-			if err := json.Unmarshal(data, &tf); err != nil {
-				return nil, fmt.Errorf("parsing item tag %s: %w", f.Name, err)
-			}
-			rawTags[tagName] = tf.Values
-
-		case strings.HasPrefix(f.Name, "data/minecraft/recipe/"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/recipe/")
-			recName := "minecraft:" + strings.TrimSuffix(path.Clean(rel), ".json")
-			recipeFiles = append(recipeFiles, rawEntry{name: recName, data: data})
-		}
-	}
-
-	resolvedTags := resolveAllItemTags(rawTags)
-	sort.Slice(recipeFiles, func(i, j int) bool { return recipeFiles[i].name < recipeFiles[j].name })
-
+func (p *recipePack) buildSmithingBook() (*SmithingBook, error) {
 	book := &SmithingBook{
 		transforms: make([]*SmithingTransformRecipe, 0, 16),
 		trims:      make([]*SmithingTrimRecipe, 0, 20),
 		byName:     make(map[string]any, 36),
 	}
 
-	for _, rf := range recipeFiles {
-		var header struct {
-			Type string `json:"type"`
+	for _, rf := range p.recipes {
+		if rf.headerErr != nil {
+			return nil, fmt.Errorf("smithing recipe %s: %w", rf.name, rf.headerErr)
 		}
-		if err := json.Unmarshal(rf.data, &header); err != nil {
-			return nil, fmt.Errorf("smithing recipe %s: %w", rf.name, err)
-		}
-		switch canonicalResourceName(header.Type) {
+		switch rf.rtype {
 		case "minecraft:smithing_transform":
-			rec, ok, err := parseSmithingTransformRecipe(rf.name, rf.data, resolvedTags)
+			rec, ok, err := parseSmithingTransformRecipe(rf.name, rf.data, p.tags)
 			if err != nil {
 				return nil, fmt.Errorf("smithing_transform %s: %w", rf.name, err)
 			}
@@ -749,7 +695,7 @@ func LoadSmithingBookFromZip(zipBytes []byte) (*SmithingBook, error) {
 				book.byName[rec.Name] = rec
 			}
 		case "minecraft:smithing_trim":
-			rec, ok, err := parseSmithingTrimRecipe(rf.name, rf.data, resolvedTags)
+			rec, ok, err := parseSmithingTrimRecipe(rf.name, rf.data, p.tags)
 			if err != nil {
 				return nil, fmt.Errorf("smithing_trim %s: %w", rf.name, err)
 			}

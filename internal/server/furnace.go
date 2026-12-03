@@ -1,17 +1,12 @@
 package server
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"path"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -67,9 +62,9 @@ var (
 // embedded vanilla 26.1.2 datapack archive.
 func DefaultSmeltingBook() *SmeltingBook {
 	defaultSmeltingOnce.Do(func() {
-		// Ensure DefaultRecipeBook has registered all item IDs from items.json.
-		_ = DefaultRecipeBook()
-		book, err := LoadSmeltingBookFromZip(embeddedRecipeData)
+		// The shared pack registers all item IDs from items.json while it loads.
+		pack := mustDefaultRecipePack("smelting recipes")
+		book, err := pack.buildSmeltingBook()
 		if err != nil {
 			panic(fmt.Sprintf("server: loading embedded smelting recipes: %v", err))
 		}
@@ -91,68 +86,31 @@ type rawCookingRecipeFile struct {
 // LoadSmeltingBookFromZip parses smelting, blasting, and smoking recipes and
 // builds the vanilla 26.1.2 fuel burn-time table from a datapack zip archive.
 func LoadSmeltingBookFromZip(zipBytes []byte) (*SmeltingBook, error) {
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	pack, err := loadRecipePack(zipBytes)
 	if err != nil {
 		return nil, err
 	}
+	return pack.buildSmeltingBook()
+}
 
-	rawTags := make(map[string][]string, 256)
-	type rawEntry struct {
-		name string
-		data []byte
-	}
-	var recipeFiles []rawEntry
-
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".json") {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return nil, err
-		}
-
-		switch {
-		case f.Name == "data/minecraft/items.json":
-			var items map[string]int32
-			if err := json.Unmarshal(data, &items); err != nil {
-				return nil, fmt.Errorf("parsing items.json: %w", err)
-			}
-			world.RegisterItems(items)
-
-		case strings.HasPrefix(f.Name, "data/minecraft/tags/item/"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/tags/item/")
-			tagName := "minecraft:" + strings.TrimSuffix(rel, ".json")
-			var tf rawTagFile
-			if err := json.Unmarshal(data, &tf); err != nil {
-				return nil, fmt.Errorf("parsing item tag %s: %w", f.Name, err)
-			}
-			rawTags[tagName] = tf.Values
-
-		case strings.HasPrefix(f.Name, "data/minecraft/recipe/"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/recipe/")
-			recName := "minecraft:" + strings.TrimSuffix(path.Clean(rel), ".json")
-			recipeFiles = append(recipeFiles, rawEntry{name: recName, data: data})
-		}
-	}
-
-	resolvedTags := resolveAllItemTags(rawTags)
-	sort.Slice(recipeFiles, func(i, j int) bool { return recipeFiles[i].name < recipeFiles[j].name })
-
+func (p *recipePack) buildSmeltingBook() (*SmeltingBook, error) {
 	book := &SmeltingBook{
 		recipes: make([]*SmeltingRecipe, 0, 128),
 		byName:  make(map[string]*SmeltingRecipe, 128),
 		byType:  make(map[string][]*SmeltingRecipe, 3),
-		fuels:   buildVanillaFuelTable(resolvedTags),
+		fuels:   buildVanillaFuelTable(p.tags),
 	}
 
-	for _, rf := range recipeFiles {
-		rec, ok, err := parseSmeltingRecipe(rf.name, rf.data, resolvedTags)
+	for _, rf := range p.recipes {
+		if rf.headerErr != nil {
+			return nil, fmt.Errorf("smelting recipe %s: %w", rf.name, rf.headerErr)
+		}
+		switch rf.rtype {
+		case "minecraft:smelting", "minecraft:blasting", "minecraft:smoking", "minecraft:campfire_cooking":
+		default:
+			continue
+		}
+		rec, ok, err := parseSmeltingRecipe(rf.name, rf.data, p.tags)
 		if err != nil {
 			return nil, fmt.Errorf("smelting recipe %s: %w", rf.name, err)
 		}

@@ -3,6 +3,7 @@ package server
 import (
 	"math"
 	"math/rand"
+	"sync"
 
 	"regionio/internal/world"
 )
@@ -206,12 +207,32 @@ func isSolidGroundBlock(state uint16) bool {
 	return !isPassableBlock(state) && !isHazardBlock(state)
 }
 
+// blockReader reads block states for the walkability helpers. With a nil memo
+// it reads straight through to the chunk cache; FindPath attaches a per-call
+// memo so the many overlapping neighbour probes of one search read each block
+// once instead of re-entering the cache for every probe.
+type blockReader struct {
+	chunks *world.Cache
+	memo   *blockMemo
+}
+
+func (r blockReader) get(x, y, z int) uint16 {
+	if r.memo != nil {
+		return r.memo.get(r.chunks, x, y, z)
+	}
+	return r.chunks.GetBlock(x, y, z)
+}
+
 func isColumnPassableAt(chunks *world.Cache, x, feetY, z int) bool {
-	if chunks == nil {
+	return isColumnPassableAtR(blockReader{chunks: chunks}, x, feetY, z)
+}
+
+func isColumnPassableAtR(r blockReader, x, feetY, z int) bool {
+	if r.chunks == nil {
 		return true
 	}
-	return isPassableBlock(chunks.GetBlock(x, feetY, z)) &&
-		isPassableBlock(chunks.GetBlock(x, feetY+1, z))
+	return isPassableBlock(r.get(x, feetY, z)) &&
+		isPassableBlock(r.get(x, feetY+1, z))
 }
 
 // resolveStepY determines the resulting feet-level Y when a mob at (fromX, fromY, fromZ)
@@ -219,7 +240,11 @@ func isColumnPassableAt(chunks *world.Cache, x, feetY, z int) bool {
 // stepping down up to maxDrop blocks onto solid non-hazard ground, or stepping
 // up 1 block when head clearance permits.
 func resolveStepY(chunks *world.Cache, fromX, fromY, fromZ, toX, toZ, maxDrop int) (int, bool) {
-	if chunks == nil {
+	return resolveStepYR(blockReader{chunks: chunks}, fromX, fromY, fromZ, toX, toZ, maxDrop)
+}
+
+func resolveStepYR(r blockReader, fromX, fromY, fromZ, toX, toZ, maxDrop int) (int, bool) {
+	if r.chunks == nil {
 		return fromY, true
 	}
 	if fromY <= world.MinY+1 || fromY >= world.MinY+world.WorldHeight-2 {
@@ -227,16 +252,16 @@ func resolveStepY(chunks *world.Cache, fromX, fromY, fromZ, toX, toZ, maxDrop in
 	}
 
 	// 1. Same height or step-down into (toX, toZ).
-	if isColumnPassableAt(chunks, toX, fromY, toZ) {
+	if isColumnPassableAtR(r, toX, fromY, toZ) {
 		for drop := 0; drop <= maxDrop; drop++ {
 			candFeetY := fromY - drop
 			if candFeetY <= world.MinY+1 {
 				break
 			}
-			if drop > 0 && !isPassableBlock(chunks.GetBlock(toX, candFeetY, toZ)) {
+			if drop > 0 && !isPassableBlock(r.get(toX, candFeetY, toZ)) {
 				break
 			}
-			floorState := chunks.GetBlock(toX, candFeetY-1, toZ)
+			floorState := r.get(toX, candFeetY-1, toZ)
 			if isHazardBlock(floorState) {
 				return 0, false
 			}
@@ -248,10 +273,10 @@ func resolveStepY(chunks *world.Cache, fromX, fromY, fromZ, toX, toZ, maxDrop in
 	}
 
 	// 2. Step-up 1 block onto (toX, fromY+1, toZ).
-	stepBlock := chunks.GetBlock(toX, fromY, toZ)
+	stepBlock := r.get(toX, fromY, toZ)
 	if isSolidGroundBlock(stepBlock) {
-		if isPassableBlock(chunks.GetBlock(fromX, fromY+2, fromZ)) &&
-			isColumnPassableAt(chunks, toX, fromY+1, toZ) {
+		if isPassableBlock(r.get(fromX, fromY+2, fromZ)) &&
+			isColumnPassableAtR(r, toX, fromY+1, toZ) {
 			return fromY + 1, true
 		}
 	}
@@ -263,7 +288,11 @@ func resolveStepY(chunks *world.Cache, fromX, fromY, fromZ, toX, toZ, maxDrop in
 // columns (fromX, fromZ) and (toX, toZ). Diagonal moves require both shared
 // cardinal columns to be passable and supported so mobs never clip corners.
 func canStepBetween(chunks *world.Cache, fromX, fromY, fromZ, toX, toZ int) (int, bool) {
-	nextY, ok := resolveStepY(chunks, fromX, fromY, fromZ, toX, toZ, MaxStepDownBlocks)
+	return canStepBetweenR(blockReader{chunks: chunks}, fromX, fromY, fromZ, toX, toZ)
+}
+
+func canStepBetweenR(r blockReader, fromX, fromY, fromZ, toX, toZ int) (int, bool) {
+	nextY, ok := resolveStepYR(r, fromX, fromY, fromZ, toX, toZ, MaxStepDownBlocks)
 	if !ok {
 		return 0, false
 	}
@@ -274,14 +303,14 @@ func canStepBetween(chunks *world.Cache, fromX, fromY, fromZ, toX, toZ int) (int
 		if nextY > fromY {
 			return 0, false
 		}
-		if !isColumnPassableAt(chunks, fromX+dx, fromY, fromZ) ||
-			!isColumnPassableAt(chunks, fromX, fromY, fromZ+dz) {
+		if !isColumnPassableAtR(r, fromX+dx, fromY, fromZ) ||
+			!isColumnPassableAtR(r, fromX, fromY, fromZ+dz) {
 			return 0, false
 		}
-		if _, ok1 := resolveStepY(chunks, fromX, fromY, fromZ, fromX+dx, fromZ, MaxStepDownBlocks); !ok1 {
+		if _, ok1 := resolveStepYR(r, fromX, fromY, fromZ, fromX+dx, fromZ, MaxStepDownBlocks); !ok1 {
 			return 0, false
 		}
-		if _, ok2 := resolveStepY(chunks, fromX, fromY, fromZ, fromX, fromZ+dz, MaxStepDownBlocks); !ok2 {
+		if _, ok2 := resolveStepYR(r, fromX, fromY, fromZ, fromX, fromZ+dz, MaxStepDownBlocks); !ok2 {
 			return 0, false
 		}
 	}
@@ -362,6 +391,194 @@ func pathHeuristic(x, y, z, gx, gy, gz int) float64 {
 	return (maxXZ - minXZ) + minXZ*math.Sqrt2 + dy*0.5
 }
 
+const (
+	// blockMemoSlots is the (power-of-two) size of the per-search block-state
+	// memo. At most half of it is ever filled; once full, lookups simply read
+	// through to the chunk cache again, so the memo never changes a result.
+	blockMemoSlots = 4096
+	blockMemoMask  = blockMemoSlots - 1
+
+	// Scratch buffers that grew beyond these capacities (only possible with an
+	// unusually large maxNodes) are dropped instead of being pooled.
+	pathPoolMaxNodes = 2048
+	pathPoolMaxOpen  = 8192
+	pathPoolMaxTable = 8192
+)
+
+type blockMemoSlot struct {
+	x, y, z int32
+	gen     uint32
+	state   uint16
+}
+
+// blockMemo memoizes chunk-cache block reads for the duration of one FindPath
+// search. Slots are invalidated by bumping gen rather than by clearing the
+// table, so reuse costs O(1); the table is cleared outright only if the
+// generation counter wraps.
+type blockMemo struct {
+	slots [blockMemoSlots]blockMemoSlot
+	gen   uint32
+	count int
+}
+
+func (m *blockMemo) reset() {
+	m.gen++
+	m.count = 0
+	if m.gen == 0 {
+		clear(m.slots[:])
+		m.gen = 1
+	}
+}
+
+func (m *blockMemo) get(chunks *world.Cache, x, y, z int) uint16 {
+	x32, y32, z32 := int32(x), int32(y), int32(z)
+	if int(x32) != x || int(y32) != y || int(z32) != z {
+		return chunks.GetBlock(x, y, z)
+	}
+	h := uint64(uint32(x32))*0x9E3779B97F4A7C15 ^ uint64(uint32(y32))*0xC2B2AE3D27D4EB4F ^ uint64(uint32(z32))*0x165667B19E3779F9
+	pos := uint32(h^(h>>32)) & blockMemoMask
+	for {
+		slot := &m.slots[pos]
+		if slot.gen != m.gen {
+			state := chunks.GetBlock(x, y, z)
+			if m.count < blockMemoSlots/2 {
+				*slot = blockMemoSlot{x: x32, y: y32, z: z32, gen: m.gen, state: state}
+				m.count++
+			}
+			return state
+		}
+		if slot.x == x32 && slot.y == y32 && slot.z == z32 {
+			return slot.state
+		}
+		pos = (pos + 1) & blockMemoMask
+	}
+}
+
+// openEntry is one binary-heap record in the A* open set. The heap orders by
+// (f, idx) so ties pop the lowest node index first, exactly like the linear
+// "first node with the strictly smallest f" scan it replaces.
+type openEntry struct {
+	f   float64
+	idx int32
+}
+
+func openLess(a, b openEntry) bool {
+	return a.f < b.f || (a.f == b.f && a.idx < b.idx)
+}
+
+// pathScratch holds every reusable buffer of one A* search. Instances are
+// owned by exactly one FindPath call at a time (sync.Pool hands out unique
+// ownership), so no locking is needed.
+type pathScratch struct {
+	nodes []astarNode
+	open  []openEntry
+	// table is an open-addressing hash from (x, y, z) to node index + 1
+	// (0 = empty). tab is the active power-of-two prefix; it is all zero
+	// between searches.
+	table    []int32
+	tab      []int32
+	tabMask  uint32
+	tabInUse bool
+	memo     blockMemo
+}
+
+var pathScratchPool = sync.Pool{New: func() any { return new(pathScratch) }}
+
+func acquirePathScratch(maxNodes int) *pathScratch {
+	s := pathScratchPool.Get().(*pathScratch)
+	nodeCap := maxNodes * 2
+	if cap(s.nodes) < nodeCap {
+		s.nodes = make([]astarNode, 0, nodeCap)
+	}
+	size := 16
+	for size < nodeCap*2 {
+		size <<= 1
+	}
+	if len(s.table) < size {
+		s.table = make([]int32, size)
+	}
+	s.tab = s.table[:size]
+	s.tabMask = uint32(size - 1)
+	s.tabInUse = true
+	s.memo.reset()
+	return s
+}
+
+func (s *pathScratch) release() {
+	if s.tabInUse {
+		clear(s.tab)
+		s.tabInUse = false
+	}
+	s.tab = nil
+	clear(s.nodes[:cap(s.nodes)][:len(s.nodes)])
+	s.nodes = s.nodes[:0]
+	s.open = s.open[:0]
+	if cap(s.nodes) > pathPoolMaxNodes || cap(s.open) > pathPoolMaxOpen || len(s.table) > pathPoolMaxTable {
+		return
+	}
+	pathScratchPool.Put(s)
+}
+
+func tabHash(x, y, z int) uint32 {
+	h := uint64(int64(x))*0x9E3779B97F4A7C15 ^ uint64(int64(y))*0xC2B2AE3D27D4EB4F ^ uint64(int64(z))*0x165667B19E3779F9
+	return uint32(h ^ (h >> 32))
+}
+
+// lookup returns the table slot for (x, y, z) and the node index stored there,
+// or -1 when the position has not been discovered yet (slot is then the empty
+// slot to insert into).
+func (s *pathScratch) lookup(x, y, z int) (slot uint32, idx int) {
+	slot = tabHash(x, y, z) & s.tabMask
+	for {
+		v := s.tab[slot]
+		if v == 0 {
+			return slot, -1
+		}
+		n := &s.nodes[v-1]
+		if n.x == x && n.y == y && n.z == z {
+			return slot, int(v - 1)
+		}
+		slot = (slot + 1) & s.tabMask
+	}
+}
+
+func (s *pathScratch) pushOpen(e openEntry) {
+	s.open = append(s.open, e)
+	i := len(s.open) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !openLess(s.open[i], s.open[parent]) {
+			break
+		}
+		s.open[i], s.open[parent] = s.open[parent], s.open[i]
+		i = parent
+	}
+}
+
+func (s *pathScratch) popOpen() openEntry {
+	top := s.open[0]
+	last := len(s.open) - 1
+	s.open[0] = s.open[last]
+	s.open = s.open[:last]
+	i := 0
+	for {
+		l := 2*i + 1
+		if l >= last {
+			break
+		}
+		m := l
+		if r := l + 1; r < last && openLess(s.open[r], s.open[l]) {
+			m = r
+		}
+		if !openLess(s.open[m], s.open[i]) {
+			break
+		}
+		s.open[i], s.open[m] = s.open[m], s.open[i]
+		i = m
+	}
+	return top
+}
+
 // FindPath computes a bounded A* path of block coordinates from
 // (startX, startY, startZ) toward (goalX, goalY, goalZ). If the exact goal is
 // unreachable within maxNodes expansions, FindPath returns the path to the
@@ -374,11 +591,15 @@ func FindPath(chunks *world.Cache, startX, startY, startZ, goalX, goalY, goalZ, 
 		maxNodes = MaxPathSearchNodes
 	}
 
-	nodes := make([]astarNode, 0, maxNodes)
-	indexByPos := make(map[[3]int]int, maxNodes)
+	s := acquirePathScratch(maxNodes)
+	defer s.release()
+	reader := blockReader{chunks: chunks}
+	if chunks != nil {
+		reader.memo = &s.memo
+	}
 
 	startH := pathHeuristic(startX, startY, startZ, goalX, goalY, goalZ)
-	nodes = append(nodes, astarNode{
+	s.nodes = append(s.nodes, astarNode{
 		x:      startX,
 		y:      startY,
 		z:      startZ,
@@ -387,27 +608,33 @@ func FindPath(chunks *world.Cache, startX, startY, startZ, goalX, goalY, goalZ, 
 		f:      startH,
 		parent: -1,
 	})
-	indexByPos[[3]int{startX, startY, startZ}] = 0
+	startSlot, _ := s.lookup(startX, startY, startZ)
+	s.tab[startSlot] = 1
+	s.pushOpen(openEntry{f: startH, idx: 0})
 
 	bestIdx := 0
 	bestH := startH
 	expanded := 0
 
 	for expanded < maxNodes {
+		// Pop the open node with the smallest (f, index). Entries made stale
+		// by a later f improvement (or by closing the node) are skipped.
 		currIdx := -1
-		currF := math.MaxFloat64
-		for i := range nodes {
-			if !nodes[i].closed && nodes[i].f < currF {
-				currF = nodes[i].f
-				currIdx = i
+		for len(s.open) > 0 {
+			e := s.popOpen()
+			n := &s.nodes[e.idx]
+			if n.closed || e.f != n.f {
+				continue
 			}
+			currIdx = int(e.idx)
+			break
 		}
 		if currIdx < 0 {
 			break
 		}
 
-		curr := nodes[currIdx]
-		nodes[currIdx].closed = true
+		curr := s.nodes[currIdx]
+		s.nodes[currIdx].closed = true
 		expanded++
 
 		if curr.h < bestH-1e-4 {
@@ -422,7 +649,7 @@ func FindPath(chunks *world.Cache, startX, startY, startZ, goalX, goalY, goalZ, 
 		for _, dir := range neighborDirs {
 			nx := curr.x + dir[0]
 			nz := curr.z + dir[2]
-			ny, ok := canStepBetween(chunks, curr.x, curr.y, curr.z, nx, nz)
+			ny, ok := canStepBetweenR(reader, curr.x, curr.y, curr.z, nx, nz)
 			if !ok {
 				continue
 			}
@@ -435,22 +662,24 @@ func FindPath(chunks *world.Cache, startX, startY, startZ, goalX, goalY, goalZ, 
 				stepCost += 0.5
 			}
 			tentativeG := curr.g + stepCost
-			key := [3]int{nx, ny, nz}
 
-			if existingIdx, exists := indexByPos[key]; exists {
-				if !nodes[existingIdx].closed && tentativeG < nodes[existingIdx].g {
-					nodes[existingIdx].g = tentativeG
-					nodes[existingIdx].f = tentativeG + nodes[existingIdx].h
-					nodes[existingIdx].parent = currIdx
+			slot, existingIdx := s.lookup(nx, ny, nz)
+			if existingIdx >= 0 {
+				n := &s.nodes[existingIdx]
+				if !n.closed && tentativeG < n.g {
+					n.g = tentativeG
+					n.f = tentativeG + n.h
+					n.parent = currIdx
+					s.pushOpen(openEntry{f: n.f, idx: int32(existingIdx)})
 				}
 				continue
 			}
-			if len(nodes) >= maxNodes*2 {
+			if len(s.nodes) >= maxNodes*2 {
 				continue
 			}
 			h := pathHeuristic(nx, ny, nz, goalX, goalY, goalZ)
-			newIdx := len(nodes)
-			nodes = append(nodes, astarNode{
+			newIdx := len(s.nodes)
+			s.nodes = append(s.nodes, astarNode{
 				x:      nx,
 				y:      ny,
 				z:      nz,
@@ -459,7 +688,8 @@ func FindPath(chunks *world.Cache, startX, startY, startZ, goalX, goalY, goalZ, 
 				f:      tentativeG + h,
 				parent: currIdx,
 			})
-			indexByPos[key] = newIdx
+			s.tab[slot] = int32(newIdx + 1)
+			s.pushOpen(openEntry{f: tentativeG + h, idx: int32(newIdx)})
 		}
 	}
 
@@ -467,18 +697,18 @@ func FindPath(chunks *world.Cache, startX, startY, startZ, goalX, goalY, goalZ, 
 		return nil
 	}
 
-	var rev []PathNode
-	for idx := bestIdx; idx > 0; idx = nodes[idx].parent {
-		n := nodes[idx]
-		rev = append(rev, PathNode{X: n.x, Y: n.y, Z: n.z})
-		if len(rev) >= MaxPathWaypoints {
-			break
-		}
+	n := 0
+	for idx := bestIdx; idx > 0 && n < MaxPathWaypoints; idx = s.nodes[idx].parent {
+		n++
 	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
+	out := make([]PathNode, n)
+	i := n - 1
+	for idx := bestIdx; i >= 0; idx = s.nodes[idx].parent {
+		nd := &s.nodes[idx]
+		out[i] = PathNode{X: nd.x, Y: nd.y, Z: nd.z}
+		i--
 	}
-	return rev
+	return out
 }
 
 func (t *EntityTracker) mobStateFor(id int32, tickID uint64) *mobMemory {

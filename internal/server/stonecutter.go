@@ -1,16 +1,10 @@
 package server
 
 import (
-	"archive/zip"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"path"
-	"sort"
-	"strings"
 	"sync"
 
 	"regionio/internal/protocol"
@@ -64,8 +58,8 @@ var (
 // embedded vanilla 26.1.2 datapack archive.
 func DefaultStonecutterBook() *StonecutterBook {
 	defaultStonecutterOnce.Do(func() {
-		_ = DefaultRecipeBook()
-		book, err := LoadStonecutterBookFromZip(embeddedRecipeData)
+		pack := mustDefaultRecipePack("stonecutting recipes")
+		book, err := pack.buildStonecutterBook()
 		if err != nil {
 			panic(fmt.Sprintf("server: loading embedded stonecutting recipes: %v", err))
 		}
@@ -84,66 +78,27 @@ type rawStonecuttingRecipeFile struct {
 // LoadStonecutterBookFromZip parses all `minecraft:stonecutting` recipes from
 // a zip archive structured like the vanilla 26.1.2 datapack.
 func LoadStonecutterBookFromZip(zipBytes []byte) (*StonecutterBook, error) {
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	pack, err := loadRecipePack(zipBytes)
 	if err != nil {
 		return nil, err
 	}
+	return pack.buildStonecutterBook()
+}
 
-	rawTags := make(map[string][]string, 256)
-	type rawEntry struct {
-		name string
-		data []byte
-	}
-	var recipeFiles []rawEntry
-
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || !strings.HasSuffix(f.Name, ".json") {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return nil, err
-		}
-
-		switch {
-		case f.Name == "data/minecraft/items.json":
-			var items map[string]int32
-			if err := json.Unmarshal(data, &items); err != nil {
-				return nil, fmt.Errorf("parsing items.json: %w", err)
-			}
-			world.RegisterItems(items)
-
-		case strings.HasPrefix(f.Name, "data/minecraft/tags/item/"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/tags/item/")
-			tagName := "minecraft:" + strings.TrimSuffix(rel, ".json")
-			var tf rawTagFile
-			if err := json.Unmarshal(data, &tf); err != nil {
-				return nil, fmt.Errorf("parsing item tag %s: %w", f.Name, err)
-			}
-			rawTags[tagName] = tf.Values
-
-		case strings.HasPrefix(f.Name, "data/minecraft/recipe/"):
-			rel := strings.TrimPrefix(f.Name, "data/minecraft/recipe/")
-			recName := "minecraft:" + strings.TrimSuffix(path.Clean(rel), ".json")
-			recipeFiles = append(recipeFiles, rawEntry{name: recName, data: data})
-		}
-	}
-
-	resolvedTags := resolveAllItemTags(rawTags)
-	sort.Slice(recipeFiles, func(i, j int) bool { return recipeFiles[i].name < recipeFiles[j].name })
-
+func (p *recipePack) buildStonecutterBook() (*StonecutterBook, error) {
 	book := &StonecutterBook{
 		recipes: make([]*StonecuttingRecipe, 0, 275),
 		byName:  make(map[string]*StonecuttingRecipe, 275),
 	}
 
-	for _, rf := range recipeFiles {
-		rec, ok, err := parseStonecuttingRecipe(rf.name, rf.data, resolvedTags)
+	for _, rf := range p.recipes {
+		if rf.headerErr != nil {
+			return nil, fmt.Errorf("stonecutting recipe %s: %w", rf.name, rf.headerErr)
+		}
+		if rf.rtype != "minecraft:stonecutting" {
+			continue
+		}
+		rec, ok, err := parseStonecuttingRecipe(rf.name, rf.data, p.tags)
 		if err != nil {
 			return nil, fmt.Errorf("stonecutting recipe %s: %w", rf.name, err)
 		}
