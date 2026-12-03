@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: verify-linux-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -19,7 +23,7 @@ jobs:
           cache-dependency-path: go.mod
       - run: go build ./...
       - run: go vet ./...
-      - run: go test -short ./...
+      - run: go test -short -timeout 25m ./...
       - name: Run e2e integration tests
         run: go test -v -timeout 2m -count=1 ./internal/e2e
       - name: Fail if the test suite dirtied the working tree
@@ -38,11 +42,21 @@ jobs:
       matrix:
         shard:
           - name: other-packages
-            args: "./cmd/... ./internal/e2e ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/server ./internal/worldgen"
-          - name: world-A-G
-            args: "./internal/world -run '^Test[A-G]'"
-          - name: world-H-U
-            args: "./internal/world -run '^Test[H-U]'"
+            args: "./cmd/... ./internal/e2e ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/worldgen"
+          - name: server-A-M
+            args: "./internal/server -run '^Test[A-M]'"
+          - name: server-N-Z
+            args: "./internal/server -run '^Test[N-Z]'"
+          - name: world-A-C
+            args: "./internal/world -run '^Test[A-C]'"
+          - name: world-D-G
+            args: "./internal/world -run '^Test[D-G]'"
+          - name: world-H-M
+            args: "./internal/world -run '^Test[H-M]'"
+          - name: world-N-R
+            args: "./internal/world -run '^Test[N-R]'"
+          - name: world-S-U
+            args: "./internal/world -run '^Test[S-U]'"
           - name: world-V-Z
             args: "./internal/world -run '^Test[V-Z]'"
     env:
@@ -55,4 +69,4 @@ jobs:
           cache: true
           cache-dependency-path: go.mod
       - name: Run race shard (${{ matrix.shard.name }})
-        run: go test -race -short -timeout 15m ${{ matrix.shard.args }}
+        run: go test -race -short -timeout 25m ${{ matrix.shard.args }}

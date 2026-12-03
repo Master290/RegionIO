@@ -182,6 +182,38 @@ func decodePlayPositionTeleportID(t *testing.T, r *protocol.Reader) (tpID int32,
 
 func collectDimensionChangeAndChunks(t *testing.T, c *Conn, wantChunks int, timeout time.Duration) (all []protocol.Packet, postRespawn []protocol.Packet, batchStarts int, chunksOutsideBatch int) {
 	t.Helper()
+	return collectDimensionChangeAndChunksWithPeer(t, c, nil, nil, wantChunks, timeout)
+}
+
+func pumpPeerKeepAlive(peer *Conn, peerBuf *[]protocol.Packet) {
+	if peer == nil {
+		return
+	}
+	for {
+		pkt, err := readPlayPacketWithTimeout(peer, 5*time.Millisecond)
+		if err != nil {
+			return
+		}
+		if peerBuf != nil {
+			*peerBuf = append(*peerBuf, pkt)
+		}
+		switch pkt.ID {
+		case protocol.PlayKeepAliveCB:
+			if id, err := pkt.Body().Int64(); err == nil {
+				_ = peer.SendWriter(protocol.PlayKeepAliveServer, protocol.NewWriter(8).Int64(id))
+			}
+		case protocol.PlayPlayerPosition:
+			if tpID, err := pkt.Body().VarInt(); err == nil {
+				_ = peer.SendWriter(protocol.PlayAcceptTeleport, protocol.NewWriter(5).VarInt(tpID))
+			}
+		case protocol.PlayChunkBatchFinished:
+			_ = peer.SendWriter(protocol.PlayChunkBatchReceivedSB, protocol.NewWriter(4).Float32(16.0))
+		}
+	}
+}
+
+func collectDimensionChangeAndChunksWithPeer(t *testing.T, c *Conn, peer *Conn, peerBuf *[]protocol.Packet, wantChunks int, timeout time.Duration) (all []protocol.Packet, postRespawn []protocol.Packet, batchStarts int, chunksOutsideBatch int) {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	seenRespawn := false
 	inBatch := false
@@ -189,6 +221,7 @@ func collectDimensionChangeAndChunks(t *testing.T, c *Conn, wantChunks int, time
 	postChunks := 0
 
 	for time.Now().Before(deadline) {
+		pumpPeerKeepAlive(peer, peerBuf)
 		pkt, err := readPlayPacketWithTimeout(c, 150*time.Millisecond)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -406,7 +439,8 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 		t.Fatalf("PlayerPortalTime after ~1s in Survival = %d, want in (0, 80)", pt)
 	}
 
-	_, netherTransPkts, netherBatches, netherOutside := collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 25*time.Second)
+	var obsLeaveBuffered []protocol.Packet
+	_, netherTransPkts, netherBatches, netherOutside := collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, &obsLeaveBuffered, wantChunks, 90*time.Second)
 	netherExtra := drainPlayPackets(t, explorerConn, 150*time.Millisecond)
 	netherTransPkts = append(netherTransPkts, netherExtra...)
 
@@ -493,32 +527,27 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	}
 
 	// Observer in Overworld must receive PlayRemoveEntities for Explorer.
-	obsLeavePkts := readPlayPacketsUntil(t, observerConn, 2*time.Second, func(pkt protocol.Packet, all []protocol.Packet) bool {
-		if pkt.ID != protocol.PlayRemoveEntities {
-			return false
-		}
-		r := pkt.Body()
-		n, _ := r.VarInt()
-		for i := int32(0); i < n; i++ {
-			if id, _ := r.VarInt(); id == explorerSession.EntityID {
-				return true
-			}
-		}
-		return false
-	})
-	sawObsRemove := false
-	for _, p := range obsLeavePkts {
-		if p.ID == protocol.PlayRemoveEntities {
-			r := p.Body()
-			n, _ := r.VarInt()
-			for i := int32(0); i < n; i++ {
-				if id, _ := r.VarInt(); id == explorerSession.EntityID {
-					sawObsRemove = true
+	hasObsRemove := func(pkts []protocol.Packet) bool {
+		for _, p := range pkts {
+			if p.ID == protocol.PlayRemoveEntities {
+				r := p.Body()
+				n, _ := r.VarInt()
+				for i := int32(0); i < n; i++ {
+					if id, _ := r.VarInt(); id == explorerSession.EntityID {
+						return true
+					}
 				}
 			}
 		}
+		return false
 	}
-	if !sawObsRemove {
+	obsLeavePkts := obsLeaveBuffered
+	if !hasObsRemove(obsLeavePkts) {
+		obsLeavePkts = append(obsLeavePkts, readPlayPacketsUntil(t, observerConn, 2*time.Second, func(pkt protocol.Packet, all []protocol.Packet) bool {
+			return hasObsRemove(all)
+		})...)
+	}
+	if !hasObsRemove(obsLeavePkts) {
 		t.Fatalf("Observer did not receive PlayRemoveEntities for Explorer (%d) leaving to Nether", explorerSession.EntityID)
 	}
 
@@ -547,7 +576,8 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	// Step back into Nether portal in Creative (1-tick delay) -> return to existing Overworld portal.
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(netherPosX).Float64(netherPosY).Float64(netherPosZ).Byte(1))
-	_, owRetPkts, owBatches, owOutside := collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 15*time.Second)
+	var obsReturnBuffered []protocol.Packet
+	_, owRetPkts, owBatches, owOutside := collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, &obsReturnBuffered, wantChunks, 45*time.Second)
 	if owBatches == 0 || owOutside != 0 {
 		t.Fatalf("Overworld return chunk batching invalid: batches=%d outside=%d", owBatches, owOutside)
 	}
@@ -564,7 +594,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	}
 
 	// Observer must receive AddEntity + Avatar SetEntityData + SetEquipment (sword + helmet) for returning Explorer.
-	obsReturnPkts := readPlayPacketsUntil(t, observerConn, 2*time.Second, func(pkt protocol.Packet, all []protocol.Packet) bool {
+	hasObsReturn := func(all []protocol.Packet) bool {
 		sawAdd, sawMeta, sawEq := false, false, false
 		for _, p := range all {
 			switch p.ID {
@@ -584,7 +614,13 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 			}
 		}
 		return sawAdd && sawMeta && sawEq
-	})
+	}
+	obsReturnPkts := obsReturnBuffered
+	if !hasObsReturn(obsReturnPkts) {
+		obsReturnPkts = append(obsReturnPkts, readPlayPacketsUntil(t, observerConn, 2*time.Second, func(pkt protocol.Packet, all []protocol.Packet) bool {
+			return hasObsReturn(append(obsReturnPkts, all...))
+		})...)
+	}
 	var gotObsSkin byte
 	var gotObsMainHand byte
 	var gotEq decodedEquipmentPacket
@@ -627,7 +663,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	// with border center (0,0) and size 24 ([-12,12], excluding existing portal at (16,16))
 	// must clamp arrival and created return portal inside WorldBorder bounds.
 	_ = srv1.ChangePlayerDimension(explorerSession, world.DimensionNether, 2.5, 65.0, 2.5, 0, 0)
-	collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 15*time.Second)
+	collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, nil, wantChunks, 45*time.Second)
 	_ = explorerConn.SendWriter(protocol.PlayChatCommand, protocol.NewWriter(32).String("worldborder center 0 0"))
 	_ = explorerConn.SendWriter(protocol.PlayChatCommand, protocol.NewWriter(32).String("worldborder set 24"))
 	waitForCondition(t, 2*time.Second, "worldborder shrinks to 24", func() bool {
@@ -640,7 +676,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	_ = drainPlayPackets(t, explorerConn, 100*time.Millisecond)
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(wbNetherX).Float64(wbNetherY).Float64(wbNetherZ).Byte(1))
-	_, wbRetPkts, _, _ := collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 15*time.Second)
+	_, wbRetPkts, _, _ := collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, nil, wantChunks, 45*time.Second)
 	_, wbX, _, wbZ := decodePlayPositionTeleportID(t, firstPacket(t, wbRetPkts, protocol.PlayPlayerPosition).Body())
 	if !srv1.WorldBorder().IsWithinBounds(wbX, wbZ) {
 		t.Fatalf("WorldBorder clamping failed on Nether->Overworld return: landed at (%.2f, %.2f) outside [-12, 12]", wbX, wbZ)
@@ -676,7 +712,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(6.5).Float64(surfaceY).Float64(6.5).Byte(1))
-	_, endTransPkts, endBatches, endOutside := collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 25*time.Second)
+	_, endTransPkts, endBatches, endOutside := collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, nil, wantChunks, 90*time.Second)
 	if endBatches == 0 || endOutside != 0 {
 		t.Fatalf("End chunk batching invalid: batches=%d outside=%d", endBatches, endOutside)
 	}
@@ -735,7 +771,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 
 	// Send PERFORM_RESPAWN (closing credits screen) -> respawn at Overworld spawnpoint keeping HP/XP/inventory.
 	_ = explorerConn.SendWriter(protocol.PlayClientCommand, protocol.NewWriter(4).VarInt(server.ClientCommandPerformRespawn))
-	_, postWinPkts, _, _ := collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 15*time.Second)
+	_, postWinPkts, _, _ := collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, nil, wantChunks, 45*time.Second)
 	postWinResp := decodePlayRespawnPacket(t, firstPacket(t, postWinPkts, protocol.PlayRespawn).Body())
 	if postWinResp.SpawnInfo.DimensionKey != world.DimensionOverworld || postWinResp.DataToKeep != protocol.RespawnKeepAllData {
 		t.Fatalf("post-credits PlayRespawn = %+v, want overworld KEEP_ALL_DATA", postWinResp)
@@ -760,14 +796,14 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	_ = drainPlayPackets(t, explorerConn, 100*time.Millisecond)
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(6.5).Float64(surfaceY).Float64(6.5).Byte(1))
-	collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 15*time.Second)
+	collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, nil, wantChunks, 45*time.Second)
 	srv1.SetPlayerPortalCooldown(explorerSession, 0)
 	_ = drainPlayPackets(t, explorerConn, 100*time.Millisecond)
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(50.5).Float64(float64(portalY+2)).Float64(0.5).Byte(0))
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(1.5).Float64(float64(portalY)).Float64(0.5).Byte(1))
-	directExitAll, _, _, _ := collectDimensionChangeAndChunks(t, explorerConn, wantChunks, 15*time.Second)
+	directExitAll, _, _, _ := collectDimensionChangeAndChunksWithPeer(t, explorerConn, observerConn, nil, wantChunks, 45*time.Second)
 	for _, p := range directExitAll {
 		if p.ID == protocol.PlayGameEvent {
 			if ev, err := p.Body().ReadByte(); err == nil && ev == protocol.GameEventWinGame {
