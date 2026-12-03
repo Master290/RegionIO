@@ -672,8 +672,12 @@ func (l *Loader) loadSurfaceRuleSetFrom(file string, minY, height int) (*Surface
 	if err := l.readJSON(file, &doc); err != nil {
 		return nil, err
 	}
+	return l.parseSurfaceRuleSet(doc.SurfaceRule, minY, height)
+}
+
+func (l *Loader) parseSurfaceRuleSet(raw json.RawMessage, minY, height int) (*SurfaceRuleSet, error) {
 	p := &surfaceParser{loader: l, minY: minY, height: height, noiseSlots: map[string]int{}}
-	root, err := p.parseRule(doc.SurfaceRule)
+	root, err := p.parseRule(raw)
 	if err != nil {
 		return nil, err
 	}

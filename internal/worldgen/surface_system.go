@@ -74,22 +74,17 @@ func (s *SurfaceSampler) ErodedBadlandsExtension(col []uint16, blockX, blockZ, t
 	if j > maxY {
 		j = maxY
 	}
-	const (
-		stateAir   uint16 = 0
-		stateStone uint16 = 1
-		stateWater uint16 = 86
-	)
 	for k := j; k >= minY; k-- {
 		state := col[k-minY]
-		if state == stateStone {
+		if state == blockStone {
 			break
 		}
-		if state == stateWater {
+		if state == blockWater {
 			return topIdx, false
 		}
 	}
-	for k := j; k >= minY && col[k-minY] == stateAir; k-- {
-		col[k-minY] = stateStone
+	for k := j; k >= minY && col[k-minY] == blockAir; k-- {
+		col[k-minY] = blockStone
 		changed = true
 	}
 	if changed && j-minY > topIdx {
@@ -138,26 +133,20 @@ func (s *SurfaceSampler) FrozenOceanExtension(col []uint16, minSurfaceLevel int,
 		startY = maxY
 	}
 	floorY := max(minSurfaceLevel, minY)
-	const (
-		stateAir       uint16 = 0
-		stateWater     uint16 = 86
-		stateSnowBlock uint16 = 6928
-		statePackedIce uint16 = 12914
-	)
 	for n := startY; n >= floorY; n-- {
 		state := col[n-minY]
 		place := false
-		if state == stateAir && n < int(j) && random.NextDouble() > 0.01 {
+		if state == blockAir && n < int(j) && random.NextDouble() > 0.01 {
 			place = true
-		} else if state == stateWater && n > int(g) && n < seaLevel && g != 0.0 && random.NextDouble() > 0.15 {
+		} else if state == blockWater && n > int(g) && n < seaLevel && g != 0.0 && random.NextDouble() > 0.15 {
 			place = true
 		}
 		if place {
 			if m <= k && n > l {
-				col[n-minY] = stateSnowBlock
+				col[n-minY] = blockSnowBlock
 				m++
 			} else {
-				col[n-minY] = statePackedIce
+				col[n-minY] = blockPackedIce
 			}
 		}
 	}

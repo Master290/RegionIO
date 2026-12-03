@@ -75,10 +75,34 @@ func (od *OverworldDensity) SurfaceRule() (*SurfaceRuleSet, error) {
 	return od.surfaceRule, od.surfaceRuleErr
 }
 
-// LoadOverworldFinalDensity builds the overworld final_density function for the
-// given world seed.
-func LoadOverworldFinalDensity(seed int64) (*OverworldDensity, error) {
-	l := &Loader{rs: NewRandomState(seed), dfCache: make(map[string]DensityFunction)}
+type surfaceNoiseMode uint8
+
+const (
+	surfaceNoiseNone surfaceNoiseMode = iota
+	surfaceNoiseBasic
+	surfaceNoiseOverworld
+)
+
+type dimensionDensitySpec struct {
+	settingsPath      string
+	errPrefix         string
+	legacyRandom      bool
+	parseSpawnTargets bool
+	surfaceNoises     surfaceNoiseMode
+}
+
+// loadDimensionDensity parses a dimension's noise settings JSON (router,
+// bounds, optional spawn targets, optional surface noises, and surface rule
+// set) into an OverworldDensity.
+func loadDimensionDensity(seed int64, spec dimensionDensitySpec) (*OverworldDensity, error) {
+	var rs *RandomState
+	if spec.legacyRandom {
+		rs = NewLegacyRandomState(seed)
+	} else {
+		rs = NewRandomState(seed)
+	}
+	l := &Loader{seed: seed, rs: rs, dfCache: make(map[string]DensityFunction)}
+
 	var settings struct {
 		NoiseRouter map[string]json.RawMessage `json:"noise_router"`
 		SeaLevel    int                        `json:"sea_level"`
@@ -89,14 +113,21 @@ func LoadOverworldFinalDensity(seed int64) (*OverworldDensity, error) {
 		AquifersEnabled bool              `json:"aquifers_enabled"`
 		OreVeinsEnabled bool              `json:"ore_veins_enabled"`
 		SpawnTarget     []json.RawMessage `json:"spawn_target"`
+		SurfaceRule     json.RawMessage   `json:"surface_rule"`
 	}
-	if err := l.readJSON("data/overworld.json", &settings); err != nil {
+	if err := l.readJSON(spec.settingsPath, &settings); err != nil {
 		return nil, err
 	}
-	spawnTargets, err := parseSpawnTargets(settings.SpawnTarget)
-	if err != nil {
-		return nil, err
+
+	var spawnTargets []BiomeParameter
+	if spec.parseSpawnTargets {
+		var err error
+		spawnTargets, err = parseSpawnTargets(settings.SpawnTarget)
+		if err != nil {
+			return nil, err
+		}
 	}
+
 	var node any
 	if err := json.Unmarshal(settings.NoiseRouter["final_density"], &node); err != nil {
 		return nil, err
@@ -105,6 +136,7 @@ func LoadOverworldFinalDensity(seed int64) (*OverworldDensity, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	od := &OverworldDensity{
 		Final:           final,
 		SeaLevel:        settings.SeaLevel,
@@ -157,11 +189,11 @@ func LoadOverworldFinalDensity(seed int64) (*OverworldDensity, error) {
 		}
 		var cn any
 		if err := json.Unmarshal(raw, &cn); err != nil {
-			return nil, fmt.Errorf("parse router key %q: %w", rk.key, err)
+			return nil, fmt.Errorf("parse %srouter key %q: %w", spec.errPrefix, rk.key, err)
 		}
 		df, err := l.parseNode(cn)
 		if err != nil {
-			return nil, fmt.Errorf("router key %q: %w", rk.key, err)
+			return nil, fmt.Errorf("%srouter key %q: %w", spec.errPrefix, rk.key, err)
 		}
 		*rk.dst = df
 	}
@@ -169,222 +201,108 @@ func LoadOverworldFinalDensity(seed int64) (*OverworldDensity, error) {
 	// list has to be taken after the loop, not just after final_density.
 	od.Interpolated = l.interpolated
 
-	// SurfaceSystem's own noises. They are not router keys: vanilla pulls them
-	// straight out of the noise registry when it builds the SurfaceSystem.
-	surfaceNoise, err := l.noiseField("minecraft:surface")
-	if err != nil {
-		return nil, fmt.Errorf("surface noise: %w", err)
-	}
-	secondaryNoise, err := l.noiseField("minecraft:surface_secondary")
-	if err != nil {
-		return nil, fmt.Errorf("surface_secondary noise: %w", err)
-	}
-	badlandsPillar, err := l.noiseField("minecraft:badlands_pillar")
-	if err != nil {
-		return nil, fmt.Errorf("badlands_pillar noise: %w", err)
-	}
-	badlandsPillarRoof, err := l.noiseField("minecraft:badlands_pillar_roof")
-	if err != nil {
-		return nil, fmt.Errorf("badlands_pillar_roof noise: %w", err)
-	}
-	badlandsSurface, err := l.noiseField("minecraft:badlands_surface")
-	if err != nil {
-		return nil, fmt.Errorf("badlands_surface noise: %w", err)
-	}
-	icebergPillar, err := l.noiseField("minecraft:iceberg_pillar")
-	if err != nil {
-		return nil, fmt.Errorf("iceberg_pillar noise: %w", err)
-	}
-	icebergPillarRoof, err := l.noiseField("minecraft:iceberg_pillar_roof")
-	if err != nil {
-		return nil, fmt.Errorf("iceberg_pillar_roof noise: %w", err)
-	}
-	icebergSurface, err := l.noiseField("minecraft:iceberg_surface")
-	if err != nil {
-		return nil, fmt.Errorf("iceberg_surface noise: %w", err)
-	}
-	od.Surface = &SurfaceSampler{
-		surfaceNoise:       surfaceNoise,
-		secondaryNoise:     secondaryNoise,
-		badlandsPillar:     badlandsPillar,
-		badlandsPillarRoof: badlandsPillarRoof,
-		badlandsSurface:    badlandsSurface,
-		icebergPillar:      icebergPillar,
-		icebergPillarRoof:  icebergPillarRoof,
-		icebergSurface:     icebergSurface,
-		positionalRand:     l.rs.Positional(),
+	if spec.surfaceNoises != surfaceNoiseNone {
+		surf, err := l.loadSurfaceSampler(spec.surfaceNoises, spec.errPrefix)
+		if err != nil {
+			return nil, err
+		}
+		od.Surface = surf
 	}
 
 	// The rule tree is seed-bound: its noise_threshold conditions sample seeded
 	// noises and its vertical_gradient rolls against a seeded positional
 	// factory. A failure here is reported but not fatal — the generator keeps
 	// going on the fallback heuristics rather than refusing to start.
-	od.surfaceRule, od.surfaceRuleErr = l.loadSurfaceRuleSet(od.MinY, od.Height)
+	od.surfaceRule, od.surfaceRuleErr = l.parseSurfaceRuleSet(settings.SurfaceRule, od.MinY, od.Height)
 	return od, nil
+}
+
+// loadSurfaceSampler resolves SurfaceSystem's own noises directly from the
+// noise registry (they are not router keys).
+func (l *Loader) loadSurfaceSampler(mode surfaceNoiseMode, errPrefix string) (*SurfaceSampler, error) {
+	s := &SurfaceSampler{positionalRand: l.rs.Positional()}
+	fields := []struct {
+		key   string
+		label string
+		dst   **NormalNoise
+	}{
+		{"minecraft:surface", "surface", &s.surfaceNoise},
+		{"minecraft:surface_secondary", "surface_secondary", &s.secondaryNoise},
+	}
+	if mode == surfaceNoiseOverworld {
+		fields = append(fields,
+			struct {
+				key   string
+				label string
+				dst   **NormalNoise
+			}{"minecraft:badlands_pillar", "badlands_pillar", &s.badlandsPillar},
+			struct {
+				key   string
+				label string
+				dst   **NormalNoise
+			}{"minecraft:badlands_pillar_roof", "badlands_pillar_roof", &s.badlandsPillarRoof},
+			struct {
+				key   string
+				label string
+				dst   **NormalNoise
+			}{"minecraft:badlands_surface", "badlands_surface", &s.badlandsSurface},
+			struct {
+				key   string
+				label string
+				dst   **NormalNoise
+			}{"minecraft:iceberg_pillar", "iceberg_pillar", &s.icebergPillar},
+			struct {
+				key   string
+				label string
+				dst   **NormalNoise
+			}{"minecraft:iceberg_pillar_roof", "iceberg_pillar_roof", &s.icebergPillarRoof},
+			struct {
+				key   string
+				label string
+				dst   **NormalNoise
+			}{"minecraft:iceberg_surface", "iceberg_surface", &s.icebergSurface},
+		)
+	}
+	for _, f := range fields {
+		n, err := l.noiseField(f.key)
+		if err != nil {
+			return nil, fmt.Errorf("%s%s noise: %w", errPrefix, f.label, err)
+		}
+		*f.dst = n
+	}
+	return s, nil
+}
+
+// LoadOverworldFinalDensity builds the overworld final_density function for the
+// given world seed.
+func LoadOverworldFinalDensity(seed int64) (*OverworldDensity, error) {
+	return loadDimensionDensity(seed, dimensionDensitySpec{
+		settingsPath:      "data/overworld.json",
+		parseSpawnTargets: true,
+		surfaceNoises:     surfaceNoiseOverworld,
+	})
 }
 
 // LoadNetherFinalDensity builds the Nether final_density function, climate
 // router, and surface rule set for the given world seed.
 func LoadNetherFinalDensity(seed int64) (*OverworldDensity, error) {
-	l := &Loader{rs: NewLegacyRandomState(seed), dfCache: make(map[string]DensityFunction)}
-	var settings struct {
-		NoiseRouter map[string]json.RawMessage `json:"noise_router"`
-		SeaLevel    int                        `json:"sea_level"`
-		Noise       struct {
-			MinY   int `json:"min_y"`
-			Height int `json:"height"`
-		} `json:"noise"`
-		AquifersEnabled bool `json:"aquifers_enabled"`
-		OreVeinsEnabled bool `json:"ore_veins_enabled"`
-	}
-	if err := l.readJSON("data/nether.json", &settings); err != nil {
-		return nil, err
-	}
-	var node any
-	if err := json.Unmarshal(settings.NoiseRouter["final_density"], &node); err != nil {
-		return nil, err
-	}
-	final, err := l.parseNode(node)
-	if err != nil {
-		return nil, err
-	}
-	od := &OverworldDensity{
-		Final:           final,
-		SeaLevel:        settings.SeaLevel,
-		MinY:            settings.Noise.MinY,
-		Height:          settings.Noise.Height,
-		AquifersEnabled: settings.AquifersEnabled,
-		OreVeinsEnabled: settings.OreVeinsEnabled,
-		AquiferRandom:   l.rs.AquiferRandom(),
-		OreRandom:       l.rs.OreRandom(),
-		prelim:          newLevelCache(),
-	}
-	routerKeys := []struct {
-		key string
-		dst *DensityFunction
-	}{
-		{"temperature", &od.Temperature},
-		{"vegetation", &od.Humidity},
-		{"continents", &od.Continentalness},
-		{"erosion", &od.Erosion},
-		{"ridges", &od.Weirdness},
-		{"depth", &od.Depth},
-		{"barrier", &od.Barrier},
-		{"fluid_level_floodedness", &od.FluidLevelFloodedness},
-		{"fluid_level_spread", &od.FluidLevelSpread},
-		{"lava", &od.Lava},
-		{"vein_toggle", &od.VeinToggle},
-		{"vein_ridged", &od.VeinRidged},
-		{"vein_gap", &od.VeinGap},
-		{"preliminary_surface_level", &od.PreliminarySurfaceLevel},
-	}
-	for _, rk := range routerKeys {
-		raw, ok := settings.NoiseRouter[rk.key]
-		if !ok {
-			continue
-		}
-		var cn any
-		if err := json.Unmarshal(raw, &cn); err != nil {
-			return nil, fmt.Errorf("parse nether router key %q: %w", rk.key, err)
-		}
-		df, err := l.parseNode(cn)
-		if err != nil {
-			return nil, fmt.Errorf("nether router key %q: %w", rk.key, err)
-		}
-		*rk.dst = df
-	}
-	od.Interpolated = l.interpolated
-
-	surfaceNoise, err := l.noiseField("minecraft:surface")
-	if err != nil {
-		return nil, fmt.Errorf("nether surface noise: %w", err)
-	}
-	secondaryNoise, err := l.noiseField("minecraft:surface_secondary")
-	if err != nil {
-		return nil, fmt.Errorf("nether surface_secondary noise: %w", err)
-	}
-	od.Surface = &SurfaceSampler{
-		surfaceNoise:   surfaceNoise,
-		secondaryNoise: secondaryNoise,
-		positionalRand: l.rs.Positional(),
-	}
-	od.surfaceRule, od.surfaceRuleErr = l.loadSurfaceRuleSetFrom("data/nether.json", od.MinY, od.Height)
-	return od, nil
+	return loadDimensionDensity(seed, dimensionDensitySpec{
+		settingsPath:  "data/nether.json",
+		errPrefix:     "nether ",
+		legacyRandom:  true,
+		surfaceNoises: surfaceNoiseBasic,
+	})
 }
 
 // LoadEndFinalDensity builds The End final_density function, erosion router,
 // and surface rule set for the given world seed.
 func LoadEndFinalDensity(seed int64) (*OverworldDensity, error) {
-	l := &Loader{seed: seed, rs: NewLegacyRandomState(seed), dfCache: make(map[string]DensityFunction)}
-	var settings struct {
-		NoiseRouter map[string]json.RawMessage `json:"noise_router"`
-		SeaLevel    int                        `json:"sea_level"`
-		Noise       struct {
-			MinY   int `json:"min_y"`
-			Height int `json:"height"`
-		} `json:"noise"`
-		AquifersEnabled bool `json:"aquifers_enabled"`
-		OreVeinsEnabled bool `json:"ore_veins_enabled"`
-	}
-	if err := l.readJSON("data/end.json", &settings); err != nil {
-		return nil, err
-	}
-	var node any
-	if err := json.Unmarshal(settings.NoiseRouter["final_density"], &node); err != nil {
-		return nil, err
-	}
-	final, err := l.parseNode(node)
-	if err != nil {
-		return nil, err
-	}
-	od := &OverworldDensity{
-		Final:           final,
-		SeaLevel:        settings.SeaLevel,
-		MinY:            settings.Noise.MinY,
-		Height:          settings.Noise.Height,
-		AquifersEnabled: settings.AquifersEnabled,
-		OreVeinsEnabled: settings.OreVeinsEnabled,
-		AquiferRandom:   l.rs.AquiferRandom(),
-		OreRandom:       l.rs.OreRandom(),
-		prelim:          newLevelCache(),
-	}
-	routerKeys := []struct {
-		key string
-		dst *DensityFunction
-	}{
-		{"temperature", &od.Temperature},
-		{"vegetation", &od.Humidity},
-		{"continents", &od.Continentalness},
-		{"erosion", &od.Erosion},
-		{"ridges", &od.Weirdness},
-		{"depth", &od.Depth},
-		{"barrier", &od.Barrier},
-		{"fluid_level_floodedness", &od.FluidLevelFloodedness},
-		{"fluid_level_spread", &od.FluidLevelSpread},
-		{"lava", &od.Lava},
-		{"vein_toggle", &od.VeinToggle},
-		{"vein_ridged", &od.VeinRidged},
-		{"vein_gap", &od.VeinGap},
-		{"preliminary_surface_level", &od.PreliminarySurfaceLevel},
-	}
-	for _, rk := range routerKeys {
-		raw, ok := settings.NoiseRouter[rk.key]
-		if !ok {
-			continue
-		}
-		var cn any
-		if err := json.Unmarshal(raw, &cn); err != nil {
-			return nil, fmt.Errorf("parse end router key %q: %w", rk.key, err)
-		}
-		df, err := l.parseNode(cn)
-		if err != nil {
-			return nil, fmt.Errorf("end router key %q: %w", rk.key, err)
-		}
-		*rk.dst = df
-	}
-	od.Interpolated = l.interpolated
-	od.surfaceRule, od.surfaceRuleErr = l.loadSurfaceRuleSetFrom("data/end.json", od.MinY, od.Height)
-	return od, nil
+	return loadDimensionDensity(seed, dimensionDensitySpec{
+		settingsPath:  "data/end.json",
+		errPrefix:     "end ",
+		legacyRandom:  true,
+		surfaceNoises: surfaceNoiseNone,
+	})
 }
 
 

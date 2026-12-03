@@ -862,17 +862,8 @@ func (s *carveState) carveStateAt(x, y, z int) (uint16, bool) {
 	return s.aq.ComputeSubstance(x, y, z, 0.0)
 }
 
-// Block states the carver compares against directly. Grass and mycelium are
-// block-level tests in vanilla, so every state counts.
-const (
-	blockDirt          uint16 = 10
-	blockGrassSnowy    uint16 = 8
-	blockGrass         uint16 = 9
-	blockMyceliumSnowy uint16 = 8918
-	blockMycelium      uint16 = 8919
-	blockCaveAir       uint16 = 15293
-)
-
+// isSurfaceTop reports whether state is a grass or mycelium surface top block.
+// Grass and mycelium are block-level tests in vanilla, so both snowy states count.
 func isSurfaceTop(state uint16) bool {
 	switch state {
 	case blockGrass, blockGrassSnowy, blockMycelium, blockMyceliumSnowy:

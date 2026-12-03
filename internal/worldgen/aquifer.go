@@ -21,14 +21,6 @@ import (
 // sea level, so oceans and lakes still fill normally; centres buried deep get a
 // randomised, usually much lower level, which is why caves are dry.
 
-// Block-state network IDs the aquifer places. The worldgen package deliberately
-// does not import the world package; these match blockids.go.
-const (
-	blockAir   uint16 = 0
-	blockWater uint16 = 86
-	blockLava  uint16 = 102
-)
-
 // Aquifer grid geometry (Aquifer.NoiseBasedAquifer constants).
 const (
 	aquiferXSpacing = 16

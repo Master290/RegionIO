@@ -37,8 +37,8 @@ type veinType struct {
 }
 
 var (
-	veinCopper = veinType{ore: 25313, rawOreBlock: 29578, filler: 2, minY: 0, maxY: 50}
-	veinIron   = veinType{ore: 132, rawOreBlock: 29577, filler: 23452, minY: -60, maxY: -8}
+	veinCopper = veinType{ore: blockCopperOre, rawOreBlock: blockRawCopperBlock, filler: blockGranite, minY: 0, maxY: 50}
+	veinIron   = veinType{ore: blockDeepslateIronOre, rawOreBlock: blockRawIronBlock, filler: blockTuff, minY: -60, maxY: -8}
 )
 
 // OreVeinifier decides whether a solid position becomes part of an ore vein.

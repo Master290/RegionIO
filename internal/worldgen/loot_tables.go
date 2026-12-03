@@ -267,7 +267,11 @@ type LootAndSpawnerRegistry struct {
 // from structure_data.zip.
 func LoadLootAndSpawnerRegistry() (*LootAndSpawnerRegistry, error) {
 	lootRegistryMu.Do(func() {
-		m := ensureStructureZipMap()
+		idx, err := ensureStructureZipIndex()
+		if err != nil {
+			lootRegErr = fmt.Errorf("structure_data.zip: %w", err)
+			return
+		}
 		reg := &LootAndSpawnerRegistry{
 			LootTables:    make(map[string]*LootTableDef, 96),
 			TrialSpawners: make(map[string]*TrialSpawnerConfigDef, 32),
@@ -275,11 +279,17 @@ func LoadLootAndSpawnerRegistry() (*LootAndSpawnerRegistry, error) {
 		const lootPrefix = "data/minecraft/loot_table/"
 		const trialPrefix = "data/minecraft/trial_spawner/"
 
-		for name, raw := range m {
+		for _, f := range idx.reader.File {
+			name := f.Name
 			switch {
 			case strings.HasPrefix(name, lootPrefix) && strings.HasSuffix(name, ".json"):
 				rel := strings.TrimSuffix(strings.TrimPrefix(name, lootPrefix), ".json")
 				key := "minecraft:" + rel
+				raw, err := readZipFileBytes(f)
+				if err != nil {
+					lootRegErr = fmt.Errorf("loot_table %s: %w", key, err)
+					return
+				}
 				var lt LootTableDef
 				if err := json.Unmarshal(raw, &lt); err != nil {
 					lootRegErr = fmt.Errorf("loot_table %s: %w", key, err)
@@ -291,6 +301,11 @@ func LoadLootAndSpawnerRegistry() (*LootAndSpawnerRegistry, error) {
 			case strings.HasPrefix(name, trialPrefix) && strings.HasSuffix(name, ".json"):
 				rel := strings.TrimSuffix(strings.TrimPrefix(name, trialPrefix), ".json")
 				key := "minecraft:" + rel
+				raw, err := readZipFileBytes(f)
+				if err != nil {
+					lootRegErr = fmt.Errorf("trial_spawner %s: %w", key, err)
+					return
+				}
 				var cfg TrialSpawnerConfigDef
 				if err := json.Unmarshal(raw, &cfg); err != nil {
 					lootRegErr = fmt.Errorf("trial_spawner %s: %w", key, err)

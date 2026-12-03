@@ -6,7 +6,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"strings"
 	"sync"
@@ -15,43 +14,85 @@ import (
 //go:embed structure_data.zip
 var structureDataZip []byte
 
+type structureZipIndex struct {
+	reader *zip.Reader
+	files  map[string]*zip.File
+}
+
 var (
 	structureZipOnce sync.Once
-	structureZipMap  map[string][]byte
+	structureZipIdx  *structureZipIndex
+	structureZipErr  error
 	jigsawRegistryMu sync.Once
 	jigsawRegistry   *JigsawDataRegistry
 	jigsawRegErr     error
 )
 
-func ensureStructureZipMap() map[string][]byte {
+func newStructureZipIndex(data []byte) (*structureZipIndex, error) {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		files[f.Name] = f
+	}
+	return &structureZipIndex{
+		reader: zr,
+		files:  files,
+	}, nil
+}
+
+func ensureStructureZipIndex() (*structureZipIndex, error) {
 	structureZipOnce.Do(func() {
-		structureZipMap = make(map[string][]byte, 1600)
-		zr, err := zip.NewReader(bytes.NewReader(structureDataZip), int64(len(structureDataZip)))
-		if err != nil {
-			return
-		}
-		for _, f := range zr.File {
-			rc, err := f.Open()
-			if err != nil {
-				continue
-			}
-			b, err := io.ReadAll(rc)
-			rc.Close()
-			if err == nil {
-				structureZipMap[f.Name] = b
-			}
-		}
+		structureZipIdx, structureZipErr = newStructureZipIndex(structureDataZip)
 	})
-	return structureZipMap
+	return structureZipIdx, structureZipErr
+}
+
+// readZipFileBytes decompresses a single zip entry on demand. (*zip.File).Open
+// creates a fresh reader over the immutable underlying bytes.Reader, so
+// concurrent calls on the same or different entries are race-free.
+func readZipFileBytes(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+
+	var buf bytes.Buffer
+	if f.UncompressedSize64 > 0 && f.UncompressedSize64 < 64<<20 {
+		buf.Grow(int(f.UncompressedSize64) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(rc); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// readStructureZipEntry looks up and decompresses a single entry from
+// structure_data.zip on demand without inflating unrelated archive members.
+func readStructureZipEntry(name string) ([]byte, bool) {
+	idx, err := ensureStructureZipIndex()
+	if err != nil || idx == nil {
+		return nil, false
+	}
+	f, ok := idx.files[name]
+	if !ok {
+		return nil, false
+	}
+	b, err := readZipFileBytes(f)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }
 
 // EmbeddedStructureTemplateZip reads raw NBT bytes for a structure template
 // (e.g. "village/plains/houses/plains_small_house_1") from structure_data.zip.
 func EmbeddedStructureTemplateZip(name string) ([]byte, bool) {
 	clean := strings.TrimPrefix(name, "minecraft:")
-	m := ensureStructureZipMap()
-	b, ok := m["data/minecraft/structure/"+clean+".nbt"]
-	return b, ok
+	return readStructureZipEntry("data/minecraft/structure/" + clean + ".nbt")
 }
 
 // RulePredicateDef is an input_predicate or location_predicate in a RuleProcessor.
@@ -237,7 +278,11 @@ type JigsawDataRegistry struct {
 // JSON files from structure_data.zip.
 func LoadJigsawDataRegistry() (*JigsawDataRegistry, error) {
 	jigsawRegistryMu.Do(func() {
-		m := ensureStructureZipMap()
+		idx, err := ensureStructureZipIndex()
+		if err != nil {
+			jigsawRegErr = fmt.Errorf("structure_data.zip: %w", err)
+			return
+		}
 		reg := &JigsawDataRegistry{
 			Pools:          make(map[string]*TemplatePoolDef, 200),
 			ProcessorLists: make(map[string][]ProcessorDef, 48),
@@ -251,11 +296,17 @@ func LoadJigsawDataRegistry() (*JigsawDataRegistry, error) {
 		const poolPrefix = "data/minecraft/worldgen/template_pool/"
 		const procPrefix = "data/minecraft/worldgen/processor_list/"
 
-		for name, raw := range m {
+		for _, f := range idx.reader.File {
+			name := f.Name
 			switch {
 			case strings.HasPrefix(name, poolPrefix) && strings.HasSuffix(name, ".json"):
 				rel := strings.TrimSuffix(strings.TrimPrefix(name, poolPrefix), ".json")
 				key := "minecraft:" + rel
+				raw, err := readZipFileBytes(f)
+				if err != nil {
+					jigsawRegErr = fmt.Errorf("template_pool %s: %w", key, err)
+					return
+				}
 				var pool TemplatePoolDef
 				if err := json.Unmarshal(raw, &pool); err != nil {
 					jigsawRegErr = fmt.Errorf("template_pool %s: %w", key, err)
@@ -275,6 +326,11 @@ func LoadJigsawDataRegistry() (*JigsawDataRegistry, error) {
 			case strings.HasPrefix(name, procPrefix) && strings.HasSuffix(name, ".json"):
 				rel := strings.TrimSuffix(strings.TrimPrefix(name, procPrefix), ".json")
 				key := "minecraft:" + rel
+				raw, err := readZipFileBytes(f)
+				if err != nil {
+					jigsawRegErr = fmt.Errorf("processor_list %s: %w", key, err)
+					return
+				}
 				var wrapper struct {
 					Processors []ProcessorDef `json:"processors"`
 				}
