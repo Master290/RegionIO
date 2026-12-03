@@ -3688,7 +3688,7 @@ func (s *Server) SaveVehiclesFile() error {
 		ElemID: nbt.TagCompound,
 		Elems:  elems,
 	})
-	return os.WriteFile(filepath.Join(dir, "vehicles.dat"), nbt.Marshal(root), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "vehicles.dat"), nbt.Marshal(root), 0o644)
 }
 
 // LoadVehiclesFile restores saved vehicles from <WorldDir>/data/vehicles.dat.

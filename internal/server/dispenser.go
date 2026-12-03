@@ -3721,7 +3721,7 @@ func (s *Server) SaveDispensers() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, nbt.MarshalNamed("", root), 0o644); err != nil {
+	if err := writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644); err != nil {
 		return err
 	}
 	return storeErr

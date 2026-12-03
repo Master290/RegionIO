@@ -3054,7 +3054,7 @@ func (s *Server) SaveMapFile(mapID int32) error {
 	if err := gz.Close(); err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 // SaveAllMaps writes all registered MapItemSavedData files (<WorldDir>/data/map_<id>.dat)
@@ -3098,7 +3098,7 @@ func (s *Server) SaveAllMaps() error {
 	if err := gz.Close(); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "idcounts.dat"), buf.Bytes(), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "idcounts.dat"), buf.Bytes(), 0o644)
 }
 
 // LoadMapFile loads <WorldDir>/data/map_<mapID>.dat into the server's map store.

@@ -841,7 +841,7 @@ func (s *Server) SaveBeacons() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 // ChunkBeaconBlockEntitiesNBT returns all beacon block entity NBT compounds

@@ -1027,7 +1027,7 @@ func (s *Server) SaveSignsAndLecternsFile() error {
 	if err := gz.Close(); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "signs_lecterns.dat"), buf.Bytes(), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "signs_lecterns.dat"), buf.Bytes(), 0o644)
 }
 
 // LoadSignsAndLecternsFile loads <WorldDir>/data/signs_lecterns.dat if it exists.

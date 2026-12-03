@@ -660,7 +660,7 @@ func SaveBannedPlayersFile(path string, entries []BanEntry) error {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 // LoadBannedIPsFile loads banned-ips.json if it exists.
@@ -719,7 +719,7 @@ func SaveBannedIPsFile(path string, entries []BanEntry) error {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 type playerCommonNetState struct {

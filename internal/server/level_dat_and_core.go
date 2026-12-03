@@ -728,14 +728,7 @@ func (s *Server) SaveLevelDat() error {
 	if err != nil {
 		return err
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, encoded, 0o644); err != nil {
-		return err
-	}
-	if _, err := os.Stat(path); err == nil {
-		_ = os.Rename(path, path+"_old")
-	}
-	return os.Rename(tmpPath, path)
+	return writeFileAtomicWithBackup(path, path+"_old", encoded, 0o644)
 }
 
 // LoadLevelDat loads <WorldDir>/level.dat (falling back to <WorldDir>/level.dat_old
@@ -917,7 +910,7 @@ func (s *Server) SaveForceLoadedChunksFile() error {
 			}
 			continue
 		}
-		if err := os.WriteFile(path, encoded, 0o644); err != nil && firstErr == nil {
+		if err := writeFileAtomic(path, encoded, 0o644); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

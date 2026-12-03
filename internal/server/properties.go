@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -537,12 +538,11 @@ func WriteProperties(w io.Writer, cfg Config) error {
 
 // SavePropertiesFile writes cfg to path in server.properties format.
 func SavePropertiesFile(path string, cfg Config) error {
-	f, err := os.Create(path)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := WriteProperties(&buf, cfg); err != nil {
 		return err
 	}
-	defer f.Close()
-	return WriteProperties(f, cfg)
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 // ParseOpsJSON decodes ops.json content. Both vanilla object arrays and plain
@@ -611,7 +611,7 @@ func SaveOpsFile(path string, entries []OpEntry) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return writeFileAtomic(path, append(data, '\n'), 0o644)
 }
 
 // ParseWhitelistJSON decodes whitelist.json content. Both vanilla object arrays
@@ -677,5 +677,5 @@ func SaveWhitelistFile(path string, entries []WhitelistEntry) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return writeFileAtomic(path, append(data, '\n'), 0o644)
 }

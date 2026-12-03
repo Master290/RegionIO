@@ -867,7 +867,7 @@ func (s *Server) SaveCopperBlockEntities() error {
 		return err
 	}
 	root := nbt.NewCompound().Set("CopperStatues", nbt.List{ElemID: nbt.TagCompound, Elems: elems})
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 // LoadCopperBlockEntities reloads CopperGolemStatueBlockEntity entries from disk.

@@ -1668,7 +1668,7 @@ func (s *Server) SaveBossBarsFile() error {
 	if err := gz.Close(); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "bossbars.dat"), buf.Bytes(), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "bossbars.dat"), buf.Bytes(), 0o644)
 }
 
 // LoadBossBarsFile loads <WorldDir>/data/bossbars.dat if it exists.

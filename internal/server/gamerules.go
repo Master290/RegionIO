@@ -1205,7 +1205,7 @@ func (s *Server) SaveWorldSettingsFile() error {
 		return err
 	}
 	raw := nbt.MarshalNamed("", s.SaveWorldSettingsNBT())
-	return os.WriteFile(path, raw, 0o644)
+	return writeFileAtomic(path, raw, 0o644)
 }
 
 // LoadWorldSettingsFile loads the server's difficulty, hardcore, and gamerules

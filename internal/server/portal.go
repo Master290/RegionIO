@@ -2302,7 +2302,7 @@ func (s *Server) SavePortalsFile() error {
 	root.Set("EndGateways", nbt.List{ElemID: gwElemID, Elems: gwElems})
 	root.Set("DragonGateways", nbt.IntArray(dragonArr))
 
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 // LoadPortalsFile restores Portal POIs and EndGatewayBlockEntities from <worldDir>/data/portals.nbt.

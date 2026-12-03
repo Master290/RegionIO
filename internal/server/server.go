@@ -574,7 +574,7 @@ func (s *Server) SavePlayerData(session *PlayerSession) error {
 			return err
 		}
 		target := filepath.Join(playerDir, world.FormatPlayerUUID(session.Profile.UUID)+".dat")
-		if err := os.WriteFile(target, encoded, 0o644); err != nil {
+		if err := writeFileAtomic(target, encoded, 0o644); err != nil {
 			return err
 		}
 	}
@@ -753,7 +753,7 @@ func (s *Server) SaveRedstoneRuntimeFile() error {
 		}
 		root.Set(dim, cache.ExportRedstoneRuntimeNBT())
 	}
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 // LoadRedstoneRuntimeFile restores scheduled block/fluid ticks, piston runtime,
@@ -3669,7 +3669,7 @@ func (s *Server) SaveWardenFile() error {
 		ElemID: nbt.TagCompound,
 		Elems:  elems,
 	})
-	return os.WriteFile(filepath.Join(dir, "wardens.dat"), nbt.Marshal(root), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "wardens.dat"), nbt.Marshal(root), 0o644)
 }
 
 // LoadWardenFile restores saved Wardens from <WorldDir>/data/wardens.dat.

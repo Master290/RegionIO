@@ -2364,7 +2364,7 @@ func (s *Server) SaveDecorationsFile() error {
 		return err
 	}
 	path := filepath.Join(s.cfg.WorldDir, "decorations.nbt")
-	return os.WriteFile(path, data, 0o644)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 // LoadDecorationsFile loads saved decorative entities from <WorldDir>/decorations.nbt

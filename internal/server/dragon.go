@@ -1987,7 +1987,7 @@ func (s *Server) SaveDragonFightFile() error {
 		return err
 	}
 	data := nbt.MarshalNamed("", s.SaveDragonFightToNBT())
-	return os.WriteFile(path, data, 0o644)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 // LoadDragonFightFile reads <WorldDir>/data/end_dragon_fight.dat if it exists.

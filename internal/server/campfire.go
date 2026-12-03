@@ -1215,7 +1215,7 @@ func (s *Server) SaveCampfires() error {
 	if err := gw.Close(); err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 func (s *Server) loadPersistedCampfires() ([]CampfireBlockEntity, error) {

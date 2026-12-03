@@ -481,7 +481,7 @@ func (s *Server) SaveJukeboxes() error {
 	}
 	root := nbt.NewCompound()
 	root.Set("Jukeboxes", nbt.List{ElemID: nbt.TagCompound, Elems: elems})
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 func (s *Server) syncLoadedJukeboxBlockState(jb *JukeboxBlockEntity) {

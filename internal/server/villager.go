@@ -1126,7 +1126,7 @@ func (s *Server) SaveVillagersFile() error {
 		ElemID: nbt.TagCompound,
 		Elems:  elems,
 	})
-	return os.WriteFile(filepath.Join(dir, "villagers.dat"), nbt.Marshal(root), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "villagers.dat"), nbt.Marshal(root), 0o644)
 }
 
 // LoadVillagersFile restores saved villagers and their offers/XP state from

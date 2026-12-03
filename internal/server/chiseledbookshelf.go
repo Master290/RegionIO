@@ -803,11 +803,7 @@ func (s *Server) SaveChiseledBookshelves() error {
 	root := nbt.NewCompound()
 	root.Set("ChiseledBookshelves", nbt.List{ElemID: nbt.TagCompound, Elems: list})
 	data := nbt.MarshalNamed("", root)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 // LoadChiseledBookshelves loads persisted ChiseledBookshelfBlockEntities from `<WorldDir>/chiseled_bookshelves.dat`.

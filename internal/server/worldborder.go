@@ -1374,11 +1374,7 @@ func (s *Server) SaveWorldBorderFile() error {
 		return err
 	}
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, buf.Bytes(), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 // LoadWorldBorderFile loads the server's WorldBorder state from <WorldDir>/data/world_border.dat

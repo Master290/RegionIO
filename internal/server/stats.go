@@ -1343,7 +1343,7 @@ func (s *Server) SavePlayerStatsFile(session *PlayerSession) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o644)
+	return writeFileAtomic(path, raw, 0o644)
 }
 
 // LoadPlayerStatsFile loads session's statistics from <WorldDir>/stats/<uuid>.json if present.

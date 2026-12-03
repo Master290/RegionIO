@@ -1073,11 +1073,7 @@ func (s *Server) SaveCrafters() error {
 	root := nbt.NewCompound()
 	root.Set("Crafters", nbt.List{ElemID: nbt.TagCompound, Elems: list})
 	data := nbt.MarshalNamed("", root)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := writeFileAtomic(path, data, 0o644); err != nil {
 		return err
 	}
 	return storeErr

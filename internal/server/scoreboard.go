@@ -1557,11 +1557,7 @@ func (s *Server) SaveScoreboardFile() error {
 		return err
 	}
 	path := filepath.Join(dataDir, "scoreboard.dat")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
 }
 
 // LoadScoreboardFile loads <WorldDir>/data/scoreboard.dat if it exists.

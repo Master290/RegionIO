@@ -2656,7 +2656,7 @@ func (s *Server) SaveRaids() error {
 		return err
 	}
 	path := filepath.Join(dir, "raids.nbt")
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 // LoadRaids loads saved raids from <WorldDir>/region/raids.nbt if present and

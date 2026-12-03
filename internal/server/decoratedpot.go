@@ -1110,11 +1110,7 @@ func (s *Server) SaveDecoratedPots() error {
 	root := nbt.NewCompound()
 	root.Set("DecoratedPots", nbt.List{ElemID: nbt.TagCompound, Elems: list})
 	data := nbt.MarshalNamed("", root)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 // LoadDecoratedPots loads persisted DecoratedPotBlockEntities from `<WorldDir>/decorated_pots.dat`.

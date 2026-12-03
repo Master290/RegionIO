@@ -2433,7 +2433,7 @@ func (s *Server) SaveEquinesAndLlamasFile() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.cfg.WorldDir, "equines_and_llamas.json"), data, 0o644)
+	return writeFileAtomic(filepath.Join(s.cfg.WorldDir, "equines_and_llamas.json"), data, 0o644)
 }
 
 // LoadEquinesAndLlamasFile loads persisted equine/llama and wandering trader

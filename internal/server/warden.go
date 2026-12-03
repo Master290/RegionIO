@@ -2459,7 +2459,7 @@ func (s *Server) SaveWardensFile(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o644)
+	return writeFileAtomic(path, raw, 0o644)
 }
 
 // LoadWardensFile restores active Wardens and their AngerManagement / pose state

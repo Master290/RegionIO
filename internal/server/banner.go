@@ -1386,7 +1386,7 @@ func (s *Server) SaveBannersFile() error {
 	if err := gz.Close(); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "banners.dat"), buf.Bytes(), 0o644)
+	return writeFileAtomic(filepath.Join(dir, "banners.dat"), buf.Bytes(), 0o644)
 }
 
 // LoadBannersFile loads `<WorldDir>/data/banners.dat` if it exists.

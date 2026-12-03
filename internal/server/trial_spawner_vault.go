@@ -1352,7 +1352,7 @@ func (s *Server) SaveTrialSpawnersAndVaults() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o644)
+	return writeFileAtomic(path, raw, 0o644)
 }
 
 // LoadTrialSpawnersAndVaults reloads all persisted `minecraft:trial_spawner`

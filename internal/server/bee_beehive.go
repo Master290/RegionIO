@@ -3387,7 +3387,7 @@ func (s *Server) SaveBeesAndBeehivesFile(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o644)
+	return writeFileAtomic(path, raw, 0o644)
 }
 
 // LoadBeesAndBeehivesFile restores `minecraft:bee` entities and `BeehiveBlockEntity`

@@ -2318,7 +2318,7 @@ func (s *Server) SavePlayerAdvancementsFile(session *PlayerSession) error {
 		return err
 	}
 	target := filepath.Join(advDir, world.FormatPlayerUUID(session.Profile.UUID)+".json")
-	return os.WriteFile(target, data, 0o644)
+	return writeFileAtomic(target, data, 0o644)
 }
 
 // LoadPlayerAdvancementsFile loads session's advancement progress from

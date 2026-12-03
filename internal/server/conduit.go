@@ -594,7 +594,7 @@ func (s *Server) SaveConduits() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, nbt.MarshalNamed("", root), 0o644)
+	return writeFileAtomic(path, nbt.MarshalNamed("", root), 0o644)
 }
 
 // ChunkConduitBlockEntitiesNBT returns all conduit block entity NBT compounds
