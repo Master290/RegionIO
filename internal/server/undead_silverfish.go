@@ -1581,7 +1581,7 @@ func (s *Server) TickUndeadAndSilverfish(rng *rand.Rand) {
 		return
 	}
 	if rng == nil {
-		rng = rand.New(rand.NewSource(int64(s.entityTracker().aiTickID) + 409))
+		rng = rand.New(rand.NewSource(int64(s.entityTracker().currentAITickID()) + 409))
 	}
 
 	s.tickDrownedThrownTridents2612(rng)

@@ -1578,19 +1578,19 @@ func (s *Server) AttackArmorStand(session *PlayerSession, entityID int32) (handl
 	gameTime, _ := s.WorldTime()
 	// Also combine with entity tracker tick ID so two-hit window works even when
 	// tests don't advance the world clock between hits.
+	nowTick := gameTime
+	if tr := s.entityTracker(); tr != nil {
+		if aiTick := int64(tr.currentAITickID()); aiTick > nowTick {
+			nowTick = aiTick
+		}
+	}
+
 	dt := s.decorationTracker()
 	dt.mu.Lock()
 	st := dt.armorStands[entityID]
 	if st == nil || st.Invulnerable || (st.Flags&ArmorStandFlagMarker) != 0 {
 		dt.mu.Unlock()
 		return false, false
-	}
-
-	nowTick := gameTime
-	if tr := s.entityTracker(); tr != nil {
-		if int64(tr.aiTickID) > nowTick {
-			nowTick = int64(tr.aiTickID)
-		}
 	}
 
 	dim := st.Dimension

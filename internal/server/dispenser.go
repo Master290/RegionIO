@@ -1464,7 +1464,7 @@ func (s *Server) DispenseFromDispenser(dim string, x, y, z int) bool {
 	potionType := be.SlotPotions[slot]
 	fireworkData := be.SlotFireworks[slot].Clone()
 	shulkerData := s.dispenserSlotShulkerDataLocked(be, slot)
-	rng := ds.rng
+	rng := rand.New(rand.NewSource(ds.rng.Int63()))
 	ds.mu.Unlock()
 
 	itemID := canonicalResourceName(item.ResolvedID())

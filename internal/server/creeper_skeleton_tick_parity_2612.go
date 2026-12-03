@@ -80,12 +80,6 @@ type CreeperCustomConfig struct {
 	ExplosionRadius int
 }
 
-var creeperConfigMap syncMapInt32[CreeperCustomConfig]
-
-type syncMapInt32[V any] struct {
-	m map[int32]V
-}
-
 // SetCreeperCustomConfig sets the custom `Fuse` (`maxSwell`, default 30) and
 // `ExplosionRadius` (default 3) for a creeper entity.
 func (s *Server) SetCreeperCustomConfig(entityID int32, maxSwell, explosionRadius int) {

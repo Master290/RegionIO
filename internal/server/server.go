@@ -187,6 +187,7 @@ type Server struct {
 
 	spawningActive atomic.Int32
 	startupLoaded  atomic.Bool
+	closed         atomic.Bool
 
 	clock worldClock
 }
@@ -3999,6 +4000,7 @@ func (s *Server) Close() {
 	if s == nil {
 		return
 	}
+	s.closed.Store(true)
 	s.stopOnce.Do(func() {
 		if s.stopCh != nil {
 			close(s.stopCh)

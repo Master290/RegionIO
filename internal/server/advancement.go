@@ -213,6 +213,7 @@ func cloneRequirements(reqs [][]string) [][]string {
 
 // AdvancementRegistry holds the ordered tree of vanilla 26.1.2 advancements.
 type AdvancementRegistry struct {
+	mu       sync.RWMutex
 	defs     []*AdvancementDef
 	byID     map[string]*AdvancementDef
 	children map[string][]*AdvancementDef
@@ -231,13 +232,33 @@ func DefaultAdvancementRegistry() *AdvancementRegistry {
 	return defaultAdvReg
 }
 
+// registerIfAbsent adds def to the registry if its ID is not already present.
+// It is safe for concurrent use with All, ByID, and Children.
+func (r *AdvancementRegistry) registerIfAbsent(def *AdvancementDef) {
+	if r == nil || def == nil || def.ID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.byID[def.ID]; exists {
+		return
+	}
+	r.defs = append(r.defs, def)
+	r.byID[def.ID] = def
+	if def.ParentID != "" {
+		r.children[def.ParentID] = append(r.children[def.ParentID], def)
+	}
+}
+
 // All returns all registered advancements in parent-first topological order.
 func (r *AdvancementRegistry) All() []*AdvancementDef {
 	if r == nil {
 		return nil
 	}
+	r.mu.RLock()
 	out := make([]*AdvancementDef, len(r.defs))
 	copy(out, r.defs)
+	r.mu.RUnlock()
 	return out
 }
 
@@ -246,7 +267,10 @@ func (r *AdvancementRegistry) ByID(id string) (*AdvancementDef, bool) {
 	if r == nil {
 		return nil, false
 	}
-	def, ok := r.byID[canonicalAdvancementID(id)]
+	key := canonicalAdvancementID(id)
+	r.mu.RLock()
+	def, ok := r.byID[key]
+	r.mu.RUnlock()
 	return def, ok
 }
 
@@ -255,9 +279,12 @@ func (r *AdvancementRegistry) Children(parentID string) []*AdvancementDef {
 	if r == nil {
 		return nil
 	}
-	ch := r.children[canonicalAdvancementID(parentID)]
+	key := canonicalAdvancementID(parentID)
+	r.mu.RLock()
+	ch := r.children[key]
 	out := make([]*AdvancementDef, len(ch))
 	copy(out, ch)
+	r.mu.RUnlock()
 	return out
 }
 
@@ -846,7 +873,7 @@ func getAdvancementTracker(session *PlayerSession) *playerAdvancementTracker {
 		progress: make(map[string]*AdvancementProgress),
 		sentDefs: make(map[string]bool),
 	}
-	for _, def := range DefaultAdvancementRegistry().defs {
+	for _, def := range DefaultAdvancementRegistry().All() {
 		tr.progress[def.ID] = NewAdvancementProgress(def)
 	}
 	actual, _ := playerAdvancements.LoadOrStore(session, tr)
@@ -1315,7 +1342,7 @@ func (s *Server) GrantAllAdvancements(session *PlayerSession) int {
 		return 0
 	}
 	count := 0
-	for _, def := range DefaultAdvancementRegistry().defs {
+	for _, def := range DefaultAdvancementRegistry().All() {
 		if s.GrantAdvancement(session, def.ID) {
 			count++
 		}
@@ -1330,7 +1357,7 @@ func (s *Server) RevokeAllAdvancements(session *PlayerSession) int {
 		return 0
 	}
 	count := 0
-	for _, def := range DefaultAdvancementRegistry().defs {
+	for _, def := range DefaultAdvancementRegistry().All() {
 		if s.RevokeAdvancement(session, def.ID) {
 			count++
 		}
@@ -2132,7 +2159,7 @@ func DecodePlayerAdvancementsNBT(session *PlayerSession, comp *nbt.Compound) {
 		return
 	}
 
-	for _, def := range DefaultAdvancementRegistry().defs {
+	for _, def := range DefaultAdvancementRegistry().All() {
 		rawEntry, ok := progComp.Get(def.ID)
 		if !ok {
 			continue

@@ -396,7 +396,7 @@ func (s *Server) UseFishingRodWithRand(session *PlayerSession, hand int32, rng *
 	ft := s.fishingTracker()
 	ft.mu.Lock()
 	if rng == nil {
-		rng = ft.rng
+		rng = rand.New(rand.NewSource(ft.rng.Int63()))
 	}
 	existing := ft.byOwner[session]
 	ft.mu.Unlock()
@@ -548,7 +548,7 @@ func (s *Server) retrieveFishingBobber(session *PlayerSession, rodSlot int, rodS
 	delete(ft.byEntity, st.EntityID)
 	bobberCopy := *st
 	if rng == nil {
-		rng = ft.rng
+		rng = rand.New(rand.NewSource(ft.rng.Int63()))
 	}
 	ft.mu.Unlock()
 
@@ -1111,7 +1111,7 @@ func (s *Server) TickFishingBobbers(rng *rand.Rand) {
 		return
 	}
 	if rng == nil {
-		rng = ft.rng
+		rng = rand.New(rand.NewSource(ft.rng.Int63()))
 	}
 	ids := make([]int32, 0, len(ft.byEntity))
 	for id := range ft.byEntity {
@@ -1133,10 +1133,11 @@ func (s *Server) tickSingleFishingBobber(entityID int32, rng *rand.Rand) {
 		return
 	}
 	owner := st.Owner
+	bobberDim := st.Dimension
 	ft.mu.Unlock()
 
 	ent := s.entities.Get(entityID)
-	if ent == nil || owner == nil || s.shouldStopFishing(owner, ent, st.Dimension) {
+	if ent == nil || owner == nil || s.shouldStopFishing(owner, ent, bobberDim) {
 		if owner != nil {
 			s.DespawnPlayerFishingBobber(owner)
 		} else {

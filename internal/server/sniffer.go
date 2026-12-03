@@ -953,28 +953,22 @@ func (s *Server) TriggerFeedSnifflet(session *PlayerSession) {
 		if reg == nil {
 			return
 		}
-		id := "minecraft:husbandry/feed_snifflet"
-		if _, exists := reg.byID[id]; !exists {
-			def := &AdvancementDef{
-				ID:       id,
-				ParentID: "minecraft:husbandry/obtain_sniffer_egg",
-				Display: &AdvancementDisplay{
-					Title:          "Little Sniffs",
-					Description:    "Feed a Snifflet",
-					IconItem:       TorchflowerSeedsItemID,
-					Frame:          AdvancementFrameTask,
-					ShowToast:      true,
-					AnnounceToChat: true,
-					Hidden:         true,
-				},
-				Criteria:            []string{"feed_snifflet"},
-				Requirements:        [][]string{{"feed_snifflet"}},
-				SendsTelemetryEvent: true,
-			}
-			reg.defs = append(reg.defs, def)
-			reg.byID[id] = def
-			reg.children[def.ParentID] = append(reg.children[def.ParentID], def)
-		}
+		reg.registerIfAbsent(&AdvancementDef{
+			ID:       "minecraft:husbandry/feed_snifflet",
+			ParentID: "minecraft:husbandry/obtain_sniffer_egg",
+			Display: &AdvancementDisplay{
+				Title:          "Little Sniffs",
+				Description:    "Feed a Snifflet",
+				IconItem:       TorchflowerSeedsItemID,
+				Frame:          AdvancementFrameTask,
+				ShowToast:      true,
+				AnnounceToChat: true,
+				Hidden:         true,
+			},
+			Criteria:            []string{"feed_snifflet"},
+			Requirements:        [][]string{{"feed_snifflet"}},
+			SendsTelemetryEvent: true,
+		})
 	})
 	s.GrantCriterion(session, "minecraft:husbandry/feed_snifflet", "feed_snifflet")
 }

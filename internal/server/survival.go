@@ -6007,10 +6007,7 @@ func ensureItemUseAdvancementsRegistered() {
 			return
 		}
 		register := func(id, parent, title, desc, icon string, frame int32, crit string) {
-			if _, exists := reg.byID[id]; exists {
-				return
-			}
-			def := &AdvancementDef{
+			reg.registerIfAbsent(&AdvancementDef{
 				ID:       id,
 				ParentID: parent,
 				Display: &AdvancementDisplay{
@@ -6024,12 +6021,7 @@ func ensureItemUseAdvancementsRegistered() {
 				Criteria:            []string{crit},
 				Requirements:        [][]string{{crit}},
 				SendsTelemetryEvent: true,
-			}
-			reg.defs = append(reg.defs, def)
-			reg.byID[id] = def
-			if parent != "" {
-				reg.children[parent] = append(reg.children[parent], def)
-			}
+			})
 		}
 		register("minecraft:adventure/totem_of_undying", "minecraft:adventure/kill_a_mob",
 			"Postmortal", "Use a Totem of Undying to cheat death", TotemOfUndyingItemID, AdvancementFrameGoal, "used_totem")

@@ -1692,23 +1692,51 @@ func (s *Server) TickBrewingStands() int {
 }
 
 // StartBrewingStandTicker runs a 20 TPS (50ms) background goroutine ticking all
-// brewing stands until ctx is cancelled, then saves brewing stand state.
+// brewing stands until ctx is cancelled or the server stops, then saves brewing stand state.
 func (s *Server) StartBrewingStandTicker(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	if s == nil {
 		close(done)
 		return done
 	}
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	go func() {
 		defer close(done)
+		select {
+		case <-ctxDone:
+			if !s.closed.Load() {
+				_ = s.SaveBrewingStands()
+			}
+			return
+		case <-stopCh:
+			if !s.closed.Load() {
+				_ = s.SaveBrewingStands()
+			}
+			return
+		default:
+		}
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
-				_ = s.SaveBrewingStands()
+			case <-ctxDone:
+				if !s.closed.Load() {
+					_ = s.SaveBrewingStands()
+				}
+				return
+			case <-stopCh:
+				if !s.closed.Load() {
+					_ = s.SaveBrewingStands()
+				}
 				return
 			case <-ticker.C:
+				if s.closed.Load() {
+					return
+				}
 				s.TickBrewingStands()
 			}
 		}

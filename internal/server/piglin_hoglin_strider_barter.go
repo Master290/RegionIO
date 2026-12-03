@@ -366,28 +366,23 @@ func ensurePiglinAdvancementsRegistered() {
 		if reg == nil {
 			return
 		}
-		if _, ok := reg.byID["minecraft:nether/distract_piglin"]; !ok {
-			cDistract, rDistract := allOfCriteria("distract_piglin")
-			def := &AdvancementDef{
-				ID:       "minecraft:nether/distract_piglin",
-				ParentID: "minecraft:nether/root",
-				Display: &AdvancementDisplay{
-					Title:          "Oh Shiny",
-					Description:    "Distract Piglins with gold",
-					IconItem:       "minecraft:gold_ingot",
-					Frame:          AdvancementFrameTask,
-					ShowToast:      true,
-					AnnounceToChat: true,
-					X:              1,
-					Y:              6,
-				},
-				Criteria:     cDistract,
-				Requirements: rDistract,
-			}
-			reg.defs = append(reg.defs, def)
-			reg.byID[def.ID] = def
-			reg.children[def.ParentID] = append(reg.children[def.ParentID], def)
-		}
+		cDistract, rDistract := allOfCriteria("distract_piglin")
+		reg.registerIfAbsent(&AdvancementDef{
+			ID:       "minecraft:nether/distract_piglin",
+			ParentID: "minecraft:nether/root",
+			Display: &AdvancementDisplay{
+				Title:          "Oh Shiny",
+				Description:    "Distract Piglins with gold",
+				IconItem:       "minecraft:gold_ingot",
+				Frame:          AdvancementFrameTask,
+				ShowToast:      true,
+				AnnounceToChat: true,
+				X:              1,
+				Y:              6,
+			},
+			Criteria:     cDistract,
+			Requirements: rDistract,
+		})
 	})
 }
 

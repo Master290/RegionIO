@@ -1742,24 +1742,30 @@ func (s *Server) StepServerTick(rng *rand.Rand) TickMetricsSnapshot {
 	s.TickCauldrons(rng)
 	phases.BlockTicks = time.Since(t2)
 
-	// Phase 4: block_entities
+	// Phase 4: block_entities (furnaces already ticked by advanceWorldTime in Phase 1)
 	t3 := time.Now()
 	order = append(order, TickPhaseBlockEntities)
 	s.TickBrewingStands()
 	s.TickHoppers()
+	s.TickCrafters()
 	s.TickCampfires()
+	s.TickJukeboxes()
 	s.TickBeacons()
 	s.TickConduits()
 	s.TickSculk()
+	s.TickTrialSpawnersAndVaults()
 	phases.BlockEntities = time.Since(t3)
 
 	// Phase 5: entities
 	t4 := time.Now()
 	order = append(order, TickPhaseEntities)
 	s.TickAllPlayersHunger()
+	s.TickAllPlayersBlockBreaking()
 	s.TickLingeringClouds()
 	s.TickVillagers()
+	s.TickRaids()
 	s.TickMaps()
+	s.TickExperienceOrbs()
 	s.TickEntities(rng)
 	phases.Entities = time.Since(t4)
 

@@ -57,25 +57,51 @@ func (s *Server) StartSpawning(ctx context.Context, log *slog.Logger) {
 
 func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 	defer s.spawningActive.Add(-1)
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	saveOnStop := func() {
+		if s.closed.Load() {
+			return
+		}
+		_ = s.SaveFurnaces()
+		_ = s.SaveBrewingStands()
+		_ = s.SaveDecorationsFile()
+		_ = s.SaveAllMaps()
+		_ = s.SaveScoreboardFile()
+		_ = s.SaveBossBarsFile()
+		_ = s.SaveSignsAndLecternsFile()
+		_ = s.SaveBannersFile()
+		_ = s.SaveDragonFightFile()
+		_ = s.SaveRaids()
+	}
+	select {
+	case <-ctxDone:
+		saveOnStop()
+		return
+	case <-stopCh:
+		saveOnStop()
+		return
+	default:
+	}
 	ticker := time.NewTicker(50 * time.Millisecond) // 20 TPS
 	defer ticker.Stop()
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	tracker := s.entityTracker()
 	for {
 		select {
-		case <-ctx.Done():
-			_ = s.SaveFurnaces()
-			_ = s.SaveBrewingStands()
-			_ = s.SaveDecorationsFile()
-			_ = s.SaveAllMaps()
-			_ = s.SaveScoreboardFile()
-			_ = s.SaveBossBarsFile()
-			_ = s.SaveSignsAndLecternsFile()
-			_ = s.SaveBannersFile()
-			_ = s.SaveDragonFightFile()
-			_ = s.SaveRaids()
+		case <-ctxDone:
+			saveOnStop()
+			return
+		case <-stopCh:
+			saveOnStop()
 			return
 		case <-ticker.C:
+			if s.closed.Load() {
+				return
+			}
 			// The world clock, weather cycle, and sleep check ride this 20 TPS loop.
 			if gameTime, _ := s.advanceWorldTime(); gameTime%timeSyncTicks == 0 {
 				s.Broadcast(protocol.PlaySetTime, s.SetTimePacket())
@@ -275,6 +301,16 @@ func (t *EntityTracker) Sync(s *Server) {
 	t.mu.Lock()
 	t.syncLocked(s)
 	t.mu.Unlock()
+}
+
+func (t *EntityTracker) currentAITickID() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	id := t.aiTickID
+	t.mu.Unlock()
+	return id
 }
 
 func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferredProjectileHit2612 {
@@ -1086,15 +1122,32 @@ func encodeRemoveEntitiesPacket(dst []byte, ids []int32) []byte {
 }
 
 func (s *Server) mobSpawnLoop(ctx context.Context) {
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	select {
+	case <-ctxDone:
+		return
+	case <-stopCh:
+		return
+	default:
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-ctxDone:
+			return
+		case <-stopCh:
 			return
 		case <-ticker.C:
+			if s.closed.Load() {
+				return
+			}
 			s.TickNaturalMobSpawning(rng)
 		}
 	}

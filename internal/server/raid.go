@@ -1121,7 +1121,7 @@ func (s *Server) TrySpawnNaturalIllagerPatrol(rng *rand.Rand) (patrolID int32, m
 	if rng == nil {
 		rm := s.raidManager()
 		rm.mu.Lock()
-		rng = rm.rng
+		rng = rand.New(rand.NewSource(rm.rng.Int63()))
 		rm.mu.Unlock()
 	}
 
@@ -1828,10 +1828,14 @@ func (s *Server) OnRaiderKilled(entityID int32, killer *PlayerSession) bool {
 			}
 		}
 	}
+	var dropRng *rand.Rand
+	if hasPos && rm.rng != nil {
+		dropRng = rand.New(rand.NewSource(rm.rng.Int63()))
+	}
 	rm.mu.Unlock()
 
 	if hasPos {
-		drops := RaidLootDropsForRaider(typeName, isCaptain, omenAmp, rm.rng)
+		drops := RaidLootDropsForRaider(typeName, isCaptain, omenAmp, dropRng)
 		for _, drop := range drops {
 			dropID, _ := s.SpawnItemEntityInDimension(entDim, entPos[0], entPos[1]+0.25, entPos[2], drop)
 			if isCaptain && IsOminousBottleItem(drop) && dropID > 0 {
@@ -2024,7 +2028,7 @@ func (s *Server) stepHeroOfTheVillageGifts() {
 	}
 	rm := s.raidManager()
 	rm.mu.Lock()
-	rng := rm.rng
+	rng := rand.New(rand.NewSource(rm.rng.Int63()))
 	rm.mu.Unlock()
 
 	vp := s.villagerPolish()

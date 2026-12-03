@@ -101,30 +101,22 @@ func ensureBeeAdvancementsRegistered() {
 		if reg == nil {
 			return
 		}
-		if _, ok := reg.ByID(AdvancementSafelyHarvestHoney); !ok {
-			def := &AdvancementDef{
-				ID:       AdvancementSafelyHarvestHoney,
-				ParentID: "minecraft:husbandry/root",
-				Criteria: []string{CriterionSafelyHarvestHoney},
-				Requirements: [][]string{
-					{CriterionSafelyHarvestHoney},
-				},
-			}
-			reg.defs = append(reg.defs, def)
-			reg.byID[AdvancementSafelyHarvestHoney] = def
-		}
-		if _, ok := reg.ByID(AdvancementSilkTouchNest); !ok {
-			def := &AdvancementDef{
-				ID:       AdvancementSilkTouchNest,
-				ParentID: "minecraft:husbandry/root",
-				Criteria: []string{CriterionSilkTouchNest},
-				Requirements: [][]string{
-					{CriterionSilkTouchNest},
-				},
-			}
-			reg.defs = append(reg.defs, def)
-			reg.byID[AdvancementSilkTouchNest] = def
-		}
+		reg.registerIfAbsent(&AdvancementDef{
+			ID:       AdvancementSafelyHarvestHoney,
+			ParentID: "minecraft:husbandry/root",
+			Criteria: []string{CriterionSafelyHarvestHoney},
+			Requirements: [][]string{
+				{CriterionSafelyHarvestHoney},
+			},
+		})
+		reg.registerIfAbsent(&AdvancementDef{
+			ID:       AdvancementSilkTouchNest,
+			ParentID: "minecraft:husbandry/root",
+			Criteria: []string{CriterionSilkTouchNest},
+			Requirements: [][]string{
+				{CriterionSilkTouchNest},
+			},
+		})
 	})
 }
 

@@ -1070,23 +1070,51 @@ func (s *Server) TickConduits() int {
 }
 
 // StartConduitTicker runs a 20 TPS (50ms) background goroutine ticking all
-// conduits until ctx is cancelled, then saves conduit state.
+// conduits until ctx is cancelled or the server stops, then saves conduit state.
 func (s *Server) StartConduitTicker(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	if s == nil {
 		close(done)
 		return done
 	}
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	go func() {
 		defer close(done)
+		select {
+		case <-ctxDone:
+			if !s.closed.Load() {
+				_ = s.SaveConduits()
+			}
+			return
+		case <-stopCh:
+			if !s.closed.Load() {
+				_ = s.SaveConduits()
+			}
+			return
+		default:
+		}
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
-				_ = s.SaveConduits()
+			case <-ctxDone:
+				if !s.closed.Load() {
+					_ = s.SaveConduits()
+				}
+				return
+			case <-stopCh:
+				if !s.closed.Load() {
+					_ = s.SaveConduits()
+				}
 				return
 			case <-ticker.C:
+				if s.closed.Load() {
+					return
+				}
 				s.TickConduits()
 			}
 		}

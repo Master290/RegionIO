@@ -111,10 +111,7 @@ func ensureArchaeologyAdvancementsRegistered() {
 			return
 		}
 		register := func(id, parent, title, desc, icon string, frame int32, crit string) {
-			if _, exists := reg.byID[id]; exists {
-				return
-			}
-			def := &AdvancementDef{
+			reg.registerIfAbsent(&AdvancementDef{
 				ID:       id,
 				ParentID: parent,
 				Display: &AdvancementDisplay{
@@ -128,12 +125,7 @@ func ensureArchaeologyAdvancementsRegistered() {
 				Criteria:            []string{crit},
 				Requirements:        [][]string{{crit}},
 				SendsTelemetryEvent: true,
-			}
-			reg.defs = append(reg.defs, def)
-			reg.byID[id] = def
-			if parent != "" {
-				reg.children[parent] = append(reg.children[parent], def)
-			}
+			})
 		}
 		register("minecraft:adventure/salvage_sherd", "minecraft:adventure/root",
 			"Respecting the Remnants", "Brush a Suspicious block to obtain a Pottery Sherd", "minecraft:brush", AdvancementFrameTask, "has_sherd")

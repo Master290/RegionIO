@@ -1383,23 +1383,51 @@ func (s *Server) TickAllSculk() {
 }
 
 // StartSculkTicker runs a 20 TPS (50ms) background goroutine ticking all sculk
-// blocks and player warning trackers until ctx is cancelled.
+// blocks and player warning trackers until ctx is cancelled or the server stops.
 func (s *Server) StartSculkTicker(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	if s == nil {
 		close(done)
 		return done
 	}
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	go func() {
 		defer close(done)
+		select {
+		case <-ctxDone:
+			if !s.closed.Load() {
+				_ = s.SaveSculk()
+			}
+			return
+		case <-stopCh:
+			if !s.closed.Load() {
+				_ = s.SaveSculk()
+			}
+			return
+		default:
+		}
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
-				_ = s.SaveSculk()
+			case <-ctxDone:
+				if !s.closed.Load() {
+					_ = s.SaveSculk()
+				}
+				return
+			case <-stopCh:
+				if !s.closed.Load() {
+					_ = s.SaveSculk()
+				}
 				return
 			case <-ticker.C:
+				if s.closed.Load() {
+					return
+				}
 				s.TickAllSculk()
 			}
 		}
@@ -2515,7 +2543,7 @@ func (s *Server) tickSingleSculkCatalyst(k brewingKey) bool {
 	if be.rng == nil {
 		be.rng = rand.New(rand.NewSource(int64(k.x)*341873128712 + int64(k.z)*132897987541 + int64(k.y) + 0x5DEECE66D))
 	}
-	rng := be.rng
+	rng := rand.New(rand.NewSource(be.rng.Int63()))
 	cursorsIn := make([]world.SculkChargeCursor, len(be.Cursors))
 	for i := range be.Cursors {
 		cursorsIn[i] = be.Cursors[i].Clone()
