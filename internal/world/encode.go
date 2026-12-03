@@ -1,6 +1,7 @@
 package world
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -157,31 +158,13 @@ func (c *Chunk) sectionBounds() (startSec, endSec int) {
 func (c *Chunk) ParityHeightmaps() [3][256]int16 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	minY := c.minY()
-	height := c.worldHeight()
+	minY := int16(c.minY())
+	surface, motion, noLeaves := c.heightmaps()
 	var maps [3][256]int16
-	for z := 0; z < 16; z++ {
-		for x := 0; x < 16; x++ {
-			idx := z*16 + x
-			for kind := range maps {
-				maps[kind][idx] = int16(minY - 1)
-			}
-			for y := minY + height - 1; y >= minY; y-- {
-				state := c.getBlock(x, y, z)
-				if maps[0][idx] == int16(minY-1) && !isAirState(state) {
-					maps[0][idx] = int16(y)
-				}
-				if maps[1][idx] == int16(minY-1) && blocksMotionOrFluid(state) {
-					maps[1][idx] = int16(y)
-				}
-				if maps[2][idx] == int16(minY-1) && blocksMotionNoLeaves(state) {
-					maps[2][idx] = int16(y)
-				}
-				if maps[0][idx] != int16(minY-1) && maps[1][idx] != int16(minY-1) && maps[2][idx] != int16(minY-1) {
-					break
-				}
-			}
-		}
+	for i := 0; i < 256; i++ {
+		maps[0][i] = int16(surface[i]) + minY - 1
+		maps[1][i] = int16(motion[i]) + minY - 1
+		maps[2][i] = int16(noLeaves[i]) + minY - 1
 	}
 	return maps
 }
@@ -407,20 +390,95 @@ func (c *Chunk) currentRevision() uint64 {
 	return c.revision.Load()
 }
 
+// maxPooledSecBufCap caps retained section scratch capacity in encodeScratchPool
+// so an unusually large direct-palette chunk does not pin excess memory.
+const maxPooledSecBufCap = 256 * 1024
+
+// encodeScratch holds reusable per-encode working buffers so Chunk.encode()
+// avoids per-section map, palette slice, and intermediate Writer allocations.
+//
+// blockIdx maps any uint16 block state ID to (paletteIndex + 1); 0 means unseen.
+// After each section only the <= 256 entries recorded in palette[:paletteLen]
+// are reset to 0, avoiding a 128 KiB clear per section.
+type encodeScratch struct {
+	blockIdx [65536]uint16
+	mapped   [sectionVol]uint8
+	palette  [256]uint16
+	secBuf   []byte
+}
+
+var encodeScratchPool = sync.Pool{
+	New: func() any {
+		return &encodeScratch{
+			secBuf: make([]byte, 0, 32768),
+		}
+	},
+}
+
 // encode serializes a detached snapshot.
 func (c *Chunk) encode() []byte {
-	w := protocol.NewWriter(8192)
+	scratch := encodeScratchPool.Get().(*encodeScratch)
+	defer func() {
+		if cap(scratch.secBuf) > maxPooledSecBufCap {
+			scratch.secBuf = nil
+		} else {
+			scratch.secBuf = scratch.secBuf[:0]
+		}
+		encodeScratchPool.Put(scratch)
+	}()
+
+	startSec, endSec := c.sectionBounds()
+	secBuf := scratch.secBuf[:0]
+	highest := -1
+	for i := startSec; i < endSec; i++ {
+		var hasNonZero bool
+		secBuf, hasNonZero = c.appendSection(secBuf, i, scratch)
+		if hasNonZero {
+			highest = i - startSec
+		}
+	}
+	scratch.secBuf = secBuf
+
+	// Pre-size the output Writer to match writeLight's exact section range so
+	// the final packet buffer allocates once without over-allocating for
+	// unemitted sky/block light sections above terrain.
+	numWorldSecs := endSec - startSec
+	totalLightSecs := numWorldSecs + 2
+	if totalLightSecs > lightSections {
+		totalLightSecs = lightSections
+	}
+	maxLightSection := highest + 2
+	if maxLightSection < 0 {
+		maxLightSection = 0
+	}
+	if maxLightSection >= totalLightSecs {
+		maxLightSection = totalLightSecs - 1
+	}
+	lightArrays := 0
+	for i := 0; i < numWorldSecs && i+1 <= maxLightSection; i++ {
+		if !c.noSkylight && c.skyLight[startSec+i] != nil {
+			lightArrays++
+		}
+		if c.blockLight[startSec+i] != nil {
+			lightArrays++
+		}
+	}
+	if !c.noSkylight && maxLightSection == totalLightSecs-1 {
+		lightArrays++ // top sky-light section above world ceiling
+	}
+	// Header (8) + 3 heightmaps (908) + section length VarInt (5) + sections + light bitsets (64) + light arrays.
+	estCap := 8 + 908 + 5 + len(secBuf) + 64 + lightArrays*2052
+	if nBE := len(c.blockEntities) + len(c.rawBlockEntities); nBE > 0 {
+		estCap += nBE * 64
+	}
+
+	w := protocol.NewWriter(estCap)
 	w.Int32(c.X).Int32(c.Z)
 	c.writeHeightmaps(w)
 
 	// Section data is length-prefixed.
-	sec := protocol.NewWriter(4096)
-	startSec, endSec := c.sectionBounds()
-	for i := startSec; i < endSec; i++ {
-		c.writeSection(sec, i)
-	}
-	w.VarInt(int32(sec.Len()))
-	w.Raw(sec.Bytes())
+	w.VarInt(int32(len(secBuf)))
+	w.Raw(secBuf)
 
 	c.writeBlockEntities(w)
 	c.writeLight(w)
@@ -447,62 +505,133 @@ const (
 func (c *Chunk) writeHeightmaps(w *protocol.Writer) {
 	surface, motion, motionNoLeaves := c.heightmaps()
 	w.VarInt(3)
-	for _, hm := range [...]struct {
-		id     int32
-		values [256]uint16
-	}{
-		{hmWorldSurface, surface},
-		{hmMotionBlocking, motion},
-		{hmMotionBlockingNoLeaves, motionNoLeaves},
-	} {
-		packed := packHeightmap(hm.values)
-		w.VarInt(hm.id)
-		w.VarInt(int32(len(packed)))
-		for _, v := range packed {
-			w.Int64(int64(v))
-		}
-	}
+	writePackedHeightmap(w, hmWorldSurface, &surface)
+	writePackedHeightmap(w, hmMotionBlocking, &motion)
+	writePackedHeightmap(w, hmMotionBlockingNoLeaves, &motionNoLeaves)
 }
 
-// heightmaps walks every column once from the top down, recording the first
-// block that satisfies each predicate. The stored value is one above the
-// matching block, relative to the world floor — what Heightmap.setHeight
-// writes — so 0 means the column has no matching block at all.
+// writePackedHeightmap writes one heightmap entry (id, 37 longs of 9-bit heights,
+// 7 values per long without spanning longs) directly into w with zero allocations.
+func writePackedHeightmap(w *protocol.Writer, id int32, h *[256]uint16) {
+	w.VarInt(id)
+	w.VarInt(37)
+	// 36 full longs (36 * 7 = 252 columns) + 1 final long (4 columns: 252..255).
+	for l := 0; l < 36; l++ {
+		base := l * 7
+		v := uint64(h[base]&0x1FF) |
+			uint64(h[base+1]&0x1FF)<<9 |
+			uint64(h[base+2]&0x1FF)<<18 |
+			uint64(h[base+3]&0x1FF)<<27 |
+			uint64(h[base+4]&0x1FF)<<36 |
+			uint64(h[base+5]&0x1FF)<<45 |
+			uint64(h[base+6]&0x1FF)<<54
+		w.Int64(int64(v))
+	}
+	v := uint64(h[252]&0x1FF) |
+		uint64(h[253]&0x1FF)<<9 |
+		uint64(h[254]&0x1FF)<<18 |
+		uint64(h[255]&0x1FF)<<27
+	w.Int64(int64(v))
+}
+
+// heightmaps walks sections from the highest non-nil section downward in
+// cache-friendly YZX layer order, recording the first block in each column that
+// satisfies each predicate. The stored value is one above the matching block,
+// relative to the world floor — what Heightmap.setHeight writes — so 0 means
+// the column has no matching block at all.
 func (c *Chunk) heightmaps() (surface, motion, motionNoLeaves [256]uint16) {
 	minY := c.minY()
 	startSec, endSec := c.sectionBounds()
-	for lx := 0; lx < 16; lx++ {
-		for lz := 0; lz < 16; lz++ {
-			i := lz*16 + lx
-			var haveSurface, haveMotion, haveNoLeaves bool
-			for si := endSec - 1; si >= startSec; si-- {
-				s := c.sections[si]
-				if s == nil {
+
+	// Skip all nil sections above the highest populated section immediately.
+	topSec := endSec - 1
+	for topSec >= startSec && c.sections[topSec] == nil {
+		topSec--
+	}
+	if topSec < startSec {
+		return surface, motion, motionNoLeaves
+	}
+
+	// Because blocksMotionNoLeaves implies blocksMotionOrFluid and !isAirState,
+	// a column is finished as soon as its motionNoLeaves bit is set. Four 64-bit
+	// masks cover all 256 columns (idx = lz*16 + lx, matching layer layout).
+	var haveS, haveM, haveNL [4]uint64
+	remaining := 256
+
+	for si := topSec; si >= startSec && remaining > 0; si-- {
+		s := c.sections[si]
+		if s == nil {
+			continue
+		}
+		baseY := MinY + si*16
+		for ly := 15; ly >= 0 && remaining > 0; ly-- {
+			h := uint16(baseY + ly + 1 - minY)
+			layer := s[ly<<8 : ly<<8+256]
+			for g := 0; g < 4; g++ {
+				nlMask := haveNL[g]
+				if nlMask == ^uint64(0) {
 					continue
 				}
-				for ly := 15; ly >= 0; ly-- {
-					y := MinY + si*16 + ly
-					state := s[blockIndex(lx, y, lz)]
-					if isAirState(state) {
-						continue
+				remMask := ^nlMask
+				sMask := haveS[g]
+				mMask := haveM[g]
+				baseIdx := g << 6
+				if remMask == ^uint64(0) {
+					row := layer[baseIdx : baseIdx+64 : baseIdx+64]
+					for k, state := range row {
+						if isAirState(state) {
+							continue
+						}
+						idx := baseIdx + k
+						bit := uint64(1) << uint(k)
+						if sMask&bit == 0 {
+							surface[idx] = h
+							sMask |= bit
+						}
+						f := stateFlags(state)
+						if f&(flagBlocksMotion|flagFluid) != 0 {
+							if mMask&bit == 0 {
+								motion[idx] = h
+								mMask |= bit
+							}
+							if f&flagLeaves == 0 {
+								motionNoLeaves[idx] = h
+								nlMask |= bit
+								remaining--
+							}
+						}
 					}
-					h := uint16(y + 1 - minY)
-					if !haveSurface {
-						surface[i], haveSurface = h, true
-					}
-					if !haveMotion && blocksMotionOrFluid(state) {
-						motion[i], haveMotion = h, true
-					}
-					if !haveNoLeaves && blocksMotionNoLeaves(state) {
-						motionNoLeaves[i], haveNoLeaves = h, true
-					}
-					if haveSurface && haveMotion && haveNoLeaves {
-						break
+				} else {
+					for remMask != 0 {
+						k := bits.TrailingZeros64(remMask)
+						remMask &= remMask - 1
+						idx := baseIdx + k
+						state := layer[idx]
+						if isAirState(state) {
+							continue
+						}
+						bit := uint64(1) << uint(k)
+						if sMask&bit == 0 {
+							surface[idx] = h
+							sMask |= bit
+						}
+						f := stateFlags(state)
+						if f&(flagBlocksMotion|flagFluid) != 0 {
+							if mMask&bit == 0 {
+								motion[idx] = h
+								mMask |= bit
+							}
+							if f&flagLeaves == 0 {
+								motionNoLeaves[idx] = h
+								nlMask |= bit
+								remaining--
+							}
+						}
 					}
 				}
-				if haveSurface && haveMotion && haveNoLeaves {
-					break
-				}
+				haveS[g] = sMask
+				haveM[g] = mMask
+				haveNL[g] = nlMask
 			}
 		}
 	}
@@ -519,36 +648,144 @@ func (c *Chunk) columnHeights() [256]uint16 {
 // packHeightmap packs 256 column heights at 9 bits each, 7 values per long,
 // without spanning longs (37 longs).
 func packHeightmap(h [256]uint16) []uint64 {
-	const bpe = 9
-	const perLong = 64 / bpe // 7
-	out := make([]uint64, (256+perLong-1)/perLong)
-	for i, v := range h {
-		out[i/perLong] |= uint64(v&0x1FF) << uint((i%perLong)*bpe)
+	out := make([]uint64, 37)
+	for l := 0; l < 36; l++ {
+		base := l * 7
+		out[l] = uint64(h[base]&0x1FF) |
+			uint64(h[base+1]&0x1FF)<<9 |
+			uint64(h[base+2]&0x1FF)<<18 |
+			uint64(h[base+3]&0x1FF)<<27 |
+			uint64(h[base+4]&0x1FF)<<36 |
+			uint64(h[base+5]&0x1FF)<<45 |
+			uint64(h[base+6]&0x1FF)<<54
 	}
+	out[36] = uint64(h[252]&0x1FF) |
+		uint64(h[253]&0x1FF)<<9 |
+		uint64(h[254]&0x1FF)<<18 |
+		uint64(h[255]&0x1FF)<<27
 	return out
 }
 
-// writeSection emits one chunk section: block count, block paletted container,
-// then the biome paletted container (per-cell 4×4×4, or single-valued for legacy
-// generators that only set a column-wide biome).
-func (c *Chunk) writeSection(w *protocol.Writer, i int) {
+// appendSection emits one chunk section into dst: block count, fluid count,
+// block paletted container, then biome paletted container. It also reports
+// whether the section contains any state != StateAir (matching highestFilledSection).
+func (c *Chunk) appendSection(dst []byte, i int, scratch *encodeScratch) ([]byte, bool) {
 	s := c.sections[i]
+	hasNonZero := false
 	if s == nil {
-		w.Uint16(0) // nonEmptyBlockCount
-		w.Uint16(0) // fluidCount
-		writeSingleValued(w, uint32(StateAir))
+		dst = binary.BigEndian.AppendUint16(dst, 0) // nonEmptyBlockCount
+		dst = binary.BigEndian.AppendUint16(dst, 0) // fluidCount
+		dst = appendSingleValued(dst, uint32(StateAir))
 	} else {
-		nonEmpty, fluid := sectionCounts(s)
-		w.Uint16(nonEmpty)
-		w.Uint16(fluid)
-		writeBlockPalette(w, s)
+		dst, hasNonZero = appendBlockSection(dst, s, scratch)
 	}
 	// Biome container: per-cell palette when present, else the uniform fallback.
 	if b := c.biomes[i]; b != nil {
-		writeBiomePalette(w, b)
+		dst = appendBiomePalette(dst, b)
 	} else {
-		writeSingleValued(w, uint32(c.biome))
+		dst = appendSingleValued(dst, uint32(c.biome))
 	}
+	return dst, hasNonZero
+}
+
+// appendBlockSection computes nonEmpty/fluid counts, discovers the palette in
+// first-appearance order, and encodes the block-state paletted container in a
+// single pass with zero heap allocations.
+func appendBlockSection(dst []byte, s *[sectionVol]uint16, scratch *encodeScratch) ([]byte, bool) {
+	first := s[0]
+	var lastNonEmpty, lastFluid uint16
+	if !isAirState(first) {
+		lastNonEmpty = 1
+		if stateFlags(first)&flagFluid != 0 {
+			lastFluid = 1
+		}
+	}
+	nonEmpty := lastNonEmpty
+	fluid := lastFluid
+
+	scratch.palette[0] = first
+	scratch.blockIdx[first] = 1
+	scratch.mapped[0] = 0
+	paletteLen := 1
+	lastV := first
+	var lastSlot uint8
+	direct := false
+
+	for i := 1; i < sectionVol; i++ {
+		v := s[i]
+		if v == lastV {
+			nonEmpty += lastNonEmpty
+			fluid += lastFluid
+			scratch.mapped[i] = lastSlot
+			continue
+		}
+		lastV = v
+		if !isAirState(v) {
+			lastNonEmpty = 1
+			if stateFlags(v)&flagFluid != 0 {
+				lastFluid = 1
+			} else {
+				lastFluid = 0
+			}
+		} else {
+			lastNonEmpty = 0
+			lastFluid = 0
+		}
+		nonEmpty += lastNonEmpty
+		fluid += lastFluid
+
+		slot := scratch.blockIdx[v]
+		if slot == 0 {
+			if paletteLen == 256 {
+				direct = true
+				for j := i + 1; j < sectionVol; j++ {
+					u := s[j]
+					if !isAirState(u) {
+						nonEmpty++
+						if stateFlags(u)&flagFluid != 0 {
+							fluid++
+						}
+					}
+				}
+				break
+			}
+			scratch.palette[paletteLen] = v
+			paletteLen++
+			slot = uint16(paletteLen)
+			scratch.blockIdx[v] = slot
+		}
+		lastSlot = uint8(slot - 1)
+		scratch.mapped[i] = lastSlot
+	}
+
+	// Reset only the slots touched in this section.
+	for i := 0; i < paletteLen; i++ {
+		scratch.blockIdx[scratch.palette[i]] = 0
+	}
+
+	dst = binary.BigEndian.AppendUint16(dst, nonEmpty)
+	dst = binary.BigEndian.AppendUint16(dst, fluid)
+
+	hasNonZero := direct || paletteLen > 1 || scratch.palette[0] != StateAir
+	if !direct && paletteLen == 1 {
+		return appendSingleValued(dst, uint32(scratch.palette[0])), hasNonZero
+	}
+	if direct {
+		bpe := bitsFor(totalBlockStates)
+		dst = append(dst, byte(bpe))
+		return appendPackedUint16(dst, bpe, s[:]), true
+	}
+
+	bpe := bitsFor(paletteLen)
+	if bpe < 4 {
+		bpe = 4 // minimum for the indirect block format
+	}
+	dst = append(dst, byte(bpe))
+	dst = protocol.AppendVarInt(dst, int32(paletteLen))
+	for i := 0; i < paletteLen; i++ {
+		dst = protocol.AppendVarInt(dst, int32(scratch.palette[i]))
+	}
+	return appendPackedMapped4096(dst, bpe, &scratch.mapped), hasNonZero
 }
 
 // sectionCounts is LevelChunkSection.recalcBlockCounts, restricted to the two
@@ -573,38 +810,10 @@ func sectionCounts(s *[sectionVol]uint16) (nonEmpty, fluid uint16) {
 	return nonEmpty, fluid
 }
 
-// writeSingleValued writes a bits-per-entry-0 paletted container (no data).
-func writeSingleValued(w *protocol.Writer, value uint32) {
-	w.Byte(0)
-	w.VarInt(int32(value))
-}
-
-// writeBlockPalette writes a block-state paletted container, choosing the
-// single-valued, indirect, or direct encoding as appropriate.
-func writeBlockPalette(w *protocol.Writer, s *[sectionVol]uint16) {
-	palette, indexOf := buildPalette(s[:])
-	if len(palette) == 1 {
-		writeSingleValued(w, uint32(palette[0]))
-		return
-	}
-
-	bpe := bitsFor(len(palette))
-	if bpe < 4 {
-		bpe = 4 // minimum for the indirect block format
-	}
-	if bpe > 8 {
-		writeDirect(w, s)
-		return
-	}
-
-	w.Byte(byte(bpe))
-	w.VarInt(int32(len(palette)))
-	for _, st := range palette {
-		w.VarInt(int32(st))
-	}
-	writePackedIndices(w, bpe, sectionVol, func(i int) uint32 {
-		return uint32(indexOf[s[i]])
-	})
+// appendSingleValued appends a bits-per-entry-0 paletted container (no data).
+func appendSingleValued(dst []byte, value uint32) []byte {
+	dst = append(dst, 0)
+	return protocol.AppendVarInt(dst, int32(value))
 }
 
 // writeBiomePalette writes a biome paletted container over the 64 cells of a
@@ -613,84 +822,227 @@ func writeBlockPalette(w *protocol.Writer, s *[sectionVol]uint16) {
 // the direct form is used once the palette bit width exceeds the biome
 // registry width.
 func writeBiomePalette(w *protocol.Writer, s *[biomeCellsPerSection]uint16) {
-	palette, indexOf := buildPalette(s[:])
-	if len(palette) == 1 {
-		writeSingleValued(w, uint32(palette[0]))
-		return
+	var buf [128]byte
+	w.Raw(appendBiomePalette(buf[:0], s))
+}
+
+// appendBiomePalette encodes a 64-cell biome paletted container directly into
+// dst using stack-only storage (at most 8 linear entries before direct mode).
+func appendBiomePalette(dst []byte, s *[biomeCellsPerSection]uint16) []byte {
+	var palette [8]uint16
+	var mapped [biomeCellsPerSection]uint8
+	palette[0] = s[0]
+	paletteLen := 1
+	direct := false
+
+	for i := 1; i < biomeCellsPerSection; i++ {
+		v := s[i]
+		if v == palette[0] {
+			mapped[i] = 0
+			continue
+		}
+		found := -1
+		for j := 1; j < paletteLen; j++ {
+			if palette[j] == v {
+				found = j
+				break
+			}
+		}
+		if found >= 0 {
+			mapped[i] = uint8(found)
+			continue
+		}
+		if paletteLen == 8 {
+			direct = true
+			break
+		}
+		palette[paletteLen] = v
+		mapped[i] = uint8(paletteLen)
+		paletteLen++
 	}
 
-	bpe := bitsFor(len(palette))
+	if !direct && paletteLen == 1 {
+		return appendSingleValued(dst, uint32(palette[0]))
+	}
+	if direct {
+		bpe := bitsFor(totalBiomes)
+		dst = append(dst, byte(bpe))
+		return appendPackedUint16(dst, bpe, s[:])
+	}
+
+	bpe := bitsFor(paletteLen)
 	if bpe < 1 {
 		bpe = 1 // minimum for the indirect biome format
 	}
-	if bpe > maxBiomeLinearBits {
-		writeBiomeDirect(w, s)
-		return
+	dst = append(dst, byte(bpe))
+	dst = protocol.AppendVarInt(dst, int32(paletteLen))
+	for i := 0; i < paletteLen; i++ {
+		dst = protocol.AppendVarInt(dst, int32(palette[i]))
 	}
+	return appendPackedUint8(dst, bpe, mapped[:])
+}
 
-	w.Byte(byte(bpe))
-	w.VarInt(int32(len(palette)))
-	for _, st := range palette {
-		w.VarInt(int32(st))
+// growBytes extends len(dst) by n bytes, growing capacity geometrically when needed.
+func growBytes(dst []byte, n int) []byte {
+	if cap(dst)-len(dst) < n {
+		newCap := cap(dst) * 2
+		if newCap < len(dst)+n {
+			newCap = len(dst) + n
+		}
+		grown := make([]byte, len(dst), newCap)
+		copy(grown, dst)
+		dst = grown
 	}
-	writePackedIndices(w, bpe, biomeCellsPerSection, func(i int) uint32 {
-		return uint32(indexOf[s[i]])
-	})
+	return dst[:len(dst)+n]
 }
 
-// writeBiomeDirect writes a direct (palette-less) biome container of registry
-// IDs, sized to the full biome registry width.
-func writeBiomeDirect(w *protocol.Writer, s *[biomeCellsPerSection]uint16) {
-	bpe := bitsFor(totalBiomes)
-	w.Byte(byte(bpe))
-	writePackedIndices(w, bpe, biomeCellsPerSection, func(i int) uint32 {
-		return uint32(s[i])
-	})
+// appendPackedMapped4096 packs 4096 pre-mapped palette indices at bpe in [4..8]
+// into big-endian uint64 words (never spanning a long boundary).
+func appendPackedMapped4096(dst []byte, bpe int, mapped *[sectionVol]uint8) []byte {
+	switch bpe {
+	case 4:
+		// 16 entries per long, 256 exact longs (2048 bytes).
+		off := len(dst)
+		dst = growBytes(dst, 256*8)
+		out := dst[off:]
+		for l := 0; l < 256; l++ {
+			m := mapped[l*16 : l*16+16 : l*16+16]
+			v := uint64(m[0]) |
+				uint64(m[1])<<4 |
+				uint64(m[2])<<8 |
+				uint64(m[3])<<12 |
+				uint64(m[4])<<16 |
+				uint64(m[5])<<20 |
+				uint64(m[6])<<24 |
+				uint64(m[7])<<28 |
+				uint64(m[8])<<32 |
+				uint64(m[9])<<36 |
+				uint64(m[10])<<40 |
+				uint64(m[11])<<44 |
+				uint64(m[12])<<48 |
+				uint64(m[13])<<52 |
+				uint64(m[14])<<56 |
+				uint64(m[15])<<60
+			binary.BigEndian.PutUint64(out[l*8:], v)
+		}
+		return dst
+	case 5:
+		// 12 entries per long, 341 full longs + 1 tail long of 4 entries (342 longs).
+		off := len(dst)
+		dst = growBytes(dst, 342*8)
+		out := dst[off:]
+		for l := 0; l < 341; l++ {
+			m := mapped[l*12 : l*12+12 : l*12+12]
+			v := uint64(m[0]) |
+				uint64(m[1])<<5 |
+				uint64(m[2])<<10 |
+				uint64(m[3])<<15 |
+				uint64(m[4])<<20 |
+				uint64(m[5])<<25 |
+				uint64(m[6])<<30 |
+				uint64(m[7])<<35 |
+				uint64(m[8])<<40 |
+				uint64(m[9])<<45 |
+				uint64(m[10])<<50 |
+				uint64(m[11])<<55
+			binary.BigEndian.PutUint64(out[l*8:], v)
+		}
+		v := uint64(mapped[4092]) |
+			uint64(mapped[4093])<<5 |
+			uint64(mapped[4094])<<10 |
+			uint64(mapped[4095])<<15
+		binary.BigEndian.PutUint64(out[341*8:], v)
+		return dst
+	case 8:
+		// 8 entries per long, 512 exact longs (4096 bytes).
+		off := len(dst)
+		dst = growBytes(dst, 512*8)
+		out := dst[off:]
+		for l := 0; l < 512; l++ {
+			m := mapped[l*8 : l*8+8 : l*8+8]
+			v := uint64(m[0]) |
+				uint64(m[1])<<8 |
+				uint64(m[2])<<16 |
+				uint64(m[3])<<24 |
+				uint64(m[4])<<32 |
+				uint64(m[5])<<40 |
+				uint64(m[6])<<48 |
+				uint64(m[7])<<56
+			binary.BigEndian.PutUint64(out[l*8:], v)
+		}
+		return dst
+	default:
+		return appendPackedUint8(dst, bpe, mapped[:])
+	}
 }
 
-// writeDirect writes a direct (palette-less) container of global state IDs.
-func writeDirect(w *protocol.Writer, s *[sectionVol]uint16) {
-	bpe := bitsFor(totalBlockStates)
-	w.Byte(byte(bpe))
-	writePackedIndices(w, bpe, sectionVol, func(i int) uint32 {
-		return uint32(s[i])
-	})
-}
-
-// writePackedIndices emits the long-array data: count entries of bpe bits each,
-// packed perLong=64/bpe values per long, never spanning a long boundary. The
-// long count is NOT length-prefixed; the client derives it from bpe.
-func writePackedIndices(w *protocol.Writer, bpe, count int, value func(i int) uint32) {
+// appendPackedUint8 packs pre-mapped uint8 indices at bpe bits each into dst.
+func appendPackedUint8(dst []byte, bpe int, vals []uint8) []byte {
 	perLong := 64 / bpe
+	count := len(vals)
 	numLongs := (count + perLong - 1) / perLong
+	off := len(dst)
+	dst = growBytes(dst, numLongs*8)
+	out := dst[off:]
+
+	fullLongs := count / perLong
+	idx := 0
+	for l := 0; l < fullLongs; l++ {
+		var packed uint64
+		shift := uint(0)
+		for j := 0; j < perLong; j++ {
+			packed |= uint64(vals[idx]) << shift
+			shift += uint(bpe)
+			idx++
+		}
+		binary.BigEndian.PutUint64(out[l*8:], packed)
+	}
+	if idx < count {
+		var packed uint64
+		shift := uint(0)
+		for idx < count {
+			packed |= uint64(vals[idx]) << shift
+			shift += uint(bpe)
+			idx++
+		}
+		binary.BigEndian.PutUint64(out[fullLongs*8:], packed)
+	}
+	return dst
+}
+
+// appendPackedUint16 packs direct uint16 IDs at bpe bits each into dst.
+func appendPackedUint16(dst []byte, bpe int, vals []uint16) []byte {
+	perLong := 64 / bpe
+	count := len(vals)
+	numLongs := (count + perLong - 1) / perLong
+	off := len(dst)
+	dst = growBytes(dst, numLongs*8)
+	out := dst[off:]
 
 	mask := uint64(1)<<uint(bpe) - 1
-	for l := 0; l < numLongs; l++ {
+	fullLongs := count / perLong
+	idx := 0
+	for l := 0; l < fullLongs; l++ {
 		var packed uint64
+		shift := uint(0)
 		for j := 0; j < perLong; j++ {
-			idx := l*perLong + j
-			if idx >= count {
-				break
-			}
-			packed |= (uint64(value(idx)) & mask) << uint(j*bpe)
+			packed |= (uint64(vals[idx]) & mask) << shift
+			shift += uint(bpe)
+			idx++
 		}
-		w.Int64(int64(packed))
+		binary.BigEndian.PutUint64(out[l*8:], packed)
 	}
-}
-
-// buildPalette returns the distinct values in s and a value->index map. It
-// takes a slice so the same routine serves block sections (sectionVol entries)
-// and biome cells (biomeCellsPerSection entries); callers pass array[:] in.
-func buildPalette(s []uint16) ([]uint16, map[uint16]int) {
-	indexOf := make(map[uint16]int)
-	var palette []uint16
-	for _, v := range s {
-		if _, ok := indexOf[v]; !ok {
-			indexOf[v] = len(palette)
-			palette = append(palette, v)
+	if idx < count {
+		var packed uint64
+		shift := uint(0)
+		for idx < count {
+			packed |= (uint64(vals[idx]) & mask) << shift
+			shift += uint(bpe)
+			idx++
 		}
+		binary.BigEndian.PutUint64(out[fullLongs*8:], packed)
 	}
-	return palette, indexOf
+	return dst
 }
 
 // bitsFor returns the bits needed to index n distinct values (min 1).
