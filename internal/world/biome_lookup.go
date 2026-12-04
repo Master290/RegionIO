@@ -2,7 +2,6 @@ package world
 
 import (
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -12,50 +11,6 @@ import (
 
 //go:embed biome_parameters.json
 var biomeParametersJSON []byte
-
-// rawParameter mirrors one entry of biome_parameters.json: a biome name plus its
-// climate ranges. Each axis value is a [min, max] array; depth is normally a
-// scalar (0.0 surface / 1.0 underground) but a few cave entries carry a [min,
-// max] array, so it is decoded loosely (see depthRange).
-type rawParameter struct {
-	Biome string `json:"biome"`
-	Param struct {
-		Temperature     [2]float64 `json:"temperature"`
-		Humidity        [2]float64 `json:"humidity"`
-		Continentalness [2]float64 `json:"continentalness"`
-		Erosion         [2]float64 `json:"erosion"`
-		Weirdness       [2]float64 `json:"weirdness"`
-		Depth           any        `json:"depth"`
-		Offset          float64    `json:"offset"`
-	} `json:"parameters"`
-}
-
-// depthRange extracts a depth band from a raw entry. It accepts a JSON number
-// (mapped to the exact inclusive range [v,v]), a single-element [v] array, or a
-// two-element [min, max] range (used by cave biomes like lush/dripstone_caves
-// whose depth is [0.2, 0.9]). Returns ok=false only for malformed input.
-func depthRange(v any) (worldgen.ClimateRange, bool) {
-	switch d := v.(type) {
-	case float64:
-		q := worldgen.Quantize(d)
-		return worldgen.ClimateRange{Min: q, Max: q}, true
-	case []any:
-		switch len(d) {
-		case 1:
-			if f, ok := d[0].(float64); ok {
-				q := worldgen.Quantize(f)
-				return worldgen.ClimateRange{Min: q, Max: q}, true
-			}
-		case 2:
-			lo, ok1 := d[0].(float64)
-			hi, ok2 := d[1].(float64)
-			if ok1 && ok2 {
-				return worldgen.ClimateRange{Min: worldgen.Quantize(lo), Max: worldgen.Quantize(hi)}, true
-			}
-		}
-	}
-	return worldgen.ClimateRange{}, false
-}
 
 // biomeTable is the full biome parameter table (surface + underground twins +
 // cave biomes), built once at init.
@@ -70,25 +25,11 @@ var (
 // build-time bug, not a runtime condition).
 func loadBiomeTable() *worldgen.ParameterTable {
 	biomeTableOnce.Do(func() {
-		var raw struct {
-			Biomes []rawParameter `json:"biomes"`
-		}
-		if err := json.Unmarshal(biomeParametersJSON, &raw); err != nil {
+		params, order, err := parseBiomeParametersJSON(biomeParametersJSON)
+		if err != nil {
 			panic(fmt.Sprintf("world: parsing embedded biome_parameters.json: %v", err))
 		}
-		params := make([]worldgen.BiomeParameter, 0, len(raw.Biomes))
-		seen := make(map[string]bool)
-		for _, e := range raw.Biomes {
-			dp, ok := depthRange(e.Param.Depth)
-			if !ok {
-				continue // malformed depth; skip defensively
-			}
-			params = append(params, makeBiomeParameter(e, dp))
-			if !seen[e.Biome] {
-				seen[e.Biome] = true
-				biomeOrder = append(biomeOrder, e.Biome)
-			}
-		}
+		biomeOrder = order
 		biomeTable = worldgen.NewParameterTable(params)
 	})
 	return biomeTable
@@ -99,25 +40,422 @@ func possibleBiomeOrder() []string {
 	return biomeOrder
 }
 
-// makeBiomeParameter converts a raw JSON entry into a BiomeParameter, mapping
-// the [min,max] ranges to quantized ClimateRanges. depth is a ClimateRange
-// (exact range for scalar depths, explicit range for cave biomes).
-func makeBiomeParameter(e rawParameter, depth worldgen.ClimateRange) worldgen.BiomeParameter {
-	qr := func(a [2]float64) worldgen.ClimateRange {
-		return worldgen.ClimateRange{Min: worldgen.Quantize(a[0]), Max: worldgen.Quantize(a[1])}
+// parseBiomeParametersJSON scans biome_parameters.json directly into quantized
+// BiomeParameters and the first-seen biome order without reflection or
+// intermediate maps/structs.
+func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string, error) {
+	sc := jsonScanner{data: data}
+	sc.skipWS()
+	if sc.readNull() {
+		if err := sc.expectEOF(); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, nil
 	}
-	return worldgen.BiomeParameter{
-		Name: e.Biome,
-		Ranges: [worldgen.AxisCount]worldgen.ClimateRange{
-			qr(e.Param.Temperature),
-			qr(e.Param.Humidity),
-			qr(e.Param.Continentalness),
-			qr(e.Param.Erosion),
-			depth,
-			qr(e.Param.Weirdness),
-		},
-		Offset: worldgen.Quantize(e.Param.Offset),
+	if err := sc.expect('{'); err != nil {
+		return nil, nil, err
 	}
+
+	capHint := len(data) / 450
+	if capHint < 8 {
+		capHint = 8
+	}
+	var params []worldgen.BiomeParameter
+	var order []string
+
+	sc.skipWS()
+	if b, ok := sc.peek(); ok && b == '}' {
+		sc.pos++
+		if err := sc.expectEOF(); err != nil {
+			return nil, nil, err
+		}
+		return params, order, nil
+	}
+
+	biomeIntern := make(map[string]string, 64)
+	seen := make(map[string]bool, 64)
+
+	for {
+		keyRaw, _, err := sc.readStringRaw()
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading top-level key: %w", err)
+		}
+		sc.skipWS()
+		if err := sc.expect(':'); err != nil {
+			return nil, nil, err
+		}
+		if string(keyRaw) == "biomes" {
+			sc.skipWS()
+			if sc.readNull() {
+				params = nil
+				order = nil
+				clear(seen)
+			} else {
+				if err := sc.expect('['); err != nil {
+					return nil, nil, fmt.Errorf("biomes array: %w", err)
+				}
+				if params == nil {
+					params = make([]worldgen.BiomeParameter, 0, capHint)
+					order = make([]string, 0, 64)
+				} else {
+					params = params[:0]
+					order = order[:0]
+					clear(seen)
+				}
+				sc.skipWS()
+				if b, ok := sc.peek(); ok && b == ']' {
+					sc.pos++
+				} else {
+					for {
+						sc.skipWS()
+						if sc.readNull() {
+							// Null entry has missing depth; skipped defensively.
+						} else {
+							p, ok, err := sc.readBiomeEntry(biomeIntern)
+							if err != nil {
+								return nil, nil, err
+							}
+							if ok {
+								params = append(params, p)
+								if !seen[p.Name] {
+									seen[p.Name] = true
+									order = append(order, p.Name)
+								}
+							}
+						}
+						sc.skipWS()
+						b, ok := sc.peek()
+						if !ok {
+							return nil, nil, fmt.Errorf("unexpected EOF in biomes array")
+						}
+						if b == ',' {
+							sc.pos++
+							continue
+						}
+						if b == ']' {
+							sc.pos++
+							break
+						}
+						return nil, nil, fmt.Errorf("expected ',' or ']' in biomes array at offset %d", sc.pos)
+					}
+				}
+			}
+		} else {
+			if err := sc.skipValue(); err != nil {
+				return nil, nil, fmt.Errorf("skipping top-level key %q: %w", string(keyRaw), err)
+			}
+		}
+
+		sc.skipWS()
+		b, ok := sc.peek()
+		if !ok {
+			return nil, nil, fmt.Errorf("unexpected EOF in root object")
+		}
+		if b == ',' {
+			sc.pos++
+			continue
+		}
+		if b == '}' {
+			sc.pos++
+			break
+		}
+		return nil, nil, fmt.Errorf("expected ',' or '}' in root object at offset %d", sc.pos)
+	}
+
+	if err := sc.expectEOF(); err != nil {
+		return nil, nil, err
+	}
+	return params, order, nil
+}
+
+func (s *jsonScanner) readBiomeEntry(biomeIntern map[string]string) (worldgen.BiomeParameter, bool, error) {
+	if err := s.expect('{'); err != nil {
+		return worldgen.BiomeParameter{}, false, err
+	}
+	var out worldgen.BiomeParameter
+	depthOK := false
+
+	s.skipWS()
+	if b, ok := s.peek(); ok && b == '}' {
+		s.pos++
+		return out, false, nil
+	}
+
+	for {
+		keyRaw, _, err := s.readStringRaw()
+		if err != nil {
+			return worldgen.BiomeParameter{}, false, fmt.Errorf("biome entry key: %w", err)
+		}
+		s.skipWS()
+		if err := s.expect(':'); err != nil {
+			return worldgen.BiomeParameter{}, false, err
+		}
+		switch string(keyRaw) {
+		case "biome":
+			s.skipWS()
+			if !s.readNull() {
+				rawName, _, err := s.readStringRaw()
+				if err != nil {
+					return worldgen.BiomeParameter{}, false, fmt.Errorf("biome name: %w", err)
+				}
+				name, ok := biomeIntern[string(rawName)]
+				if !ok {
+					name = string(rawName)
+					biomeIntern[name] = name
+				}
+				out.Name = name
+			}
+		case "parameters":
+			s.skipWS()
+			if !s.readNull() {
+				var err error
+				depthOK, err = s.readBiomeParameters(&out)
+				if err != nil {
+					return worldgen.BiomeParameter{}, false, err
+				}
+			}
+		default:
+			if err := s.skipValue(); err != nil {
+				return worldgen.BiomeParameter{}, false, err
+			}
+		}
+
+		s.skipWS()
+		b, ok := s.peek()
+		if !ok {
+			return worldgen.BiomeParameter{}, false, fmt.Errorf("unexpected EOF in biome entry")
+		}
+		if b == ',' {
+			s.pos++
+			continue
+		}
+		if b == '}' {
+			s.pos++
+			break
+		}
+		return worldgen.BiomeParameter{}, false, fmt.Errorf("expected ',' or '}' in biome entry at offset %d", s.pos)
+	}
+	return out, depthOK, nil
+}
+
+func (s *jsonScanner) readBiomeParameters(out *worldgen.BiomeParameter) (bool, error) {
+	if err := s.expect('{'); err != nil {
+		return false, err
+	}
+	depthOK := false
+	s.skipWS()
+	if b, ok := s.peek(); ok && b == '}' {
+		s.pos++
+		return false, nil
+	}
+	for {
+		keyRaw, _, err := s.readStringRaw()
+		if err != nil {
+			return false, fmt.Errorf("parameters key: %w", err)
+		}
+		s.skipWS()
+		if err := s.expect(':'); err != nil {
+			return false, err
+		}
+		switch string(keyRaw) {
+		case "temperature":
+			r, err := s.readClimateRange()
+			if err != nil {
+				return false, fmt.Errorf("temperature: %w", err)
+			}
+			out.Ranges[0] = r
+		case "humidity":
+			r, err := s.readClimateRange()
+			if err != nil {
+				return false, fmt.Errorf("humidity: %w", err)
+			}
+			out.Ranges[1] = r
+		case "continentalness":
+			r, err := s.readClimateRange()
+			if err != nil {
+				return false, fmt.Errorf("continentalness: %w", err)
+			}
+			out.Ranges[2] = r
+		case "erosion":
+			r, err := s.readClimateRange()
+			if err != nil {
+				return false, fmt.Errorf("erosion: %w", err)
+			}
+			out.Ranges[3] = r
+		case "depth":
+			r, ok, err := s.readDepthRange()
+			if err != nil {
+				return false, fmt.Errorf("depth: %w", err)
+			}
+			out.Ranges[4] = r
+			depthOK = ok
+		case "weirdness":
+			r, err := s.readClimateRange()
+			if err != nil {
+				return false, fmt.Errorf("weirdness: %w", err)
+			}
+			out.Ranges[5] = r
+		case "offset":
+			s.skipWS()
+			if !s.readNull() {
+				v, err := s.readFloat64()
+				if err != nil {
+					return false, fmt.Errorf("offset: %w", err)
+				}
+				out.Offset = worldgen.Quantize(v)
+			}
+		default:
+			if err := s.skipValue(); err != nil {
+				return false, err
+			}
+		}
+
+		s.skipWS()
+		b, ok := s.peek()
+		if !ok {
+			return false, fmt.Errorf("unexpected EOF in parameters object")
+		}
+		if b == ',' {
+			s.pos++
+			continue
+		}
+		if b == '}' {
+			s.pos++
+			break
+		}
+		return false, fmt.Errorf("expected ',' or '}' in parameters object at offset %d", s.pos)
+	}
+	return depthOK, nil
+}
+
+func (s *jsonScanner) readClimateRange() (worldgen.ClimateRange, error) {
+	s.skipWS()
+	if s.readNull() {
+		return worldgen.ClimateRange{}, nil
+	}
+	if err := s.expect('['); err != nil {
+		return worldgen.ClimateRange{}, err
+	}
+	var vals [2]float64
+	s.skipWS()
+	if b, ok := s.peek(); ok && b == ']' {
+		s.pos++
+		return worldgen.ClimateRange{}, nil
+	}
+	idx := 0
+	for {
+		if idx < 2 {
+			s.skipWS()
+			if !s.readNull() {
+				v, err := s.readFloat64()
+				if err != nil {
+					return worldgen.ClimateRange{}, err
+				}
+				vals[idx] = v
+			}
+		} else {
+			if err := s.skipValue(); err != nil {
+				return worldgen.ClimateRange{}, err
+			}
+		}
+		idx++
+		s.skipWS()
+		b, ok := s.peek()
+		if !ok {
+			return worldgen.ClimateRange{}, fmt.Errorf("unexpected EOF in range array")
+		}
+		if b == ',' {
+			s.pos++
+			continue
+		}
+		if b == ']' {
+			s.pos++
+			break
+		}
+		return worldgen.ClimateRange{}, fmt.Errorf("expected ',' or ']' in range array at offset %d", s.pos)
+	}
+	return worldgen.ClimateRange{
+		Min: worldgen.Quantize(vals[0]),
+		Max: worldgen.Quantize(vals[1]),
+	}, nil
+}
+
+// readDepthRange extracts a depth band from JSON. It accepts a JSON number
+// (mapped to the exact inclusive range [v, v]), a single-element [v] array, or
+// a two-element [min, max] range (used by cave biomes like lush/dripstone_caves
+// whose depth is [0.2, 0.9]). Returns ok=false for valid JSON shapes that do
+// not represent a depth band (matching the defensive skip of encoding/json).
+func (s *jsonScanner) readDepthRange() (worldgen.ClimateRange, bool, error) {
+	s.skipWS()
+	b, ok := s.peek()
+	if !ok {
+		return worldgen.ClimateRange{}, false, fmt.Errorf("unexpected EOF reading depth")
+	}
+	if b == '-' || (b >= '0' && b <= '9') {
+		v, err := s.readFloat64()
+		if err != nil {
+			return worldgen.ClimateRange{}, false, err
+		}
+		q := worldgen.Quantize(v)
+		return worldgen.ClimateRange{Min: q, Max: q}, true, nil
+	}
+	if b == '[' {
+		s.pos++
+		s.skipWS()
+		if nb, ok := s.peek(); ok && nb == ']' {
+			s.pos++
+			return worldgen.ClimateRange{}, false, nil
+		}
+		var vals [2]float64
+		count := 0
+		allNums := true
+		for {
+			s.skipWS()
+			eb, ok := s.peek()
+			if !ok {
+				return worldgen.ClimateRange{}, false, fmt.Errorf("unexpected EOF in depth array")
+			}
+			if count < 2 && (eb == '-' || (eb >= '0' && eb <= '9')) {
+				v, err := s.readFloat64()
+				if err != nil {
+					return worldgen.ClimateRange{}, false, err
+				}
+				vals[count] = v
+			} else {
+				allNums = false
+				if err := s.skipValue(); err != nil {
+					return worldgen.ClimateRange{}, false, err
+				}
+			}
+			count++
+			s.skipWS()
+			nb, ok := s.peek()
+			if !ok {
+				return worldgen.ClimateRange{}, false, fmt.Errorf("unexpected EOF in depth array")
+			}
+			if nb == ',' {
+				s.pos++
+				continue
+			}
+			if nb == ']' {
+				s.pos++
+				break
+			}
+			return worldgen.ClimateRange{}, false, fmt.Errorf("expected ',' or ']' in depth array at offset %d", s.pos)
+		}
+		if allNums && count == 1 {
+			q := worldgen.Quantize(vals[0])
+			return worldgen.ClimateRange{Min: q, Max: q}, true, nil
+		}
+		if allNums && count == 2 {
+			return worldgen.ClimateRange{Min: worldgen.Quantize(vals[0]), Max: worldgen.Quantize(vals[1])}, true, nil
+		}
+		return worldgen.ClimateRange{}, false, nil
+	}
+	if err := s.skipValue(); err != nil {
+		return worldgen.ClimateRange{}, false, err
+	}
+	return worldgen.ClimateRange{}, false, nil
 }
 
 // BiomeAt returns the network biome ID for the surface biome at block (wx, wz)
