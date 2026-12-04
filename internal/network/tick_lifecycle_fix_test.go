@@ -183,21 +183,23 @@ func TestServerTickLoopAndStartSpawningSingleTickAllSubsystems(t *testing.T) {
 	// Let both StartSpawning and serverTickLoop run together for ~10 ticks.
 	time.Sleep(550 * time.Millisecond)
 
-	cancelSpawn()
+	// Stop serverTickLoop BEFORE StartSpawning so serverTickLoop cannot observe
+	// IsSpawningActive() == false during shutdown and run extra fallback ticks.
 	cancelPlayer()
-	stopDeadline := time.Now().Add(2 * time.Second)
-	for srv.IsSpawningActive() {
-		if time.Now().After(stopDeadline) {
-			t.Fatal("StartSpawning did not stop in time")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 	if rawDone, ok := activeServerTickLoops.Load(srv); ok {
 		select {
 		case <-rawDone.(chan struct{}):
 		case <-time.After(2 * time.Second):
 			t.Fatal("serverTickLoop did not stop in time")
 		}
+	}
+	cancelSpawn()
+	stopDeadline := time.Now().Add(2 * time.Second)
+	for srv.IsSpawningActive() {
+		if time.Now().After(stopDeadline) {
+			t.Fatal("StartSpawning did not stop in time")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	endGameTime, _ := srv.WorldTime()
