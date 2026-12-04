@@ -3,7 +3,9 @@ package world
 import (
 	"math"
 	"math/rand"
+	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/worldgen"
 )
@@ -20,7 +22,16 @@ const (
 	cellsY     = WorldHeight / cellHeight // 48
 )
 
-type cornerGrid [cellsXZ + 1][cellsY + 1][cellsXZ + 1]float64
+// cornerGrid is indexed as [ix][iz][iy] so vertical column fills walk
+// contiguous 49-element Y strips and corner sampling keeps each (wx, wz)
+// column hot in cache2D across all 49 vertical corners.
+type cornerGrid [cellsXZ + 1][cellsXZ + 1][cellsY + 1]float64
+
+// Exact IEEE-754 cell interpolation fractions (power-of-two denominators).
+var (
+	cellFX = [cellWidth]float64{0.0, 0.25, 0.5, 0.75}
+	cellFY = [cellHeight]float64{0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875}
+)
 
 // ParseWorldSeed ports WorldOptions.parseSeed(String) from vanilla 26.1.2:
 // trims ASCII control/whitespace (<= ' '), returns (0, false) if empty,
@@ -120,7 +131,9 @@ func generateVanillaWithoutDecoration(od *worldgen.OverworldDensity, fluidPicker
 }
 
 func generateVanillaDecorated(od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, seed int64, cx, cz int32, withDecoration bool) *Chunk {
-	data := generateBaseTerrain(od, fluidPicker, veins, carver, seed, cx, cz)
+	scratch := acquireVanillaScratch(len(od.Interpolated))
+	defer releaseVanillaScratch(scratch)
+	data := generateBaseTerrainWithScratch(od, fluidPicker, veins, carver, seed, cx, cz, withDecoration, scratch)
 	c := data.c
 	if withDecoration {
 		decorate(c, od, cx, cz, seed, data.surfTop, data.biomeName)
@@ -139,73 +152,141 @@ type baseTerrain struct {
 	biomeName    *[16][16]string
 }
 
-var overworldColumnsPool = sync.Pool{
+// vanillaGenScratch holds all transient per-chunk buffers so normal chunk
+// generation allocates zero scratch buffers on the heap.
+type vanillaGenScratch struct {
+	columns       [16][16][WorldHeight]uint16
+	grids         []cornerGrid
+	interp        [16][16]float64
+	interpExtra   [16][]float64
+	surfTop       [16][16]int
+	worldSurface  [16][16]int
+	heightChanged [16][16]bool
+	surfaceBiome  [16][16]string
+	biomeName     [16][16]string
+	carveView     carveView
+}
+
+func (s *vanillaGenScratch) workerInterp(workerID, n int) []float64 {
+	if n <= len(s.interp[workerID]) {
+		return s.interp[workerID][:n]
+	}
+	if cap(s.interpExtra[workerID]) < n {
+		s.interpExtra[workerID] = make([]float64, n)
+	}
+	return s.interpExtra[workerID][:n]
+}
+
+var vanillaGenScratchPool = sync.Pool{
 	New: func() any {
-		return new([16][16][WorldHeight]uint16)
+		return &vanillaGenScratch{}
 	},
 }
 
-var overworldCornerGridsPool = sync.Pool{}
-
-func acquireCornerGrids(n int) []cornerGrid {
-	if v := overworldCornerGridsPool.Get(); v != nil {
-		grids := v.([]cornerGrid)
-		if cap(grids) >= n {
-			return grids[:n]
-		}
+func acquireVanillaScratch(nGrids int) *vanillaGenScratch {
+	s := vanillaGenScratchPool.Get().(*vanillaGenScratch)
+	if cap(s.grids) < nGrids {
+		s.grids = make([]cornerGrid, nGrids)
+	} else {
+		s.grids = s.grids[:nGrids]
 	}
-	return make([]cornerGrid, n)
+	return s
 }
 
-func releaseCornerGrids(grids []cornerGrid) {
-	if grids != nil {
-		overworldCornerGridsPool.Put(grids)
+func releaseVanillaScratch(s *vanillaGenScratch) {
+	if s == nil {
+		return
 	}
+	s.carveView = carveView{}
+	vanillaGenScratchPool.Put(s)
+}
+
+func genParallelWorkers(tasks int) int {
+	w := runtime.GOMAXPROCS(0)
+	if w < 1 {
+		return 1
+	}
+	if w > tasks {
+		return tasks
+	}
+	return w
 }
 
 func generateBaseTerrain(od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, seed int64, cx, cz int32) baseTerrain {
+	scratch := acquireVanillaScratch(len(od.Interpolated))
+	defer releaseVanillaScratch(scratch)
+	// Direct callers (e.g. preCarveTerrainFor with carver == nil) retain
+	// baseTerrain beyond this call, so allocate owned output buffers.
+	return generateBaseTerrainOwned(od, fluidPicker, veins, carver, seed, cx, cz, scratch)
+}
+
+func generateBaseTerrainOwned(od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, seed int64, cx, cz int32, scratch *vanillaGenScratch) baseTerrain {
+	data := generateBaseTerrainWithScratch(od, fluidPicker, veins, carver, seed, cx, cz, false, scratch)
+	ws := new([16][16]int)
+	*ws = *data.worldSurface
+	st := new([16][16]int)
+	*st = *data.surfTop
+	data.worldSurface = ws
+	data.surfTop = st
+	return data
+}
+
+func generateBaseTerrainWithScratch(od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, seed int64, cx, cz int32, needDecorationData bool, scratch *vanillaGenScratch) baseTerrain {
 	c := NewChunk(cx, cz, BiomePlains) // per-cell biomes override below
 	baseX, baseZ := int(cx)*16, int(cz)*16
 
-	grids := acquireCornerGrids(len(od.Interpolated))
-	defer releaseCornerGrids(grids)
-	var wg sync.WaitGroup
-	for ix := 0; ix <= cellsXZ; ix++ {
-		wg.Add(1)
-		go func(ix int) {
-			defer wg.Done()
+	grids := scratch.grids
+	nInterp := len(od.Interpolated)
+
+	// Sample the 5×5×49 cell-corner grid. Walking (ix, iz) outer and iy inner
+	// keeps each (wx, wz) column hot in cache2D across all 49 vertical corners
+	// and writes sequentially into cornerGrid[ix][iz][iy].
+	const cornerCols = (cellsXZ + 1) * (cellsXZ + 1) // 25
+	cornerWorkers := genParallelWorkers(cornerCols)
+	if cornerWorkers == 1 {
+		for ix := 0; ix <= cellsXZ; ix++ {
 			wx := float64(baseX + ix*cellWidth)
-			for iy := 0; iy <= cellsY; iy++ {
-				wy := float64(MinY + iy*cellHeight)
-				for iz := 0; iz <= cellsXZ; iz++ {
-					ctx := worldgen.FunctionContext{X: wx, Y: wy, Z: float64(baseZ + iz*cellWidth)}
+			for iz := 0; iz <= cellsXZ; iz++ {
+				wz := float64(baseZ + iz*cellWidth)
+				for iy := 0; iy <= cellsY; iy++ {
+					ctx := worldgen.FunctionContext{X: wx, Y: float64(MinY + iy*cellHeight), Z: wz}
 					for n, node := range od.Interpolated {
-						grids[n][ix][iy][iz] = node.Inner.Compute(ctx)
+						grids[n][ix][iz][iy] = node.Inner.Compute(ctx)
 					}
 				}
 			}
-		}(ix)
-	}
-	wg.Wait()
-
-	// Surface biomes and 2D climate are needed before column fill so the surface
-	// rule tree can pick biome-specific blocks. They are also reused by
-	// fillBiomes3D below, so compute them once here.
-	var s2D [16][16]worldgen.Sample2D
-	var biomeName [16][16]string
-	for lx := 0; lx < 16; lx++ {
-		wg.Add(1)
-		go func(lx int) {
-			defer wg.Done()
-			for lz := 0; lz < 16; lz++ {
-				s2D[lx][lz] = worldgen.SampleColumn2D(od, SeaLevel, baseX+lx, baseZ+lz)
-				biomeName[lx][lz] = loadBiomeTable().FindBiome(
-					worldgen.NewTargetPoint(s2D[lx][lz].Temperature, s2D[lx][lz].Humidity,
-						s2D[lx][lz].Continentalness, s2D[lx][lz].Erosion, s2D[lx][lz].Weirdness, 0))
+		}
+	} else {
+		var nextCol atomic.Int32
+		runCornerWorker := func() {
+			for {
+				col := int(nextCol.Add(1) - 1)
+				if col >= cornerCols {
+					return
+				}
+				ix := col / (cellsXZ + 1)
+				iz := col % (cellsXZ + 1)
+				wx := float64(baseX + ix*cellWidth)
+				wz := float64(baseZ + iz*cellWidth)
+				for iy := 0; iy <= cellsY; iy++ {
+					ctx := worldgen.FunctionContext{X: wx, Y: float64(MinY + iy*cellHeight), Z: wz}
+					for n, node := range od.Interpolated {
+						grids[n][ix][iz][iy] = node.Inner.Compute(ctx)
+					}
+				}
 			}
-		}(lx)
+		}
+		var wg sync.WaitGroup
+		wg.Add(cornerWorkers - 1)
+		for w := 1; w < cornerWorkers; w++ {
+			go func() {
+				defer wg.Done()
+				runCornerWorker()
+			}()
+		}
+		runCornerWorker()
+		wg.Wait()
 	}
-	wg.Wait()
 
 	// The surface rule set is compiled against the world seed at load time. If
 	// it failed to parse, the surface pass falls back to biome-blind heuristics
@@ -223,53 +304,75 @@ func generateBaseTerrain(od *worldgen.OverworldDensity, fluidPicker worldgen.Flu
 
 	var columns *[16][16][WorldHeight]uint16
 	if carver != nil {
-		columns = overworldColumnsPool.Get().(*[16][16][WorldHeight]uint16)
-		defer overworldColumnsPool.Put(columns)
+		columns = &scratch.columns
 	} else {
 		columns = new([16][16][WorldHeight]uint16)
 	}
-	var surfTop [16][16]int      // top solid index, -1 if none
-	var worldSurface [16][16]int // topmost non-air Y, the WORLD_SURFACE_WG heightmap
+	surfTop := &scratch.surfTop
+	worldSurface := &scratch.worldSurface
 
 	// Terrain and fluids first, for the whole chunk. The surface pass has to
 	// wait for all of it: the "steep" condition reads the heights of the
 	// column's neighbours, which vanilla takes from the heightmap that doFill
 	// finishes before buildSurface starts.
 	beard := buildChunkBeardifier(od, seed, cx, cz)
-	for lx := 0; lx < 16; lx++ {
-		wg.Add(1)
-		go func(lx int) {
-			defer wg.Done()
-			var interpBuf [16]float64
-			var interp []float64
-			if len(od.Interpolated) <= len(interpBuf) {
-				interp = interpBuf[:len(od.Interpolated)]
-			} else {
-				interp = make([]float64, len(od.Interpolated))
-			}
+	colWorkers := genParallelWorkers(16)
+	if colWorkers == 1 {
+		interp := scratch.workerInterp(0, nInterp)
+		for lx := 0; lx < 16; lx++ {
 			for lz := 0; lz < 16; lz++ {
 				surfTop[lx][lz], worldSurface[lx][lz] =
 					fillVanillaColumn(od, aq, fluidPicker, veins, beard, grids, interp, &columns[lx][lz], baseX+lx, baseZ+lz, lx, lz)
 			}
-		}(lx)
+		}
+	} else {
+		var nextLX atomic.Int32
+		runColWorker := func(workerID int) {
+			interp := scratch.workerInterp(workerID, nInterp)
+			for {
+				lx := int(nextLX.Add(1) - 1)
+				if lx >= 16 {
+					return
+				}
+				for lz := 0; lz < 16; lz++ {
+					surfTop[lx][lz], worldSurface[lx][lz] =
+						fillVanillaColumn(od, aq, fluidPicker, veins, beard, grids, interp, &columns[lx][lz], baseX+lx, baseZ+lz, lx, lz)
+				}
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(colWorkers - 1)
+		for w := 1; w < colWorkers; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				runColWorker(workerID)
+			}(w)
+		}
+		runColWorker(0)
+		wg.Wait()
 	}
-	wg.Wait()
 
 	// Surface rules test BiomeManager.getBiome per block, not the column biome
 	// above; see biome_zoom.go.
 	zoomed := newZoomedBiomes(od, seed, cx, cz)
 	defer releaseZoomedBiomes(zoomed)
 
-	var heightChanged [16][16]bool
+	// Pre-scan surface biomes to detect columns whose surface extension mutates
+	// worldSurface in-place (eroded_badlands spires, frozen_ocean icebergs).
+	// Cache the resolved top biome per column so applySurfaceRuleColumnFast does
+	// not perform a second BiomeAt lookup for the same (wx, topY, wz).
+	surfaceBiomes := &scratch.surfaceBiome
 	needsSequentialSurface := false
 	if ruleErr == nil {
 		for lx := 0; lx < 16 && !needsSequentialSurface; lx++ {
+			wx := baseX + lx
 			for lz := 0; lz < 16; lz++ {
 				topY := worldSurface[lx][lz] + 1
 				if topY < MinY {
 					topY = MinY
 				}
-				b := zoomed.BiomeAt(baseX+lx, topY, baseZ+lz)
+				b := zoomed.BiomeAt(wx, topY, baseZ+lz)
+				surfaceBiomes[lx][lz] = b
 				if b == "minecraft:eroded_badlands" || b == "minecraft:frozen_ocean" || b == "minecraft:deep_frozen_ocean" {
 					needsSequentialSurface = true
 					break
@@ -277,40 +380,79 @@ func generateBaseTerrain(od *worldgen.OverworldDensity, fluidPicker worldgen.Flu
 			}
 		}
 	}
+
 	if needsSequentialSurface {
 		sctx := surfaceRule.AcquireContext()
 		sctx.BiomeGetter = zoomed
 		defer worldgen.ReleaseSurfaceContext(sctx)
 		for lx := 0; lx < 16; lx++ {
 			for lz := 0; lz < 16; lz++ {
-				if applySurfaceRuleColumn(od, surfaceRule, sctx, &columns[lx][lz],
-					baseX+lx, baseZ+lz, lx, lz, &worldSurface, biomeName[lx][lz], true) {
+				top := worldSurface[lx][lz] - MinY
+				if applySurfaceRuleColumnFast(od, surfaceRule, sctx, &columns[lx][lz],
+					baseX+lx, baseZ+lz, lx, lz, worldSurface, "", top, "", true) {
 					surfTop[lx][lz], worldSurface[lx][lz] = refreshColumnSurfaceHeight(&columns[lx][lz])
 				}
 			}
 		}
 	} else {
-		for lx := 0; lx < 16; lx++ {
-			wg.Add(1)
-			go func(lx int) {
-				defer wg.Done()
+		heightChanged := &scratch.heightChanged
+		surfWorkers := genParallelWorkers(16)
+		if surfWorkers == 1 {
+			var sctx *worldgen.SurfaceContext
+			if ruleErr == nil {
+				sctx = surfaceRule.AcquireContext()
+				sctx.BiomeGetter = zoomed
+				defer worldgen.ReleaseSurfaceContext(sctx)
+			}
+			for lx := 0; lx < 16; lx++ {
+				for lz := 0; lz < 16; lz++ {
+					if ruleErr == nil {
+						top := worldSurface[lx][lz] - MinY
+						heightChanged[lx][lz] = applySurfaceRuleColumnFast(od, surfaceRule, sctx, &columns[lx][lz],
+							baseX+lx, baseZ+lz, lx, lz, worldSurface, "", top, surfaceBiomes[lx][lz], false)
+						continue
+					}
+					heightChanged[lx][lz] = false
+					fillLegacySurface(&columns[lx][lz], surfTop[lx][lz], newColumnRand(baseX+lx, baseZ+lz, int(seed)))
+				}
+			}
+		} else {
+			var nextLX atomic.Int32
+			runSurfWorker := func() {
 				var sctx *worldgen.SurfaceContext
 				if ruleErr == nil {
 					sctx = surfaceRule.AcquireContext()
 					sctx.BiomeGetter = zoomed
 					defer worldgen.ReleaseSurfaceContext(sctx)
 				}
-				for lz := 0; lz < 16; lz++ {
-					if ruleErr == nil {
-						heightChanged[lx][lz] = applySurfaceRule(od, surfaceRule, sctx, &columns[lx][lz],
-							baseX+lx, baseZ+lz, lx, lz, &worldSurface, biomeName[lx][lz])
-						continue
+				for {
+					lx := int(nextLX.Add(1) - 1)
+					if lx >= 16 {
+						return
 					}
-					fillLegacySurface(&columns[lx][lz], surfTop[lx][lz], newColumnRand(baseX+lx, baseZ+lz, int(seed)))
+					for lz := 0; lz < 16; lz++ {
+						if ruleErr == nil {
+							top := worldSurface[lx][lz] - MinY
+							heightChanged[lx][lz] = applySurfaceRuleColumnFast(od, surfaceRule, sctx, &columns[lx][lz],
+								baseX+lx, baseZ+lz, lx, lz, worldSurface, "", top, surfaceBiomes[lx][lz], false)
+							continue
+						}
+						heightChanged[lx][lz] = false
+						fillLegacySurface(&columns[lx][lz], surfTop[lx][lz], newColumnRand(baseX+lx, baseZ+lz, int(seed)))
+					}
 				}
-			}(lx)
+			}
+			var wg sync.WaitGroup
+			wg.Add(surfWorkers - 1)
+			for w := 1; w < surfWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					runSurfWorker()
+				}()
+			}
+			runSurfWorker()
+			wg.Wait()
 		}
-		wg.Wait()
 		for lx := 0; lx < 16; lx++ {
 			for lz := 0; lz < 16; lz++ {
 				if heightChanged[lx][lz] {
@@ -327,76 +469,176 @@ func generateBaseTerrain(od *worldgen.OverworldDensity, fluidPicker worldgen.Flu
 		// applyCarvers hands the same BiomeManager::getBiome to topMaterial.
 		carveCtx := surfaceRule.AcquireContext()
 		carveCtx.BiomeGetter = zoomed
-		view := &carveView{
+		scratch.carveView = carveView{
 			cols: columns, od: od, rules: surfaceRule,
-			sctx: carveCtx, biomes: &biomeName,
-			worldSurface: &worldSurface, baseX: baseX, baseZ: baseZ,
+			sctx: carveCtx, biomes: &scratch.biomeName,
+			worldSurface: worldSurface, baseX: baseX, baseZ: baseZ,
 		}
-		carver.CarveChunk(view, aq, int(cx), int(cz))
+		carver.CarveChunk(&scratch.carveView, aq, int(cx), int(cz))
 		worldgen.ReleaseSurfaceContext(carveCtx)
 		// The heights decoration plants against are the post-carve ones.
-		// Vanilla re-primes its heightmaps at the start of the feature step for
-		// the same reason.
-		for lx := 0; lx < 16; lx++ {
-			for lz := 0; lz < 16; lz++ {
-				surfTop[lx][lz], _ = classifyColumn(&columns[lx][lz])
-			}
-		}
-	}
-
-	for lx := 0; lx < 16; lx++ {
-		for lz := 0; lz < 16; lz++ {
-			col := &columns[lx][lz]
-			for i := 0; i < WorldHeight; i++ {
-				if s := col[i]; s != StateAir {
-					c.setBlockRaw(lx, MinY+i, lz, s)
+		// Only needed when legacy per-chunk decoration will consume surfTop.
+		if needDecorationData {
+			for lx := 0; lx < 16; lx++ {
+				for lz := 0; lz < 16; lz++ {
+					surfTop[lx][lz], _ = classifyColumn(&columns[lx][lz])
 				}
 			}
 		}
 	}
-	fillBiomes3D(c, od, s2D, baseX, baseZ)
+
+	// Populate the unshared chunk sections directly in section-major order.
+	// Skipping sections above the highest non-air block avoids touching the
+	// upper all-air sections and eliminates per-block section bounds/nil checks.
+	maxTopY := MinY - 1
+	for lx := 0; lx < 16; lx++ {
+		for lz := 0; lz < 16; lz++ {
+			if y := worldSurface[lx][lz]; y > maxTopY {
+				maxTopY = y
+			}
+		}
+	}
+	if maxTopY >= MinY {
+		maxSec := (maxTopY - MinY) >> 4
+		if maxSec >= SectionCount {
+			maxSec = SectionCount - 1
+		}
+		for si := 0; si <= maxSec; si++ {
+			yBase := si << 4
+			var sec *[sectionVol]uint16
+			for lz := 0; lz < 16; lz++ {
+				zOff := lz << 4
+				for lx := 0; lx < 16; lx++ {
+					seg := columns[lx][lz][yBase : yBase+16 : yBase+16]
+					if sec != nil {
+						for ly, s := range seg {
+							if s != StateAir {
+								sec[(ly<<8)|zOff|lx] = s
+							}
+						}
+					} else {
+						for ly, s := range seg {
+							if s != StateAir {
+								sec = new([sectionVol]uint16)
+								c.sections[si] = sec
+								sec[(ly<<8)|zOff|lx] = s
+								for ly2 := ly + 1; ly2 < 16; ly2++ {
+									if s2 := seg[ly2]; s2 != StateAir {
+										sec[(ly2<<8)|zOff|lx] = s2
+									}
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fill per-cell 4x4x4 biomes directly on the unshared chunk, reusing the
+	// 5D column solutions already cached by zoomedBiomes during the surface pass.
+	fillBiomes3DFromZoomed(c, od, zoomed, baseX, baseZ)
+
+	// Per-block 2D surface biome names are only consumed by legacy per-chunk
+	// decoration (placeVanillaOres + PlaceStructures). Skip computing all 256
+	// columns when generating undecorated base terrain.
+	var retBiomes *[16][16]string
+	if needDecorationData {
+		colIdx := loadColumnBiomeIndex()
+		biomeNames := &scratch.biomeName
+		bWorkers := genParallelWorkers(16)
+		if bWorkers == 1 {
+			for lx := 0; lx < 16; lx++ {
+				wx := baseX + lx
+				for lz := 0; lz < 16; lz++ {
+					s2D := worldgen.SampleColumn2D(od, SeaLevel, wx, baseZ+lz)
+					sol := colIdx.solve(s2D)
+					biomeNames[lx][lz], _ = sol.atQuantizedDepth(0)
+				}
+			}
+		} else {
+			var nextLX atomic.Int32
+			runBiomeWorker := func() {
+				for {
+					lx := int(nextLX.Add(1) - 1)
+					if lx >= 16 {
+						return
+					}
+					wx := baseX + lx
+					for lz := 0; lz < 16; lz++ {
+						s2D := worldgen.SampleColumn2D(od, SeaLevel, wx, baseZ+lz)
+						sol := colIdx.solve(s2D)
+						biomeNames[lx][lz], _ = sol.atQuantizedDepth(0)
+					}
+				}
+			}
+			var wg sync.WaitGroup
+			wg.Add(bWorkers - 1)
+			for w := 1; w < bWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					runBiomeWorker()
+				}()
+			}
+			runBiomeWorker()
+			wg.Wait()
+		}
+		retBiomes = biomeNames
+	}
+
 	var retCols *[16][16][WorldHeight]uint16
 	if carver == nil {
 		retCols = columns
 	}
 	return baseTerrain{
 		c: c, columns: retCols,
-		worldSurface: &worldSurface, surfTop: &surfTop,
-		biomeName: &biomeName,
+		worldSurface: worldSurface, surfTop: surfTop,
+		biomeName: retBiomes,
 	}
 }
 
-// fillBiomes3D assigns a per-cell 4×4×4 biome to every section of the chunk.
-// It receives the precomputed 2D climate grid (s2D, already sampled per column
-// for the surface pass) and evaluates only the 3D depth axis per cell, keeping
-// per-cell cost to a single density-function compute. The biome columns are
-// processed in parallel to keep generation fast.
-func fillBiomes3D(c *Chunk, od *worldgen.OverworldDensity, s2D [16][16]worldgen.Sample2D, baseX, baseZ int) {
-	var wg sync.WaitGroup
-	// One biome per 4×4×4 cell. Sampling at the cell corner (bx*4, bz*4) is
-	// representative because the 2D climate noises vary slowly relative to a
-	// 4-block cell; depth carries the vertical variation.
+// fillBiomes3DFromZoomed assigns a per-cell 4×4×4 biome to every section of an
+// unshared newly-constructed chunk. It reuses the 5D column biome solutions
+// already cached by zoomedBiomes during the surface pass, evaluates only the 3D
+// depth axis per cell, and writes directly to c.biomes[si] without mutex or
+// atomic revision overhead.
+func fillBiomes3DFromZoomed(c *Chunk, od *worldgen.OverworldDensity, zoomed *zoomedBiomes, baseX, baseZ int) {
+	var sols [biomeCellsXZ][biomeCellsXZ]*columnBiomeSolution
+	qBaseX := zoomed.qx0 + 1 // cx*4
+	qBaseZ := zoomed.qz0 + 1 // cz*4
 	for bx := 0; bx < biomeCellsXZ; bx++ {
-		wg.Add(1)
-		go func(bx int) {
-			defer wg.Done()
-			lx := bx * biomeCellSize
+		for bz := 0; bz < biomeCellsXZ; bz++ {
+			sols[bx][bz] = zoomed.columnSolution(bx+1, bz+1, qBaseX+bx, qBaseZ+bz)
+		}
+	}
+
+	defaultBiome := c.biome
+	for si := 0; si < SectionCount; si++ {
+		var cells [biomeCellsPerSection]uint16
+		allDefault := true
+		secBaseY := MinY + si*16
+		for by := 0; by < biomeCellsXZ; by++ {
+			wy := secBaseY + by*biomeCellSize
+			yOff := by << (biomeCellsXZBits * 2)
 			for bz := 0; bz < biomeCellsXZ; bz++ {
-				lz := bz * biomeCellSize
-				col2D := s2D[lx][lz]
-				for si := 0; si < SectionCount; si++ {
-					for by := 0; by < biomeCellsXZ; by++ {
-						wy := MinY + si*16 + by*biomeCellSize
-						biome := BiomeAt3D(od, col2D, baseX+lx, wy, baseZ+lz)
-						if biome != c.biome {
-							c.SetBiome(lx, wy, lz, biome)
-						}
+				wz := baseZ + bz*biomeCellSize
+				yzOff := yOff | (bz << biomeCellsXZBits)
+				for bx := 0; bx < biomeCellsXZ; bx++ {
+					b := sols[bx][bz].biomeIDAtDepth(od, baseX+bx*biomeCellSize, wy, wz)
+					cells[yzOff|bx] = b
+					if b != defaultBiome {
+						allDefault = false
 					}
 				}
 			}
-		}(bx)
+		}
+		if !allDefault {
+			buf := new([biomeCellsPerSection]uint16)
+			*buf = cells
+			c.biomes[si] = buf
+		}
 	}
-	wg.Wait()
 }
 
 // fillVanillaColumn lays the blocks for one column and returns the top solid
@@ -408,32 +650,97 @@ func fillBiomes3D(c *Chunk, od *worldgen.OverworldDensity, s2D [16][16]worldgen.
 // then does the surface rule tree walk the finished column. Doing it the other
 // way round is what forced the old unconditional "flood everything under sea
 // level" pass, which left every cave below y=63 underwater.
-func fillVanillaColumn(od *worldgen.OverworldDensity, aq *worldgen.Aquifer, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, beard *chunkBeardifier, grids []cornerGrid, interp []float64, out *[WorldHeight]uint16, wx, wz, lx, lz int) (top, worldSurface int) {
-	cx0 := lx / cellWidth
-	cz0 := lz / cellWidth
-	fx := float64(lx%cellWidth) / cellWidth
-	fz := float64(lz%cellWidth) / cellWidth
+type interpCell struct {
+	c00, d0, c01, d1 float64
+	c10, c11         float64
+}
 
+func fillVanillaColumn(od *worldgen.OverworldDensity, aq *worldgen.Aquifer, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, beard *chunkBeardifier, grids []cornerGrid, interp []float64, out *[WorldHeight]uint16, wx, wz, lx, lz int) (top, worldSurface int) {
+	cx0 := lx >> 2
+	cx1 := cx0 + 1
+	cz0 := lz >> 2
+	cz1 := cz0 + 1
+	fx := cellFX[lx&3]
+	fz := cellFX[lz&3]
+
+	nGrids := len(grids)
+	var cellsBuf [16]interpCell
+	var cells []interpCell
+	if nGrids <= len(cellsBuf) {
+		cells = cellsBuf[:nGrids]
+	} else {
+		cells = make([]interpCell, nGrids)
+	}
+
+	// Pre-seed the bottom X-interpolated edges for cy0 = 0; each cell carries
+	// its top edges (c10, c11) into the next cell's bottom edges (c00, c01)
+	// and hoists (c10-c00, c11-c01) out of the 8-step vertical loop, performing
+	// bit-identical IEEE-754 operations to trilerp.
+	for n := 0; n < nGrids; n++ {
+		g := &grids[n]
+		cells[n].c00 = lerpf(fx, g[cx0][cz0][0], g[cx1][cz0][0])
+		cells[n].c01 = lerpf(fx, g[cx0][cz1][0], g[cx1][cz1][0])
+	}
+
+	interp = interp[:nGrids]
+	ctx := worldgen.FunctionContext{X: float64(wx), Z: float64(wz)}.WithInterp(interp)
 	top, worldSurface = -1, MinY-1
-	for i := 0; i < WorldHeight; i++ {
-		cy0 := i / cellHeight
-		fy := float64(i%cellHeight) / cellHeight
-		for n := range grids {
-			interp[n] = trilerp(&grids[n], cx0, cy0, cz0, fx, fy, fz)
+
+	for cy0 := 0; cy0 < cellsY; cy0++ {
+		cy1 := cy0 + 1
+		for n := range cells {
+			g := &grids[n]
+			c := &cells[n]
+			c10 := lerpf(fx, g[cx0][cz0][cy1], g[cx1][cz0][cy1])
+			c11 := lerpf(fx, g[cx0][cz1][cy1], g[cx1][cz1][cy1])
+			c.c10 = c10
+			c.c11 = c11
+			c.d0 = c10 - c.c00
+			c.d1 = c11 - c.c01
 		}
-		y := MinY + i
-		ctx := worldgen.FunctionContext{X: float64(wx), Y: float64(y), Z: float64(wz)}.WithInterp(interp)
-		density := od.Final.Compute(ctx)
-		if beard != nil {
-			density += beard.compute(wx, y, wz)
+		baseI := cy0 * cellHeight
+		for ly := 0; ly < cellHeight; ly++ {
+			fy := cellFY[ly]
+			for n := range cells {
+				c := &cells[n]
+				v0 := c.c00 + fy*c.d0
+				v1 := c.c01 + fy*c.d1
+				interp[n] = v0 + fz*(v1-v0)
+			}
+			i := baseI + ly
+			y := MinY + i
+			ctx.Y = float64(y)
+			density := od.Final.Compute(ctx)
+			if beard != nil {
+				density += beard.compute(wx, y, wz)
+			}
+			var state uint16
+			var solid bool
+			if aq != nil {
+				if s, ok := aq.ComputeSubstance(wx, y, wz, density); ok {
+					state = s
+				} else {
+					state = veinOrDefault(veins, ctx, wx, y, wz)
+					solid = true
+				}
+			} else if density > 0 {
+				state = veinOrDefault(veins, ctx, wx, y, wz)
+				solid = true
+			} else {
+				state = fluidPicker(wx, y, wz).At(y)
+			}
+			out[i] = state
+			if solid {
+				top = i
+			}
+			if state != StateAir {
+				worldSurface = y
+			}
 		}
-		state, solid := substance(aq, fluidPicker, veins, ctx, wx, y, wz, density)
-		out[i] = state
-		if solid {
-			top = i
-		}
-		if state != StateAir {
-			worldSurface = y
+		for n := range cells {
+			c := &cells[n]
+			c.c00 = c.c10
+			c.c01 = c.c11
 		}
 	}
 
@@ -554,16 +861,23 @@ func applySurfaceRuleColumn(od *worldgen.OverworldDensity, rules *worldgen.Surfa
 			break
 		}
 	}
+	return applySurfaceRuleColumnFast(od, rules, sctx, out, wx, wz, lx, lz, worldSurface, biomeName, top, "", liveWorldSurface)
+}
+
+func applySurfaceRuleColumnFast(od *worldgen.OverworldDensity, rules *worldgen.SurfaceRuleSet, sctx *worldgen.SurfaceContext, out *[WorldHeight]uint16, wx, wz, lx, lz int, worldSurface *[16][16]int, biomeName string, top int, knownSurfaceBiome string, liveWorldSurface bool) bool {
 	if top < 0 {
 		return false
 	}
 	minY := MinY
 	topY := minY + top + 1
-	surfaceBiome := biomeName
-	if sctx.BiomeGetter != nil {
-		surfaceBiome = sctx.BiomeGetter.BiomeAt(wx, topY, wz)
-	} else if sctx.BiomeFunc != nil {
-		surfaceBiome = sctx.BiomeFunc(wx, topY, wz)
+	surfaceBiome := knownSurfaceBiome
+	if surfaceBiome == "" {
+		surfaceBiome = biomeName
+		if sctx.BiomeGetter != nil {
+			surfaceBiome = sctx.BiomeGetter.BiomeAt(wx, topY, wz)
+		} else if sctx.BiomeFunc != nil {
+			surfaceBiome = sctx.BiomeFunc(wx, topY, wz)
+		}
 	}
 	changedHeight := false
 	if surfaceBiome == "minecraft:eroded_badlands" && od.Surface != nil {
@@ -578,8 +892,8 @@ func applySurfaceRuleColumn(od *worldgen.OverworldDensity, rules *worldgen.Surfa
 	}
 	// Column-constant surface quantities, refreshed once per column exactly as
 	// SurfaceRules.Context.updateXZ does. The context itself is reused across
-	// the whole 16-column strip to avoid ~98k allocations per chunk; the fields
-	// that vary per block are set inside the loop below.
+	// columns to avoid ~98k allocations per chunk; the fields that vary per
+	// block are set inside the loop below.
 	rules.BeginColumn(sctx, wx, wz)
 	surfaceDepth := od.Surface.SurfaceDepth(wx, wz)
 	sctx.SeaLevel = SeaLevel
@@ -619,13 +933,13 @@ func applySurfaceRuleColumn(od *worldgen.OverworldDensity, rules *worldgen.Surfa
 			}
 		}
 		stoneDepthAbove++
+		if old != StateStone {
+			continue
+		}
 		sctx.Y = y
 		sctx.StoneDepthAbove = stoneDepthAbove
 		sctx.StoneDepthBelow = y - nextCeilingStoneY + 1
 		sctx.WaterHeight = waterHeight
-		if old != StateStone {
-			continue
-		}
 		// A matched rule places its block even when that block is air: the
 		// frozen-ocean surface deliberately carves one away. Only "no rule
 		// matched" leaves the default block alone.
@@ -770,10 +1084,10 @@ func (r *chunkRand) toRand() *rand.Rand {
 
 func trilerp(c *cornerGrid, x0, y0, z0 int, fx, fy, fz float64) float64 {
 	x1, y1, z1 := x0+1, y0+1, z0+1
-	c00 := lerpf(fx, c[x0][y0][z0], c[x1][y0][z0])
-	c10 := lerpf(fx, c[x0][y1][z0], c[x1][y1][z0])
-	c01 := lerpf(fx, c[x0][y0][z1], c[x1][y0][z1])
-	c11 := lerpf(fx, c[x0][y1][z1], c[x1][y1][z1])
+	c00 := lerpf(fx, c[x0][z0][y0], c[x1][z0][y0])
+	c10 := lerpf(fx, c[x0][z0][y1], c[x1][z0][y1])
+	c01 := lerpf(fx, c[x0][z1][y0], c[x1][z1][y0])
+	c11 := lerpf(fx, c[x0][z1][y1], c[x1][z1][y1])
 	return lerpf(fz, lerpf(fy, c00, c10), lerpf(fy, c01, c11))
 }
 
