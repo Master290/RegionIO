@@ -32,16 +32,58 @@ func isNetherAir(st uint16) bool {
 // Noise cell dimensions for the Nether (size_horizontal=1 -> 4 wide,
 // size_vertical=2 -> 8 tall, min_y=0, height=128 -> 16 cells tall).
 const (
-	netherMinY       = 0
-	netherHeight     = 128
-	netherCellWidth  = 4
-	netherCellHeight = 8
-	netherCellsXZ    = 16 / netherCellWidth            // 4
-	netherCellsY     = netherHeight / netherCellHeight // 16
-	netherSections   = netherHeight / 16               // 8
+	netherMinY        = 0
+	netherHeight      = 128
+	netherCellWidth   = 4
+	netherCellHeight  = 8
+	netherCellsXZ     = 16 / netherCellWidth            // 4
+	netherCellsY      = netherHeight / netherCellHeight // 16
+	netherSections    = netherHeight / 16               // 8
+	netherStartSec    = (netherMinY - MinY) >> 4        // 4
+	netherDimSections = 16                              // NetherDimensionType.Height (256) / 16
 )
 
-type netherCornerGrid [netherCellsXZ + 1][netherCellsY + 1][netherCellsXZ + 1]float64
+// netherCornerGrid is indexed as [ix][iz][iy] so vertical column fills walk
+// contiguous 17-element Y strips and corner sampling keeps each (wx, wz)
+// column hot across all 17 vertical corners.
+type netherCornerGrid [netherCellsXZ + 1][netherCellsXZ + 1][netherCellsY + 1]float64
+
+// Exact IEEE-754 cell interpolation fractions (power-of-two denominators).
+var (
+	netherCellFX = [netherCellWidth]float64{0.0, 0.25, 0.5, 0.75}
+	netherCellFY = [netherCellHeight]float64{0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875}
+)
+
+// squeeze64 computes Squeeze(0.64 * v) with bit-identical IEEE-754 arithmetic
+// to worldgen's unaryOp(Squeeze, binaryOp(Mul, Constant(0.64), Interpolated)).
+func squeeze64(v float64) float64 {
+	d := 0.64 * v
+	if d < -1.0 {
+		d = -1.0
+	} else if d > 1.0 {
+		d = 1.0
+	}
+	return d/2.0 - d*d*d/24.0
+}
+
+// isStandardSqueeze64Final verifies that od.Final matches squeeze64(interp[0])
+// across representative probe points so Nether/End hot loops can evaluate
+// Squeeze(0.64 * interp[0]) directly without per-block virtual dispatch.
+func isStandardSqueeze64Final(od *worldgen.OverworldDensity) bool {
+	if od == nil || od.Final == nil || len(od.Interpolated) != 1 {
+		return false
+	}
+	probes := [4]float64{-2.0, -0.5, 0.5, 2.0}
+	var buf [1]float64
+	for i, v := range probes {
+		buf[0] = v
+		ctx := worldgen.FunctionContext{X: float64(i * 17), Y: float64(i * 31), Z: float64(i * -13)}.WithInterp(buf[:])
+		if math.Float64bits(od.Final.Compute(ctx)) != math.Float64bits(squeeze64(v)) {
+			return false
+		}
+	}
+	return true
+}
 
 type netherBlockIDs struct {
 	quartzOre           uint16
@@ -181,20 +223,26 @@ func netherGeneratorInputs(seed int64) (*worldgen.OverworldDensity, *worldgen.Ca
 
 const maxNetherTerrainCacheEntries = 512
 
+type netherCachedTerrain struct {
+	bt   baseTerrain
+	topY *worldgenTopY
+}
+
 type netherTerrainCache struct {
 	mu      sync.RWMutex
-	entries map[[2]int32]baseTerrain
+	entries map[[2]int32]netherCachedTerrain
 }
 
 func newNetherTerrainCache() *netherTerrainCache {
 	return &netherTerrainCache{
-		entries: make(map[[2]int32]baseTerrain, maxNetherTerrainCacheEntries),
+		entries: make(map[[2]int32]netherCachedTerrain, maxNetherTerrainCacheEntries),
 	}
 }
 
-func (tc *netherTerrainCache) getOrGenerate(od *worldgen.OverworldDensity, carver *worldgen.Carver, sets *worldgen.StructureSets, seed int64, cx, cz int32) baseTerrain {
+func (tc *netherTerrainCache) getOrGenerateEntry(od *worldgen.OverworldDensity, carver *worldgen.Carver, sets *worldgen.StructureSets, seed int64, cx, cz int32) netherCachedTerrain {
 	if tc == nil {
-		return generateNetherBaseTerrainWithSets(od, carver, sets, seed, cx, cz)
+		bt := generateNetherBaseTerrainWithSets(od, carver, sets, seed, cx, cz)
+		return netherCachedTerrain{bt: bt, topY: freezeWorldgenTopY(bt.c)}
 	}
 	key := [2]int32{cx, cz}
 	tc.mu.RLock()
@@ -204,7 +252,8 @@ func (tc *netherTerrainCache) getOrGenerate(od *worldgen.OverworldDensity, carve
 	}
 	tc.mu.RUnlock()
 
-	built := generateNetherBaseTerrainWithSets(od, carver, sets, seed, cx, cz)
+	bt := generateNetherBaseTerrainWithSets(od, carver, sets, seed, cx, cz)
+	entry := netherCachedTerrain{bt: bt, topY: freezeWorldgenTopY(bt.c)}
 
 	tc.mu.Lock()
 	if existing, ok := tc.entries[key]; ok {
@@ -214,9 +263,13 @@ func (tc *netherTerrainCache) getOrGenerate(od *worldgen.OverworldDensity, carve
 	if len(tc.entries) >= maxNetherTerrainCacheEntries {
 		clear(tc.entries)
 	}
-	tc.entries[key] = built
+	tc.entries[key] = entry
 	tc.mu.Unlock()
-	return built
+	return entry
+}
+
+func (tc *netherTerrainCache) getOrGenerate(od *worldgen.OverworldDensity, carver *worldgen.Carver, sets *worldgen.StructureSets, seed int64, cx, cz int32) baseTerrain {
+	return tc.getOrGenerateEntry(od, carver, sets, seed, cx, cz).bt
 }
 
 func (tc *netherTerrainCache) prewarmWindow(od *worldgen.OverworldDensity, carver *worldgen.Carver, sets *worldgen.StructureSets, seed int64, centerX, centerZ, radius int32) {
@@ -238,7 +291,7 @@ func (tc *netherTerrainCache) prewarmWindow(od *worldgen.OverworldDensity, carve
 		return
 	}
 	if len(missing) == 1 {
-		tc.getOrGenerate(od, carver, sets, seed, missing[0][0], missing[0][1])
+		tc.getOrGenerateEntry(od, carver, sets, seed, missing[0][0], missing[0][1])
 		return
 	}
 	workers := min(len(missing), GeneratorWorkers())
@@ -253,11 +306,160 @@ func (tc *netherTerrainCache) prewarmWindow(od *worldgen.OverworldDensity, carve
 				if i >= len(missing) {
 					return
 				}
-				tc.getOrGenerate(od, carver, sets, seed, missing[i][0], missing[i][1])
+				tc.getOrGenerateEntry(od, carver, sets, seed, missing[i][0], missing[i][1])
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// acquireWindow7x7 populates out[0..48] with the 7x7 cached base terrain window
+// around (centerX, centerZ) using a single RLock on the warm hit path.
+func (tc *netherTerrainCache) acquireWindow7x7(od *worldgen.OverworldDensity, carver *worldgen.Carver, sets *worldgen.StructureSets, seed int64, centerX, centerZ int32, out *[49]netherCachedTerrain) {
+	var missing [49][2]int32
+	nMissing := 0
+	tc.mu.RLock()
+	idx := 0
+	for dx := int32(-3); dx <= 3; dx++ {
+		sx := centerX + dx
+		for dz := int32(-3); dz <= 3; dz++ {
+			sz := centerZ + dz
+			key := [2]int32{sx, sz}
+			if hit, ok := tc.entries[key]; ok {
+				out[idx] = hit
+			} else {
+				out[idx] = netherCachedTerrain{}
+				missing[nMissing] = key
+				nMissing++
+			}
+			idx++
+		}
+	}
+	tc.mu.RUnlock()
+	if nMissing == 0 {
+		return
+	}
+	if nMissing == 1 {
+		tc.getOrGenerateEntry(od, carver, sets, seed, missing[0][0], missing[0][1])
+	} else {
+		workers := min(nMissing, GeneratorWorkers())
+		var next atomic.Int32
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= nMissing {
+						return
+					}
+					tc.getOrGenerateEntry(od, carver, sets, seed, missing[i][0], missing[i][1])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	// Fill any slots that missed on the initial RLock pass.
+	idx = 0
+	for dx := int32(-3); dx <= 3; dx++ {
+		sx := centerX + dx
+		for dz := int32(-3); dz <= 3; dz++ {
+			sz := centerZ + dz
+			if out[idx].bt.c == nil {
+				out[idx] = tc.getOrGenerateEntry(od, carver, sets, seed, sx, sz)
+			}
+			idx++
+		}
+	}
+}
+
+// netherDecRegionScratch pools the 48 disposable neighbor chunks (and their
+// Nether block/biome section arrays) used during 7x7 Nether decoration replay.
+// The center chunk (slot 24) is always cloned onto fresh heap memory because it
+// is returned to the caller.
+type netherDecRegionScratch struct {
+	chunks   [48]Chunk
+	sections [48][netherSections][sectionVol]uint16
+	biomes   [48][netherDimSections][biomeCellsPerSection]uint16
+	decList  [49]*Chunk
+}
+
+var netherDecRegionScratchPool = sync.Pool{
+	New: func() any {
+		return &netherDecRegionScratch{}
+	},
+}
+
+func cloneNetherChunkDetached(src *Chunk) *Chunk {
+	clone := &Chunk{
+		X:            src.X,
+		Z:            src.Z,
+		biome:        src.biome,
+		customBounds: src.customBounds,
+		dimMinY:      src.dimMinY,
+		dimHeight:    src.dimHeight,
+		noSkylight:   src.noSkylight,
+	}
+	for i := netherStartSec; i < netherStartSec+netherDimSections; i++ {
+		if src.sections[i] != nil {
+			sec := *src.sections[i]
+			clone.sections[i] = &sec
+		}
+		if src.biomes[i] != nil {
+			bm := *src.biomes[i]
+			clone.biomes[i] = &bm
+		}
+	}
+	return clone
+}
+
+func cloneNetherNeighborInto(s *netherDecRegionScratch, slot int, src *Chunk) *Chunk {
+	dst := &s.chunks[slot]
+	*dst = Chunk{
+		X:            src.X,
+		Z:            src.Z,
+		biome:        src.biome,
+		customBounds: src.customBounds,
+		dimMinY:      src.dimMinY,
+		dimHeight:    src.dimHeight,
+		noSkylight:   src.noSkylight,
+	}
+	for off := 0; off < netherDimSections; off++ {
+		si := netherStartSec + off
+		if src.sections[si] != nil {
+			if off < netherSections {
+				s.sections[slot][off] = *src.sections[si]
+				dst.sections[si] = &s.sections[slot][off]
+			} else {
+				sec := *src.sections[si]
+				dst.sections[si] = &sec
+			}
+		}
+		if src.biomes[si] != nil {
+			s.biomes[slot][off] = *src.biomes[si]
+			dst.biomes[si] = &s.biomes[slot][off]
+		}
+	}
+	return dst
+}
+
+func releaseNetherDecRegionScratch(s *netherDecRegionScratch) {
+	if s == nil {
+		return
+	}
+	for i := range s.chunks {
+		c := &s.chunks[i]
+		c.sections = [SectionCount]*[sectionVol]uint16{}
+		c.biomes = [SectionCount]*[biomeCellsPerSection]uint16{}
+		c.blockEntities = nil
+		c.rawBlockEntities = nil
+		c.entities = nil
+		c.structureStarts = nil
+		c.intersectingStarts = nil
+	}
+	clear(s.decList[:])
+	netherDecRegionScratchPool.Put(s)
 }
 
 // NewNetherGenerators constructs the canonical single-chunk and batch Nether
@@ -287,11 +489,11 @@ func generateNetherChunk(od *worldgen.OverworldDensity, carver *worldgen.Carver,
 }
 
 func generateNetherChunkWithCache(od *worldgen.OverworldDensity, carver *worldgen.Carver, sets *worldgen.StructureSets, tc *netherTerrainCache, seed int64, cx, cz int32) *Chunk {
-	if tc != nil {
-		tc.prewarmWindow(od, carver, sets, seed, cx, cz, 3)
-	}
-	decChunks := make([]*Chunk, 0, 49)
+	var decChunks []*Chunk
+	var topYs map[[2]int32]*worldgenTopY
+	var regScratch *netherDecRegionScratch
 	if tc == nil {
+		decChunks = make([]*Chunk, 0, 49)
 		var grid [7][7]*Chunk
 		workers := min(49, GeneratorWorkers())
 		var idx atomic.Int32
@@ -318,16 +520,27 @@ func generateNetherChunkWithCache(od *worldgen.OverworldDensity, carver *worldge
 			}
 		}
 	} else {
-		for dx := -3; dx <= 3; dx++ {
-			for dz := -3; dz <= 3; dz++ {
-				sx, sz := cx+int32(dx), cz+int32(dz)
-				bt := tc.getOrGenerate(od, carver, sets, seed, sx, sz)
-				decChunks = append(decChunks, terrainClone(bt.c))
+		var window [49]netherCachedTerrain
+		tc.acquireWindow7x7(od, carver, sets, seed, cx, cz, &window)
+		regScratch = netherDecRegionScratchPool.Get().(*netherDecRegionScratch)
+		defer releaseNetherDecRegionScratch(regScratch)
+		topYs = make(map[[2]int32]*worldgenTopY, 49)
+		slot := 0
+		for i := 0; i < 49; i++ {
+			entry := window[i]
+			src := entry.bt.c
+			topYs[[2]int32{src.X, src.Z}] = entry.topY
+			if i == 24 {
+				regScratch.decList[i] = cloneNetherChunkDetached(src)
+			} else {
+				regScratch.decList[i] = cloneNetherNeighborInto(regScratch, slot, src)
+				slot++
 			}
 		}
+		decChunks = regScratch.decList[:]
 	}
 
-	if decReg, err := newDecorationRegion(decChunks); err == nil {
+	if decReg, err := newDecorationRegionWithTopY(decChunks, topYs); err == nil {
 		if err := decReg.replayScheduledNetherWithSources(od, seed, cx, cz, nil); err != nil {
 			panic(err)
 		}
@@ -338,28 +551,49 @@ func generateNetherChunkWithCache(od *worldgen.OverworldDensity, carver *worldge
 	return decChunks[24]
 }
 
-var netherColumnsPool = sync.Pool{
+// netherGenScratch holds all transient per-chunk buffers for Nether base
+// terrain generation so steady-state generation allocates zero scratch buffers.
+type netherGenScratch struct {
+	columns      [16][16][netherHeight]uint16
+	grids        []netherCornerGrid
+	interp       [16][16]float64
+	interpExtra  [16][]float64
+	worldSurface [16][16]int
+	carveView    netherCarveView
+}
+
+func (s *netherGenScratch) workerInterp(workerID, n int) []float64 {
+	if n <= len(s.interp[workerID]) {
+		return s.interp[workerID][:n]
+	}
+	if cap(s.interpExtra[workerID]) < n {
+		s.interpExtra[workerID] = make([]float64, n)
+	}
+	return s.interpExtra[workerID][:n]
+}
+
+var netherGenScratchPool = sync.Pool{
 	New: func() any {
-		return new([16][16][WorldHeight]uint16)
+		return &netherGenScratch{}
 	},
 }
 
-var netherCornerGridsPool = sync.Pool{}
-
-func acquireNetherCornerGrids(n int) []netherCornerGrid {
-	if v := netherCornerGridsPool.Get(); v != nil {
-		grids := v.([]netherCornerGrid)
-		if cap(grids) >= n {
-			return grids[:n]
-		}
+func acquireNetherScratch(nGrids int) *netherGenScratch {
+	s := netherGenScratchPool.Get().(*netherGenScratch)
+	if cap(s.grids) < nGrids {
+		s.grids = make([]netherCornerGrid, nGrids)
+	} else {
+		s.grids = s.grids[:nGrids]
 	}
-	return make([]netherCornerGrid, n)
+	return s
 }
 
-func releaseNetherCornerGrids(grids []netherCornerGrid) {
-	if grids != nil {
-		netherCornerGridsPool.Put(grids)
+func releaseNetherScratch(s *netherGenScratch) {
+	if s == nil {
+		return
 	}
+	s.carveView = netherCarveView{}
+	netherGenScratchPool.Put(s)
 }
 
 func buildNetherChunkBeardifier(od *worldgen.OverworldDensity, sets *worldgen.StructureSets, seed int64, cx, cz int32) *chunkBeardifier {
@@ -389,49 +623,99 @@ func buildNetherChunkBeardifier(od *worldgen.OverworldDensity, sets *worldgen.St
 		}
 	}
 
-	for sx := cx - 2; sx <= cx+2; sx++ {
-		for sz := cz - 2; sz <= cz+2; sz++ {
-			stub := NetherFossilGenerationPoint(od, sets, seed, sx, sz)
-			if stub == nil || !msBoxesIntersect(stub.Box, closeBox) {
-				continue
+	if fossilSet := sets.Sets["minecraft:nether_fossils"]; fossilSet != nil && fossilSet.Placement != nil && fossilSet.Placement.RandomSpread != nil && fossilSet.Placement.RandomSpread.Spacing > 0 {
+		rs := fossilSet.Placement.RandomSpread
+		spacing := int32(rs.Spacing)
+		minGX := floorDiv32(cx-2, spacing)
+		maxGX := floorDiv32(cx+2, spacing)
+		minGZ := floorDiv32(cz-2, spacing)
+		maxGZ := floorDiv32(cz+2, spacing)
+		for gx := minGX; gx <= maxGX; gx++ {
+			for gz := minGZ; gz <= maxGZ; gz++ {
+				cand := rs.PotentialChunk(seed, gx*spacing, gz*spacing)
+				sx, sz := cand[0], cand[1]
+				if sx < cx-2 || sx > cx+2 || sz < cz-2 || sz > cz+2 {
+					continue
+				}
+				stub := NetherFossilGenerationPoint(od, sets, seed, sx, sz)
+				if stub == nil || !msBoxesIntersect(stub.Box, closeBox) {
+					continue
+				}
+				rigids = append(rigids, beardifierRigid{
+					box:              stub.Box,
+					groundLevelDelta: 0,
+					adaptation:       "beard_thin",
+				})
+				includeBox(stub.Box)
 			}
-			rigids = append(rigids, beardifierRigid{
-				box:              stub.Box,
-				groundLevelDelta: 0,
-				adaptation:       "beard_thin",
-			})
-			includeBox(stub.Box)
+		}
+	} else {
+		for sx := cx - 2; sx <= cx+2; sx++ {
+			for sz := cz - 2; sz <= cz+2; sz++ {
+				stub := NetherFossilGenerationPoint(od, sets, seed, sx, sz)
+				if stub == nil || !msBoxesIntersect(stub.Box, closeBox) {
+					continue
+				}
+				rigids = append(rigids, beardifierRigid{
+					box:              stub.Box,
+					groundLevelDelta: 0,
+					adaptation:       "beard_thin",
+				})
+				includeBox(stub.Box)
+			}
 		}
 	}
 
 	if def := sets.Structures["minecraft:bastion_remnant"]; def != nil && def.TerrainAdaptation != "" && def.TerrainAdaptation != "none" {
-		for sx := cx - 6; sx <= cx+6; sx++ {
-			for sz := cz - 6; sz <= cz+6; sz++ {
-				stub, ok := FindStructureSetStart(od, sets, "minecraft:nether_complexes", seed, sx, sz)
-				if !ok || stub == nil || stub.StructureName != "minecraft:bastion_remnant" {
-					continue
+		checkComplexChunk := func(sx, sz int32) {
+			stub, ok := FindStructureSetStart(od, sets, "minecraft:nether_complexes", seed, sx, sz)
+			if !ok || stub == nil || stub.StructureName != "minecraft:bastion_remnant" {
+				return
+			}
+			jStart, cached := getCachedJigsawStart(seed, "minecraft:nether_complexes", sx, sz)
+			if !cached {
+				var err error
+				jStart, err = BuildJigsawStart(od, sets, def, seed, sx, sz, nil)
+				if err != nil {
+					jStart = nil
 				}
-				jStart, cached := getCachedJigsawStart(seed, "minecraft:nether_complexes", sx, sz)
-				if !cached {
-					var err error
-					jStart, err = BuildJigsawStart(od, sets, def, seed, sx, sz, nil)
-					if err != nil {
-						jStart = nil
+				putCachedJigsawStart(seed, "minecraft:nether_complexes", sx, sz, jStart)
+			}
+			if jStart == nil || !msBoxesIntersect(jStart.Box, closeBox) {
+				return
+			}
+			for _, p := range jStart.Pieces {
+				if p.Element.Projection == "rigid" && msBoxesIntersect(p.Box, closeBox) {
+					rigids = append(rigids, beardifierRigid{
+						box:              p.Box,
+						groundLevelDelta: p.GroundLevelDelta,
+						adaptation:       def.TerrainAdaptation,
+					})
+					includeBox(p.Box)
+				}
+			}
+		}
+		if complexSet := sets.Sets["minecraft:nether_complexes"]; complexSet != nil && complexSet.Placement != nil && complexSet.Placement.RandomSpread != nil && complexSet.Placement.RandomSpread.Spacing > 0 {
+			rs := complexSet.Placement.RandomSpread
+			spacing := int32(rs.Spacing)
+			minGX := floorDiv32(cx-6, spacing)
+			maxGX := floorDiv32(cx+6, spacing)
+			minGZ := floorDiv32(cz-6, spacing)
+			maxGZ := floorDiv32(cz+6, spacing)
+			for gx := minGX; gx <= maxGX; gx++ {
+				for gz := minGZ; gz <= maxGZ; gz++ {
+					cand := rs.PotentialChunk(seed, gx*spacing, gz*spacing)
+					sx, sz := cand[0], cand[1]
+					if sx < cx-6 || sx > cx+6 || sz < cz-6 || sz > cz+6 {
+						continue
 					}
-					putCachedJigsawStart(seed, "minecraft:nether_complexes", sx, sz, jStart)
+					checkComplexChunk(sx, sz)
 				}
-				if jStart == nil || !msBoxesIntersect(jStart.Box, closeBox) {
-					continue
-				}
-				for _, p := range jStart.Pieces {
-					if p.Element.Projection == "rigid" && msBoxesIntersect(p.Box, closeBox) {
-						rigids = append(rigids, beardifierRigid{
-							box:              p.Box,
-							groundLevelDelta: p.GroundLevelDelta,
-							adaptation:       def.TerrainAdaptation,
-						})
-						includeBox(p.Box)
-					}
+			}
+		} else {
+			for sx := cx - 6; sx <= cx+6; sx++ {
+				for sz := cz - 6; sz <= cz+6; sz++ {
+					checkComplexChunk(sx, sz)
 				}
 			}
 		}
@@ -462,37 +746,81 @@ func generateNetherBaseTerrainWithSets(od *worldgen.OverworldDensity, carver *wo
 	baseX, baseZ := int(cx)*16, int(cz)*16
 	beard := buildNetherChunkBeardifier(od, sets, seed, cx, cz)
 
-	grids := acquireNetherCornerGrids(len(od.Interpolated))
-	defer releaseNetherCornerGrids(grids)
-	var wg sync.WaitGroup
-	for ix := 0; ix <= netherCellsXZ; ix++ {
-		wg.Add(1)
-		go func(ix int) {
-			defer wg.Done()
+	nInterp := len(od.Interpolated)
+	scratch := acquireNetherScratch(nInterp)
+	defer releaseNetherScratch(scratch)
+	grids := scratch.grids
+
+	// Sample the 5x5x17 cell-corner grid. Walking (ix, iz) outer and iy inner
+	// writes sequentially into netherCornerGrid[ix][iz][iy] and uses bounded
+	// parallelism so worker 0 runs inline on the calling goroutine.
+	const cornerCols = (netherCellsXZ + 1) * (netherCellsXZ + 1) // 25
+	cornerWorkers := genParallelWorkers(cornerCols)
+	if cornerWorkers == 1 {
+		for ix := 0; ix <= netherCellsXZ; ix++ {
 			wx := float64(baseX + ix*netherCellWidth)
-			for iy := 0; iy <= netherCellsY; iy++ {
-				wy := float64(netherMinY + iy*netherCellHeight)
-				for iz := 0; iz <= netherCellsXZ; iz++ {
-					ctx := worldgen.FunctionContext{X: wx, Y: wy, Z: float64(baseZ + iz*netherCellWidth)}
+			for iz := 0; iz <= netherCellsXZ; iz++ {
+				wz := float64(baseZ + iz*netherCellWidth)
+				for iy := 0; iy <= netherCellsY; iy++ {
+					ctx := worldgen.FunctionContext{X: wx, Y: float64(netherMinY + iy*netherCellHeight), Z: wz}
 					for n, node := range od.Interpolated {
-						grids[n][ix][iy][iz] = node.Inner.Compute(ctx)
+						grids[n][ix][iz][iy] = node.Inner.Compute(ctx)
 					}
 				}
 			}
-		}(ix)
+		}
+	} else {
+		var nextCol atomic.Int32
+		runCornerWorker := func() {
+			for {
+				col := int(nextCol.Add(1) - 1)
+				if col >= cornerCols {
+					return
+				}
+				ix := col / (netherCellsXZ + 1)
+				iz := col % (netherCellsXZ + 1)
+				wx := float64(baseX + ix*netherCellWidth)
+				wz := float64(baseZ + iz*netherCellWidth)
+				for iy := 0; iy <= netherCellsY; iy++ {
+					ctx := worldgen.FunctionContext{X: wx, Y: float64(netherMinY + iy*netherCellHeight), Z: wz}
+					for n, node := range od.Interpolated {
+						grids[n][ix][iz][iy] = node.Inner.Compute(ctx)
+					}
+				}
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(cornerWorkers - 1)
+		for w := 1; w < cornerWorkers; w++ {
+			go func() {
+				defer wg.Done()
+				runCornerWorker()
+			}()
+		}
+		runCornerWorker()
+		wg.Wait()
 	}
-	wg.Wait()
 
-	netherBiomes := worldgen.NetherBiomeTable()
-	var biomeName [16][16]string
+	// Precompute the 6x6 biome quart window once for both the chunk's 4x4 biomes
+	// (interior [1..4][1..4]) and lock-free zoomed biome lookups during surface
+	// rules and carving.
+	zoomed := newNetherZoomedBiomes(od, seed, cx, cz)
+	defer releaseNetherZoomedBiomes(zoomed)
+
+	biomeName := new([16][16]string)
+	var qBiomeIDs [biomeCellsXZ][biomeCellsXZ]uint16
+	firstBiomeID := biomeID(zoomed.names[1][1])
+	uniformChunkBiome := true
 	for bx := 0; bx < biomeCellsXZ; bx++ {
 		lx0 := bx * biomeCellSize
 		for bz := 0; bz < biomeCellsXZ; bz++ {
 			lz0 := bz * biomeCellSize
-			s2D := worldgen.SampleColumn2D(od, od.SeaLevel, baseX+lx0, baseZ+lz0)
-			name := netherBiomes.FindBiome(
-				worldgen.NewTargetPoint(s2D.Temperature, s2D.Humidity,
-					s2D.Continentalness, s2D.Erosion, s2D.Weirdness, 0))
+			name := zoomed.names[bx+1][bz+1]
+			bID := biomeID(name)
+			qBiomeIDs[bx][bz] = bID
+			if bID != firstBiomeID {
+				uniformChunkBiome = false
+			}
 			for dx := 0; dx < biomeCellSize; dx++ {
 				for dz := 0; dz < biomeCellSize; dz++ {
 					biomeName[lx0+dx][lz0+dz] = name
@@ -501,171 +829,351 @@ func generateNetherBaseTerrainWithSets(od *worldgen.OverworldDensity, carver *wo
 		}
 	}
 
-	firstBiomeID := biomeID(biomeName[0][0])
 	c := NewDimensionChunk(cx, cz, firstBiomeID, NetherDimensionType)
-
 	surfaceRule, ruleErr := od.SurfaceRule()
 
-	columns := netherColumnsPool.Get().(*[16][16][WorldHeight]uint16)
-	defer netherColumnsPool.Put(columns)
+	columns := &scratch.columns
+	worldSurface := &scratch.worldSurface
+	fastSqueeze := isStandardSqueeze64Final(od)
 
-	var surfTop [16][16]int
-	var worldSurface [16][16]int
-
-	for lx := 0; lx < 16; lx++ {
-		wg.Add(1)
-		go func(lx int) {
-			defer wg.Done()
-			var interpBuf [16]float64
-			var interp []float64
-			if len(od.Interpolated) <= len(interpBuf) {
-				interp = interpBuf[:len(od.Interpolated)]
-			} else {
-				interp = make([]float64, len(od.Interpolated))
-			}
+	colWorkers := genParallelWorkers(16)
+	if colWorkers == 1 {
+		interp := scratch.workerInterp(0, nInterp)
+		for lx := 0; lx < 16; lx++ {
 			for lz := 0; lz < 16; lz++ {
-				surfTop[lx][lz], worldSurface[lx][lz] =
-					fillNetherColumn(od, grids, interp, beard, &columns[lx][lz], baseX+lx, baseZ+lz, lx, lz)
+				worldSurface[lx][lz] = fillNetherColumn(od, grids, interp, beard, fastSqueeze, &columns[lx][lz], baseX+lx, baseZ+lz, lx, lz)
 			}
-		}(lx)
+		}
+	} else {
+		var nextLX atomic.Int32
+		runColWorker := func(workerID int) {
+			interp := scratch.workerInterp(workerID, nInterp)
+			for {
+				lx := int(nextLX.Add(1) - 1)
+				if lx >= 16 {
+					return
+				}
+				for lz := 0; lz < 16; lz++ {
+					worldSurface[lx][lz] = fillNetherColumn(od, grids, interp, beard, fastSqueeze, &columns[lx][lz], baseX+lx, baseZ+lz, lx, lz)
+				}
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(colWorkers - 1)
+		for w := 1; w < colWorkers; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				runColWorker(workerID)
+			}(w)
+		}
+		runColWorker(0)
+		wg.Wait()
 	}
-	wg.Wait()
-
-	zoomed := newNetherZoomedBiomes(od, seed, cx, cz)
-	defer releaseNetherZoomedBiomes(zoomed)
 
 	if ruleErr == nil && surfaceRule != nil {
-		for lx := 0; lx < 16; lx++ {
-			wg.Add(1)
-			go func(lx int) {
-				defer wg.Done()
+		surfWorkers := genParallelWorkers(16)
+		if surfWorkers == 1 {
+			sctx := surfaceRule.AcquireContext()
+			sctx.BiomeGetter = zoomed
+			defer worldgen.ReleaseSurfaceContext(sctx)
+			for lx := 0; lx < 16; lx++ {
+				for lz := 0; lz < 16; lz++ {
+					applyNetherSurfaceRule(od, surfaceRule, sctx, zoomed, &columns[lx][lz],
+						baseX+lx, baseZ+lz, worldSurface[lx][lz], biomeName[lx][lz])
+				}
+			}
+		} else {
+			var nextLX atomic.Int32
+			runSurfWorker := func() {
 				sctx := surfaceRule.AcquireContext()
 				sctx.BiomeGetter = zoomed
 				defer worldgen.ReleaseSurfaceContext(sctx)
-				for lz := 0; lz < 16; lz++ {
-					applyNetherSurfaceRule(od, surfaceRule, sctx, &columns[lx][lz],
-						baseX+lx, baseZ+lz, lx, lz, &worldSurface, biomeName[lx][lz])
+				for {
+					lx := int(nextLX.Add(1) - 1)
+					if lx >= 16 {
+						return
+					}
+					for lz := 0; lz < 16; lz++ {
+						applyNetherSurfaceRule(od, surfaceRule, sctx, zoomed, &columns[lx][lz],
+							baseX+lx, baseZ+lz, worldSurface[lx][lz], biomeName[lx][lz])
+					}
 				}
-			}(lx)
+			}
+			var wg sync.WaitGroup
+			wg.Add(surfWorkers - 1)
+			for w := 1; w < surfWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					runSurfWorker()
+				}()
+			}
+			runSurfWorker()
+			wg.Wait()
 		}
-		wg.Wait()
 	}
 
 	if carver != nil && ruleErr == nil && surfaceRule != nil {
 		carveCtx := surfaceRule.AcquireContext()
 		carveCtx.BiomeGetter = zoomed
-		view := &netherCarveView{
+		scratch.carveView = netherCarveView{
 			cols: columns, od: od, rules: surfaceRule,
-			sctx: carveCtx, biomes: &biomeName,
-			worldSurface: &worldSurface, baseX: baseX, baseZ: baseZ,
+			sctx: carveCtx, biomes: biomeName,
+			worldSurface: worldSurface, baseX: baseX, baseZ: baseZ,
 		}
-		carver.CarveChunk(view, nil, int(cx), int(cz))
+		carver.CarveChunk(&scratch.carveView, nil, int(cx), int(cz))
 		worldgen.ReleaseSurfaceContext(carveCtx)
 	}
 
-	// Copy Nether vertical slice y = 0..127 into the chunk.
-	baseIdx := netherMinY - MinY
-	for lx := 0; lx < 16; lx++ {
+	// Populate the unshared chunk's Nether sections (y = 0..127, si = 4..11)
+	// directly in section-major order, avoiding per-block bounds/nil checks.
+	for off := 0; off < netherSections; off++ {
+		yBase := off << 4
+		si := netherStartSec + off
+		var sec *[sectionVol]uint16
 		for lz := 0; lz < 16; lz++ {
-			col := &columns[lx][lz]
-			for y := 0; y < netherHeight; y++ {
-				if s := col[baseIdx+y]; s != StateAir {
-					c.setBlockRaw(lx, y, lz, s)
+			zOff := lz << 4
+			for lx := 0; lx < 16; lx++ {
+				seg := columns[lx][lz][yBase : yBase+16 : yBase+16]
+				if sec != nil {
+					for ly, s := range seg {
+						if s != StateAir {
+							sec[(ly<<8)|zOff|lx] = s
+						}
+					}
+				} else {
+					for ly, s := range seg {
+						if s != StateAir {
+							sec = new([sectionVol]uint16)
+							c.sections[si] = sec
+							sec[(ly<<8)|zOff|lx] = s
+							for ly2 := ly + 1; ly2 < 16; ly2++ {
+								if s2 := seg[ly2]; s2 != StateAir {
+									sec[(ly2<<8)|zOff|lx] = s2
+								}
+							}
+							break
+						}
+					}
 				}
 			}
 		}
 	}
-	fillNetherBiomes3D(c, biomeName)
+	if !uniformChunkBiome {
+		fillNetherBiomes3DDirect(c, qBiomeIDs)
+	}
 	return baseTerrain{
 		c:         c,
-		biomeName: &biomeName,
+		biomeName: biomeName,
 	}
 }
 
-func fillNetherColumn(od *worldgen.OverworldDensity, grids []netherCornerGrid, interp []float64, beard *chunkBeardifier, out *[WorldHeight]uint16, wx, wz, lx, lz int) (top, worldSurface int) {
-	cx0 := lx / netherCellWidth
-	cz0 := lz / netherCellWidth
-	fx := float64(lx%netherCellWidth) / netherCellWidth
-	fz := float64(lz%netherCellWidth) / netherCellWidth
+func fillNetherColumn(od *worldgen.OverworldDensity, grids []netherCornerGrid, interp []float64, beard *chunkBeardifier, fastSqueeze bool, out *[netherHeight]uint16, wx, wz, lx, lz int) int {
+	cx0 := lx >> 2
+	cx1 := cx0 + 1
+	cz0 := lz >> 2
+	cz1 := cz0 + 1
+	fx := netherCellFX[lx&3]
+	fz := netherCellFX[lz&3]
 
 	seaLevel := od.SeaLevel
 	if seaLevel <= 0 {
 		seaLevel = NetherLavaSeaLevel
 	}
-	baseIdx := netherMinY - MinY
-	top, worldSurface = -1, netherMinY-1
-	for y := 0; y < netherHeight; y++ {
-		cy0 := y / netherCellHeight
-		fy := float64(y%netherCellHeight) / netherCellHeight
-		for n := range grids {
-			interp[n] = trilerpNether(&grids[n], cx0, cy0, cz0, fx, fy, fz)
+
+	// Check once per column whether the beardifier's affectedBox even touches (wx, wz).
+	colBeard := beard
+	if colBeard != nil && (wx < colBeard.affectedBox.minX || wx > colBeard.affectedBox.maxX || wz < colBeard.affectedBox.minZ || wz > colBeard.affectedBox.maxZ) {
+		colBeard = nil
+	}
+
+	// Fast path for standard Nether density (len(grids) == 1, Final == Squeeze(0.64 * interp[0])).
+	if fastSqueeze {
+		g := &grids[0]
+		c00 := lerpf(fx, g[cx0][cz0][0], g[cx1][cz0][0])
+		c01 := lerpf(fx, g[cx0][cz1][0], g[cx1][cz1][0])
+		worldSurface := netherMinY - 1
+		for cy0 := 0; cy0 < netherCellsY; cy0++ {
+			cy1 := cy0 + 1
+			c10 := lerpf(fx, g[cx0][cz0][cy1], g[cx1][cz0][cy1])
+			c11 := lerpf(fx, g[cx0][cz1][cy1], g[cx1][cz1][cy1])
+			baseY := cy0 * netherCellHeight
+
+			if colBeard == nil {
+				if c00 > 1e-300 && c10 > 1e-300 && c01 > 1e-300 && c11 > 1e-300 {
+					for ly := 0; ly < netherCellHeight; ly++ {
+						out[baseY+ly] = StateNetherrack
+					}
+					worldSurface = baseY + netherCellHeight - 1
+					c00, c01 = c10, c11
+					continue
+				}
+				if c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0 {
+					if baseY+netherCellHeight <= seaLevel {
+						for ly := 0; ly < netherCellHeight; ly++ {
+							out[baseY+ly] = StateLava
+						}
+						worldSurface = baseY + netherCellHeight - 1
+					} else if baseY >= seaLevel {
+						for ly := 0; ly < netherCellHeight; ly++ {
+							out[baseY+ly] = StateAir
+						}
+					} else {
+						for ly := 0; ly < netherCellHeight; ly++ {
+							y := baseY + ly
+							if y < seaLevel {
+								out[y] = StateLava
+								worldSurface = y
+							} else {
+								out[y] = StateAir
+							}
+						}
+					}
+					c00, c01 = c10, c11
+					continue
+				}
+			}
+
+			d0 := c10 - c00
+			d1 := c11 - c01
+			for ly := 0; ly < netherCellHeight; ly++ {
+				fy := netherCellFY[ly]
+				v0 := c00 + fy*d0
+				v1 := c01 + fy*d1
+				v := v0 + fz*(v1-v0)
+				density := squeeze64(v)
+				y := baseY + ly
+				if colBeard != nil {
+					density += colBeard.compute(wx, y, wz)
+				}
+				var state uint16
+				if density > 0 {
+					state = StateNetherrack
+					worldSurface = y
+				} else if y < seaLevel {
+					state = StateLava
+					worldSurface = y
+				} else {
+					state = StateAir
+				}
+				out[y] = state
+			}
+			c00, c01 = c10, c11
 		}
-		ctx := worldgen.FunctionContext{X: float64(wx), Y: float64(y), Z: float64(wz)}.WithInterp(interp)
-		density := od.Final.Compute(ctx)
-		if beard != nil {
-			density += beard.compute(wx, y, wz)
+		return worldSurface
+	}
+
+	// Generic fallback for any custom density graph.
+	nGrids := len(grids)
+	var cellsBuf [16]interpCell
+	var cells []interpCell
+	if nGrids <= len(cellsBuf) {
+		cells = cellsBuf[:nGrids]
+	} else {
+		cells = make([]interpCell, nGrids)
+	}
+	for n := 0; n < nGrids; n++ {
+		g := &grids[n]
+		cells[n].c00 = lerpf(fx, g[cx0][cz0][0], g[cx1][cz0][0])
+		cells[n].c01 = lerpf(fx, g[cx0][cz1][0], g[cx1][cz1][0])
+	}
+	interp = interp[:nGrids]
+	ctx := worldgen.FunctionContext{X: float64(wx), Z: float64(wz)}.WithInterp(interp)
+	worldSurface := netherMinY - 1
+	for cy0 := 0; cy0 < netherCellsY; cy0++ {
+		cy1 := cy0 + 1
+		for n := range cells {
+			g := &grids[n]
+			c := &cells[n]
+			c10 := lerpf(fx, g[cx0][cz0][cy1], g[cx1][cz0][cy1])
+			c11 := lerpf(fx, g[cx0][cz1][cy1], g[cx1][cz1][cy1])
+			c.c10 = c10
+			c.c11 = c11
+			c.d0 = c10 - c.c00
+			c.d1 = c11 - c.c01
 		}
-		var state uint16
-		var solid bool
-		if density > 0 {
-			state = StateNetherrack
-			solid = true
-		} else if y < seaLevel {
-			state = StateLava
-		} else {
-			state = StateAir
+		baseY := cy0 * netherCellHeight
+		for ly := 0; ly < netherCellHeight; ly++ {
+			fy := netherCellFY[ly]
+			for n := range cells {
+				c := &cells[n]
+				v0 := c.c00 + fy*c.d0
+				v1 := c.c01 + fy*c.d1
+				interp[n] = v0 + fz*(v1-v0)
+			}
+			y := baseY + ly
+			ctx.Y = float64(y)
+			density := od.Final.Compute(ctx)
+			if colBeard != nil {
+				density += colBeard.compute(wx, y, wz)
+			}
+			var state uint16
+			if density > 0 {
+				state = StateNetherrack
+				worldSurface = y
+			} else if y < seaLevel {
+				state = StateLava
+				worldSurface = y
+			} else {
+				state = StateAir
+			}
+			out[y] = state
 		}
-		idx := baseIdx + y
-		out[idx] = state
-		if solid {
-			top = idx
-		}
-		if state != StateAir {
-			worldSurface = y
+		for n := range cells {
+			c := &cells[n]
+			c.c00 = c.c10
+			c.c01 = c.c11
 		}
 	}
-	return top, worldSurface
+	return worldSurface
 }
 
-func trilerpNether(c *netherCornerGrid, x0, y0, z0 int, fx, fy, fz float64) float64 {
-	x1, y1, z1 := x0+1, y0+1, z0+1
-	c00 := lerpf(fx, c[x0][y0][z0], c[x1][y0][z0])
-	c10 := lerpf(fx, c[x0][y1][z0], c[x1][y1][z0])
-	c01 := lerpf(fx, c[x0][y0][z1], c[x1][y0][z1])
-	c11 := lerpf(fx, c[x0][y1][z1], c[x1][y1][z1])
-	return lerpf(fz, lerpf(fy, c00, c10), lerpf(fy, c01, c11))
-}
-
-func applyNetherSurfaceRule(od *worldgen.OverworldDensity, rules *worldgen.SurfaceRuleSet, sctx *worldgen.SurfaceContext, out *[WorldHeight]uint16, wx, wz, lx, lz int, worldSurface *[16][16]int, biomeName string) {
-	baseIdx := netherMinY - MinY
-	topY := -1
-	for y := netherHeight - 1; y >= 0; y-- {
-		if out[baseIdx+y] != StateAir {
-			topY = y
-			break
-		}
-	}
-	if topY < 0 {
+func applyNetherSurfaceRule(od *worldgen.OverworldDensity, rules *worldgen.SurfaceRuleSet, sctx *worldgen.SurfaceContext, zoomed *netherZoomedBiomes, out *[netherHeight]uint16, wx, wz, topY int, biomeName string) {
+	if topY < netherMinY {
 		return
 	}
 
-	rules.BeginColumn(sctx, wx, wz)
+	// Defer rules.BeginColumn (6 NormalNoise samples) until a block actually
+	// reaches a noise-dependent surface rule (y <= 121 within stone-depth range).
+	// Bedrock floor/roof gradients only read sctx.X, sctx.Y, sctx.Z.
+	sctx.X, sctx.Z = wx, wz
+	begun := false
 	surfaceDepth := od.Surface.SurfaceDepth(wx, wz)
 	sctx.SeaLevel = od.SeaLevel
 	sctx.BiomeName = biomeName
 	sctx.MinY = netherMinY
-	sctx.SurfaceSecondary = od.Surface.SurfaceSecondary(wx, wz)
+	sctx.SurfaceSecondary = 0
 	sctx.SurfaceDepth = surfaceDepth
 	sctx.MinSurfaceLevel = netherMinY
-	sctx.Steep = steepAt(worldSurface, lx, lz)
+	sctx.Steep = false
+
+	// Check if every Y in column (wx, wz) resolves to a single zoomed biome.
+	colBiome := ""
+	if zoomed != nil {
+		colBiome = zoomed.columnUniformBiome(wx, wz)
+	}
+	isForest := colBiome == "minecraft:crimson_forest" || colBiome == "minecraft:warped_forest"
+	isWastes := colBiome == "minecraft:nether_wastes"
+
+	// In vanilla nether.json surface_rule:
+	//   - y == 127: always bedrock; y == 0: always bedrock
+	//   - y in [123..126]: bedrock_roof gradient / netherrack (no noise_threshold)
+	//   - y == 122: always netherrack (y_above below_top 5)
+	//   - y in [1..4]: bedrock_floor gradient, falling through to biome rules only if within stone_depth
+	//   - y in [5..121]:
+	//       * crimson/warped_forest: only stoneDepthAbove == 1 (global floor) can change netherrack
+	//       * nether_wastes: only y <= 34 && stoneDepthAbove <= maxDepth can change netherrack
+	//       * basalt_deltas / soul_sand_valley / border: only stoneDepthAbove <= maxDepth || stoneDepthBelow <= maxDepth
+	maxDepth := 1 + surfaceDepth
+	if maxDepth < 1 {
+		maxDepth = 1
+	}
 
 	stoneDepthAbove := 0
 	waterHeight := worldgen.NoWaterAbove
 	nextCeilingStoneY := math.MaxInt
 
 	for y := topY; y >= netherMinY; y-- {
-		i := baseIdx + y
-		old := out[i]
+		old := out[y]
 		if old == StateAir {
 			stoneDepthAbove = 0
 			waterHeight = worldgen.NoWaterAbove
@@ -680,7 +1188,7 @@ func applyNetherSurfaceRule(od *worldgen.OverworldDensity, rules *worldgen.Surfa
 		if nextCeilingStoneY >= y {
 			nextCeilingStoneY = worldgen.WayBelowMinY
 			for vy := y - 1; vy >= netherMinY-1; vy-- {
-				if vy >= netherMinY && isStoneState(out[baseIdx+vy]) {
+				if vy >= netherMinY && isStoneState(out[vy]) {
 					continue
 				}
 				nextCeilingStoneY = vy + 1
@@ -688,27 +1196,92 @@ func applyNetherSurfaceRule(od *worldgen.OverworldDensity, rules *worldgen.Surfa
 			}
 		}
 		stoneDepthAbove++
-		sctx.Y = y
-		sctx.StoneDepthAbove = stoneDepthAbove
-		sctx.StoneDepthBelow = y - nextCeilingStoneY + 1
-		sctx.WaterHeight = waterHeight
 		if old != StateNetherrack {
 			continue
 		}
+		if y == 127 || y == 0 {
+			out[y] = StateBedrock
+			continue
+		}
+		if y == 122 {
+			continue
+		}
+		stoneDepthBelow := y - nextCeilingStoneY + 1
+		if y >= 5 && y <= 121 {
+			if isForest {
+				if stoneDepthAbove > 1 {
+					skipTo := nextCeilingStoneY
+					if skipTo < 5 {
+						skipTo = 5
+					}
+					if skipTo < y {
+						stoneDepthAbove += y - skipTo
+						y = skipTo
+					}
+					continue
+				}
+			} else if isWastes {
+				if stoneDepthAbove > maxDepth {
+					skipTo := nextCeilingStoneY
+					if skipTo < 5 {
+						skipTo = 5
+					}
+					if skipTo < y {
+						stoneDepthAbove += y - skipTo
+						y = skipTo
+					}
+					continue
+				}
+				if y >= 35 {
+					skipTo := nextCeilingStoneY
+					if skipTo < 35 {
+						skipTo = 35
+					}
+					if skipTo < y {
+						stoneDepthAbove += y - skipTo
+						y = skipTo
+					}
+					continue
+				}
+			} else if stoneDepthAbove > maxDepth && stoneDepthBelow > maxDepth {
+				skipTo := nextCeilingStoneY + maxDepth
+				if skipTo < 5 {
+					skipTo = 5
+				}
+				if skipTo < y {
+					stoneDepthAbove += y - skipTo
+					y = skipTo
+				}
+				continue
+			}
+			if !begun {
+				rules.BeginColumn(sctx, wx, wz)
+				begun = true
+			}
+		} else if y <= 4 && (stoneDepthAbove <= maxDepth || stoneDepthBelow <= maxDepth) {
+			if !begun {
+				rules.BeginColumn(sctx, wx, wz)
+				begun = true
+			}
+		}
+		sctx.Y = y
+		sctx.StoneDepthAbove = stoneDepthAbove
+		sctx.StoneDepthBelow = stoneDepthBelow
+		sctx.WaterHeight = waterHeight
 		if state, ok := rules.Apply(sctx); ok {
-			out[i] = state
+			out[y] = state
 		}
 	}
 }
 
 type netherZoomedBiomes struct {
-	od       *worldgen.OverworldDensity
-	zoomSeed int64
-	qx0, qz0 int
-	gen      uint32
-	colMu    [biomeZoomSpan][biomeZoomSpan]sync.Mutex
-	colGen   [biomeZoomSpan][biomeZoomSpan]uint32
-	names    [biomeZoomSpan][biomeZoomSpan]string
+	od          *worldgen.OverworldDensity
+	zoomSeed    int64
+	qx0, qz0    int
+	uniform     bool
+	uniformName string
+	names       [biomeZoomSpan][biomeZoomSpan]string
+	quadUniform [biomeZoomSpan - 1][biomeZoomSpan - 1]string
 }
 
 var netherZoomedBiomesPool = sync.Pool{
@@ -723,10 +1296,38 @@ func newNetherZoomedBiomes(od *worldgen.OverworldDensity, seed int64, cx, cz int
 	z.zoomSeed = obfuscateBiomeSeed(seed)
 	z.qx0 = int(cx)*4 - 1
 	z.qz0 = int(cz)*4 - 1
-	z.gen++
-	if z.gen == 0 {
-		clear(z.colGen[:])
-		z.gen = 1
+
+	table := worldgen.NetherBiomeTable()
+	seaLevel := od.SeaLevel
+	uniform := true
+	var first string
+	for i := 0; i < biomeZoomSpan; i++ {
+		wx := (z.qx0 + i) * 4
+		for k := 0; k < biomeZoomSpan; k++ {
+			wz := (z.qz0 + k) * 4
+			pt := worldgen.SampleColumn(od, seaLevel, wx, wz)
+			name := table.FindBiome(pt)
+			z.names[i][k] = name
+			if i == 0 && k == 0 {
+				first = name
+			} else if name != first {
+				uniform = false
+			}
+		}
+	}
+	z.uniform = uniform
+	z.uniformName = first
+	if !uniform {
+		for i := 0; i < biomeZoomSpan-1; i++ {
+			for k := 0; k < biomeZoomSpan-1; k++ {
+				n00 := z.names[i][k]
+				if n00 == z.names[i][k+1] && n00 == z.names[i+1][k] && n00 == z.names[i+1][k+1] {
+					z.quadUniform[i][k] = n00
+				} else {
+					z.quadUniform[i][k] = ""
+				}
+			}
+		}
 	}
 	return z
 }
@@ -743,42 +1344,60 @@ func (z *netherZoomedBiomes) BiomeAt(x, y, zc int) string {
 	return z.at(x, y, zc)
 }
 
-func (z *netherZoomedBiomes) at(x, y, zc int) string {
-	qx, _, qz := zoomQuart(z.zoomSeed, x, y, zc)
-	i, k := qx-z.qx0, qz-z.qz0
-	if i < 0 || i >= biomeZoomSpan || k < 0 || k >= biomeZoomSpan {
-		pt := worldgen.SampleColumn(z.od, z.od.SeaLevel, qx*4, qz*4)
-		return worldgen.NetherBiomeTable().FindBiome(pt)
+// columnUniformBiome returns the unique zoomed biome for column (x, zc) across
+// all Y if all four surrounding quart cells share that biome, or "" otherwise.
+func (z *netherZoomedBiomes) columnUniformBiome(x, zc int) string {
+	li := ((x - 2) >> 2) - z.qx0
+	ki := ((zc - 2) >> 2) - z.qz0
+	if uint(li) < biomeZoomSpan-1 && uint(ki) < biomeZoomSpan-1 {
+		if z.uniform {
+			return z.uniformName
+		}
+		return z.quadUniform[li][ki]
 	}
-	z.colMu[i][k].Lock()
-	if z.colGen[i][k] != z.gen {
-		pt := worldgen.SampleColumn(z.od, z.od.SeaLevel, qx*4, qz*4)
-		z.names[i][k] = worldgen.NetherBiomeTable().FindBiome(pt)
-		z.colGen[i][k] = z.gen
-	}
-	name := z.names[i][k]
-	z.colMu[i][k].Unlock()
-	return name
+	return ""
 }
 
-func fillNetherBiomes3D(c *Chunk, biomeName [16][16]string) {
-	for bx := 0; bx < biomeCellsXZ; bx++ {
-		lx := bx * biomeCellSize
+func (z *netherZoomedBiomes) at(x, y, zc int) string {
+	li := ((x - 2) >> 2) - z.qx0
+	ki := ((zc - 2) >> 2) - z.qz0
+	if uint(li) < biomeZoomSpan-1 && uint(ki) < biomeZoomSpan-1 {
+		if z.uniform {
+			return z.uniformName
+		}
+		if b := z.quadUniform[li][ki]; b != "" {
+			return b
+		}
+	}
+	qx, _, qz := zoomQuart(z.zoomSeed, x, y, zc)
+	i, k := qx-z.qx0, qz-z.qz0
+	if uint(i) < biomeZoomSpan && uint(k) < biomeZoomSpan {
+		return z.names[i][k]
+	}
+	pt := worldgen.SampleColumn(z.od, z.od.SeaLevel, qx*4, qz*4)
+	return worldgen.NetherBiomeTable().FindBiome(pt)
+}
+
+func fillNetherBiomes3DDirect(c *Chunk, qBiomeIDs [biomeCellsXZ][biomeCellsXZ]uint16) {
+	var secCells [biomeCellsPerSection]uint16
+	for by := 0; by < biomeCellsXZ; by++ {
+		yOff := by << (biomeCellsXZBits * 2)
 		for bz := 0; bz < biomeCellsXZ; bz++ {
-			lz := bz * biomeCellSize
-			bID := biomeID(biomeName[lx][lz])
-			if bID == c.biome {
-				continue
-			}
-			for wy := 0; wy < NetherDimensionType.Height; wy += biomeCellSize {
-				c.SetBiome(lx, wy, lz, bID)
+			yzOff := yOff | (bz << biomeCellsXZBits)
+			for bx := 0; bx < biomeCellsXZ; bx++ {
+				secCells[yzOff|bx] = qBiomeIDs[bx][bz]
 			}
 		}
+	}
+	for off := 0; off < netherDimSections; off++ {
+		buf := new([biomeCellsPerSection]uint16)
+		*buf = secCells
+		c.biomes[netherStartSec+off] = buf
 	}
 }
 
 type netherCarveView struct {
-	cols         *[16][16][WorldHeight]uint16
+	cols         *[16][16][netherHeight]uint16
 	od           *worldgen.OverworldDensity
 	rules        *worldgen.SurfaceRuleSet
 	sctx         *worldgen.SurfaceContext
@@ -788,19 +1407,17 @@ type netherCarveView struct {
 }
 
 func (v *netherCarveView) Block(lx, y, lz int) uint16 {
-	i := y - MinY
-	if y < netherMinY || y >= netherHeight || lx < 0 || lx > 15 || lz < 0 || lz > 15 {
+	if uint(y) >= netherHeight || uint(lx) >= 16 || uint(lz) >= 16 {
 		return StateAir
 	}
-	return v.cols[lx][lz][i]
+	return v.cols[lx][lz][y]
 }
 
 func (v *netherCarveView) SetBlock(lx, y, lz int, state uint16) {
-	i := y - MinY
-	if y < netherMinY || y >= netherHeight || lx < 0 || lx > 15 || lz < 0 || lz > 15 {
+	if uint(y) >= netherHeight || uint(lx) >= 16 || uint(lz) >= 16 {
 		return
 	}
-	v.cols[lx][lz][i] = state
+	v.cols[lx][lz][y] = state
 }
 
 func (v *netherCarveView) Replaceable(state uint16) bool {
@@ -2206,4 +2823,3 @@ func extractNetherChunkBiomes(c *Chunk, od *worldgen.OverworldDensity) *[16][16]
 	}
 	return &grid
 }
-

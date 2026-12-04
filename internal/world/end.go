@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/registry"
 	"regionio/internal/worldgen"
@@ -18,8 +19,16 @@ const (
 	endHeight     = 128
 	endCellWidth  = 8
 	endCellHeight = 4
-	endCellsXZ    = 16 / endCellWidth       // 2
+	endCellsXZ    = 16 / endCellWidth         // 2
 	endCellsY     = endHeight / endCellHeight // 32
+	endSections   = endHeight / 16            // 8
+	endStartSec   = (endMinY - MinY) >> 4     // 4
+)
+
+// Exact IEEE-754 cell interpolation fractions (power-of-two denominators).
+var (
+	endCellFX = [endCellWidth]float64{0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875}
+	endCellFY = [endCellHeight]float64{0.0, 0.25, 0.5, 0.75}
 )
 
 // End biome registry IDs, initialized from the 26.1.2 biome registry.
@@ -45,7 +54,9 @@ func init() {
 	}
 }
 
-type endCornerGrid [endCellsXZ + 1][endCellsY + 1][endCellsXZ + 1]float64
+// endCornerGrid is indexed as [ix][iz][iy] so vertical sampling keeps each
+// (wx, wz) column contiguous across all 33 vertical corners.
+type endCornerGrid [endCellsXZ + 1][endCellsXZ + 1][endCellsY + 1]float64
 
 type endBlockIDs struct {
 	endStone        uint16
@@ -62,6 +73,8 @@ type endBlockIDs struct {
 	chorusFlower    [6]uint16
 	chorusPlant     [64]uint16 // bitmask: bit0=down, bit1=up, bit2=north, bit3=east, bit4=south, bit5=west
 	ironBars        [16]uint16 // bitmask: bit0=north, bit1=south, bit2=west, bit3=east
+	isChorusOrFlow  []bool     // O(1) lookup for chorus_plant or chorus_flower (excluding StateAir)
+	isChorusConnect []bool     // O(1) lookup for end_stone, chorus_plant, or chorus_flower
 }
 
 var (
@@ -145,6 +158,24 @@ func loadEndBlocks() *endBlockIDs {
 				endBlocks.ironBars[mask] = defBars
 			}
 		}
+
+		endBlocks.isChorusOrFlow = make([]bool, totalBlockStates)
+		endBlocks.isChorusConnect = make([]bool, totalBlockStates)
+		if int(endBlocks.endStone) < totalBlockStates {
+			endBlocks.isChorusConnect[endBlocks.endStone] = true
+		}
+		for _, id := range endBlocks.chorusPlant {
+			if id != StateAir && int(id) < totalBlockStates {
+				endBlocks.isChorusOrFlow[id] = true
+				endBlocks.isChorusConnect[id] = true
+			}
+		}
+		for _, id := range endBlocks.chorusFlower {
+			if id != StateAir && int(id) < totalBlockStates {
+				endBlocks.isChorusOrFlow[id] = true
+				endBlocks.isChorusConnect[id] = true
+			}
+		}
 	})
 	return &endBlocks
 }
@@ -184,103 +215,395 @@ func NewEndBatchGenerator(seed int64) BatchGenerator {
 }
 
 func generateEndChunk(od *worldgen.OverworldDensity, sets *worldgen.StructureSets, seed int64, cx, cz int32) *Chunk {
-	data := generateEndBaseTerrain(od, seed, cx, cz)
-	c := data.c
-	decorateEnd(c, od, sets, cx, cz, seed, data.biomeName)
+	c, chunkBiome := generateEndBaseTerrainFast(od, cx, cz)
+	decorateEndWithBiome(c, od, sets, cx, cz, seed, chunkBiome)
 	return c
+}
+
+type endGenScratch struct {
+	grids []endCornerGrid
+}
+
+var endGenScratchPool = sync.Pool{
+	New: func() any {
+		return &endGenScratch{}
+	},
+}
+
+func acquireEndScratch(nGrids int) *endGenScratch {
+	s := endGenScratchPool.Get().(*endGenScratch)
+	if cap(s.grids) < nGrids {
+		s.grids = make([]endCornerGrid, nGrids)
+	} else {
+		s.grids = s.grids[:nGrids]
+	}
+	return s
+}
+
+func releaseEndScratch(s *endGenScratch) {
+	if s != nil {
+		endGenScratchPool.Put(s)
+	}
 }
 
 // generateEndBaseTerrain builds the noise and surface terrain for End chunk (cx, cz).
 func generateEndBaseTerrain(od *worldgen.OverworldDensity, _ int64, cx, cz int32) baseTerrain {
-	eb := loadEndBlocks()
-	var qBiomes [biomeCellsXZ][biomeCellsXZ]string
-	var qBiomeIDs [biomeCellsXZ][biomeCellsXZ]uint16
-	uniformBiome := true
-	var firstBiomeID uint16
-	for bx := 0; bx < biomeCellsXZ; bx++ {
-		for bz := 0; bz < biomeCellsXZ; bz++ {
-			name := worldgen.EndBiomeAt(od.Erosion, int(cx)*4+bx, 0, int(cz)*4+bz)
-			id := biomeID(name)
-			qBiomes[bx][bz] = name
-			qBiomeIDs[bx][bz] = id
-			if bx == 0 && bz == 0 {
-				firstBiomeID = id
-			} else if id != firstBiomeID {
-				uniformBiome = false
-			}
-		}
-	}
-
-	c := NewDimensionChunk(cx, cz, firstBiomeID, EndDimensionType)
-	baseX, baseZ := int(cx)*16, int(cz)*16
-
-	var gridBuf [4]endCornerGrid
-	var grids []endCornerGrid
-	if len(od.Interpolated) <= len(gridBuf) {
-		grids = gridBuf[:len(od.Interpolated)]
-	} else {
-		grids = make([]endCornerGrid, len(od.Interpolated))
-	}
-	for ix := 0; ix <= endCellsXZ; ix++ {
-		wx := float64(baseX + ix*endCellWidth)
-		for iz := 0; iz <= endCellsXZ; iz++ {
-			wz := float64(baseZ + iz*endCellWidth)
-			for iy := 0; iy <= endCellsY; iy++ {
-				wy := float64(endMinY + iy*endCellHeight)
-				ctx := worldgen.FunctionContext{X: wx, Y: wy, Z: wz}
-				for n, node := range od.Interpolated {
-					grids[n][ix][iy][iz] = node.Inner.Compute(ctx)
-				}
-			}
-		}
-	}
-
-	var biomeName [16][16]string
-	var interpBuf [4]float64
-	var interp []float64
-	if len(od.Interpolated) <= len(interpBuf) {
-		interp = interpBuf[:len(od.Interpolated)]
-	} else {
-		interp = make([]float64, len(od.Interpolated))
-	}
+	c, chunkBiome := generateEndBaseTerrainFast(od, cx, cz)
+	biomeName := new([16][16]string)
 	for lx := 0; lx < 16; lx++ {
-		bx := lx >> 2
 		for lz := 0; lz < 16; lz++ {
-			biomeName[lx][lz] = qBiomes[bx][lz>>2]
-			fillEndChunkColumn(c, od, grids, interp, baseX+lx, baseZ+lz, lx, lz, eb.endStone)
-		}
-	}
-
-	if !uniformBiome {
-		for bx := 0; bx < biomeCellsXZ; bx++ {
-			lx := bx * biomeCellSize
-			for bz := 0; bz < biomeCellsXZ; bz++ {
-				lz := bz * biomeCellSize
-				bID := qBiomeIDs[bx][bz]
-				if bID == firstBiomeID {
-					continue
-				}
-				for wy := 0; wy < EndDimensionType.Height; wy += biomeCellSize {
-					c.SetBiome(lx, wy, lz, bID)
-				}
-			}
+			biomeName[lx][lz] = chunkBiome
 		}
 	}
 	return baseTerrain{
 		c:         c,
-		biomeName: &biomeName,
+		biomeName: biomeName,
+	}
+}
+
+// endDensityUpperBound returns an unconditional mathematical upper bound on
+// The End's interpolated density at height y for a column with end_islands
+// value `island`. Since BlendedNoise (16 octaves of ImprovedNoise with
+// |NoiseY| <= 2.0, scaled by 1/(512*128)) is strictly < 2.0, any (island, y)
+// with endDensityUpperBound(island, y) <= 0 is guaranteed to have negative
+// density without evaluating BlendedNoise.
+func endDensityUpperBound(island float64, y int) float64 {
+	if y <= 4 {
+		return -0.234375
+	}
+	botGrad := 1.0
+	if y < 32 {
+		botGrad = float64(y-4) / 28.0
+	}
+	topGrad := 1.0
+	if y > 56 {
+		topGrad = float64(312-y) / 256.0
+	}
+	return -0.234375 + botGrad*(-23.203125+topGrad*(25.4375+island))
+}
+
+// isStandardEndDensity reports whether od is the standard vanilla End noise
+// router (min_y=0, height=128, sea_level=0, non-nil Erosion, and
+// Final == Squeeze(0.64 * interp[0])).
+func isStandardEndDensity(od *worldgen.OverworldDensity) bool {
+	return od != nil && od.MinY == endMinY && od.Height == endHeight &&
+		od.SeaLevel == 0 && od.Erosion != nil && isStandardSqueeze64Final(od)
+}
+
+// endActiveIYRange returns the inclusive [minIY, maxIY] range of vertical
+// noise corner indices (within [2..endCellsY]) where density can possibly
+// exceed 0 given the maximum end_islands value across the queried corners.
+func endActiveIYRange(maxIsland float64) (minIY, maxIY int) {
+	minIY = endCellsY + 1
+	maxIY = -1
+	for iy := 2; iy <= endCellsY; iy++ {
+		if endDensityUpperBound(maxIsland, endMinY+iy*endCellHeight) > 0 {
+			if iy < minIY {
+				minIY = iy
+			}
+			maxIY = iy
+		}
+	}
+	return minIY, maxIY
+}
+
+func generateEndBaseTerrainFast(od *worldgen.OverworldDensity, cx, cz int32) (*Chunk, string) {
+	eb := loadEndBlocks()
+	// EndBiomeAt depends only on chunk coordinates (quartX>>2 == cx, quartZ>>2 == cz),
+	// so every quart cell in chunk (cx, cz) shares one uniform biome.
+	chunkBiome := worldgen.EndBiomeAt(od.Erosion, int(cx)*4, 0, int(cz)*4)
+	firstBiomeID := biomeID(chunkBiome)
+	c := NewDimensionChunk(cx, cz, firstBiomeID, EndDimensionType)
+	baseX, baseZ := int(cx)*16, int(cz)*16
+
+	nInterp := len(od.Interpolated)
+	scratch := acquireEndScratch(nInterp)
+	defer releaseEndScratch(scratch)
+	grids := scratch.grids
+
+	if isStandardEndDensity(od) {
+		g := &grids[0]
+		inner := od.Interpolated[0].Inner
+		// Compute per-corner end_islands value once (9 cheap cached lookups)
+		// to tighten the active vertical corner range [minIY..maxIY].
+		maxIsland := math.Inf(-1)
+		for ix := 0; ix <= endCellsXZ; ix++ {
+			wx := float64(baseX + ix*endCellWidth)
+			for iz := 0; iz <= endCellsXZ; iz++ {
+				isl := od.Erosion.Compute(worldgen.FunctionContext{X: wx, Z: float64(baseZ + iz*endCellWidth)})
+				if isl > maxIsland {
+					maxIsland = isl
+				}
+			}
+		}
+		minIY, maxIY := endActiveIYRange(maxIsland)
+		if maxIY < minIY {
+			// Every vertical level is strictly negative -> entire chunk is air.
+			return c, chunkBiome
+		}
+
+		// Fill inactive levels with strictly negative sentinel values (-0.234375 for y<=4,
+		// -1.0 outside [minIY..maxIY]); boundary levels minIY-1 and maxIY+1 are evaluated
+		// lazily below only if a corner at minIY or maxIY is positive.
+		const cornerCols = (endCellsXZ + 1) * (endCellsXZ + 1) // 9
+		sampleEndCol := func(ix, iz int) {
+			wx := float64(baseX + ix*endCellWidth)
+			wz := float64(baseZ + iz*endCellWidth)
+			col := &g[ix][iz]
+			col[0] = -0.234375
+			col[1] = -0.234375
+			for iy := 2; iy < minIY; iy++ {
+				col[iy] = -1.0
+			}
+			for iy := minIY; iy <= maxIY; iy++ {
+				col[iy] = inner.Compute(worldgen.FunctionContext{
+					X: wx, Y: float64(endMinY + iy*endCellHeight), Z: wz,
+				})
+			}
+			for iy := maxIY + 1; iy <= endCellsY; iy++ {
+				col[iy] = -1.0
+			}
+		}
+		cornerWorkers := genParallelWorkers(cornerCols)
+		if cornerWorkers == 1 {
+			for ix := 0; ix <= endCellsXZ; ix++ {
+				for iz := 0; iz <= endCellsXZ; iz++ {
+					sampleEndCol(ix, iz)
+				}
+			}
+		} else {
+			var nextCol atomic.Int32
+			runCornerWorker := func() {
+				for {
+					col := int(nextCol.Add(1) - 1)
+					if col >= cornerCols {
+						return
+					}
+					sampleEndCol(col/(endCellsXZ+1), col%(endCellsXZ+1))
+				}
+			}
+			var wg sync.WaitGroup
+			wg.Add(cornerWorkers - 1)
+			for w := 1; w < cornerWorkers; w++ {
+				go func() {
+					defer wg.Done()
+					runCornerWorker()
+				}()
+			}
+			runCornerWorker()
+			wg.Wait()
+		}
+
+		// If any corner on the lower/upper active boundary is positive, compute the
+		// adjacent negative boundary plane so trilinear interpolation in straddling
+		// cells is 100.000% bit-identical.
+		needBelow := false
+		needAbove := false
+		for ix := 0; ix <= endCellsXZ; ix++ {
+			for iz := 0; iz <= endCellsXZ; iz++ {
+				if g[ix][iz][minIY] > 0 {
+					needBelow = true
+				}
+				if g[ix][iz][maxIY] > 0 {
+					needAbove = true
+				}
+			}
+		}
+		if needBelow && minIY-1 >= 2 {
+			iy := minIY - 1
+			wy := float64(endMinY + iy*endCellHeight)
+			for ix := 0; ix <= endCellsXZ; ix++ {
+				wx := float64(baseX + ix*endCellWidth)
+				for iz := 0; iz <= endCellsXZ; iz++ {
+					g[ix][iz][iy] = inner.Compute(worldgen.FunctionContext{X: wx, Y: wy, Z: float64(baseZ + iz*endCellWidth)})
+				}
+			}
+		}
+		if needAbove && maxIY+1 <= endCellsY {
+			iy := maxIY + 1
+			wy := float64(endMinY + iy*endCellHeight)
+			for ix := 0; ix <= endCellsXZ; ix++ {
+				wx := float64(baseX + ix*endCellWidth)
+				for iz := 0; iz <= endCellsXZ; iz++ {
+					g[ix][iz][iy] = inner.Compute(worldgen.FunctionContext{X: wx, Y: wy, Z: float64(baseZ + iz*endCellWidth)})
+				}
+			}
+		}
+
+		fillEndSectionsFast(c, g, eb.endStone)
+		return c, chunkBiome
+	}
+
+	// Generic path for custom End density graphs.
+	const cornerCols = (endCellsXZ + 1) * (endCellsXZ + 1) // 9
+	cornerWorkers := genParallelWorkers(cornerCols)
+	if cornerWorkers == 1 {
+		for ix := 0; ix <= endCellsXZ; ix++ {
+			wx := float64(baseX + ix*endCellWidth)
+			for iz := 0; iz <= endCellsXZ; iz++ {
+				wz := float64(baseZ + iz*endCellWidth)
+				for iy := 0; iy <= endCellsY; iy++ {
+					ctx := worldgen.FunctionContext{X: wx, Y: float64(endMinY + iy*endCellHeight), Z: wz}
+					for n, node := range od.Interpolated {
+						grids[n][ix][iz][iy] = node.Inner.Compute(ctx)
+					}
+				}
+			}
+		}
+	} else {
+		var nextCol atomic.Int32
+		runCornerWorker := func() {
+			for {
+				col := int(nextCol.Add(1) - 1)
+				if col >= cornerCols {
+					return
+				}
+				ix := col / (endCellsXZ + 1)
+				iz := col % (endCellsXZ + 1)
+				wx := float64(baseX + ix*endCellWidth)
+				wz := float64(baseZ + iz*endCellWidth)
+				for iy := 0; iy <= endCellsY; iy++ {
+					ctx := worldgen.FunctionContext{X: wx, Y: float64(endMinY + iy*endCellHeight), Z: wz}
+					for n, node := range od.Interpolated {
+						grids[n][ix][iz][iy] = node.Inner.Compute(ctx)
+					}
+				}
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(cornerWorkers - 1)
+		for w := 1; w < cornerWorkers; w++ {
+			go func() {
+				defer wg.Done()
+				runCornerWorker()
+			}()
+		}
+		runCornerWorker()
+		wg.Wait()
+	}
+
+	if isStandardSqueeze64Final(od) {
+		fillEndSectionsFast(c, &grids[0], eb.endStone)
+		return c, chunkBiome
+	}
+
+	// Generic fallback for any custom End density graph.
+	var interpBuf [4]float64
+	var interp []float64
+	if nInterp <= len(interpBuf) {
+		interp = interpBuf[:nInterp]
+	} else {
+		interp = make([]float64, nInterp)
+	}
+	for lx := 0; lx < 16; lx++ {
+		for lz := 0; lz < 16; lz++ {
+			fillEndChunkColumn(c, od, grids, interp, baseX+lx, baseZ+lz, lx, lz, eb.endStone)
+		}
+	}
+	return c, chunkBiome
+}
+
+// fillEndSectionsFast populates the End chunk's 8 vertical sections (y = 0..127)
+// directly in section-major, cell-by-cell order using bit-identical trilinear
+// interpolation and Squeeze(0.64 * v) evaluation. Cells whose 8 corners are all
+// <= 0 (the vast majority in void ring and outer islands) or all > 1e-300 are
+// handled without per-block interpolation.
+func fillEndSectionsFast(c *Chunk, g *endCornerGrid, endStone uint16) {
+	for off := 0; off < endSections; off++ {
+		si := endStartSec + off
+		var sec *[sectionVol]uint16
+		for cx0 := 0; cx0 < endCellsXZ; cx0++ {
+			cx1 := cx0 + 1
+			baseLX := cx0 * endCellWidth
+			for cz0 := 0; cz0 < endCellsXZ; cz0++ {
+				cz1 := cz0 + 1
+				baseLZ := cz0 * endCellWidth
+				for cyOff := 0; cyOff < 4; cyOff++ {
+					cy0 := off*4 + cyOff
+					cy1 := cy0 + 1
+					v000 := g[cx0][cz0][cy0]
+					v100 := g[cx1][cz0][cy0]
+					v001 := g[cx0][cz1][cy0]
+					v101 := g[cx1][cz1][cy0]
+					v010 := g[cx0][cz0][cy1]
+					v110 := g[cx1][cz0][cy1]
+					v011 := g[cx0][cz1][cy1]
+					v111 := g[cx1][cz1][cy1]
+
+					// All 8 corners <= 0 -> convex combination <= 0 -> all 256 blocks air.
+					if v000 <= 0 && v100 <= 0 && v001 <= 0 && v101 <= 0 &&
+						v010 <= 0 && v110 <= 0 && v011 <= 0 && v111 <= 0 {
+						continue
+					}
+
+					secBaseLY := cyOff * endCellHeight
+					// All 8 corners strictly positive -> all 256 blocks solid end_stone.
+					if v000 > 1e-300 && v100 > 1e-300 && v001 > 1e-300 && v101 > 1e-300 &&
+						v010 > 1e-300 && v110 > 1e-300 && v011 > 1e-300 && v111 > 1e-300 {
+						if sec == nil {
+							sec = new([sectionVol]uint16)
+							c.sections[si] = sec
+						}
+						for dly := 0; dly < endCellHeight; dly++ {
+							yOff := (secBaseLY + dly) << 8
+							for dlz := 0; dlz < endCellWidth; dlz++ {
+								yzOff := yOff | ((baseLZ + dlz) << 4)
+								for dlx := 0; dlx < endCellWidth; dlx++ {
+									sec[yzOff|(baseLX+dlx)] = endStone
+								}
+							}
+						}
+						continue
+					}
+
+					// Straddling cell: hoist X-lerp to outer dlx loop and Y-lerp to dly loop.
+					for dlx := 0; dlx < endCellWidth; dlx++ {
+						fx := endCellFX[dlx]
+						c00 := lerpf(fx, v000, v100)
+						c10 := lerpf(fx, v010, v110)
+						c01 := lerpf(fx, v001, v101)
+						c11 := lerpf(fx, v011, v111)
+						if c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0 {
+							continue
+						}
+						d0 := c10 - c00
+						d1 := c11 - c01
+						lx := baseLX + dlx
+						for dly := 0; dly < endCellHeight; dly++ {
+							fy := endCellFY[dly]
+							w0 := c00 + fy*d0
+							w1 := c01 + fy*d1
+							if w0 <= 0 && w1 <= 0 {
+								continue
+							}
+							dw := w1 - w0
+							yOff := (secBaseLY + dly) << 8
+							for dlz := 0; dlz < endCellWidth; dlz++ {
+								if squeeze64(w0+endCellFX[dlz]*dw) > 0 {
+									if sec == nil {
+										sec = new([sectionVol]uint16)
+										c.sections[si] = sec
+									}
+									sec[yOff|((baseLZ+dlz)<<4)|lx] = endStone
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
 func fillEndChunkColumn(c *Chunk, od *worldgen.OverworldDensity, grids []endCornerGrid, interp []float64, wx, wz, lx, lz int, endStone uint16) {
-	cx0 := lx / endCellWidth
-	cz0 := lz / endCellWidth
-	fx := float64(lx%endCellWidth) / endCellWidth
-	fz := float64(lz%endCellWidth) / endCellWidth
+	cx0 := lx >> 3
+	cz0 := lz >> 3
+	fx := endCellFX[lx&7]
+	fz := endCellFX[lz&7]
 
 	for y := 0; y < endHeight; y++ {
-		cy0 := y / endCellHeight
-		fy := float64(y%endCellHeight) / endCellHeight
+		cy0 := y >> 2
+		fy := endCellFY[y&3]
 		for n := range grids {
 			interp[n] = trilerpEnd(&grids[n], cx0, cy0, cz0, fx, fy, fz)
 		}
@@ -293,10 +616,10 @@ func fillEndChunkColumn(c *Chunk, od *worldgen.OverworldDensity, grids []endCorn
 
 func trilerpEnd(c *endCornerGrid, x0, y0, z0 int, fx, fy, fz float64) float64 {
 	x1, y1, z1 := x0+1, y0+1, z0+1
-	c00 := lerpf(fx, c[x0][y0][z0], c[x1][y0][z0])
-	c10 := lerpf(fx, c[x0][y1][z0], c[x1][y1][z0])
-	c01 := lerpf(fx, c[x0][y0][z1], c[x1][y0][z1])
-	c11 := lerpf(fx, c[x0][y1][z1], c[x1][y1][z1])
+	c00 := lerpf(fx, c[x0][z0][y0], c[x1][z0][y0])
+	c10 := lerpf(fx, c[x0][z0][y1], c[x1][z0][y1])
+	c01 := lerpf(fx, c[x0][z1][y0], c[x1][z1][y0])
+	c11 := lerpf(fx, c[x0][z1][y1], c[x1][z1][y1])
 	return lerpf(fz, lerpf(fy, c00, c10), lerpf(fy, c01, c11))
 }
 
@@ -309,55 +632,163 @@ func endZoomedBiomeAt(od *worldgen.OverworldDensity, zoomSeed int64, x, y, z int
 // (top solid Y, or -1 if column is empty) at world coordinates (wx, wz)
 // using The End's noise router. Used by EndCityStructure.
 func EndFirstOccupiedHeight(od *worldgen.OverworldDensity, wx, wz int) int {
-	cx := wx >> 4
-	cz := wz >> 4
-	baseX, baseZ := cx*16, cz*16
-	lx, lz := wx-baseX, wz-baseZ
-	cx0 := lx / endCellWidth
-	cz0 := lz / endCellWidth
-	fx := float64(lx%endCellWidth) / endCellWidth
-	fz := float64(lz%endCellWidth) / endCellWidth
+	cellX := wx >> 3
+	cellZ := wz >> 3
+	cwx0 := float64(cellX * endCellWidth)
+	cwx1 := float64((cellX + 1) * endCellWidth)
+	cwz0 := float64(cellZ * endCellWidth)
+	cwz1 := float64((cellZ + 1) * endCellWidth)
+	fx := endCellFX[wx&7]
+	fz := endCellFX[wz&7]
 
-	// Only evaluate the 4 horizontal corners of the cell containing (lx, lz).
-	var gridBuf [4]endCornerGrid
-	var grids []endCornerGrid
-	if len(od.Interpolated) <= len(gridBuf) {
-		grids = gridBuf[:len(od.Interpolated)]
-	} else {
-		grids = make([]endCornerGrid, len(od.Interpolated))
-	}
-	for dx := 0; dx <= 1; dx++ {
-		ix := cx0 + dx
-		cwx := float64(baseX + ix*endCellWidth)
-		for dz := 0; dz <= 1; dz++ {
-			iz := cz0 + dz
-			cwz := float64(baseZ + iz*endCellWidth)
-			for iy := 0; iy <= endCellsY; iy++ {
-				cwy := float64(endMinY + iy*endCellHeight)
-				ctx := worldgen.FunctionContext{X: cwx, Y: cwy, Z: cwz}
-				for n, node := range od.Interpolated {
-					grids[n][ix][iy][iz] = node.Inner.Compute(ctx)
+	if isStandardEndDensity(od) {
+		inner := od.Interpolated[0].Inner
+		i00 := od.Erosion.Compute(worldgen.FunctionContext{X: cwx0, Z: cwz0})
+		i10 := od.Erosion.Compute(worldgen.FunctionContext{X: cwx1, Z: cwz0})
+		i01 := od.Erosion.Compute(worldgen.FunctionContext{X: cwx0, Z: cwz1})
+		i11 := od.Erosion.Compute(worldgen.FunctionContext{X: cwx1, Z: cwz1})
+		maxIsl := max(max(i00, i10), max(i01, i11))
+		minIY, maxIY := endActiveIYRange(maxIsl)
+		if maxIY < minIY {
+			return endMinY - 1
+		}
+		evalLevel := func(iy int) (float64, float64) {
+			if iy <= 1 {
+				return -0.234375, -0.234375
+			}
+			wy := float64(endMinY + iy*endCellHeight)
+			v00 := inner.Compute(worldgen.FunctionContext{X: cwx0, Y: wy, Z: cwz0})
+			v10 := inner.Compute(worldgen.FunctionContext{X: cwx1, Y: wy, Z: cwz0})
+			v01 := inner.Compute(worldgen.FunctionContext{X: cwx0, Y: wy, Z: cwz1})
+			v11 := inner.Compute(worldgen.FunctionContext{X: cwx1, Y: wy, Z: cwz1})
+			return lerpf(fx, v00, v10), lerpf(fx, v01, v11)
+		}
+		// Start at maxIY: only evaluate maxIY+1 if maxIY itself has a positive corner.
+		c00, c01 := evalLevel(maxIY)
+		if (c00 > 0 || c01 > 0) && maxIY+1 <= endCellsY {
+			c10, c11 := evalLevel(maxIY + 1)
+			d0 := c10 - c00
+			d1 := c11 - c01
+			baseY := maxIY * endCellHeight
+			for dly := endCellHeight - 1; dly >= 0; dly-- {
+				fy := endCellFY[dly]
+				w0 := c00 + fy*d0
+				w1 := c01 + fy*d1
+				if squeeze64(w0+fz*(w1-w0)) > 0 {
+					return baseY + dly
 				}
 			}
 		}
+		c10, c11 := c00, c01
+		stopCY := minIY - 1
+		if stopCY < 1 {
+			stopCY = 1
+		}
+		for cy0 := maxIY - 1; cy0 >= stopCY; cy0-- {
+			if cy0 == minIY-1 && c10 <= 0 && c11 <= 0 {
+				break
+			}
+			c00, c01 = evalLevel(cy0)
+			if !(c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0) {
+				d0 := c10 - c00
+				d1 := c11 - c01
+				baseY := cy0 * endCellHeight
+				for dly := endCellHeight - 1; dly >= 0; dly-- {
+					fy := endCellFY[dly]
+					w0 := c00 + fy*d0
+					w1 := c01 + fy*d1
+					if squeeze64(w0+fz*(w1-w0)) > 0 {
+						return baseY + dly
+					}
+				}
+			}
+			c10, c11 = c00, c01
+		}
+		return endMinY - 1
 	}
+
+	if isStandardSqueeze64Final(od) {
+		inner := od.Interpolated[0].Inner
+		evalLevel := func(iy int) (float64, float64) {
+			wy := float64(endMinY + iy*endCellHeight)
+			v00 := inner.Compute(worldgen.FunctionContext{X: cwx0, Y: wy, Z: cwz0})
+			v10 := inner.Compute(worldgen.FunctionContext{X: cwx1, Y: wy, Z: cwz0})
+			v01 := inner.Compute(worldgen.FunctionContext{X: cwx0, Y: wy, Z: cwz1})
+			v11 := inner.Compute(worldgen.FunctionContext{X: cwx1, Y: wy, Z: cwz1})
+			return lerpf(fx, v00, v10), lerpf(fx, v01, v11)
+		}
+		// Walk top-down lazily so land columns stop as soon as the surface is found
+		// without evaluating lower noise levels.
+		c10, c11 := evalLevel(endCellsY)
+		for cy0 := endCellsY - 1; cy0 >= 0; cy0-- {
+			c00, c01 := evalLevel(cy0)
+			if !(c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0) {
+				d0 := c10 - c00
+				d1 := c11 - c01
+				baseY := cy0 * endCellHeight
+				for dly := endCellHeight - 1; dly >= 0; dly-- {
+					fy := endCellFY[dly]
+					w0 := c00 + fy*d0
+					w1 := c01 + fy*d1
+					if squeeze64(w0+fz*(w1-w0)) > 0 {
+						return baseY + dly
+					}
+				}
+			}
+			c10, c11 = c00, c01
+		}
+		return endMinY - 1
+	}
+
+	// Generic fallback for any custom End density graph.
+	nInterp := len(od.Interpolated)
 	var interpBuf [4]float64
 	var interp []float64
-	if len(od.Interpolated) <= len(interpBuf) {
-		interp = interpBuf[:len(od.Interpolated)]
+	if nInterp <= len(interpBuf) {
+		interp = interpBuf[:nInterp]
 	} else {
-		interp = make([]float64, len(od.Interpolated))
+		interp = make([]float64, nInterp)
 	}
-	for y := endHeight - 1; y >= 0; y-- {
-		cy0 := y / endCellHeight
-		fy := float64(y%endCellHeight) / endCellHeight
-		for n := range grids {
-			interp[n] = trilerpEnd(&grids[n], cx0, cy0, cz0, fx, fy, fz)
+	var c10Buf, c11Buf, c00Buf, c01Buf [4]float64
+	c10, c11, c00, c01 := c10Buf[:0], c11Buf[:0], c00Buf[:0], c01Buf[:0]
+	if nInterp <= 4 {
+		c10, c11, c00, c01 = c10Buf[:nInterp], c11Buf[:nInterp], c00Buf[:nInterp], c01Buf[:nInterp]
+	} else {
+		c10 = make([]float64, nInterp)
+		c11 = make([]float64, nInterp)
+		c00 = make([]float64, nInterp)
+		c01 = make([]float64, nInterp)
+	}
+	evalGenericLevel := func(iy int, dst0, dst1 []float64) {
+		wy := float64(endMinY + iy*endCellHeight)
+		ctx00 := worldgen.FunctionContext{X: cwx0, Y: wy, Z: cwz0}
+		ctx10 := worldgen.FunctionContext{X: cwx1, Y: wy, Z: cwz0}
+		ctx01 := worldgen.FunctionContext{X: cwx0, Y: wy, Z: cwz1}
+		ctx11 := worldgen.FunctionContext{X: cwx1, Y: wy, Z: cwz1}
+		for n, node := range od.Interpolated {
+			dst0[n] = lerpf(fx, node.Inner.Compute(ctx00), node.Inner.Compute(ctx10))
+			dst1[n] = lerpf(fx, node.Inner.Compute(ctx01), node.Inner.Compute(ctx11))
 		}
-		ctx := worldgen.FunctionContext{X: float64(wx), Y: float64(y), Z: float64(wz)}.WithInterp(interp)
-		if od.Final.Compute(ctx) > 0 {
-			return y
+	}
+	evalGenericLevel(endCellsY, c10, c11)
+	ctx := worldgen.FunctionContext{X: float64(wx), Z: float64(wz)}.WithInterp(interp)
+	for cy0 := endCellsY - 1; cy0 >= 0; cy0-- {
+		evalGenericLevel(cy0, c00, c01)
+		baseY := cy0 * endCellHeight
+		for dly := endCellHeight - 1; dly >= 0; dly-- {
+			fy := endCellFY[dly]
+			for n := 0; n < nInterp; n++ {
+				w0 := c00[n] + fy*(c10[n]-c00[n])
+				w1 := c01[n] + fy*(c11[n]-c01[n])
+				interp[n] = w0 + fz*(w1-w0)
+			}
+			ctx.Y = float64(baseY + dly)
+			if od.Final.Compute(ctx) > 0 {
+				return baseY + dly
+			}
 		}
+		copy(c10, c00)
+		copy(c11, c01)
 	}
 	return endMinY - 1
 }
@@ -445,9 +876,13 @@ func EndSpikesForSeed(seed int64) [10]EndSpike {
 // PlaceEndSpikes places all obsidian spikes from EndSpikesForSeed(seed) whose
 // horizontal footprint intersects chunk c.
 func PlaceEndSpikes(c *Chunk, seed int64) {
-	eb := loadEndBlocks()
 	minX, maxX := int(c.X)*16, int(c.X)*16+15
 	minZ, maxZ := int(c.Z)*16, int(c.Z)*16+15
+	// All 10 spikes lie on the radius-42 ring with radius <= 5 (footprint within [-47..47]).
+	if minX > 47 || maxX < -47 || minZ > 47 || maxZ < -47 {
+		return
+	}
+	eb := loadEndBlocks()
 	spikes := EndSpikesForSeed(seed)
 	for _, s := range spikes {
 		ext := max(s.Radius, 2)
@@ -775,6 +1210,72 @@ func EndGatewayExitTarget(od *worldgen.OverworldDensity, gatewayX, gatewayZ int)
 
 	searchChunk := func(cx, cz int) {
 		baseX, baseZ := cx*16, cz*16
+		// Precompute the 3x3x33 corner grid once per candidate chunk when using
+		// standard End density instead of calling EndFirstOccupiedHeight 256 times.
+		if isStandardSqueeze64Final(od) {
+			inner := od.Interpolated[0].Inner
+			var corners [endCellsXZ + 1][endCellsXZ + 1][endCellsY + 1]float64
+			var mask [endCellsXZ + 1][endCellsXZ + 1]uint64
+			getCorner := func(ix, iz, iy int) float64 {
+				bit := uint64(1) << uint(iy)
+				if mask[ix][iz]&bit == 0 {
+					corners[ix][iz][iy] = inner.Compute(worldgen.FunctionContext{
+						X: float64(baseX + ix*endCellWidth),
+						Y: float64(endMinY + iy*endCellHeight),
+						Z: float64(baseZ + iz*endCellWidth),
+					})
+					mask[ix][iz] |= bit
+				}
+				return corners[ix][iz][iy]
+			}
+			for z := baseZ; z < baseZ+16; z++ {
+				lz := z - baseZ
+				cz0 := lz >> 3
+				fz := endCellFX[lz&7]
+				for x := baseX; x < baseX+16; x++ {
+					lx := x - baseX
+					cx0 := lx >> 3
+					fx := endCellFX[lx&7]
+					topY := endMinY - 1
+					c10 := lerpf(fx, getCorner(cx0, cz0, endCellsY), getCorner(cx0+1, cz0, endCellsY))
+					c11 := lerpf(fx, getCorner(cx0, cz0+1, endCellsY), getCorner(cx0+1, cz0+1, endCellsY))
+					for cy0 := endCellsY - 1; cy0 >= 0; cy0-- {
+						c00 := lerpf(fx, getCorner(cx0, cz0, cy0), getCorner(cx0+1, cz0, cy0))
+						c01 := lerpf(fx, getCorner(cx0, cz0+1, cy0), getCorner(cx0+1, cz0+1, cy0))
+						if !(c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0) {
+							d0 := c10 - c00
+							d1 := c11 - c01
+							baseY := cy0 * endCellHeight
+							for dly := endCellHeight - 1; dly >= 0; dly-- {
+								fy := endCellFY[dly]
+								w0 := c00 + fy*d0
+								w1 := c01 + fy*d1
+								if squeeze64(w0+fz*(w1-w0)) > 0 {
+									topY = baseY + dly
+									break
+								}
+							}
+							if topY >= 0 {
+								break
+							}
+						}
+						c10, c11 = c00, c01
+					}
+					if topY < 30 {
+						continue
+					}
+					dx := float64(x) + 0.5 - vx
+					dz := float64(z) + 0.5 - vz
+					dSq := dx*dx + dz*dz
+					if !found || dSq < bestDistSq || (dSq == bestDistSq && topY > bestPos[1]) {
+						bestDistSq = dSq
+						bestPos = [3]int{x, topY, z}
+						found = true
+					}
+				}
+			}
+			return
+		}
 		for z := baseZ; z < baseZ+16; z++ {
 			for x := baseX; x < baseX+16; x++ {
 				topY := EndFirstOccupiedHeight(od, x, z)
@@ -811,38 +1312,82 @@ func EndGatewayExitTarget(od *worldgen.OverworldDensity, gatewayX, gatewayZ int)
 	return exitPos, returnGatewayPos, true
 }
 
+const (
+	endHaloSpan    = 48 // 3 chunks wide: [minX-16 .. minX+31]
+	endHaloCorners = 7  // 48 / endCellWidth (8) + 1 = 7 corner lines
+)
+
 type endDecorationEnv struct {
-	c        *Chunk
-	od       *worldgen.OverworldDensity
-	minX     int
-	maxX     int
-	minZ     int
-	maxZ     int
-	haloMinX int
-	haloMaxX int
-	haloMinZ int
-	haloMaxZ int
-	extra    map[[3]int]uint16
-	colTopY  map[[2]int]int
+	c           *Chunk
+	od          *worldgen.OverworldDensity
+	fastSqueeze bool
+	minX        int
+	maxX        int
+	minZ        int
+	maxZ        int
+	haloMinX    int
+	haloMaxX    int
+	haloMinZ    int
+	haloMaxZ    int
+	cornerBaseX int
+	cornerBaseZ int
+	extra       map[[3]int]uint16
+	topYGen     uint32
+	colTopYGen  [endHaloSpan][endHaloSpan]uint32
+	colTopY     [endHaloSpan][endHaloSpan]int16
+	cornerMask  [endHaloCorners][endHaloCorners]uint64
+	cornerVal   [endHaloCorners][endHaloCorners][endCellsY + 1]float64
+}
+
+var endDecorationEnvPool = sync.Pool{
+	New: func() any {
+		return &endDecorationEnv{}
+	},
+}
+
+func acquireEndDecorationEnv(c *Chunk, od *worldgen.OverworldDensity) *endDecorationEnv {
+	e := endDecorationEnvPool.Get().(*endDecorationEnv)
+	minX := int(c.X) * 16
+	minZ := int(c.Z) * 16
+	e.c = c
+	e.od = od
+	e.fastSqueeze = isStandardSqueeze64Final(od)
+	e.minX = minX
+	e.maxX = minX + 15
+	e.minZ = minZ
+	e.maxZ = minZ + 15
+	e.haloMinX = minX - 16
+	e.haloMaxX = minX + 31
+	e.haloMinZ = minZ - 16
+	e.haloMaxZ = minZ + 31
+	e.cornerBaseX = e.haloMinX >> 3
+	e.cornerBaseZ = e.haloMinZ >> 3
+	e.topYGen++
+	if e.topYGen == 0 {
+		clear(e.colTopYGen[:])
+		e.topYGen = 1
+	}
+	clear(e.cornerMask[:])
+	if len(e.extra) > 0 {
+		clear(e.extra)
+	}
+	return e
+}
+
+func releaseEndDecorationEnv(e *endDecorationEnv) {
+	if e == nil {
+		return
+	}
+	e.c = nil
+	e.od = nil
+	if len(e.extra) > 0 {
+		clear(e.extra)
+	}
+	endDecorationEnvPool.Put(e)
 }
 
 func newEndDecorationEnv(c *Chunk, od *worldgen.OverworldDensity) *endDecorationEnv {
-	minX := int(c.X) * 16
-	minZ := int(c.Z) * 16
-	return &endDecorationEnv{
-		c:        c,
-		od:       od,
-		minX:     minX,
-		maxX:     minX + 15,
-		minZ:     minZ,
-		maxZ:     minZ + 15,
-		haloMinX: minX - 16,
-		haloMaxX: minX + 31,
-		haloMinZ: minZ - 16,
-		haloMaxZ: minZ + 31,
-		extra:    make(map[[3]int]uint16, 64),
-		colTopY:  make(map[[2]int]int, 32),
-	}
+	return acquireEndDecorationEnv(c, od)
 }
 
 func (e *endDecorationEnv) setBlock(x, y, z int, st uint16) {
@@ -853,26 +1398,147 @@ func (e *endDecorationEnv) setBlock(x, y, z int, st uint16) {
 		e.c.setBlockRaw(x-e.minX, y, z-e.minZ, st)
 		return
 	}
-	if x >= e.haloMinX && x <= e.haloMaxX && z >= e.haloMinZ && z <= e.haloMaxZ {
+	hx, hz := x-e.haloMinX, z-e.haloMinZ
+	if uint(hx) < endHaloSpan && uint(hz) < endHaloSpan {
+		if e.extra == nil {
+			e.extra = make(map[[3]int]uint16, 64)
+		}
 		e.extra[[3]int{x, y, z}] = st
 		if blocksMotionOrFluid(st) {
-			if prev, ok := e.colTopY[[2]int{x, z}]; !ok || y > prev {
-				e.colTopY[[2]int{x, z}] = y
+			if e.colTopYGen[hx][hz] != e.topYGen || y > int(e.colTopY[hx][hz]) {
+				e.colTopY[hx][hz] = int16(y)
+				e.colTopYGen[hx][hz] = e.topYGen
 			}
 		}
 	}
 }
 
+func (e *endDecorationEnv) haloCorner(ci, ck, iy int) float64 {
+	if iy <= 1 {
+		return -0.234375
+	}
+	bit := uint64(1) << uint(iy)
+	if e.cornerMask[ci][ck]&bit == 0 {
+		e.cornerVal[ci][ck][iy] = e.od.Interpolated[0].Inner.Compute(worldgen.FunctionContext{
+			X: float64((e.cornerBaseX + ci) * endCellWidth),
+			Y: float64(endMinY + iy*endCellHeight),
+			Z: float64((e.cornerBaseZ + ck) * endCellWidth),
+		})
+		e.cornerMask[ci][ck] |= bit
+	}
+	return e.cornerVal[ci][ck][iy]
+}
+
 func (e *endDecorationEnv) terrainTopY(x, z int) int {
-	if top, ok := e.colTopY[[2]int{x, z}]; ok {
+	hx, hz := x-e.haloMinX, z-e.haloMinZ
+	if uint(hx) < endHaloSpan && uint(hz) < endHaloSpan {
+		if e.colTopYGen[hx][hz] == e.topYGen {
+			return int(e.colTopY[hx][hz])
+		}
+		top := endMinY - 1
+		if e.od != nil {
+			if e.fastSqueeze && e.od.Erosion != nil {
+				ci := hx >> 3
+				ck := hz >> 3
+				fx := endCellFX[x&7]
+				fz := endCellFX[z&7]
+				cwx0 := float64((e.cornerBaseX + ci) * endCellWidth)
+				cwx1 := float64((e.cornerBaseX + ci + 1) * endCellWidth)
+				cwz0 := float64((e.cornerBaseZ + ck) * endCellWidth)
+				cwz1 := float64((e.cornerBaseZ + ck + 1) * endCellWidth)
+				maxIsl := max(
+					max(e.od.Erosion.Compute(worldgen.FunctionContext{X: cwx0, Z: cwz0}),
+						e.od.Erosion.Compute(worldgen.FunctionContext{X: cwx1, Z: cwz0})),
+					max(e.od.Erosion.Compute(worldgen.FunctionContext{X: cwx0, Z: cwz1}),
+						e.od.Erosion.Compute(worldgen.FunctionContext{X: cwx1, Z: cwz1})),
+				)
+				minIY, maxIY := endActiveIYRange(maxIsl)
+				if maxIY >= minIY {
+					c00 := lerpf(fx, e.haloCorner(ci, ck, maxIY), e.haloCorner(ci+1, ck, maxIY))
+					c01 := lerpf(fx, e.haloCorner(ci, ck+1, maxIY), e.haloCorner(ci+1, ck+1, maxIY))
+					if (c00 > 0 || c01 > 0) && maxIY+1 <= endCellsY {
+						c10 := lerpf(fx, e.haloCorner(ci, ck, maxIY+1), e.haloCorner(ci+1, ck, maxIY+1))
+						c11 := lerpf(fx, e.haloCorner(ci, ck+1, maxIY+1), e.haloCorner(ci+1, ck+1, maxIY+1))
+						d0 := c10 - c00
+						d1 := c11 - c01
+						baseY := maxIY * endCellHeight
+						for dly := endCellHeight - 1; dly >= 0; dly-- {
+							fy := endCellFY[dly]
+							w0 := c00 + fy*d0
+							w1 := c01 + fy*d1
+							if squeeze64(w0+fz*(w1-w0)) > 0 {
+								top = baseY + dly
+								goto foundTop
+							}
+						}
+					}
+					c10, c11 := c00, c01
+					stopCY := minIY - 1
+					if stopCY < 1 {
+						stopCY = 1
+					}
+					for cy0 := maxIY - 1; cy0 >= stopCY; cy0-- {
+						if cy0 == minIY-1 && c10 <= 0 && c11 <= 0 {
+							break
+						}
+						c00 = lerpf(fx, e.haloCorner(ci, ck, cy0), e.haloCorner(ci+1, ck, cy0))
+						c01 = lerpf(fx, e.haloCorner(ci, ck+1, cy0), e.haloCorner(ci+1, ck+1, cy0))
+						if !(c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0) {
+							d0 := c10 - c00
+							d1 := c11 - c01
+							baseY := cy0 * endCellHeight
+							for dly := endCellHeight - 1; dly >= 0; dly-- {
+								fy := endCellFY[dly]
+								w0 := c00 + fy*d0
+								w1 := c01 + fy*d1
+								if squeeze64(w0+fz*(w1-w0)) > 0 {
+									top = baseY + dly
+									goto foundTop
+								}
+							}
+						}
+						c10, c11 = c00, c01
+					}
+				}
+			} else if e.fastSqueeze {
+				ci := hx >> 3
+				ck := hz >> 3
+				fx := endCellFX[x&7]
+				fz := endCellFX[z&7]
+				c10 := lerpf(fx, e.haloCorner(ci, ck, endCellsY), e.haloCorner(ci+1, ck, endCellsY))
+				c11 := lerpf(fx, e.haloCorner(ci, ck+1, endCellsY), e.haloCorner(ci+1, ck+1, endCellsY))
+				for cy0 := endCellsY - 1; cy0 >= 0; cy0-- {
+					c00 := lerpf(fx, e.haloCorner(ci, ck, cy0), e.haloCorner(ci+1, ck, cy0))
+					c01 := lerpf(fx, e.haloCorner(ci, ck+1, cy0), e.haloCorner(ci+1, ck+1, cy0))
+					if !(c00 <= 0 && c10 <= 0 && c01 <= 0 && c11 <= 0) {
+						d0 := c10 - c00
+						d1 := c11 - c01
+						baseY := cy0 * endCellHeight
+						for dly := endCellHeight - 1; dly >= 0; dly-- {
+							fy := endCellFY[dly]
+							w0 := c00 + fy*d0
+							w1 := c01 + fy*d1
+							if squeeze64(w0+fz*(w1-w0)) > 0 {
+								top = baseY + dly
+								goto foundTop
+							}
+						}
+					}
+					c10, c11 = c00, c01
+				}
+			} else {
+				top = EndFirstOccupiedHeight(e.od, x, z)
+			}
+		}
+	foundTop:
+		e.colTopY[hx][hz] = int16(top)
+		e.colTopYGen[hx][hz] = e.topYGen
 		return top
 	}
-	top := -1
 	if e.od != nil {
-		top = EndFirstOccupiedHeight(e.od, x, z)
+		return EndFirstOccupiedHeight(e.od, x, z)
 	}
-	e.colTopY[[2]int{x, z}] = top
-	return top
+	return endMinY - 1
 }
 
 func (e *endDecorationEnv) getBlock(x, y, z int, eb *endBlockIDs) uint16 {
@@ -882,8 +1548,10 @@ func (e *endDecorationEnv) getBlock(x, y, z int, eb *endBlockIDs) uint16 {
 	if x >= e.minX && x <= e.maxX && z >= e.minZ && z <= e.maxZ {
 		return e.c.GetBlock(x-e.minX, y, z-e.minZ)
 	}
-	if st, ok := e.extra[[3]int{x, y, z}]; ok {
-		return st
+	if len(e.extra) > 0 {
+		if st, ok := e.extra[[3]int{x, y, z}]; ok {
+			return st
+		}
 	}
 	if e.od != nil && x >= e.haloMinX && x <= e.haloMaxX && z >= e.haloMinZ && z <= e.haloMaxZ {
 		if top := e.terrainTopY(x, z); top >= 0 && y <= top && y >= 16 {
@@ -896,9 +1564,18 @@ func (e *endDecorationEnv) getBlock(x, y, z int, eb *endBlockIDs) uint16 {
 func (e *endDecorationEnv) topMotionBlockingY(x, z int) int {
 	if x >= e.minX && x <= e.maxX && z >= e.minZ && z <= e.maxZ {
 		lx, lz := x-e.minX, z-e.minZ
-		for y := EndDimensionType.Height - 1; y >= endMinY; y-- {
-			if blocksMotionOrFluid(e.c.GetBlock(lx, y, lz)) {
-				return y
+		colOff := (lz << 4) | lx
+		// Walk non-nil sections directly from top down on the unshared chunk.
+		for si := endStartSec + 15; si >= endStartSec; si-- {
+			sec := e.c.sections[si]
+			if sec == nil {
+				continue
+			}
+			secBaseY := MinY + (si << 4)
+			for ly := 15; ly >= 0; ly-- {
+				if blocksMotionOrFluid(sec[(ly<<8)|colOff]) {
+					return secBaseY + ly
+				}
 			}
 		}
 		return -1
@@ -908,7 +1585,9 @@ func (e *endDecorationEnv) topMotionBlockingY(x, z int) int {
 
 // PlaceChorusPlant ports ChorusPlantFeature.place + ChorusFlowerBlock.generatePlant (26.1.2).
 func PlaceChorusPlant(c *Chunk, ox, oy, oz int, r worldgen.RandomSource) bool {
-	return placeChorusPlantInEnv(newEndDecorationEnv(c, nil), ox, oy, oz, r)
+	env := acquireEndDecorationEnv(c, nil)
+	defer releaseEndDecorationEnv(env)
+	return placeChorusPlantInEnv(env, ox, oy, oz, r)
 }
 
 func placeChorusPlantInEnv(env *endDecorationEnv, ox, oy, oz int, r worldgen.RandomSource) bool {
@@ -917,33 +1596,10 @@ func placeChorusPlantInEnv(env *endDecorationEnv, ox, oy, oz int, r worldgen.Ran
 		return false
 	}
 	isChorusConnectable := func(st uint16) bool {
-		if st == eb.endStone {
-			return true
-		}
-		for _, id := range eb.chorusPlant {
-			if st == id && id != StateAir {
-				return true
-			}
-		}
-		for _, id := range eb.chorusFlower {
-			if st == id && id != StateAir {
-				return true
-			}
-		}
-		return false
+		return int(st) < len(eb.isChorusConnect) && eb.isChorusConnect[st]
 	}
 	isChorusOrFlower := func(st uint16) bool {
-		for _, id := range eb.chorusPlant {
-			if st == id && id != StateAir {
-				return true
-			}
-		}
-		for _, id := range eb.chorusFlower {
-			if st == id && id != StateAir {
-				return true
-			}
-		}
-		return false
+		return int(st) < len(eb.isChorusOrFlow) && eb.isChorusOrFlow[st]
 	}
 	plantStateAt := func(x, y, z int) uint16 {
 		below := env.getBlock(x, y-1, z, eb)
@@ -1071,41 +1727,124 @@ func endChunkMayZoomToBiome(od *worldgen.OverworldDensity, ncx, ncz int32, targe
 }
 
 func decorateEnd(c *Chunk, od *worldgen.OverworldDensity, sets *worldgen.StructureSets, cx, cz int32, seed int64, biomeName *[16][16]string) {
+	chunkBiome := ""
+	if biomeName != nil {
+		chunkBiome = biomeName[0][0]
+	}
+	decorateEndWithBiome(c, od, sets, cx, cz, seed, chunkBiome)
+}
+
+func decorateEndWithBiome(c *Chunk, od *worldgen.OverworldDensity, sets *worldgen.StructureSets, cx, cz int32, seed int64, chunkBiome string) {
 	PlaceEndStructuresInChunk(c, od, sets, seed, cx, cz)
 
-	zoomSeed := obfuscateBiomeSeed(seed)
-	env := newEndDecorationEnv(c, od)
-	r := worldgen.NewWorldgenRandom(0)
+	hasTheEnd := chunkBiome == "minecraft:the_end"
 
-	// Step 0 (RAW_GENERATION, stage=0): end_island_decorated in small_end_islands.
-	// Replay across 3x3 chunk neighborhood so small islands near chunk borders aren't clipped
-	// and can support chorus plants or heightmap queries near chunk borders.
-	for ncx := cx - 1; ncx <= cx+1; ncx++ {
-		for ncz := cz - 1; ncz <= cz+1; ncz++ {
-			if !endChunkMayZoomToBiome(od, ncx, ncz, "minecraft:small_end_islands") {
-				continue
-			}
-			nBaseX, nBaseZ := int(ncx)*16, int(ncz)*16
-			decSeed := r.SetDecorationSeed(seed, nBaseX, nBaseZ)
-			r.SetFeatureSeed(decSeed, 0, 0)
-			if r.NextFloat() < 1.0/float32(14) {
-				count := 1
-				if r.NextIntN(4) == 3 {
-					count = 2
-				}
-				for i := 0; i < count; i++ {
-					px := nBaseX + int(r.NextIntN(16))
-					pz := nBaseZ + int(r.NextIntN(16))
-					py := 55 + int(r.NextIntN(16))
-					if endZoomedBiomeAt(od, zoomSeed, px, py, pz) == "minecraft:small_end_islands" {
-						placeEndIslandInEnv(env, px, py, pz, r)
-					}
+	// Precompute the 5x5 neighborhood chunk biomes once (cx-2..cx+2, cz-2..cz+2).
+	// EndBiomeAt depends only on chunk coords (sectionX, sectionZ), so this
+	// replaces up to 243 EndBiomeAt calls and eliminates redundant zoomQuart
+	// lookups whenever all four surrounding chunks share the same biome.
+	var nbBiomes [5][5]string
+	anySmallIslands := false
+	anyHighlands := false
+	if od != nil {
+		for gx := 0; gx < 5; gx++ {
+			ncx := int(cx) + gx - 2
+			for gz := 0; gz < 5; gz++ {
+				ncz := int(cz) + gz - 2
+				b := worldgen.EndBiomeAt(od.Erosion, ncx*4, 0, ncz*4)
+				nbBiomes[gx][gz] = b
+				if b == "minecraft:small_end_islands" {
+					anySmallIslands = true
+				} else if b == "minecraft:end_highlands" {
+					anyHighlands = true
 				}
 			}
 		}
 	}
 
-	hasTheEnd := endChunkBiomesHas(biomeName, "minecraft:the_end")
+	// Fast path when neither small_end_islands nor end_highlands appears in the 5x5 window
+	// (covers the entire central island, void ring, and pure midlands/barrens chunks).
+	if !anySmallIslands && !anyHighlands {
+		if hasTheEnd {
+			PlaceEndSpikes(c, seed)
+			PlaceEndPlatform(c)
+		}
+		return
+	}
+
+	nbMayZoomTo := func(dx, dz int, target string) bool {
+		// Center of 3x3 around (cx+dx, cz+dz) in nbBiomes is (dx+2, dz+2).
+		cxIdx, czIdx := dx+2, dz+2
+		for ox := cxIdx - 1; ox <= cxIdx+1; ox++ {
+			for oz := czIdx - 1; oz <= czIdx+1; oz++ {
+				if nbBiomes[ox][oz] == target {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	zoomSeed := obfuscateBiomeSeed(seed)
+	zoomedEndBiome := func(x, y, z int) string {
+		l := (x - 2) >> 2
+		n := (z - 2) >> 2
+		c0x, c1x := (l>>2)-int(cx)+2, ((l+1)>>2)-int(cx)+2
+		c0z, c1z := (n>>2)-int(cz)+2, ((n+1)>>2)-int(cz)+2
+		if uint(c0x) < 5 && uint(c1x) < 5 && uint(c0z) < 5 && uint(c1z) < 5 {
+			b00 := nbBiomes[c0x][c0z]
+			if c0x == c1x && c0z == c1z {
+				return b00
+			}
+			if b00 == nbBiomes[c0x][c1z] && b00 == nbBiomes[c1x][c0z] && b00 == nbBiomes[c1x][c1z] {
+				return b00
+			}
+			qx, _, qz := zoomQuart(zoomSeed, x, y, z)
+			qcx, qcz := (qx>>2)-int(cx)+2, (qz>>2)-int(cz)+2
+			if uint(qcx) < 5 && uint(qcz) < 5 {
+				return nbBiomes[qcx][qcz]
+			}
+			return worldgen.EndBiomeAt(od.Erosion, qx, 0, qz)
+		}
+		return endZoomedBiomeAt(od, zoomSeed, x, y, z)
+	}
+
+	env := acquireEndDecorationEnv(c, od)
+	defer releaseEndDecorationEnv(env)
+	r := worldgen.NewWorldgenRandom(0)
+
+	// Step 0 (RAW_GENERATION, stage=0): end_island_decorated in small_end_islands.
+	// Replay across 3x3 chunk neighborhood so small islands near chunk borders aren't clipped
+	// and can support chorus plants or heightmap queries near chunk borders.
+	if anySmallIslands {
+		for dx := -1; dx <= 1; dx++ {
+			ncx := cx + int32(dx)
+			nBaseX := int(ncx) * 16
+			for dz := -1; dz <= 1; dz++ {
+				if !nbMayZoomTo(dx, dz, "minecraft:small_end_islands") {
+					continue
+				}
+				ncz := cz + int32(dz)
+				nBaseZ := int(ncz) * 16
+				decSeed := r.SetDecorationSeed(seed, nBaseX, nBaseZ)
+				r.SetFeatureSeed(decSeed, 0, 0)
+				if r.NextFloat() < 1.0/float32(14) {
+					count := 1
+					if r.NextIntN(4) == 3 {
+						count = 2
+					}
+					for i := 0; i < count; i++ {
+						px := nBaseX + int(r.NextIntN(16))
+						pz := nBaseZ + int(r.NextIntN(16))
+						py := 55 + int(r.NextIntN(16))
+						if zoomedEndBiome(px, py, pz) == "minecraft:small_end_islands" {
+							placeEndIslandInEnv(env, px, py, pz, r)
+						}
+					}
+				}
+			}
+		}
+	}
 
 	// Step 4 (SURFACE_STRUCTURES, stage=4):
 	// - the_end: end_spike
@@ -1113,57 +1852,56 @@ func decorateEnd(c *Chunk, od *worldgen.OverworldDensity, sets *worldgen.Structu
 	if hasTheEnd {
 		PlaceEndSpikes(c, seed)
 	}
-	for ncx := cx - 1; ncx <= cx+1; ncx++ {
-		for ncz := cz - 1; ncz <= cz+1; ncz++ {
-			if !endChunkMayZoomToBiome(od, ncx, ncz, "minecraft:end_highlands") {
-				continue
-			}
-			nBaseX, nBaseZ := int(ncx)*16, int(ncz)*16
-			decSeed := r.SetDecorationSeed(seed, nBaseX, nBaseZ)
-			r.SetFeatureSeed(decSeed, 0, 4)
-			if r.NextFloat() < 1.0/float32(700) {
-				px := nBaseX + int(r.NextIntN(16))
-				pz := nBaseZ + int(r.NextIntN(16))
-				if px+1 < env.minX || px-1 > env.maxX || pz+1 < env.minZ || pz-1 > env.maxZ {
+	if anyHighlands {
+		for dx := -1; dx <= 1; dx++ {
+			ncx := cx + int32(dx)
+			nBaseX := int(ncx) * 16
+			for dz := -1; dz <= 1; dz++ {
+				if !nbMayZoomTo(dx, dz, "minecraft:end_highlands") {
 					continue
 				}
-				hmY := env.topMotionBlockingY(px, pz) + 1
-				if hmY > 0 {
-					py := hmY + 3 + int(r.NextIntN(7))
-					if endZoomedBiomeAt(od, zoomSeed, px, py, pz) == "minecraft:end_highlands" {
-						PlaceEndGatewayWithConfig(c, px, py, pz, &EndSpawnPointPos, true)
+				ncz := cz + int32(dz)
+				nBaseZ := int(ncz) * 16
+				decSeed := r.SetDecorationSeed(seed, nBaseX, nBaseZ)
+				r.SetFeatureSeed(decSeed, 0, 4)
+				if r.NextFloat() < 1.0/float32(700) {
+					px := nBaseX + int(r.NextIntN(16))
+					pz := nBaseZ + int(r.NextIntN(16))
+					if px+1 < env.minX || px-1 > env.maxX || pz+1 < env.minZ || pz-1 > env.maxZ {
+						continue
+					}
+					hmY := env.topMotionBlockingY(px, pz) + 1
+					if hmY > 0 {
+						py := hmY + 3 + int(r.NextIntN(7))
+						if zoomedEndBiome(px, py, pz) == "minecraft:end_highlands" {
+							PlaceEndGatewayWithConfig(c, px, py, pz, &EndSpawnPointPos, true)
+						}
 					}
 				}
 			}
 		}
-	}
 
-	// Step 9 (VEGETAL_DECORATION, stage=9): chorus_plant in end_highlands.
-	// Replay across 3x3 chunk neighborhood because chorus trees branch up to 7 blocks horizontally.
-	for ncx := cx - 1; ncx <= cx+1; ncx++ {
-		for ncz := cz - 1; ncz <= cz+1; ncz++ {
-			if !endChunkMayZoomToBiome(od, ncx, ncz, "minecraft:end_highlands") {
-				continue
-			}
-			nBaseX, nBaseZ := int(ncx)*16, int(ncz)*16
-			decSeed := r.SetDecorationSeed(seed, nBaseX, nBaseZ)
-			r.SetFeatureSeed(decSeed, 0, 9)
-			count := int(r.NextIntN(5))
-			for i := 0; i < count; i++ {
-				px := nBaseX + int(r.NextIntN(16))
-				pz := nBaseZ + int(r.NextIntN(16))
-				if px+7 < env.minX || px-7 > env.maxX || pz+7 < env.minZ || pz-7 > env.maxZ {
-					// Even if this plant's branches cannot reach chunk c, if it succeeds
-					// it consumes RNG draws in growRecursive before the next i in the same chunk!
-					hmY := env.topMotionBlockingY(px, pz) + 1
-					if hmY > 0 && endZoomedBiomeAt(od, zoomSeed, px, hmY, pz) == "minecraft:end_highlands" {
-						placeChorusPlantInEnv(env, px, hmY, pz, r)
-					}
+		// Step 9 (VEGETAL_DECORATION, stage=9): chorus_plant in end_highlands.
+		// Replay across 3x3 chunk neighborhood because chorus trees branch up to 7 blocks horizontally.
+		for dx := -1; dx <= 1; dx++ {
+			ncx := cx + int32(dx)
+			nBaseX := int(ncx) * 16
+			for dz := -1; dz <= 1; dz++ {
+				if !nbMayZoomTo(dx, dz, "minecraft:end_highlands") {
 					continue
 				}
-				hmY := env.topMotionBlockingY(px, pz) + 1
-				if hmY > 0 && endZoomedBiomeAt(od, zoomSeed, px, hmY, pz) == "minecraft:end_highlands" {
-					placeChorusPlantInEnv(env, px, hmY, pz, r)
+				ncz := cz + int32(dz)
+				nBaseZ := int(ncz) * 16
+				decSeed := r.SetDecorationSeed(seed, nBaseX, nBaseZ)
+				r.SetFeatureSeed(decSeed, 0, 9)
+				count := int(r.NextIntN(5))
+				for i := 0; i < count; i++ {
+					px := nBaseX + int(r.NextIntN(16))
+					pz := nBaseZ + int(r.NextIntN(16))
+					hmY := env.topMotionBlockingY(px, pz) + 1
+					if hmY > 0 && zoomedEndBiome(px, hmY, pz) == "minecraft:end_highlands" {
+						placeChorusPlantInEnv(env, px, hmY, pz, r)
+					}
 				}
 			}
 		}
