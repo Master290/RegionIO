@@ -24,7 +24,8 @@ func (r *decorationRegion) placeTree(set *worldgen.FeatureSet, random worldgen.R
 }
 
 func (r *decorationRegion) placeTreeWithResult(set *worldgen.FeatureSet, random worldgen.RandomSource, position worldgen.FeaturePosition, config worldgen.TreeFeatureConfig) (bool, error) {
-	planter := &treePlacer{r: r, set: set, random: random, config: config}
+	planter := acquireTreePlacer(r, set, random, config)
+	defer releaseTreePlacer(planter)
 	if err := planter.sampleHeights(); err != nil {
 		return false, err
 	}
@@ -95,9 +96,388 @@ func (r *decorationRegion) placeTreeWithResult(set *worldgen.FeatureSet, random 
 	if err != nil {
 		return false, err
 	}
-	settledLeaves := planter.applyLeafDistance()
-	planter.updateShapeAtEdge(settledLeaves)
+	planter.settleLeavesAndUpdateEdge()
 	return len(planter.placements) > 0, nil
+}
+
+// treeLeafScratch pools the dense bounding-box grid, Java HashSet buckets,
+// stamped queue marker array, and ping-pong tick queues used by
+// settleLeavesAndUpdateEdge so normal tree placement does zero heap allocations.
+type treeLeafScratch struct {
+	grid    []uint8
+	qStamp  []uint32
+	stamp   uint32
+	logsSet fastJavaHashMap
+	lists   [7]fastJavaHashMap
+	queueA  []pos3
+	queueB  []pos3
+}
+
+var treeLeafScratchPool = sync.Pool{
+	New: func() any {
+		return &treeLeafScratch{
+			grid:   make([]uint8, 4096),
+			qStamp: make([]uint32, 8192),
+			queueA: make([]pos3, 0, 256),
+			queueB: make([]pos3, 0, 256),
+		}
+	},
+}
+
+func releaseTreeLeafScratch(sc *treeLeafScratch) {
+	sc.logsSet.reset()
+	for i := range sc.lists {
+		sc.lists[i].reset()
+	}
+	if cap(sc.grid) > 65536 {
+		sc.grid = make([]uint8, 4096)
+	}
+	if cap(sc.qStamp) > 131072 {
+		sc.qStamp = make([]uint32, 8192)
+		sc.stamp = 0
+	}
+	if cap(sc.queueA) > 4096 {
+		sc.queueA = make([]pos3, 0, 256)
+	} else {
+		sc.queueA = sc.queueA[:0]
+	}
+	if cap(sc.queueB) > 4096 {
+		sc.queueB = make([]pos3, 0, 256)
+	} else {
+		sc.queueB = sc.queueB[:0]
+	}
+	treeLeafScratchPool.Put(sc)
+}
+
+// settleLeavesAndUpdateEdge executes TreeFeature.updateLeaves, the boundary
+// LeavesBlock tick wave, and StructureTemplate.updateShapeAtEdge using pooled
+// dense 3D bounding-box arrays for 100% bit-exact parity with applyLeafDistance
+// + updateShapeAtEdge at a fraction of the CPU and allocation cost.
+func (t *treePlacer) settleLeavesAndUpdateEdge() {
+	minX, maxX, minY, maxY, minZ, maxZ, hasBounds := t.placementBounds()
+	if !hasBounds {
+		return
+	}
+	sx := maxX - minX + 1
+	sy := maxY - minY + 1
+	sz := maxZ - minZ + 1
+	vol := sx * sy * sz
+	if vol <= 0 || vol > 65536 {
+		settled := t.applyLeafDistance()
+		t.updateShapeAtEdge(settled)
+		return
+	}
+
+	tags := t.ensureTags()
+	r := t.r
+	sc := treeLeafScratchPool.Get().(*treeLeafScratch)
+	defer releaseTreeLeafScratch(sc)
+
+	if len(sc.grid) < vol {
+		sc.grid = make([]uint8, vol)
+	}
+	grid := sc.grid[:vol]
+	clear(grid)
+
+	distanceOfState := func(st uint16) int {
+		if int(st) < totalBlockStates {
+			tf := tags.tagFlags[st]
+			if tf&tfLog != 0 {
+				return 0
+			}
+			if tf&tfLeaf != 0 {
+				if d := treeLeafStoredDist[st]; d != 0 {
+					return int(d)
+				}
+			}
+		}
+		return 7
+	}
+
+	// Phase 1: runTreeUpdateLeaves (or fallen-tree filled set).
+	if t.isFallenTree {
+		for _, p := range t.placements {
+			if p.isLog || p.isRoot {
+				grid[((p.x-minX)*sy+(p.y-minY))*sz+(p.z-minZ)] = 1
+			}
+		}
+		for _, c := range t.decorations {
+			grid[((c.x-minX)*sy+(c.y-minY))*sz+(c.z-minZ)] = 1
+		}
+	} else {
+		logsSet := &sc.logsSet
+		for _, p := range t.placements {
+			if p.isRoot {
+				grid[((p.x-minX)*sy+(p.y-minY))*sz+(p.z-minZ)] = 1
+				continue
+			}
+			if p.isLog {
+				logsSet.add([3]int{p.x, p.y, p.z})
+			}
+		}
+		for _, c := range t.decorations {
+			grid[((c.x-minX)*sy+(c.y-minY))*sz+(c.z-minZ)] = 1
+		}
+		lists := &sc.lists
+		logNodes := logsSet.nodes
+		for _, b := range logsSet.tab {
+			for e := b; e != 0; e = logNodes[e-1].next {
+				lists[0].add(logNodes[e-1].pos)
+			}
+		}
+		k := 0
+		for {
+			for k < 7 && lists[k].isEmpty() {
+				k++
+			}
+			if k >= 7 {
+				break
+			}
+			raw, ok := lists[k].popFirst()
+			if !ok {
+				break
+			}
+			px, py, pz := raw[0], raw[1], raw[2]
+			dx0, dy0, dz0 := px-minX, py-minY, pz-minZ
+			if uint(dx0) >= uint(sx) || uint(dy0) >= uint(sy) || uint(dz0) >= uint(sz) {
+				continue
+			}
+			if k != 0 {
+				st := r.getBlock(px, py, pz)
+				if int(st) < totalBlockStates && tags.tagFlags[st]&tfLeaf != 0 {
+					if li := treeLeafStateIdx[st]; li != 0 {
+						if updated := treeLeafDistVariants[li-1][k]; updated != 0 && updated != st {
+							r.setBlock(px, py, pz, updated)
+						}
+					}
+				}
+			}
+			grid[(dx0*sy+dy0)*sz+dz0] = 1
+			for _, dir := range treeEdgeDirs {
+				nx, ny, nz := px+dir.dx, py+dir.dy, pz+dir.dz
+				ndx, ndy, ndz := nx-minX, ny-minY, nz-minZ
+				if uint(ndx) >= uint(sx) || uint(ndy) >= uint(sy) || uint(ndz) >= uint(sz) {
+					continue
+				}
+				if grid[(ndx*sy+ndy)*sz+ndz] != 0 {
+					continue
+				}
+				st := r.getBlock(nx, ny, nz)
+				if int(st) >= totalBlockStates {
+					continue
+				}
+				tf := tags.tagFlags[st]
+				var opt int
+				if tf&tfLog != 0 {
+					opt = 0
+				} else if tf&tfLeaf != 0 {
+					d := treeLeafStoredDist[st]
+					if d == 0 {
+						continue
+					}
+					opt = int(d)
+				} else {
+					continue
+				}
+				newDist := k + 1
+				if opt < newDist {
+					newDist = opt
+				}
+				if newDist < 7 {
+					lists[newDist].add([3]int{nx, ny, nz})
+					if newDist < k {
+						k = newDist
+					}
+				}
+			}
+		}
+	}
+
+	// Phase 2: settleEdgeLeafTicks in exact (x, y, z) sortPos3Order.
+	const pad = 2
+	qMinX, qMinY, qMinZ := minX-pad, minY-pad, minZ-pad
+	qSX, qSY, qSZ := sx+2*pad, sy+2*pad, sz+2*pad
+	qVol := qSX * qSY * qSZ
+	if len(sc.qStamp) < qVol {
+		sc.qStamp = make([]uint32, qVol)
+		sc.stamp = 0
+	}
+	qStamp := sc.qStamp[:qVol]
+	sc.stamp++
+	if sc.stamp == 0 {
+		clear(sc.qStamp)
+		sc.stamp = 1
+	}
+	stamp := sc.stamp
+	var overflowQueued map[pos3]bool
+
+	isQueued := func(x, y, z int) bool {
+		qx, qy, qz := x-qMinX, y-qMinY, z-qMinZ
+		if uint(qx) < uint(qSX) && uint(qy) < uint(qSY) && uint(qz) < uint(qSZ) {
+			return qStamp[(qx*qSY+qy)*qSZ+qz] == stamp
+		}
+		return overflowQueued != nil && overflowQueued[pos3{x, y, z}]
+	}
+	markQueued := func(x, y, z int) {
+		qx, qy, qz := x-qMinX, y-qMinY, z-qMinZ
+		if uint(qx) < uint(qSX) && uint(qy) < uint(qSY) && uint(qz) < uint(qSZ) {
+			qStamp[(qx*qSY+qy)*qSZ+qz] = stamp
+			return
+		}
+		if overflowQueued == nil {
+			overflowQueued = make(map[pos3]bool, 16)
+		}
+		overflowQueued[pos3{x, y, z}] = true
+	}
+
+	queue := sc.queueA[:0]
+	nextQueue := sc.queueB[:0]
+
+	idx := 0
+	for x := minX; x <= maxX; x++ {
+		for y := minY; y <= maxY; y++ {
+			for z := minZ; z <= maxZ; z++ {
+				if grid[idx] == 0 {
+					idx++
+					continue
+				}
+				idx++
+				stA := r.getBlock(x, y, z)
+				isLeafA := int(stA) < totalBlockStates && tags.tagFlags[stA]&tfLeaf != 0
+				distA := -1
+				aQueued := false
+				for _, dir := range treeEdgeDirs {
+					bx, by, bz := x+dir.dx, y+dir.dy, z+dir.dz
+					bdx, bdy, bdz := bx-minX, by-minY, bz-minZ
+					if uint(bdx) < uint(sx) && uint(bdy) < uint(sy) && uint(bdz) < uint(sz) {
+						if grid[(bdx*sy+bdy)*sz+bdz] != 0 {
+							continue
+						}
+					}
+					stB := r.getBlock(bx, by, bz)
+					if isLeafA && !aQueued {
+						if isQueued(x, y, z) {
+							aQueued = true
+						} else {
+							distB := distanceOfState(stB)
+							if !(distB == 0 && treeLeafStoredDist[stA] == 1) {
+								markQueued(x, y, z)
+								queue = append(queue, pos3{x, y, z})
+								aQueued = true
+							}
+						}
+					}
+					if int(stB) < totalBlockStates && tags.tagFlags[stB]&tfLeaf != 0 && !isQueued(bx, by, bz) {
+						if distA < 0 {
+							distA = distanceOfState(stA)
+						}
+						if !(distA == 0 && treeLeafStoredDist[stB] == 1) {
+							markQueued(bx, by, bz)
+							queue = append(queue, pos3{bx, by, bz})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for tick := 0; tick < 32 && len(queue) > 0; tick++ {
+		batch := queue
+		queue = nextQueue[:0]
+		nextQueue = batch
+		sc.stamp++
+		if sc.stamp == 0 {
+			clear(sc.qStamp)
+			sc.stamp = 1
+		}
+		stamp = sc.stamp
+		if overflowQueued != nil {
+			clear(overflowQueued)
+		}
+		for _, p := range batch {
+			st := r.getBlock(p.x, p.y, p.z)
+			if int(st) >= totalBlockStates || tags.tagFlags[st]&tfLeaf == 0 {
+				continue
+			}
+			best := 7
+			for _, dir := range treeEdgeDirs {
+				d := distanceOfState(r.getBlock(p.x+dir.dx, p.y+dir.dy, p.z+dir.dz)) + 1
+				if d < best {
+					best = d
+				}
+			}
+			stored := int(treeLeafStoredDist[st])
+			if stored == 0 {
+				stored = 7
+			}
+			if best == stored {
+				continue
+			}
+			li := treeLeafStateIdx[st]
+			if li == 0 {
+				continue
+			}
+			updated := treeLeafDistVariants[li-1][best]
+			if updated == 0 || updated == st || !r.setBlock(p.x, p.y, p.z, updated) {
+				continue
+			}
+			for _, dir := range treeEdgeDirs {
+				nx, ny, nz := p.x+dir.dx, p.y+dir.dy, p.z+dir.dz
+				if isQueued(nx, ny, nz) {
+					continue
+				}
+				nbSt := r.getBlock(nx, ny, nz)
+				if int(nbSt) < totalBlockStates && tags.tagFlags[nbSt]&tfLeaf != 0 {
+					markQueued(nx, ny, nz)
+					queue = append(queue, pos3{nx, ny, nz})
+				}
+			}
+		}
+	}
+	sc.queueA = queue
+	sc.queueB = nextQueue
+
+	// Phase 3: updateShapeAtEdge in exact (x, y, z) sortPos3Order.
+	// Only pale_moss_carpet, pale_hanging_moss, and double plants (treeFlagEdgeCare)
+	// can ever change state in treeEdgeUpdatedState; all other cells skip it directly.
+	idx = 0
+	for x := minX; x <= maxX; x++ {
+		for y := minY; y <= maxY; y++ {
+			for z := minZ; z <= maxZ; z++ {
+				if grid[idx] == 0 {
+					idx++
+					continue
+				}
+				idx++
+				curA := r.getBlock(x, y, z)
+				aCare := int(curA) < totalBlockStates && treeStaticFlags[curA]&treeFlagEdgeCare != 0
+				posA := pos3{x, y, z}
+				for _, dir := range treeEdgeDirs {
+					bx, by, bz := x+dir.dx, y+dir.dy, z+dir.dz
+					bdx, bdy, bdz := bx-minX, by-minY, bz-minZ
+					if uint(bdx) < uint(sx) && uint(bdy) < uint(sy) && uint(bdz) < uint(sz) {
+						if grid[(bdx*sy+bdy)*sz+bdz] != 0 {
+							continue
+						}
+					}
+					posB := pos3{bx, by, bz}
+					if aCare {
+						if newA, changed := r.treeEdgeUpdatedState(t.set, posA, dir.name, posB); changed {
+							r.setBlock(x, y, z, newA)
+							curA = newA
+							aCare = int(curA) < totalBlockStates && treeStaticFlags[curA]&treeFlagEdgeCare != 0
+						}
+					}
+					curB := r.getBlock(bx, by, bz)
+					if int(curB) < totalBlockStates && treeStaticFlags[curB]&treeFlagEdgeCare != 0 {
+						if newB, changed := r.treeEdgeUpdatedState(t.set, posB, dir.opposite, posA); changed {
+							r.setBlock(bx, by, bz, newB)
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // maxFreeTreeHeight is TreeFeature.getMaxFreeTreeHeight: the tallest prefix of the
@@ -108,18 +488,39 @@ func (t *treePlacer) maxFreeTreeHeight(position worldgen.FeaturePosition) int {
 	// a canopy with no room to open out shortens the trunk as well - which, with the
 	// -2 below, is how vanilla lands the whole crown one block down rather than
 	// refusing the tree.
+	tags := t.ensureTags()
+	ignoreVines := t.config.IgnoreVines
+	upwards := t.config.TrunkPlacer.Type == "minecraft:upwards_branching_trunk_placer"
+	var growThrough *[totalBlockStates]bool
+	if upwards {
+		if !t.growThroughLoaded {
+			t.growThroughLoaded = true
+			if raw, ok := t.config.TrunkPlacer.Fields["can_grow_through"]; ok {
+				if tbl, err := tags.getBlockListOrTagTable(raw); err == nil {
+					t.growThroughTbl = tbl
+				}
+			}
+		}
+		growThrough = t.growThroughTbl
+	}
 	for height := 0; height <= t.trunkHeight+1; height++ {
 		// The arguments are passed to the placer in the other order from the
 		// declaration, and the implementations read the second one - the y offset.
 		span := t.config.MinimumSize.SizeAtHeight(t.trunkHeight, height)
+		y := position.Y + height
 		for dx := -span; dx <= span; dx++ {
+			x := position.X + dx
 			for dz := -span; dz <= span; dz++ {
-				x, y, z := position.X+dx, position.Y+height, position.Z+dz
-				// 78-105: isFree fails -> stop; else ignoreVines true -> keep;
-				// else isVine false -> keep; else stop. A vine cell IS free, because
-				// replaceable_by_trees lists it, so the second clause is the only
-				// thing that can stop a trunk that has run into a vine.
-				if !t.isFree(x, y, z) || (!t.config.IgnoreVines && t.isVine(x, y, z)) {
+				id := t.r.getBlock(x, y, position.Z+dz)
+				if isAirState(id) {
+					continue
+				}
+				if int(id) >= totalBlockStates {
+					return height - 2
+				}
+				free := tags.tagFlags[id]&(tfLeaf|tfReplaceableByTrees|tfLog) != 0 ||
+					(growThrough != nil && growThrough[id])
+				if !free || (!ignoreVines && treeStaticFlags[id]&treeFlagVine != 0) {
 					return height - 2
 				}
 			}
@@ -130,8 +531,9 @@ func (t *treePlacer) maxFreeTreeHeight(position worldgen.FeaturePosition) int {
 
 // isVine is TreeFeature.isVine: the block itself, not a tag.
 func (t *treePlacer) isVine(x, y, z int) bool {
-	name, ok := stateByID(t.stateAt(x, y, z))
-	return ok && name.Name == "minecraft:vine"
+	initTreeStaticTables()
+	id := t.stateAt(x, y, z)
+	return int(id) < totalBlockStates && treeStaticFlags[id]&treeFlagVine != 0
 }
 
 // placeTreeSelector is RandomSelectorFeature.place: one nextFloat per entry tried in
@@ -352,6 +754,7 @@ func (r *decorationRegion) placeHugeMushroom(set *worldgen.FeatureSet, random wo
 	if !ok {
 		return nil
 	}
+	tags := getTreeFeatureCache(set)
 	for dy := 0; dy <= height; dy++ {
 		radius := 0
 		if kind == "minecraft:huge_brown_mushroom" && dy > 3 {
@@ -363,18 +766,17 @@ func (r *decorationRegion) placeHugeMushroom(set *worldgen.FeatureSet, random wo
 				if isAirState(state) {
 					continue
 				}
-				name, ok := stateByID(state)
-				if !ok || !flattenBlockTagContains(set, "minecraft:leaves", name.Name) {
+				if int(state) >= totalBlockStates || tags.tagFlags[state]&tfLeaf == 0 {
 					return nil
 				}
 			}
 		}
 	}
-	capSpec, err := set.StateProvider(config.CapProvider)
+	capProv, err := tags.getCompiledStateProvider(config.CapProvider)
 	if err != nil {
 		return err
 	}
-	stemSpec, err := set.StateProvider(config.StemProvider)
+	stemProv, err := tags.getCompiledStateProvider(config.StemProvider)
 	if err != nil {
 		return err
 	}
@@ -396,12 +798,12 @@ func (r *decorationRegion) placeHugeMushroom(set *worldgen.FeatureSet, random wo
 					if dy < height && edgeX == edgeZ {
 						continue
 					}
-					state, err := r.sampleStateProvider(set, capSpec, random, origin)
+					state, err := r.sampleCompiledStateProvider(set, capProv, random, origin)
 					if err != nil {
 						return err
 					}
 					state = withHugeMushroomFaces(state, true, dy >= height-1, dx < -inner, dx > inner, dz < -inner, dz > inner)
-					r.placeMushroomBlock(set, origin.X+dx, origin.Y+dy, origin.Z+dz, state)
+					r.placeMushroomBlockFast(tags, origin.X+dx, origin.Y+dy, origin.Z+dz, state)
 				}
 			}
 		}
@@ -422,42 +824,70 @@ func (r *decorationRegion) placeHugeMushroom(set *worldgen.FeatureSet, random wo
 				east := isMaxX || (edgeZ && dx == radius-1)
 				north := isMinZ || (edgeX && dz == 1-radius)
 				south := isMaxZ || (edgeX && dz == radius-1)
-				state, err := r.sampleStateProvider(set, capSpec, random, origin)
+				state, err := r.sampleCompiledStateProvider(set, capProv, random, origin)
 				if err != nil {
 					return err
 				}
 				state = withHugeMushroomFaces(state, false, false, west, east, north, south)
-				r.placeMushroomBlock(set, origin.X+dx, origin.Y+height, origin.Z+dz, state)
+				r.placeMushroomBlockFast(tags, origin.X+dx, origin.Y+height, origin.Z+dz, state)
 			}
 		}
 	}
 	for dy := 0; dy < height; dy++ {
-		state, err := r.sampleStateProvider(set, stemSpec, random, origin)
+		state, err := r.sampleCompiledStateProvider(set, stemProv, random, origin)
 		if err != nil {
 			return err
 		}
-		r.placeMushroomBlock(set, origin.X, origin.Y+dy, origin.Z, state)
+		r.placeMushroomBlockFast(tags, origin.X, origin.Y+dy, origin.Z, state)
 	}
 	return nil
 }
 
 func (r *decorationRegion) placeMushroomBlock(set *worldgen.FeatureSet, x, y, z int, state uint16) {
+	r.placeMushroomBlockFast(getTreeFeatureCache(set), x, y, z, state)
+}
+
+func (r *decorationRegion) placeMushroomBlockFast(tags *treeFeatureCache, x, y, z int, state uint16) {
 	existing := r.getBlock(x, y, z)
-	if isAirState(existing) {
-		r.setBlock(x, y, z, state)
-		return
-	}
-	if name, ok := stateByID(existing); ok && flattenBlockTagContains(set, "minecraft:replaceable_by_mushrooms", name.Name) {
+	if isAirState(existing) || (int(existing) < totalBlockStates && tags.tagFlags[existing]&tfReplaceableByMushrooms != 0) {
 		r.setBlock(x, y, z, state)
 	}
 }
 
 func withHugeMushroomFaces(state uint16, setUp, up, west, east, north, south bool) uint16 {
+	initTreeStaticTables()
+	if int(state) < totalBlockStates {
+		if mIdx := treeMushroomBlockIdx[state]; mIdx != 0 {
+			bits := treeMushroomBaseBits[state]
+			if setUp {
+				if up {
+					bits |= 2
+				} else {
+					bits &^= 2
+				}
+			}
+			if west {
+				bits |= 4
+			}
+			if east {
+				bits |= 8
+			}
+			if north {
+				bits |= 16
+			}
+			if south {
+				bits |= 32
+			}
+			if resolved := treeMushroomFaceTable[mIdx][bits]; resolved != 0 {
+				return resolved
+			}
+		}
+	}
 	name, ok := stateByID(state)
 	if !ok {
 		return state
 	}
-	for _, prop := range []string{"west", "east", "north", "south"} {
+	for _, prop := range [4]string{"west", "east", "north", "south"} {
 		if _, has := name.Properties[prop]; !has {
 			return state
 		}
@@ -497,27 +927,29 @@ func formatBoolProp(v bool) string {
 // canPlaceEntireFallenLog, and if valid place the horizontal log blocks into a HashSet
 // and run logDecorators.
 func (r *decorationRegion) placeFallenTree(set *worldgen.FeatureSet, random worldgen.RandomSource, origin worldgen.FeaturePosition, config worldgen.FallenTreeFeatureConfig) error {
-	trunkSpec, err := set.StateProvider(config.TrunkProvider)
+	tags := getTreeFeatureCache(set)
+	trunkProv, err := tags.getCompiledStateProvider(config.TrunkProvider)
 	if err != nil {
 		return err
 	}
-	stumpState, err := r.sampleStateProvider(set, trunkSpec, random, origin)
+	stumpState, err := r.sampleCompiledStateProvider(set, trunkProv, random, origin)
 	if err != nil {
 		return err
 	}
 	r.setBlock(origin.X, origin.Y, origin.Z, stumpState)
 	r.markAboveForPostProcessing(origin.X, origin.Y, origin.Z)
-	placedLogs := []treePlacement{{x: origin.X, y: origin.Y, z: origin.Z, isLog: true}}
-	tp := &treePlacer{r: r, set: set, random: random, isFallenTree: true}
+	tp := acquireTreePlacer(r, set, random, worldgen.TreeFeatureConfig{})
+	tp.isFallenTree = true
+	tp.placements = append(tp.placements, treePlacement{x: origin.X, y: origin.Y, z: origin.Z, isLog: true})
 	defer func() {
-		tp.placements = placedLogs
-		settled := tp.applyLeafDistance()
-		tp.updateShapeAtEdge(settled)
+		tp.settleLeavesAndUpdateEdge()
+		releaseTreePlacer(tp)
 	}()
 	if len(config.StumpDecorators) > 0 {
-		dec := &treeDecoration{
+		stumpLogs := [1]treePlacement{{x: origin.X, y: origin.Y, z: origin.Z, isLog: true}}
+		dec := treeDecoration{
 			t:    tp,
-			logs: []treePlacement{{x: origin.X, y: origin.Y, z: origin.Z, isLog: true}},
+			logs: stumpLogs[:],
 		}
 		if err := dec.runDecorators(set, config.StumpDecorators); err != nil {
 			return err
@@ -530,7 +962,7 @@ func (r *decorationRegion) placeFallenTree(set *worldgen.FeatureSet, random worl
 	startY := origin.Y + 1
 	startZ := origin.Z + direction[1]*dist
 	for i := 0; i < 6; i++ {
-		if r.fallenTreeValidPos(set, startX, startY, startZ) && isFaceSturdy(r.getBlock(startX, startY-1, startZ)) {
+		if r.fallenTreeValidPosFast(tags, startX, startY, startZ) && isFaceSturdy(r.getBlock(startX, startY-1, startZ)) {
 			break
 		}
 		startY--
@@ -540,7 +972,7 @@ func (r *decorationRegion) placeFallenTree(set *worldgen.FeatureSet, random worl
 		px := startX + direction[0]*i
 		py := startY
 		pz := startZ + direction[1]*i
-		if !r.fallenTreeValidPos(set, px, py, pz) {
+		if !r.fallenTreeValidPosFast(tags, px, py, pz) {
 			return nil
 		}
 		if !isFaceSturdy(r.getBlock(px, py-1, pz)) {
@@ -556,39 +988,31 @@ func (r *decorationRegion) placeFallenTree(set *worldgen.FeatureSet, random worl
 	if direction[0] != 0 {
 		axis = "x"
 	}
-	rawLogs := make([][3]int, 0, logLength)
+	var rawBuf [16][3]int
+	rawLogs := rawBuf[:0]
 	for i := 0; i < logLength; i++ {
 		px := startX + direction[0]*i
 		py := startY
 		pz := startZ + direction[1]*i
-		state, err := r.sampleStateProvider(set, trunkSpec, random, worldgen.FeaturePosition{X: px, Y: py, Z: pz})
+		state, err := r.sampleCompiledStateProvider(set, trunkProv, random, worldgen.FeaturePosition{X: px, Y: py, Z: pz})
 		if err != nil {
 			return err
 		}
-		if name, ok := stateByID(state); ok {
-			if _, has := name.Properties["axis"]; has {
-				merged := make(map[string]string, len(name.Properties))
-				for k, v := range name.Properties {
-					merged[k] = v
-				}
-				merged["axis"] = axis
-				if resolved, ok := nameToStateID(name.Name, merged); ok {
-					state = resolved
-				}
-			}
-		}
+		state = stateWithAxisFast(state, axis)
 		r.setBlock(px, py, pz, state)
 		r.markAboveForPostProcessing(px, py, pz)
 		rawLogs = append(rawLogs, [3]int{px, py, pz})
-		placedLogs = append(placedLogs, treePlacement{x: px, y: py, z: pz, isLog: true})
+		tp.placements = append(tp.placements, treePlacement{x: px, y: py, z: pz, isLog: true})
 	}
 	if len(config.LogDecorators) > 0 {
-		ordered := javaHashSetOrder(rawLogs)
-		logs := make([]treePlacement, len(ordered))
-		for i, p := range ordered {
-			logs[i] = treePlacement{x: p[0], y: p[1], z: p[2], isLog: true}
+		var ordBuf [16][3]int
+		ordered := exactJavaHashSetOrderInto(rawLogs, ordBuf[:0])
+		var logBuf [16]treePlacement
+		logs := logBuf[:0]
+		for _, p := range ordered {
+			logs = append(logs, treePlacement{x: p[0], y: p[1], z: p[2], isLog: true})
 		}
-		dec := &treeDecoration{
+		dec := treeDecoration{
 			t:    tp,
 			logs: logs,
 		}
@@ -600,16 +1024,15 @@ func (r *decorationRegion) placeFallenTree(set *worldgen.FeatureSet, random worl
 }
 
 func (r *decorationRegion) fallenTreeValidPos(set *worldgen.FeatureSet, x, y, z int) bool {
+	return r.fallenTreeValidPosFast(getTreeFeatureCache(set), x, y, z)
+}
+
+func (r *decorationRegion) fallenTreeValidPosFast(tags *treeFeatureCache, x, y, z int) bool {
 	id := r.getBlock(x, y, z)
 	if isAirState(id) {
 		return true
 	}
-	name, ok := stateByID(id)
-	if !ok {
-		return false
-	}
-	return flattenBlockTagContains(set, "minecraft:leaves", name.Name) ||
-		flattenBlockTagContains(set, "minecraft:replaceable_by_trees", name.Name)
+	return int(id) < totalBlockStates && tags.tagFlags[id]&(tfLeaf|tfReplaceableByTrees) != 0
 }
 
 // notReplayedSums counts configured types that a replayed selector chose and this

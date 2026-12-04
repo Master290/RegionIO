@@ -42,8 +42,7 @@ func (r *decorationRegion) placeScheduledVegetationPatches(seed int64) error {
 	if err := r.ensureSourceNeighborhood(); err != nil {
 		return err
 	}
-	biomes := r.sourceBiomes()
-	schedule, err := set.FeatureSchedule(possibleBiomeOrder(), biomes, vegetationStage)
+	schedule, err := r.scheduledFeaturesWithSet(set, vegetationStage)
 	if err != nil {
 		return err
 	}
@@ -66,8 +65,7 @@ func (r *decorationRegion) placeScheduledSurfaceTrees(seed int64) error {
 	if err := r.ensureSourceNeighborhood(); err != nil {
 		return err
 	}
-	biomes := r.sourceBiomes()
-	schedule, err := set.FeatureSchedule(possibleBiomeOrder(), biomes, vegetationStage)
+	schedule, err := r.scheduledFeaturesWithSet(set, vegetationStage)
 	if err != nil {
 		return err
 	}
@@ -330,20 +328,21 @@ func (r *decorationRegion) placeKelp(random worldgen.RandomSource, position worl
 	if r.getBlock(position.X, position.Y, position.Z) != StateWater {
 		return false
 	}
-	plant, plantOK := nameToStateID("minecraft:kelp_plant", nil)
-	if !plantOK {
+	tags := getTreeFeatureCache(set)
+	if !treeStateKelpPlantOK {
 		return false
 	}
+	plant := treeStateKelpPlant
 	height := 1 + int(random.NextIntN(10))
 	placed := false
 	for i := 0; i <= height; i++ {
 		y := position.Y + i
 		if r.getBlock(position.X, y, position.Z) == StateWater && r.getBlock(position.X, y+1, position.Z) == StateWater &&
-			r.canKelpSurvive(position.X, y, position.Z, set) {
+			r.canKelpSurviveFast(position.X, y, position.Z, tags) {
 			if i == height {
 				age := 20 + int(random.NextIntN(4))
-				head, ok := nameToStateID("minecraft:kelp", map[string]string{"age": strconv.Itoa(age)})
-				if !ok || !r.setBlock(position.X, y, position.Z, head) {
+				head := treeStateKelpHead[age]
+				if head == 0 || !r.setBlock(position.X, y, position.Z, head) {
 					break
 				}
 			} else if !r.setBlock(position.X, y, position.Z, plant) {
@@ -354,11 +353,12 @@ func (r *decorationRegion) placeKelp(random worldgen.RandomSource, position worl
 		}
 		if i > 0 {
 			belowY := y - 1
-			belowBelowState, _ := stateByID(r.getBlock(position.X, belowY-1, position.Z))
-			if r.canKelpSurvive(position.X, belowY, position.Z, set) && belowBelowState.Name != "minecraft:kelp" {
+			belowBelow := r.getBlock(position.X, belowY-1, position.Z)
+			isBelowBelowKelp := int(belowBelow) < totalBlockStates && treeStaticFlags[belowBelow]&treeFlagKelp != 0
+			if r.canKelpSurviveFast(position.X, belowY, position.Z, tags) && !isBelowBelowKelp {
 				age := 20 + int(random.NextIntN(4))
-				head, ok := nameToStateID("minecraft:kelp", map[string]string{"age": strconv.Itoa(age)})
-				if ok {
+				head := treeStateKelpHead[age]
+				if head != 0 {
 					placed = r.setBlock(position.X, belowY, position.Z, head) || placed
 				}
 			}
@@ -369,12 +369,15 @@ func (r *decorationRegion) placeKelp(random worldgen.RandomSource, position worl
 }
 
 func (r *decorationRegion) canKelpSurvive(x, y, z int, set *worldgen.FeatureSet) bool {
+	return r.canKelpSurviveFast(x, y, z, getTreeFeatureCache(set))
+}
+
+func (r *decorationRegion) canKelpSurviveFast(x, y, z int, tags *treeFeatureCache) bool {
 	below := r.getBlock(x, y-1, z)
-	state, ok := stateByID(below)
-	if !ok || blockTagContains(set, "minecraft:cannot_support_kelp", state.Name) {
+	if int(below) >= totalBlockStates || stateByIDTable[below].Name == "" || tags.tagFlags[below]&tfCannotSupportKelp != 0 {
 		return false
 	}
-	return state.Name == "minecraft:kelp" || state.Name == "minecraft:kelp_plant" || fullSolidState(below)
+	return treeStaticFlags[below]&(treeFlagKelp|treeFlagKelpPlant) != 0 || fullSolidState(below)
 }
 
 func (r *decorationRegion) placeSeagrass(random worldgen.RandomSource, position worldgen.FeaturePosition, probability float32, set *worldgen.FeatureSet) bool {
@@ -384,26 +387,27 @@ func (r *decorationRegion) placeSeagrass(random worldgen.RandomSource, position 
 	if r.getBlock(position.X, position.Y, position.Z) != StateWater {
 		return false
 	}
+	tags := getTreeFeatureCache(set)
 	tall := random.NextDouble() < float64(probability)
 	if tall {
-		lower, lowerOK := nameToStateID("minecraft:tall_seagrass", map[string]string{"half": "lower"})
-		upper, upperOK := nameToStateID("minecraft:tall_seagrass", map[string]string{"half": "upper"})
-		if !lowerOK || !upperOK || r.getBlock(position.X, position.Y+1, position.Z) != StateWater || !r.canSeagrassSurvive(position.X, position.Y, position.Z, set) {
+		if !treeStateTallSeagrassOK || r.getBlock(position.X, position.Y+1, position.Z) != StateWater || !r.canSeagrassSurviveFast(position.X, position.Y, position.Z, tags) {
 			return false
 		}
-		return r.setBlock(position.X, position.Y, position.Z, lower) && r.setBlock(position.X, position.Y+1, position.Z, upper)
+		return r.setBlock(position.X, position.Y, position.Z, treeStateTallSeagrassLo) && r.setBlock(position.X, position.Y+1, position.Z, treeStateTallSeagrassHi)
 	}
-	short, ok := nameToStateID("minecraft:seagrass", nil)
-	if !ok || !r.canSeagrassSurvive(position.X, position.Y, position.Z, set) {
+	if !treeStateSeagrassOK || !r.canSeagrassSurviveFast(position.X, position.Y, position.Z, tags) {
 		return false
 	}
-	return r.setBlock(position.X, position.Y, position.Z, short)
+	return r.setBlock(position.X, position.Y, position.Z, treeStateSeagrass)
 }
 
 func (r *decorationRegion) canSeagrassSurvive(x, y, z int, set *worldgen.FeatureSet) bool {
+	return r.canSeagrassSurviveFast(x, y, z, getTreeFeatureCache(set))
+}
+
+func (r *decorationRegion) canSeagrassSurviveFast(x, y, z int, tags *treeFeatureCache) bool {
 	below := r.getBlock(x, y-1, z)
-	state, ok := stateByID(below)
-	return ok && fullSolidState(below) && !blockTagContains(set, "minecraft:cannot_support_seagrass", state.Name)
+	return int(below) < totalBlockStates && stateByIDTable[below].Name != "" && fullSolidState(below) && tags.tagFlags[below]&tfCannotSupportSeagrass == 0
 }
 
 func blockTagContains(set *worldgen.FeatureSet, tag, name string) bool {
@@ -441,6 +445,48 @@ func (r *decorationRegion) placeVegetationFeatureRef(random worldgen.RandomSourc
 	return nil
 }
 
+type vegPatchScratch struct {
+	patchSet   [][3]int
+	waterCells [][3]int
+	ordered    [][3]int
+	orderedW   [][3]int
+}
+
+var vegPatchScratchPool = sync.Pool{
+	New: func() any {
+		return &vegPatchScratch{
+			patchSet:   make([][3]int, 0, 128),
+			waterCells: make([][3]int, 0, 128),
+			ordered:    make([][3]int, 0, 128),
+			orderedW:   make([][3]int, 0, 128),
+		}
+	},
+}
+
+func releaseVegPatchScratch(sc *vegPatchScratch) {
+	if cap(sc.patchSet) > 2048 {
+		sc.patchSet = make([][3]int, 0, 128)
+	} else {
+		sc.patchSet = sc.patchSet[:0]
+	}
+	if cap(sc.waterCells) > 2048 {
+		sc.waterCells = make([][3]int, 0, 128)
+	} else {
+		sc.waterCells = sc.waterCells[:0]
+	}
+	if cap(sc.ordered) > 2048 {
+		sc.ordered = make([][3]int, 0, 128)
+	} else {
+		sc.ordered = sc.ordered[:0]
+	}
+	if cap(sc.orderedW) > 2048 {
+		sc.orderedW = make([][3]int, 0, 128)
+	} else {
+		sc.orderedW = sc.orderedW[:0]
+	}
+	vegPatchScratchPool.Put(sc)
+}
+
 func (r *decorationRegion) placeVegetationPatch(random worldgen.RandomSource, origin worldgen.FeaturePosition, config worldgen.VegetationPatchFeatureConfig, set *worldgen.FeatureSet, waterlogged bool) bool {
 	radiusX := config.XZRadiusMin + 1
 	if config.XZRadiusMax > config.XZRadiusMin {
@@ -454,20 +500,26 @@ func (r *decorationRegion) placeVegetationPatch(random worldgen.RandomSource, or
 	if config.Surface == "ceiling" {
 		direction = 1
 	}
-	replaceable := tagStateIDs(set, config.ReplaceableTag)
-	ground, groundOK := nameToStateID(config.Ground.Name, config.Ground.Properties)
+	replaceable := getBlockTagStateTable(set, config.ReplaceableTag)
+	var ground uint16
+	var groundOK bool
+	if len(config.Ground.Properties) == 0 {
+		stateByIDOnce.Do(buildStateTable)
+		ground, groundOK = defaultByName[config.Ground.Name]
+	} else {
+		ground, groundOK = nameToStateID(config.Ground.Name, config.Ground.Properties)
+	}
 	if !groundOK {
 		return false
 	}
 	placed := false
-	// The patch set holds the GROUND positions (the top block of each placed
-	// column), matching VegetationPatchFeature.placeGroundPatch's return set;
-	// the waterlogged subclass's water fill and the vegetation roll count both
-	// key off it.
-	var patchSet [][3]int
+	sc := vegPatchScratchPool.Get().(*vegPatchScratch)
+	defer releaseVegPatchScratch(sc)
+	patchSet := sc.patchSet[:0]
 	for dx := -radiusX; dx <= radiusX; dx++ {
+		onXEdge := dx == -radiusX || dx == radiusX
+		px := origin.X + dx
 		for dz := -radiusZ; dz <= radiusZ; dz++ {
-			onXEdge := dx == -radiusX || dx == radiusX
 			onZEdge := dz == -radiusZ || dz == radiusZ
 			if onXEdge && onZEdge {
 				continue
@@ -482,36 +534,27 @@ func (r *decorationRegion) placeVegetationPatch(random worldgen.RandomSource, or
 					continue
 				}
 			}
-			p := origin
-			p.X += dx
-			p.Z += dz
+			py := origin.Y
+			pz := origin.Z + dz
 			// Both scan phases use BlockState::isAir semantics: cave_air
 			// carved by lakes, mineshafts, and monster rooms counts as air.
-			// Vanilla walks phase 1 while the cell is AIR (bootstrap #1 =
-			// BlockStateBase::isAir) moving in the surface direction, then
-			// phase 2 while the cell is SOLID (bootstrap #2 = !isAir) moving
-			// in the opposite direction вЂ” so the candidate ends on the first
-			// air cell at the cave surface within В±vertical_range of origin.
-			current := r.getBlock(p.X, p.Y, p.Z)
+			current := r.getBlock(px, py, pz)
 			steps := 0
 			for isAirState(current) && steps < config.VerticalRange {
-				p.Y += direction
-				current = r.getBlock(p.X, p.Y, p.Z)
+				py += direction
+				current = r.getBlock(px, py, pz)
 				steps++
 			}
 			steps = 0
 			for !isAirState(current) && steps < config.VerticalRange {
-				p.Y -= direction
-				current = r.getBlock(p.X, p.Y, p.Z)
+				py -= direction
+				current = r.getBlock(px, py, pz)
 				steps++
 			}
-			// Vanilla requires the candidate cell to be empty (isEmptyBlock =
-			// isAir, cave_air included) and the adjacent surface block to
-			// expose a sturdy face toward the patch.
-			if !isAirState(r.getBlock(p.X, p.Y, p.Z)) {
+			if !isAirState(current) {
 				continue
 			}
-			groundX, groundY, groundZ := p.X, p.Y+direction, p.Z
+			groundX, groundY, groundZ := px, py+direction, pz
 			if !isFaceSturdy(r.getBlock(groundX, groundY, groundZ)) {
 				continue
 			}
@@ -529,11 +572,11 @@ func (r *decorationRegion) placeVegetationPatch(random worldgen.RandomSource, or
 			columnOK := true
 			gy := groundY
 			for i := 0; i < depth; i++ {
-				current := r.getBlock(groundX, gy, groundZ)
-				if current == ground {
+				cur := r.getBlock(groundX, gy, groundZ)
+				if cur == ground {
 					continue
 				}
-				if !replaceable[current] {
+				if replaceable == nil || int(cur) >= totalBlockStates || !replaceable[cur] {
 					columnOK = i > 0
 					break
 				}
@@ -547,45 +590,45 @@ func (r *decorationRegion) placeVegetationPatch(random worldgen.RandomSource, or
 			}
 		}
 	}
+	sc.patchSet = patchSet
 
+	var ordered [][3]int
 	if waterlogged {
 		initVegetationWater()
-		// WaterloggedVegetationPatchFeature.placeGroundPatch: enclosed ground
-		// cells become water and the returned (vegetation-rolled) set is the
-		// water cells. Exposure is evaluated after the whole ground pass, in
-		// the ground HashSet's own iteration order - which therefore, not the
-		// column order, is the water set's insertion order, and insertion
-		// order decides within-bucket ties when the roll iterates it.
-		var waterCells [][3]int
-		for _, g := range javaHashSetOrder(patchSet) {
+		orderedPatch := exactJavaHashSetOrderInto(patchSet, sc.ordered[:0])
+		sc.ordered = orderedPatch
+		waterCells := sc.waterCells[:0]
+		for _, g := range orderedPatch {
 			if !r.patchColumnExposed(g) {
 				waterCells = append(waterCells, g)
 			}
 		}
-		for _, g := range javaHashSetOrder(waterCells) {
+		sc.waterCells = waterCells
+		orderedWater := exactJavaHashSetOrderInto(waterCells, sc.orderedW[:0])
+		sc.orderedW = orderedWater
+		for _, g := range orderedWater {
 			r.setBlock(g[0], g[1], g[2], vegetationWaterID)
 		}
-		patchSet = waterCells
+		ordered = orderedWater
+	} else if config.VegetationChance > 0 && len(patchSet) > 0 {
+		ordered = exactJavaHashSetOrderInto(patchSet, sc.ordered[:0])
+		sc.ordered = ordered
 	}
-	// distributeVegetation: one draw per set position whenever the chance is
-	// positive; a passing roll runs the nested placed feature. Vanilla
-	// iterates the patch set (a HashSet<BlockPos>) in hash-table order - the
-	// plain patch's ground set or the waterlogged pool's water subset, each
-	// in its OWN hash order (the water set is a fresh HashSet).
-	for _, g := range javaHashSetOrder(patchSet) {
-		if config.VegetationChance <= 0 {
-			continue
+
+	if config.VegetationChance > 0 {
+		trace := lushClayTrace()
+		for _, g := range ordered {
+			fl := random.NextFloat()
+			if trace {
+				fmt.Printf("  VEGROLL src=(%d,%d) origin=(%d,%d,%d) cell=(%d,%d,%d) roll=%.3f pass=%v\n",
+					r.sourceX, r.sourceZ, origin.X, origin.Y, origin.Z, g[0], g[1], g[2], fl, fl < config.VegetationChance)
+			}
+			if fl >= config.VegetationChance {
+				continue
+			}
+			vegPos := patchVegetationPosition(g, direction, waterlogged)
+			r.placePatchVegetationFeature(random, vegPos, config.Vegetation, set, waterlogged)
 		}
-		fl := random.NextFloat()
-		if lushClayTrace() && len(patchSet) > 0 {
-			fmt.Printf("  VEGROLL src=(%d,%d) origin=(%d,%d,%d) cell=(%d,%d,%d) roll=%.3f pass=%v\n",
-				r.sourceX, r.sourceZ, origin.X, origin.Y, origin.Z, g[0], g[1], g[2], fl, fl < config.VegetationChance)
-		}
-		if fl >= config.VegetationChance {
-			continue
-		}
-		vegPos := patchVegetationPosition(g, direction, waterlogged)
-		r.placePatchVegetationFeature(random, vegPos, config.Vegetation, set, waterlogged)
 	}
 	return placed
 }
@@ -681,29 +724,47 @@ func (r *decorationRegion) placeSimpleBlockFeature(random worldgen.RandomSource,
 	// DoublePlantBlock.placeAt path: any lower-half state places both halves,
 	// copying waterlogged from the target cells via DoublePlantBlock.copyWaterloggedFrom.
 	if chosen.Properties["half"] == "lower" {
-		if !isAirState(r.getBlock(position.X, position.Y+1, position.Z)) {
+		above := r.getBlock(position.X, position.Y+1, position.Z)
+		if !isAirState(above) {
 			return false
 		}
+		initTreeStaticTables()
 		lowerState := state
-		if _, hasWater := chosen.Properties["waterlogged"]; hasWater {
-			lowerProps := make(map[string]string, len(chosen.Properties))
+		_, hasWater := chosen.Properties["waterlogged"]
+		if hasWater && int(state) < totalBlockStates {
+			if wi := treeWaterlogIdx[state]; wi != 0 {
+				if isWaterState(r.getBlock(position.X, position.Y, position.Z)) {
+					lowerState = treeWaterlogVariants[wi-1][1]
+				} else {
+					lowerState = treeWaterlogVariants[wi-1][0]
+				}
+			}
+		}
+		var upper uint16
+		var upperOK bool
+		if int(state) < totalBlockStates && treeDoublePlantUpper[state] != 0 {
+			upper = treeDoublePlantUpper[state]
+			upperOK = true
+			if hasWater {
+				if wi := treeWaterlogIdx[upper]; wi != 0 {
+					if isWaterState(above) {
+						upper = treeWaterlogVariants[wi-1][1]
+					} else {
+						upper = treeWaterlogVariants[wi-1][0]
+					}
+				}
+			}
+		} else {
+			upperProps := make(map[string]string, len(chosen.Properties))
 			for k, v := range chosen.Properties {
-				lowerProps[k] = v
+				upperProps[k] = v
 			}
-			lowerProps["waterlogged"] = strconv.FormatBool(isWaterState(r.getBlock(position.X, position.Y, position.Z)))
-			if id, ok := nameToStateID(chosen.Name, lowerProps); ok {
-				lowerState = id
+			upperProps["half"] = "upper"
+			if hasWater {
+				upperProps["waterlogged"] = strconv.FormatBool(isWaterState(above))
 			}
+			upper, upperOK = nameToStateID(chosen.Name, upperProps)
 		}
-		upperProps := make(map[string]string, len(chosen.Properties))
-		for k, v := range chosen.Properties {
-			upperProps[k] = v
-		}
-		upperProps["half"] = "upper"
-		if _, hasWater := chosen.Properties["waterlogged"]; hasWater {
-			upperProps["waterlogged"] = strconv.FormatBool(isWaterState(r.getBlock(position.X, position.Y+1, position.Z)))
-		}
-		upper, upperOK := nameToStateID(chosen.Name, upperProps)
 		if !upperOK {
 			return false
 		}
@@ -724,23 +785,50 @@ func (r *decorationRegion) placeSimpleBlockFeature(random worldgen.RandomSource,
 // MultifaceGrowthFeature to skip placement and omit its ChanceOfSpreading RNG
 // draw, desynchronizing subsequent glow_lichen and moss_patch_ceiling rolls.
 func (r *decorationRegion) clearPreStageGlowLichen() {
-	chunk := r.chunks[[2]int32{r.sourceX, r.sourceZ}]
+	chunk := r.chunkAt(r.sourceX, r.sourceZ)
 	if chunk == nil {
 		return
 	}
-	for y := MinY; y < MinY+WorldHeight; y++ {
-		for lz := 2; lz <= 13; lz++ {
-			for lx := 2; lx <= 13; lx++ {
-				id := chunk.GetBlock(lx, y, lz)
-				if st, ok := stateByID(id); ok && st.Name == "minecraft:glow_lichen" {
-					if st.Properties["waterlogged"] == "true" {
-						chunk.SetBlock(lx, y, lz, StateWater)
-					} else {
-						chunk.SetBlock(lx, y, lz, StateAir)
+	initTreeStaticTables()
+	minID, maxID := treeStateGlowLichenMin, treeStateGlowLichenMax
+	if minID > maxID {
+		return
+	}
+	if !r.exclusive {
+		chunk.mu.Lock()
+		defer chunk.mu.Unlock()
+	}
+	startSec, endSec := chunk.sectionBounds()
+	span := maxID - minID
+	var changed bool
+	for si := startSec; si < endSec; si++ {
+		sec := chunk.sections[si]
+		if sec == nil {
+			continue
+		}
+		for ly := 0; ly < 16; ly++ {
+			yBase := ly << 8
+			for lz := 2; lz <= 13; lz++ {
+				row := sec[yBase|(lz<<4)+2 : yBase|(lz<<4)+14]
+				_ = row[11]
+				for i := 0; i < 12; i++ {
+					id := row[i]
+					if uint16(id-minID) <= span && treeStaticFlags[id]&treeFlagGlowLichen != 0 {
+						if treeStaticFlags[id]&treeFlagGlowLichenWaterlogged != 0 {
+							row[i] = StateWater
+						} else {
+							row[i] = StateAir
+						}
+						changed = true
 					}
 				}
 			}
 		}
+	}
+	if changed {
+		chunk.revision.Add(1)
+		chunk.lightReady = false
+		chunk.lightValidated = false
 	}
 }
 
@@ -758,14 +846,14 @@ func (r *decorationRegion) canVegetationSurvive(position worldgen.FeaturePositio
 	if name == "minecraft:moss_carpet" || name == "minecraft:pale_moss_carpet" {
 		return !isAirState(below)
 	}
-	state, ok := stateByID(below)
-	if !ok {
+	tags := getTreeFeatureCache(set)
+	if int(below) >= totalBlockStates {
 		return false
 	}
 	if name == "minecraft:mangrove_propagule" {
-		return flattenBlockTagContains(set, "minecraft:supports_mangrove_propagule", state.Name)
+		return tags.tagFlags[below]&tfSupportsMangrovePropagule != 0
 	}
-	return flattenBlockTagContains(set, "minecraft:supports_vegetation", state.Name)
+	return tags.tagFlags[below]&tfSupportsVegetation != 0
 }
 
 var paleMossHorizDirs = [4]struct {
@@ -778,57 +866,72 @@ var paleMossHorizDirs = [4]struct {
 	{"west", -1, 0},
 }
 
-// paleMossCarpetUpdatedState ports MossyCarpetBlock.getUpdatedState: computes
-// wall-side connections (none/low/tall) against adjacent blocks matching
-// canMultifaceAttachTo and upper/lower pale_moss_carpet neighbors in exact
-// Direction.Plane.HORIZONTAL (north, east, south, west) order.
-func (r *decorationRegion) paleMossCarpetUpdatedState(x, y, z int, bottom bool, curSides [4]string, createSides bool) (uint16, [4]string, bool) {
+func (r *decorationRegion) paleMossCarpetUpdatedStateFast(x, y, z int, bottom bool, curSides [4]uint8, createSides bool) (uint16, [4]uint8, bool) {
+	initTreeStaticTables()
+	if !treePaleMossTableReady {
+		return 0, [4]uint8{}, false
+	}
 	create := createSides || bottom
 	var aboveFetched, belowFetched bool
-	var aboveID, belowID uint16
-	var sides [4]string
+	var aboveProps, belowProps uint16
+	var sides [4]uint8
 	for i, dir := range paleMossHorizDirs {
-		side := "none"
+		side := uint8(0) // none
 		if canMultifaceAttachTo(r.getBlock(x+dir.dx, y, z+dir.dz)) {
 			if create {
-				side = "low"
+				side = 1 // low
 			} else {
 				side = curSides[i]
 			}
 		}
-		if side == "low" {
+		if side == 1 {
 			if !aboveFetched {
-				aboveID = r.getBlock(x, y+1, z)
+				aid := r.getBlock(x, y+1, z)
+				if int(aid) < totalBlockStates {
+					aboveProps = treePaleMossProps[aid]
+				}
 				aboveFetched = true
 			}
-			if aboveSt, ok := stateByID(aboveID); ok &&
-				aboveSt.Name == "minecraft:pale_moss_carpet" &&
-				aboveSt.Properties["bottom"] == "false" &&
-				aboveSt.Properties[dir.name] != "none" {
-				side = "tall"
+			// above is pale_moss_carpet && bottom=="false" && dir!="none"
+			if aboveProps&1 != 0 && aboveProps&2 == 0 && (aboveProps>>(2+uint(i)*2))&3 != 0 {
+				side = 2 // tall
 			}
 			if !bottom {
 				if !belowFetched {
-					belowID = r.getBlock(x, y-1, z)
+					bid := r.getBlock(x, y-1, z)
+					if int(bid) < totalBlockStates {
+						belowProps = treePaleMossProps[bid]
+					}
 					belowFetched = true
 				}
-				if belowSt, ok := stateByID(belowID); ok &&
-					belowSt.Name == "minecraft:pale_moss_carpet" &&
-					belowSt.Properties[dir.name] == "none" {
-					side = "none"
+				if belowProps&1 != 0 && (belowProps>>(2+uint(i)*2))&3 == 0 {
+					side = 0 // none
 				}
 			}
 		}
 		sides[i] = side
 	}
-	state, ok := nameToStateID("minecraft:pale_moss_carpet", map[string]string{
-		"bottom": strconv.FormatBool(bottom),
-		"north":  sides[0],
-		"east":   sides[1],
-		"south":  sides[2],
-		"west":   sides[3],
-	})
-	return state, sides, ok
+	bIdx := 0
+	if bottom {
+		bIdx = 1
+	}
+	return treePaleMossTable[bIdx][sides[0]][sides[1]][sides[2]][sides[3]], sides, true
+}
+
+// paleMossCarpetUpdatedState ports MossyCarpetBlock.getUpdatedState: computes
+// wall-side connections (none/low/tall) against adjacent blocks matching
+// canMultifaceAttachTo and upper/lower pale_moss_carpet neighbors in exact
+// Direction.Plane.HORIZONTAL (north, east, south, west) order.
+func (r *decorationRegion) paleMossCarpetUpdatedState(x, y, z int, bottom bool, curSides [4]string, createSides bool) (uint16, [4]string, bool) {
+	in := [4]uint8{
+		paleMossSideCode(curSides[0]),
+		paleMossSideCode(curSides[1]),
+		paleMossSideCode(curSides[2]),
+		paleMossSideCode(curSides[3]),
+	}
+	id, out, ok := r.paleMossCarpetUpdatedStateFast(x, y, z, bottom, in, createSides)
+	names := [3]string{"none", "low", "tall"}
+	return id, [4]string{names[out[0]], names[out[1]], names[out[2]], names[out[3]]}, ok
 }
 
 // createPaleMossTopperWithSideChance ports MossyCarpetBlock.createTopperWithSideChance:
@@ -836,35 +939,33 @@ func (r *decorationRegion) paleMossCarpetUpdatedState(x, y, z int, bottom bool, 
 // wall-supported horizontal direction above pos, without drawing if pos.above()
 // is non-replaceable or already holds a bottom=true pale_moss_carpet.
 func (r *decorationRegion) createPaleMossTopperWithSideChance(pos worldgen.FeaturePosition, set *worldgen.FeatureSet) uint16 {
+	tags := getTreeFeatureCache(set)
 	existingAbove := r.getBlock(pos.X, pos.Y+1, pos.Z)
-	aboveSt, aboveOK := stateByID(existingAbove)
-	isCarpet := aboveOK && aboveSt.Name == "minecraft:pale_moss_carpet"
-	isCarpetBottom := isCarpet && aboveSt.Properties["bottom"] == "true"
-	canReplace := isAirState(existingAbove) || (aboveOK && flattenBlockTagContains(set, "minecraft:replaceable", aboveSt.Name))
+	var aboveProps uint16
+	if int(existingAbove) < totalBlockStates {
+		aboveProps = treePaleMossProps[existingAbove]
+	}
+	isCarpet := aboveProps&1 != 0
+	isCarpetBottom := aboveProps&3 == 3
+	canReplace := isAirState(existingAbove) || (int(existingAbove) < totalBlockStates && tags.tagFlags[existingAbove]&tfReplaceable != 0)
 	if isCarpetBottom || (!isCarpet && !canReplace) {
 		return StateAir
 	}
-	_, topperSides, ok := r.paleMossCarpetUpdatedState(pos.X, pos.Y+1, pos.Z, false, [4]string{"none", "none", "none", "none"}, true)
+	_, topperSides, ok := r.paleMossCarpetUpdatedStateFast(pos.X, pos.Y+1, pos.Z, false, [4]uint8{}, true)
 	if !ok {
 		return StateAir
 	}
 	rng := r.regionRandom()
 	for i := 0; i < 4; i++ {
-		if topperSides[i] != "none" && !rng.NextBoolean() {
-			topperSides[i] = "none"
+		if topperSides[i] != 0 && !rng.NextBoolean() {
+			topperSides[i] = 0
 		}
 	}
-	if topperSides[0] == "none" && topperSides[1] == "none" && topperSides[2] == "none" && topperSides[3] == "none" {
+	if topperSides[0] == 0 && topperSides[1] == 0 && topperSides[2] == 0 && topperSides[3] == 0 {
 		return StateAir
 	}
-	topperID, ok := nameToStateID("minecraft:pale_moss_carpet", map[string]string{
-		"bottom": "false",
-		"north":  topperSides[0],
-		"east":   topperSides[1],
-		"south":  topperSides[2],
-		"west":   topperSides[3],
-	})
-	if !ok || topperID == existingAbove {
+	topperID := treePaleMossTable[0][topperSides[0]][topperSides[1]][topperSides[2]][topperSides[3]]
+	if topperID == existingAbove {
 		return StateAir
 	}
 	return topperID
@@ -872,7 +973,7 @@ func (r *decorationRegion) createPaleMossTopperWithSideChance(pos worldgen.Featu
 
 // placePaleMossCarpet ports MossyCarpetBlock.placeAt invoked by SimpleBlockFeature.
 func (r *decorationRegion) placePaleMossCarpet(pos worldgen.FeaturePosition, set *worldgen.FeatureSet) bool {
-	baseID, baseSides, ok := r.paleMossCarpetUpdatedState(pos.X, pos.Y, pos.Z, true, [4]string{"none", "none", "none", "none"}, true)
+	baseID, baseSides, ok := r.paleMossCarpetUpdatedStateFast(pos.X, pos.Y, pos.Z, true, [4]uint8{}, true)
 	if !ok {
 		return false
 	}
@@ -880,7 +981,7 @@ func (r *decorationRegion) placePaleMossCarpet(pos worldgen.FeaturePosition, set
 	topperID := r.createPaleMossTopperWithSideChance(pos, set)
 	if topperID != StateAir {
 		r.setBlock(pos.X, pos.Y+1, pos.Z, topperID)
-		if reUpdatedID, _, ok := r.paleMossCarpetUpdatedState(pos.X, pos.Y, pos.Z, true, baseSides, true); ok {
+		if reUpdatedID, _, ok := r.paleMossCarpetUpdatedStateFast(pos.X, pos.Y, pos.Z, true, baseSides, true); ok {
 			r.setBlock(pos.X, pos.Y, pos.Z, reUpdatedID)
 		}
 	}
@@ -889,30 +990,35 @@ func (r *decorationRegion) placePaleMossCarpet(pos worldgen.FeaturePosition, set
 
 // paleMossCarpetUpdateShape ports MossyCarpetBlock.updateShape (zero RNG draws).
 func (r *decorationRegion) paleMossCarpetUpdateShape(x, y, z int, curID uint16, st stateName) uint16 {
-	bottom := st.Properties["bottom"] == "true"
+	initTreeStaticTables()
+	var props uint16
+	if int(curID) < totalBlockStates {
+		props = treePaleMossProps[curID]
+	}
+	bottom := props&2 != 0
 	var canSurvive bool
 	if y <= MinY {
 		canSurvive = false
 	} else if bottom {
 		canSurvive = !isAirState(r.getBlock(x, y-1, z))
 	} else {
-		belowSt, ok := stateByID(r.getBlock(x, y-1, z))
-		canSurvive = ok && belowSt.Name == "minecraft:pale_moss_carpet" && belowSt.Properties["bottom"] == "true"
+		belowID := r.getBlock(x, y-1, z)
+		canSurvive = int(belowID) < totalBlockStates && treePaleMossProps[belowID]&3 == 3
 	}
 	if !canSurvive {
 		return StateAir
 	}
-	curSides := [4]string{
-		st.Properties["north"],
-		st.Properties["east"],
-		st.Properties["south"],
-		st.Properties["west"],
+	curSides := [4]uint8{
+		uint8((props >> 2) & 3),
+		uint8((props >> 4) & 3),
+		uint8((props >> 6) & 3),
+		uint8((props >> 8) & 3),
 	}
-	updatedID, newSides, ok := r.paleMossCarpetUpdatedState(x, y, z, bottom, curSides, false)
+	updatedID, newSides, ok := r.paleMossCarpetUpdatedStateFast(x, y, z, bottom, curSides, false)
 	if !ok {
 		return curID
 	}
-	if !bottom && newSides[0] == "none" && newSides[1] == "none" && newSides[2] == "none" && newSides[3] == "none" {
+	if !bottom && newSides[0] == 0 && newSides[1] == 0 && newSides[2] == 0 && newSides[3] == 0 {
 		return StateAir
 	}
 	return updatedID
@@ -923,40 +1029,44 @@ func (r *decorationRegion) placeBamboo(random worldgen.RandomSource, origin worl
 	if !isAirState(r.getBlock(origin.X, origin.Y, origin.Z)) {
 		return false
 	}
-	if !r.canBambooSurvive(origin.X, origin.Y, origin.Z, set) {
+	tags := getTreeFeatureCache(set)
+	if origin.Y <= MinY {
+		return false
+	}
+	below := r.getBlock(origin.X, origin.Y-1, origin.Z)
+	if int(below) >= totalBlockStates || tags.tagFlags[below]&tfSupportsBamboo == 0 {
 		return false
 	}
 	height := int(random.NextIntN(12)) + 5
 	if random.NextFloat() < probability {
 		rad := int(random.NextIntN(4)) + 1
-		podzol, podzolOK := nameToStateID("minecraft:podzol", nil)
+		podzol, podzolOK := treeStatePodzol, treeStatePodzolOK
 		for xx := origin.X - rad; xx <= origin.X+rad; xx++ {
+			dx := xx - origin.X
+			dx2 := dx * dx
 			for zz := origin.Z - rad; zz <= origin.Z+rad; zz++ {
-				dx, dz := xx-origin.X, zz-origin.Z
-				if dx*dx+dz*dz <= rad*rad {
+				dz := zz - origin.Z
+				if dx2+dz*dz <= rad*rad {
 					py := r.heightAt("WORLD_SURFACE", xx, zz) - 1
-					if st, ok := stateByID(r.getBlock(xx, py, zz)); ok && podzolOK && flattenBlockTagContains(set, "minecraft:beneath_bamboo_podzol_replaceable", st.Name) {
+					cur := r.getBlock(xx, py, zz)
+					if podzolOK && int(cur) < totalBlockStates && tags.tagFlags[cur]&tfBeneathBambooPodzol != 0 {
 						r.setBlock(xx, py, zz, podzol)
 					}
 				}
 			}
 		}
 	}
-	stalk, _ := nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "none", "stage": "0"})
-	topLarge, _ := nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "large", "stage": "1"})
-	midLarge, _ := nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "large", "stage": "0"})
-	smallLeaves, _ := nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "small", "stage": "0"})
 	by := origin.Y
 	for i := 0; i < height && isAirState(r.getBlock(origin.X, by, origin.Z)); i++ {
-		r.setBlock(origin.X, by, origin.Z, stalk)
+		r.setBlock(origin.X, by, origin.Z, treeStateBambooStalk)
 		by++
 	}
 	if by-origin.Y >= 3 {
-		r.setBlock(origin.X, by, origin.Z, topLarge)
+		r.setBlock(origin.X, by, origin.Z, treeStateBambooTopLarge)
 		by--
-		r.setBlock(origin.X, by, origin.Z, midLarge)
+		r.setBlock(origin.X, by, origin.Z, treeStateBambooMidLarge)
 		by--
-		r.setBlock(origin.X, by, origin.Z, smallLeaves)
+		r.setBlock(origin.X, by, origin.Z, treeStateBambooSmall)
 	}
 	return true
 }
@@ -965,8 +1075,9 @@ func (r *decorationRegion) canBambooSurvive(x, y, z int, set *worldgen.FeatureSe
 	if y <= MinY {
 		return false
 	}
-	below, ok := stateByID(r.getBlock(x, y-1, z))
-	return ok && flattenBlockTagContains(set, "minecraft:supports_bamboo", below.Name)
+	tags := getTreeFeatureCache(set)
+	below := r.getBlock(x, y-1, z)
+	return int(below) < totalBlockStates && tags.tagFlags[below]&tfSupportsBamboo != 0
 }
 
 // placeRootSystem ports RootSystemFeature.place (26.1.2 bytecode).
@@ -991,12 +1102,13 @@ func (r *decorationRegion) placeRootSystem(random worldgen.RandomSource, origin 
 		}
 		if r.placeFeatureRef(random, workingPos, config.Feature, set) {
 			targetHeight := origin.Y + y
-			replaceable := tagStateIDs(set, config.RootReplaceable)
+			replaceable := getBlockTagStateTable(set, config.RootReplaceable)
 			for py := origin.Y; py < targetHeight; py++ {
 				for i := 0; i < config.RootPlacementAttempts; i++ {
 					wx := origin.X + int(random.NextIntN(int32(config.RootRadius))) - int(random.NextIntN(int32(config.RootRadius)))
 					wz := origin.Z + int(random.NextIntN(int32(config.RootRadius))) - int(random.NextIntN(int32(config.RootRadius)))
-					if replaceable[r.getBlock(wx, py, wz)] {
+					cur := r.getBlock(wx, py, wz)
+					if replaceable != nil && int(cur) < totalBlockStates && replaceable[cur] {
 						if chosen, ok := config.RootStateProvider.SampleStateAt(random, worldgen.FeaturePosition{X: wx, Y: py, Z: wz}); ok {
 							if st, stOK := nameToStateID(chosen.Name, chosen.Properties); stOK {
 								r.setBlock(wx, py, wz, st)
@@ -1040,6 +1152,7 @@ func (r *decorationRegion) spaceForRootSystemTree(config worldgen.RootSystemFeat
 
 // placeSeaPickle ports SeaPickleFeature.place (26.1.2 bytecode).
 func (r *decorationRegion) placeSeaPickle(random worldgen.RandomSource, origin worldgen.FeaturePosition, config worldgen.CountFeatureConfig, set *worldgen.FeatureSet) bool {
+	initTreeStaticTables()
 	placed := 0
 	count := config.Count.Sample(random)
 	for i := 0; i < count; i++ {
@@ -1049,7 +1162,7 @@ func (r *decorationRegion) placeSeaPickle(random worldgen.RandomSource, origin w
 		py := r.heightAt("OCEAN_FLOOR", px, pz)
 		pickles := int(random.NextIntN(4)) + 1
 		if r.getBlock(px, py, pz) == StateWater && py > MinY && isFaceSturdy(r.getBlock(px, py-1, pz)) {
-			if st, ok := nameToStateID("minecraft:sea_pickle", map[string]string{"pickles": strconv.Itoa(pickles), "waterlogged": "true"}); ok {
+			if st := treeStateSeaPickle[pickles]; st != 0 {
 				if r.setBlock(px, py, pz, st) {
 					placed++
 				}
@@ -1061,13 +1174,13 @@ func (r *decorationRegion) placeSeaPickle(random worldgen.RandomSource, origin w
 
 // placeCoralFeature ports CoralFeature.place (26.1.2 bytecode).
 func (r *decorationRegion) placeCoralFeature(random worldgen.RandomSource, origin worldgen.FeaturePosition, kind string, set *worldgen.FeatureSet) bool {
-	coralBlocks := flattenBlockTag(set, "minecraft:coral_blocks", nil)
-	if len(coralBlocks) == 0 {
+	tags := getTreeFeatureCache(set)
+	tags.initCorals()
+	if len(tags.coralBlockIDs) == 0 {
 		return false
 	}
-	chosenName := coralBlocks[int(random.NextIntN(int32(len(coralBlocks))))]
-	coralBlockState, ok := nameToStateID(chosenName, nil)
-	if !ok {
+	coralBlockState := tags.coralBlockIDs[int(random.NextIntN(int32(len(tags.coralBlockIDs))))]
+	if coralBlockState == 0 {
 		return false
 	}
 	switch kind {
@@ -1204,33 +1317,28 @@ func (r *decorationRegion) placeCoralMushroom(random worldgen.RandomSource, orig
 func (r *decorationRegion) placeCoralBlock(random worldgen.RandomSource, x, y, z int, coralBlockState uint16, set *worldgen.FeatureSet) bool {
 	aboveY := y + 1
 	cur := r.getBlock(x, y, z)
-	coralTag := tagStateIDs(set, "minecraft:corals")
-	if (cur == StateWater || coralTag[cur]) && r.getBlock(x, aboveY, z) == StateWater {
+	tags := getTreeFeatureCache(set)
+	if (cur == StateWater || (int(cur) < totalBlockStates && tags.tagFlags[cur]&tfCorals != 0)) && r.getBlock(x, aboveY, z) == StateWater {
+		tags.initCorals()
 		r.setBlock(x, y, z, coralBlockState)
 		if random.NextFloat() < 0.25 {
-			corals := flattenBlockTag(set, "minecraft:corals", nil)
-			if len(corals) > 0 {
-				cName := corals[int(random.NextIntN(int32(len(corals))))]
-				if cState, ok := nameToStateID(cName, nil); ok {
+			if len(tags.coralIDs) > 0 {
+				if cState := tags.coralIDs[int(random.NextIntN(int32(len(tags.coralIDs))))]; cState != 0 {
 					r.setBlock(x, aboveY, z, cState)
 				}
 			}
 		} else if random.NextFloat() < 0.05 {
 			pickles := int(random.NextIntN(4)) + 1
-			if pState, ok := nameToStateID("minecraft:sea_pickle", map[string]string{"pickles": strconv.Itoa(pickles), "waterlogged": "true"}); ok {
+			if pState := treeStateSeaPickle[pickles]; pState != 0 {
 				r.setBlock(x, aboveY, z, pState)
 			}
 		}
-		wallCorals := flattenBlockTag(set, "minecraft:wall_corals", nil)
-		horizDirs := [4]struct {
-			dx, dz int
-			name   string
-		}{{0, -1, "north"}, {1, 0, "east"}, {0, 1, "south"}, {-1, 0, "west"}}
-		for _, d := range horizDirs {
-			if random.NextFloat() < 0.2 && r.getBlock(x+d.dx, y, z+d.dz) == StateWater && len(wallCorals) > 0 {
-				wName := wallCorals[int(random.NextIntN(int32(len(wallCorals))))]
-				if wState, ok := nameToStateID(wName, map[string]string{"facing": d.name, "waterlogged": "true"}); ok {
-					r.setBlock(x+d.dx, y, z+d.dz, wState)
+		horizDirs := [4][2]int{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}
+		for di, d := range horizDirs {
+			wallIDs := tags.wallCoralIDs[di]
+			if random.NextFloat() < 0.2 && r.getBlock(x+d[0], y, z+d[1]) == StateWater && len(wallIDs) > 0 {
+				if wState := wallIDs[int(random.NextIntN(int32(len(wallIDs))))]; wState != 0 {
+					r.setBlock(x+d[0], y, z+d[1], wState)
 				}
 			}
 		}
@@ -1238,7 +1346,6 @@ func (r *decorationRegion) placeCoralBlock(random worldgen.RandomSource, x, y, z
 	}
 	return false
 }
-
 
 // Exact port of OpenJDK java.util.HashMap<BlockPos, Object> iteration order
 // including treeifyBin resize (< 64), TreeNode red-black treeify, putTreeVal,
@@ -1274,6 +1381,79 @@ type javaHashMap struct {
 	tab       []*hmNode
 	size      int
 	threshold int
+	minIdx    int
+	nodes     []hmNode
+	nodeUsed  int
+	tabBuf    [16]*hmNode
+	tabCache  [6][]*hmNode // reusable bucket arrays for caps 32, 64, 128, 256, 512, 1024
+}
+
+var javaHashMapPool = sync.Pool{
+	New: func() any {
+		return &javaHashMap{
+			nodes: make([]hmNode, 64),
+		}
+	},
+}
+
+func (m *javaHashMap) reset() {
+	if len(m.tab) > 0 {
+		clear(m.tab)
+		m.tab = nil
+	}
+	if m.nodeUsed > 0 {
+		clear(m.nodes[:m.nodeUsed])
+		m.nodeUsed = 0
+	}
+	if len(m.nodes) > 4096 {
+		m.nodes = make([]hmNode, 64)
+	}
+	m.size = 0
+	m.threshold = 0
+	m.minIdx = 0
+}
+
+func (m *javaHashMap) allocNode(n hmNode) *hmNode {
+	if m.nodeUsed >= len(m.nodes) {
+		nextCap := len(m.nodes) * 2
+		if nextCap < 32 {
+			nextCap = 32
+		}
+		m.nodes = make([]hmNode, nextCap)
+		m.nodeUsed = 0
+	}
+	p := &m.nodes[m.nodeUsed]
+	m.nodeUsed++
+	*p = n
+	return p
+}
+
+func (m *javaHashMap) allocTab(capSize int) []*hmNode {
+	if capSize == 16 {
+		clear(m.tabBuf[:])
+		return m.tabBuf[:]
+	}
+	var slot int
+	switch capSize {
+	case 32:
+		slot = 0
+	case 64:
+		slot = 1
+	case 128:
+		slot = 2
+	case 256:
+		slot = 3
+	case 512:
+		slot = 4
+	case 1024:
+		slot = 5
+	default:
+		return make([]*hmNode, capSize)
+	}
+	if m.tabCache[slot] == nil {
+		m.tabCache[slot] = make([]*hmNode, capSize)
+	}
+	return m.tabCache[slot]
 }
 
 func (m *javaHashMap) add(pos [3]int) {
@@ -1285,7 +1465,10 @@ func (m *javaHashMap) add(pos [3]int) {
 	i := int(int32(n-1) & hash)
 	p := m.tab[i]
 	if p == nil {
-		m.tab[i] = &hmNode{hash: hash, pos: pos}
+		m.tab[i] = m.allocNode(hmNode{hash: hash, pos: pos})
+		if i < m.minIdx {
+			m.minIdx = i
+		}
 	} else {
 		if p.pos == pos {
 			return
@@ -1298,7 +1481,7 @@ func (m *javaHashMap) add(pos [3]int) {
 			for binCount := 0; ; binCount++ {
 				e := p.next
 				if e == nil {
-					p.next = &hmNode{hash: hash, pos: pos}
+					p.next = m.allocNode(hmNode{hash: hash, pos: pos})
 					if binCount >= 8-1 {
 						m.treeifyBin(hash)
 					}
@@ -1328,9 +1511,10 @@ func (m *javaHashMap) resize() {
 		newCap = 16
 		newThr = 12
 	}
-	newTab := make([]*hmNode, newCap)
+	newTab := m.allocTab(newCap)
 	m.tab = newTab
 	m.threshold = newThr
+	m.minIdx = 0
 	if oldTab != nil {
 		for j := 0; j < oldCap; j++ {
 			e := oldTab[j]
@@ -1386,7 +1570,7 @@ func (m *javaHashMap) treeifyBin(hash int32) {
 	if e != nil {
 		var hd, tl *hmNode
 		for e != nil {
-			p := &hmNode{hash: e.hash, pos: e.pos, isTree: true}
+			p := m.allocNode(hmNode{hash: e.hash, pos: e.pos, isTree: true})
 			if tl == nil {
 				hd = p
 			} else {
@@ -1481,7 +1665,7 @@ func (m *javaHashMap) putTreeVal(first *hmNode, h int32, k [3]int) *hmNode {
 		}
 		if p == nil {
 			xpn := xp.next
-			x := &hmNode{hash: h, pos: k, next: xpn, prev: xp, parent: xp, isTree: true}
+			x := m.allocNode(hmNode{hash: h, pos: k, next: xpn, prev: xp, parent: xp, isTree: true})
 			if dir <= 0 {
 				xp.left = x
 			} else {
@@ -1526,7 +1710,7 @@ func (m *javaHashMap) splitTreeBin(b *hmNode, tab []*hmNode, index, bit int) {
 	}
 	if loHead != nil {
 		if lc <= 6 {
-			tab[index] = untreeify(loHead)
+			tab[index] = m.untreeify(loHead)
 		} else {
 			tab[index] = loHead
 			if hiHead != nil {
@@ -1536,7 +1720,7 @@ func (m *javaHashMap) splitTreeBin(b *hmNode, tab []*hmNode, index, bit int) {
 	}
 	if hiHead != nil {
 		if hc <= 6 {
-			tab[index+bit] = untreeify(hiHead)
+			tab[index+bit] = m.untreeify(hiHead)
 		} else {
 			tab[index+bit] = hiHead
 			if loHead != nil {
@@ -1546,10 +1730,10 @@ func (m *javaHashMap) splitTreeBin(b *hmNode, tab []*hmNode, index, bit int) {
 	}
 }
 
-func untreeify(q *hmNode) *hmNode {
+func (m *javaHashMap) untreeify(q *hmNode) *hmNode {
 	var hd, tl *hmNode
 	for q != nil {
-		p := &hmNode{hash: q.hash, pos: q.pos, isTree: false}
+		p := m.allocNode(hmNode{hash: q.hash, pos: q.pos, isTree: false})
 		if tl == nil {
 			hd = p
 		} else {
@@ -1704,21 +1888,614 @@ func balanceInsertion(root, x *hmNode) *hmNode {
 	}
 }
 
+// fastJavaHashMap is a pointer-free, 1-based-index exact port of OpenJDK
+// java.util.HashMap<BlockPos, Object> iteration order (including treeifyBin,
+// red-black tree balancing, moveRootToFront, and splitTreeBin). Because neither
+// fastHMNode nor tab contains Go pointers, the GC never scans them and updates
+// incur zero write barriers.
+type fastHMNode struct {
+	hash   int32
+	pos    [3]int
+	next   int32
+	prev   int32
+	parent int32
+	left   int32
+	right  int32
+	red    bool
+	isTree bool
+}
+
+type fastJavaHashMap struct {
+	tab       []int32
+	size      int
+	threshold int
+	minIdx    int
+	nodes     []fastHMNode
+	tabBuf    [16]int32
+	tabCache  [6][]int32
+}
+
+var fastJavaHashMapPool = sync.Pool{
+	New: func() any {
+		return &fastJavaHashMap{
+			nodes: make([]fastHMNode, 0, 128),
+		}
+	},
+}
+
+func (m *fastJavaHashMap) reset() {
+	if len(m.tab) > 0 {
+		clear(m.tab)
+		m.tab = nil
+	}
+	if cap(m.nodes) > 4096 {
+		m.nodes = make([]fastHMNode, 0, 128)
+	} else {
+		m.nodes = m.nodes[:0]
+	}
+	m.size = 0
+	m.threshold = 0
+	m.minIdx = 0
+}
+
+func (m *fastJavaHashMap) allocNode(n fastHMNode) int32 {
+	m.nodes = append(m.nodes, n)
+	return int32(len(m.nodes))
+}
+
+func (m *fastJavaHashMap) allocTab(capSize int) []int32 {
+	if capSize == 16 {
+		clear(m.tabBuf[:])
+		return m.tabBuf[:]
+	}
+	var slot int
+	switch capSize {
+	case 32:
+		slot = 0
+	case 64:
+		slot = 1
+	case 128:
+		slot = 2
+	case 256:
+		slot = 3
+	case 512:
+		slot = 4
+	case 1024:
+		slot = 5
+	default:
+		return make([]int32, capSize)
+	}
+	if m.tabCache[slot] == nil {
+		m.tabCache[slot] = make([]int32, capSize)
+	}
+	return m.tabCache[slot]
+}
+
+func (m *fastJavaHashMap) add(pos [3]int) {
+	hash := blockPosHash(pos)
+	if len(m.tab) == 0 {
+		m.resize()
+	}
+	n := len(m.tab)
+	i := int(int32(n-1) & hash)
+	p := m.tab[i]
+	if p == 0 {
+		m.tab[i] = m.allocNode(fastHMNode{hash: hash, pos: pos})
+		if i < m.minIdx {
+			m.minIdx = i
+		}
+	} else {
+		if m.nodes[p-1].pos == pos {
+			return
+		}
+		if m.nodes[p-1].isTree {
+			if m.putTreeVal(p, hash, pos) != 0 {
+				return
+			}
+		} else {
+			for binCount := 0; ; binCount++ {
+				e := m.nodes[p-1].next
+				if e == 0 {
+					ni := m.allocNode(fastHMNode{hash: hash, pos: pos})
+					m.nodes[p-1].next = ni
+					if binCount >= 8-1 {
+						m.treeifyBin(hash)
+					}
+					break
+				}
+				if m.nodes[e-1].pos == pos {
+					return
+				}
+				p = e
+			}
+		}
+	}
+	m.size++
+	if m.size > m.threshold {
+		m.resize()
+	}
+}
+
+func (m *fastJavaHashMap) resize() {
+	oldTab := m.tab
+	oldCap := len(oldTab)
+	var newCap, newThr int
+	if oldCap > 0 {
+		newCap = oldCap << 1
+		newThr = m.threshold << 1
+	} else {
+		newCap = 16
+		newThr = 12
+	}
+	newTab := m.allocTab(newCap)
+	m.tab = newTab
+	m.threshold = newThr
+	m.minIdx = 0
+	if oldTab != nil {
+		mask := int(newCap - 1)
+		for j := 0; j < oldCap; j++ {
+			e := oldTab[j]
+			if e != 0 {
+				oldTab[j] = 0
+				if m.nodes[e-1].next == 0 {
+					newTab[int(m.nodes[e-1].hash)&mask] = e
+				} else if m.nodes[e-1].isTree {
+					m.splitTreeBin(e, newTab, j, oldCap)
+				} else {
+					var loHead, loTail, hiHead, hiTail int32
+					nodes := m.nodes
+					for e != 0 {
+						next := nodes[e-1].next
+						if (int(nodes[e-1].hash) & oldCap) == 0 {
+							if loTail == 0 {
+								loHead = e
+							} else {
+								nodes[loTail-1].next = e
+							}
+							loTail = e
+						} else {
+							if hiTail == 0 {
+								hiHead = e
+							} else {
+								nodes[hiTail-1].next = e
+							}
+							hiTail = e
+						}
+						e = next
+					}
+					if loTail != 0 {
+						nodes[loTail-1].next = 0
+						newTab[j] = loHead
+					}
+					if hiTail != 0 {
+						nodes[hiTail-1].next = 0
+						newTab[j+oldCap] = hiHead
+					}
+				}
+			}
+		}
+	}
+}
+
+func (m *fastJavaHashMap) treeifyBin(hash int32) {
+	n := len(m.tab)
+	if n < 64 {
+		m.resize()
+		return
+	}
+	index := int(int32(n-1) & hash)
+	e := m.tab[index]
+	if e != 0 {
+		var hd, tl int32
+		for e != 0 {
+			eh := m.nodes[e-1].hash
+			epos := m.nodes[e-1].pos
+			enext := m.nodes[e-1].next
+			p := m.allocNode(fastHMNode{hash: eh, pos: epos, isTree: true})
+			if tl == 0 {
+				hd = p
+			} else {
+				m.nodes[p-1].prev = tl
+				m.nodes[tl-1].next = p
+			}
+			tl = p
+			e = enext
+		}
+		m.tab[index] = hd
+		if hd != 0 {
+			m.treeify(hd)
+		}
+	}
+}
+
+func (m *fastJavaHashMap) treeify(hd int32) {
+	nodes := m.nodes
+	var root int32
+	for x := hd; x != 0; {
+		next := nodes[x-1].next
+		nodes[x-1].left, nodes[x-1].right = 0, 0
+		if root == 0 {
+			nodes[x-1].parent = 0
+			nodes[x-1].red = false
+			root = x
+		} else {
+			h := nodes[x-1].hash
+			xpos := nodes[x-1].pos
+			p := root
+			for {
+				var dir int
+				ph := nodes[p-1].hash
+				if ph > h {
+					dir = -1
+				} else if ph < h {
+					dir = 1
+				} else {
+					dir = blockPosCompare(xpos, nodes[p-1].pos)
+				}
+				xp := p
+				if dir <= 0 {
+					p = nodes[p-1].left
+				} else {
+					p = nodes[p-1].right
+				}
+				if p == 0 {
+					nodes[x-1].parent = xp
+					if dir <= 0 {
+						nodes[xp-1].left = x
+					} else {
+						nodes[xp-1].right = x
+					}
+					root = fastBalanceInsertion(nodes, root, x)
+					break
+				}
+			}
+		}
+		x = next
+	}
+	m.moveRootToFront(root)
+}
+
+func fastHMRoot(nodes []fastHMNode, p int32) int32 {
+	for nodes[p-1].parent != 0 {
+		p = nodes[p-1].parent
+	}
+	return p
+}
+
+func (m *fastJavaHashMap) putTreeVal(first, h int32, k [3]int) int32 {
+	root := first
+	if m.nodes[root-1].parent != 0 {
+		root = fastHMRoot(m.nodes, root)
+	}
+	p := root
+	for {
+		var dir int
+		ph := m.nodes[p-1].hash
+		if ph > h {
+			dir = -1
+		} else if ph < h {
+			dir = 1
+		} else if m.nodes[p-1].pos == k {
+			return p
+		} else {
+			dir = blockPosCompare(k, m.nodes[p-1].pos)
+		}
+		xp := p
+		if dir <= 0 {
+			p = m.nodes[p-1].left
+		} else {
+			p = m.nodes[p-1].right
+		}
+		if p == 0 {
+			xpn := m.nodes[xp-1].next
+			x := m.allocNode(fastHMNode{hash: h, pos: k, next: xpn, prev: xp, parent: xp, isTree: true})
+			if dir <= 0 {
+				m.nodes[xp-1].left = x
+			} else {
+				m.nodes[xp-1].right = x
+			}
+			m.nodes[xp-1].next = x
+			if xpn != 0 {
+				m.nodes[xpn-1].prev = x
+			}
+			m.moveRootToFront(fastBalanceInsertion(m.nodes, root, x))
+			return 0
+		}
+	}
+}
+
+func (m *fastJavaHashMap) splitTreeBin(b int32, tab []int32, index, bit int) {
+	var loHead, loTail, hiHead, hiTail int32
+	lc, hc := 0, 0
+	for e := b; e != 0; {
+		next := m.nodes[e-1].next
+		m.nodes[e-1].next = 0
+		if (int(m.nodes[e-1].hash) & bit) == 0 {
+			m.nodes[e-1].prev = loTail
+			if loTail == 0 {
+				loHead = e
+			} else {
+				m.nodes[loTail-1].next = e
+			}
+			loTail = e
+			lc++
+		} else {
+			m.nodes[e-1].prev = hiTail
+			if hiTail == 0 {
+				hiHead = e
+			} else {
+				m.nodes[hiTail-1].next = e
+			}
+			hiTail = e
+			hc++
+		}
+		e = next
+	}
+	if loHead != 0 {
+		if lc <= 6 {
+			tab[index] = m.untreeify(loHead)
+		} else {
+			tab[index] = loHead
+			if hiHead != 0 {
+				m.treeify(loHead)
+			}
+		}
+	}
+	if hiHead != 0 {
+		if hc <= 6 {
+			tab[index+bit] = m.untreeify(hiHead)
+		} else {
+			tab[index+bit] = hiHead
+			if loHead != 0 {
+				m.treeify(hiHead)
+			}
+		}
+	}
+}
+
+func (m *fastJavaHashMap) untreeify(q int32) int32 {
+	var hd, tl int32
+	for q != 0 {
+		qh := m.nodes[q-1].hash
+		qpos := m.nodes[q-1].pos
+		qnext := m.nodes[q-1].next
+		p := m.allocNode(fastHMNode{hash: qh, pos: qpos, isTree: false})
+		if tl == 0 {
+			hd = p
+		} else {
+			m.nodes[tl-1].next = p
+		}
+		tl = p
+		q = qnext
+	}
+	return hd
+}
+
+func (m *fastJavaHashMap) moveRootToFront(root int32) {
+	if root != 0 && len(m.tab) > 0 {
+		index := int(int32(len(m.tab)-1) & m.nodes[root-1].hash)
+		first := m.tab[index]
+		if root != first {
+			nodes := m.nodes
+			m.tab[index] = root
+			rp := nodes[root-1].prev
+			rn := nodes[root-1].next
+			if rn != 0 {
+				nodes[rn-1].prev = rp
+			}
+			if rp != 0 {
+				nodes[rp-1].next = rn
+			}
+			if first != 0 {
+				nodes[first-1].prev = root
+			}
+			nodes[root-1].next = first
+			nodes[root-1].prev = 0
+		}
+	}
+}
+
+func fastRotateLeft(nodes []fastHMNode, root, p int32) int32 {
+	if p != 0 {
+		r := nodes[p-1].right
+		if r != 0 {
+			rl := nodes[r-1].left
+			nodes[p-1].right = rl
+			if rl != 0 {
+				nodes[rl-1].parent = p
+			}
+			pp := nodes[p-1].parent
+			nodes[r-1].parent = pp
+			if pp == 0 {
+				root = r
+				nodes[r-1].red = false
+			} else if nodes[pp-1].left == p {
+				nodes[pp-1].left = r
+			} else {
+				nodes[pp-1].right = r
+			}
+			nodes[r-1].left = p
+			nodes[p-1].parent = r
+		}
+	}
+	return root
+}
+
+func fastRotateRight(nodes []fastHMNode, root, p int32) int32 {
+	if p != 0 {
+		l := nodes[p-1].left
+		if l != 0 {
+			lr := nodes[l-1].right
+			nodes[p-1].left = lr
+			if lr != 0 {
+				nodes[lr-1].parent = p
+			}
+			pp := nodes[p-1].parent
+			nodes[l-1].parent = pp
+			if pp == 0 {
+				root = l
+				nodes[l-1].red = false
+			} else if nodes[pp-1].right == p {
+				nodes[pp-1].right = l
+			} else {
+				nodes[pp-1].left = l
+			}
+			nodes[l-1].right = p
+			nodes[p-1].parent = l
+		}
+	}
+	return root
+}
+
+func fastBalanceInsertion(nodes []fastHMNode, root, x int32) int32 {
+	nodes[x-1].red = true
+	for {
+		xp := nodes[x-1].parent
+		if xp == 0 {
+			nodes[x-1].red = false
+			return x
+		}
+		xpp := nodes[xp-1].parent
+		if !nodes[xp-1].red || xpp == 0 {
+			return root
+		}
+		xppl := nodes[xpp-1].left
+		if xp == xppl {
+			xppr := nodes[xpp-1].right
+			if xppr != 0 && nodes[xppr-1].red {
+				nodes[xppr-1].red = false
+				nodes[xp-1].red = false
+				nodes[xpp-1].red = true
+				x = xpp
+			} else {
+				if x == nodes[xp-1].right {
+					x = xp
+					root = fastRotateLeft(nodes, root, x)
+					xp = nodes[x-1].parent
+					if xp != 0 {
+						xpp = nodes[xp-1].parent
+					} else {
+						xpp = 0
+					}
+				}
+				if xp != 0 {
+					nodes[xp-1].red = false
+					if xpp != 0 {
+						nodes[xpp-1].red = true
+						root = fastRotateRight(nodes, root, xpp)
+					}
+				}
+			}
+		} else {
+			if xppl != 0 && nodes[xppl-1].red {
+				nodes[xppl-1].red = false
+				nodes[xp-1].red = false
+				nodes[xpp-1].red = true
+				x = xpp
+			} else {
+				if x == nodes[xp-1].left {
+					x = xp
+					root = fastRotateRight(nodes, root, x)
+					xp = nodes[x-1].parent
+					if xp != 0 {
+						xpp = nodes[xp-1].parent
+					} else {
+						xpp = 0
+					}
+				}
+				if xp != 0 {
+					nodes[xp-1].red = false
+					if xpp != 0 {
+						nodes[xpp-1].red = true
+						root = fastRotateLeft(nodes, root, xpp)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (m *fastJavaHashMap) isEmpty() bool {
+	return m.size == 0
+}
+
+func (m *fastJavaHashMap) popFirst() ([3]int, bool) {
+	if m.size == 0 {
+		return [3]int{}, false
+	}
+	for i := m.minIdx; i < len(m.tab); i++ {
+		b := m.tab[i]
+		if b == 0 {
+			continue
+		}
+		m.minIdx = i
+		pos := m.nodes[b-1].pos
+		bNext := m.nodes[b-1].next
+		bIsTree := m.nodes[b-1].isTree
+		m.size--
+		if !bIsTree {
+			m.tab[i] = bNext
+			return pos, true
+		}
+		plain := m.untreeify(bNext)
+		count := 0
+		for p := plain; p != 0; p = m.nodes[p-1].next {
+			count++
+		}
+		if count <= 6 {
+			m.tab[i] = plain
+		} else {
+			var hd, tl int32
+			for p := plain; p != 0; {
+				ph := m.nodes[p-1].hash
+				ppos := m.nodes[p-1].pos
+				pnext := m.nodes[p-1].next
+				node := m.allocNode(fastHMNode{hash: ph, pos: ppos, isTree: true})
+				if tl == 0 {
+					hd = node
+				} else {
+					m.nodes[node-1].prev = tl
+					m.nodes[tl-1].next = node
+				}
+				tl = node
+				p = pnext
+			}
+			m.tab[i] = hd
+			m.treeify(hd)
+		}
+		return pos, true
+	}
+	return [3]int{}, false
+}
+
+func exactJavaHashSetOrderInto(positions [][3]int, dst [][3]int) [][3]int {
+	if len(positions) <= 1 {
+		return append(dst[:0], positions...)
+	}
+	m := fastJavaHashMapPool.Get().(*fastJavaHashMap)
+	for _, p := range positions {
+		m.add(p)
+	}
+	out := dst[:0]
+	if cap(out) < m.size {
+		out = make([][3]int, 0, m.size)
+	}
+	nodes := m.nodes
+	for _, b := range m.tab {
+		for e := b; e != 0; e = nodes[e-1].next {
+			out = append(out, nodes[e-1].pos)
+		}
+	}
+	m.reset()
+	fastJavaHashMapPool.Put(m)
+	return out
+}
+
 func exactJavaHashSetOrder(positions [][3]int) [][3]int {
 	if len(positions) <= 1 {
 		return positions
 	}
-	var m javaHashMap
-	for _, p := range positions {
-		m.add(p)
-	}
-	out := make([][3]int, 0, m.size)
-	for _, b := range m.tab {
-		for e := b; e != nil; e = e.next {
-			out = append(out, e.pos)
-		}
-	}
-	return out
+	return exactJavaHashSetOrderInto(positions, make([][3]int, 0, len(positions)))
 }
 
 func (m *javaHashMap) isEmpty() bool {
@@ -1729,17 +2506,19 @@ func (m *javaHashMap) popFirst() ([3]int, bool) {
 	if m.size == 0 {
 		return [3]int{}, false
 	}
-	for i, b := range m.tab {
+	for i := m.minIdx; i < len(m.tab); i++ {
+		b := m.tab[i]
 		if b == nil {
 			continue
 		}
+		m.minIdx = i
 		pos := b.pos
 		m.size--
 		if !b.isTree {
 			m.tab[i] = b.next
 			return pos, true
 		}
-		plain := untreeify(b.next)
+		plain := m.untreeify(b.next)
 		count := 0
 		for p := plain; p != nil; p = p.next {
 			count++
@@ -1749,7 +2528,7 @@ func (m *javaHashMap) popFirst() ([3]int, bool) {
 		} else {
 			var hd, tl *hmNode
 			for p := plain; p != nil; p = p.next {
-				node := &hmNode{hash: p.hash, pos: p.pos, isTree: true}
+				node := m.allocNode(hmNode{hash: p.hash, pos: p.pos, isTree: true})
 				if tl == nil {
 					hd = node
 				} else {

@@ -5,10 +5,752 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"regionio/internal/worldgen"
 )
+
+// Static block-state tables for tree, decorator, leaf-distance, and vegetation
+// patch hot paths, built once from stateByIDTable.
+const (
+	treeFlagVine uint16 = 1 << iota
+	treeFlagPersistentLeaf
+	treeFlagWaterSource
+	treeFlagWaterFluid
+	treeFlagHasWaterlogged
+	treeFlagEdgeCare
+	treeFlagGlowLichen
+	treeFlagGlowLichenWaterlogged
+	treeFlagHasAxis
+	treeFlagKelp
+	treeFlagKelpPlant
+	treeFlagPaleHangingMoss
+)
+
+const (
+	tfLeaf uint16 = 1 << iota
+	tfReplaceableByTrees
+	tfLog
+	tfReplaceableByMushrooms
+	tfCannotSupportKelp
+	tfCannotSupportSeagrass
+	tfSupportsBamboo
+	tfBeneathBambooPodzol
+	tfSupportsVegetation
+	tfSupportsMangrovePropagule
+	tfReplaceable
+	tfCorals
+)
+
+var (
+	treeStaticOnce          sync.Once
+	treeStaticFlags         [totalBlockStates]uint16
+	treeLeafStoredDist      [totalBlockStates]uint8
+	treeLeafStateIdx        [totalBlockStates]uint16 // 1-based index into treeLeafDistVariants
+	treeLeafDistVariants    [][8]uint16
+	treeWaterlogIdx         [totalBlockStates]uint16 // 1-based index into treeWaterlogVariants
+	treeWaterlogVariants    [][2]uint16              // [0]=false, [1]=true
+	treeAxisIdx             [totalBlockStates]uint16 // 1-based index into treeAxisVariants
+	treeAxisVariants        [][3]uint16              // [0]=x, [1]=y, [2]=z
+	treeDoublePlantUpper    [totalBlockStates]uint16 // lower -> upper state ID
+	treePaleMossProps       [totalBlockStates]uint16 // bit0=isCarpet, bit1=bottom, bits2..9=4x2bit sides
+	treePaleMossTable       [2][3][3][3][3]uint16    // [bottom][n][e][s][w] -> stateID
+	treePaleMossTableReady  bool
+	treeMushroomBlockIdx    [totalBlockStates]uint8 // 1..3
+	treeMushroomBaseBits    [totalBlockStates]uint8 // bit0=down, bit1=up
+	treeMushroomFaceTable   [4][64]uint16           // [idx][down|up<<1|west<<2|east<<3|north<<4|south<<5]
+	treeStateGlowLichenMin  uint16                  = totalBlockStates - 1
+	treeStateGlowLichenMax  uint16
+	treeStateVineEast       uint16
+	treeStateVineWest       uint16
+	treeStateVineNorth      uint16
+	treeStateVineSouth      uint16
+	treeStateVineOK         bool
+	treeStateBeeNestSouth   uint16
+	treeStateBeeNestOK      bool
+	treeStateCocoa          [4][3]uint16 // [north,east,south,west][age 0..2]
+	treeStateCocoaOK        bool
+	treeStateCreakingHeart  uint16
+	treeStateCreakingOK     bool
+	treeStatePaleHangBody   uint16
+	treeStatePaleHangTip    uint16
+	treeStatePaleHangOK     bool
+	treeStateKelpPlant      uint16
+	treeStateKelpPlantOK    bool
+	treeStateKelpHead       [26]uint16
+	treeStateSeagrass       uint16
+	treeStateSeagrassOK     bool
+	treeStateTallSeagrassLo uint16
+	treeStateTallSeagrassHi uint16
+	treeStateTallSeagrassOK bool
+	treeStateSeaPickle      [5]uint16
+	treeStatePodzol         uint16
+	treeStatePodzolOK       bool
+	treeStateBambooStalk    uint16
+	treeStateBambooTopLarge uint16
+	treeStateBambooMidLarge uint16
+	treeStateBambooSmall    uint16
+)
+
+func paleMossSideCode(s string) uint8 {
+	switch s {
+	case "low":
+		return 1
+	case "tall":
+		return 2
+	default:
+		return 0
+	}
+}
+
+func initTreeStaticTables() {
+	treeStaticOnce.Do(func() {
+		stateByIDOnce.Do(buildStateTable)
+		treeLeafDistVariants = make([][8]uint16, 0, 512)
+		treeWaterlogVariants = make([][2]uint16, 0, 2048)
+		treeAxisVariants = make([][3]uint16, 0, 256)
+
+		mushroomNames := [3]string{
+			"minecraft:red_mushroom_block",
+			"minecraft:brown_mushroom_block",
+			"minecraft:mushroom_stem",
+		}
+		mushroomNameToIdx := map[string]uint8{
+			mushroomNames[0]: 1,
+			mushroomNames[1]: 2,
+			mushroomNames[2]: 3,
+		}
+
+		for id := 0; id < totalBlockStates; id++ {
+			st := stateByIDTable[id]
+			if st.Name == "" {
+				continue
+			}
+			var fl uint16
+			switch st.Name {
+			case "minecraft:vine":
+				fl |= treeFlagVine
+			case "minecraft:water":
+				fl |= treeFlagWaterFluid
+				if st.Properties["level"] == "0" {
+					fl |= treeFlagWaterSource
+				}
+			case "minecraft:kelp":
+				fl |= treeFlagWaterFluid | treeFlagKelp
+			case "minecraft:kelp_plant":
+				fl |= treeFlagWaterFluid | treeFlagKelpPlant
+			case "minecraft:seagrass", "minecraft:tall_seagrass", "minecraft:bubble_column":
+				fl |= treeFlagWaterFluid
+			case "minecraft:glow_lichen":
+				fl |= treeFlagGlowLichen
+				if st.Properties["waterlogged"] == "true" {
+					fl |= treeFlagGlowLichenWaterlogged
+				}
+				if uint16(id) < treeStateGlowLichenMin {
+					treeStateGlowLichenMin = uint16(id)
+				}
+				if uint16(id) > treeStateGlowLichenMax {
+					treeStateGlowLichenMax = uint16(id)
+				}
+			case "minecraft:pale_moss_carpet":
+				fl |= treeFlagEdgeCare
+				bIdx := uint16(0)
+				if st.Properties["bottom"] == "true" {
+					bIdx = 1
+				}
+				n := paleMossSideCode(st.Properties["north"])
+				e := paleMossSideCode(st.Properties["east"])
+				s := paleMossSideCode(st.Properties["south"])
+				w := paleMossSideCode(st.Properties["west"])
+				treePaleMossTable[bIdx][n][e][s][w] = uint16(id)
+				treePaleMossTableReady = true
+				treePaleMossProps[id] = 1 | (bIdx << 1) | (uint16(n) << 2) | (uint16(e) << 4) | (uint16(s) << 6) | (uint16(w) << 8)
+			case "minecraft:pale_hanging_moss":
+				fl |= treeFlagEdgeCare | treeFlagPaleHangingMoss
+			}
+
+			if len(st.Properties) > 0 {
+				if st.Properties["persistent"] == "true" {
+					fl |= treeFlagPersistentLeaf
+				}
+				if wl, hasWL := st.Properties["waterlogged"]; hasWL {
+					fl |= treeFlagHasWaterlogged
+					if wl == "true" {
+						fl |= treeFlagWaterFluid
+					}
+					merged := make(map[string]string, len(st.Properties))
+					for k, v := range st.Properties {
+						merged[k] = v
+					}
+					var pair [2]uint16
+					merged["waterlogged"] = "false"
+					if rid, ok := nameToStateID(st.Name, merged); ok {
+						pair[0] = rid
+					} else {
+						pair[0] = uint16(id)
+					}
+					merged["waterlogged"] = "true"
+					if rid, ok := nameToStateID(st.Name, merged); ok {
+						pair[1] = rid
+					} else {
+						pair[1] = uint16(id)
+					}
+					treeWaterlogVariants = append(treeWaterlogVariants, pair)
+					treeWaterlogIdx[id] = uint16(len(treeWaterlogVariants))
+				}
+				if distStr, hasDist := st.Properties["distance"]; hasDist {
+					if d, err := strconv.Atoi(distStr); err == nil && d >= 1 && d <= 7 {
+						treeLeafStoredDist[id] = uint8(d)
+						merged := make(map[string]string, len(st.Properties))
+						for k, v := range st.Properties {
+							merged[k] = v
+						}
+						var variants [8]uint16
+						for dv := 1; dv <= 7; dv++ {
+							merged["distance"] = strconv.Itoa(dv)
+							if rid, ok := nameToStateID(st.Name, merged); ok {
+								variants[dv] = rid
+							}
+						}
+						treeLeafDistVariants = append(treeLeafDistVariants, variants)
+						treeLeafStateIdx[id] = uint16(len(treeLeafDistVariants))
+					}
+				}
+				if _, hasAxis := st.Properties["axis"]; hasAxis {
+					fl |= treeFlagHasAxis
+					merged := make(map[string]string, len(st.Properties))
+					for k, v := range st.Properties {
+						merged[k] = v
+					}
+					var axes [3]uint16
+					for ai, av := range [3]string{"x", "y", "z"} {
+						merged["axis"] = av
+						if rid, ok := nameToStateID(st.Name, merged); ok {
+							axes[ai] = rid
+						} else {
+							axes[ai] = uint16(id)
+						}
+					}
+					treeAxisVariants = append(treeAxisVariants, axes)
+					treeAxisIdx[id] = uint16(len(treeAxisVariants))
+				}
+				if half, hasHalf := st.Properties["half"]; hasHalf {
+					if half == "lower" || half == "upper" {
+						fl |= treeFlagEdgeCare
+					}
+					if half == "lower" {
+						merged := make(map[string]string, len(st.Properties))
+						for k, v := range st.Properties {
+							merged[k] = v
+						}
+						merged["half"] = "upper"
+						if rid, ok := nameToStateID(st.Name, merged); ok {
+							treeDoublePlantUpper[id] = rid
+						}
+					}
+				}
+				if mIdx := mushroomNameToIdx[st.Name]; mIdx != 0 {
+					var bits uint8
+					if st.Properties["down"] == "true" {
+						bits |= 1
+					}
+					if st.Properties["up"] == "true" {
+						bits |= 2
+					}
+					treeMushroomBlockIdx[id] = mIdx
+					treeMushroomBaseBits[id] = bits
+					mask := bits
+					if st.Properties["west"] == "true" {
+						mask |= 4
+					}
+					if st.Properties["east"] == "true" {
+						mask |= 8
+					}
+					if st.Properties["north"] == "true" {
+						mask |= 16
+					}
+					if st.Properties["south"] == "true" {
+						mask |= 32
+					}
+					treeMushroomFaceTable[mIdx][mask] = uint16(id)
+				}
+			}
+			treeStaticFlags[id] = fl
+		}
+
+		// Constant block-state IDs used across decorators and vegetation features.
+		vE, okE := nameToStateID("minecraft:vine", map[string]string{"east": "true", "north": "false", "south": "false", "up": "false", "west": "false"})
+		vW, okW := nameToStateID("minecraft:vine", map[string]string{"east": "false", "north": "false", "south": "false", "up": "false", "west": "true"})
+		vN, okN := nameToStateID("minecraft:vine", map[string]string{"east": "false", "north": "true", "south": "false", "up": "false", "west": "false"})
+		vS, okS := nameToStateID("minecraft:vine", map[string]string{"east": "false", "north": "false", "south": "true", "up": "false", "west": "false"})
+		treeStateVineEast, treeStateVineWest, treeStateVineNorth, treeStateVineSouth = vE, vW, vN, vS
+		treeStateVineOK = okE && okW && okN && okS
+
+		treeStateBeeNestSouth, treeStateBeeNestOK = nameToStateID("minecraft:bee_nest", map[string]string{"facing": "south", "honey_level": "0"})
+
+		cocoaOK := true
+		for di, facing := range [4]string{"north", "east", "south", "west"} {
+			for age := 0; age < 3; age++ {
+				id, ok := nameToStateID("minecraft:cocoa", map[string]string{"age": strconv.Itoa(age), "facing": facing})
+				if !ok {
+					cocoaOK = false
+				}
+				treeStateCocoa[di][age] = id
+			}
+		}
+		treeStateCocoaOK = cocoaOK
+
+		treeStateCreakingHeart, treeStateCreakingOK = nameToStateID("minecraft:creaking_heart", map[string]string{
+			"axis":                 "y",
+			"creaking_heart_state": "dormant",
+			"natural":              "true",
+		})
+
+		pb, okPB := nameToStateID("minecraft:pale_hanging_moss", map[string]string{"tip": "false"})
+		pt, okPT := nameToStateID("minecraft:pale_hanging_moss", map[string]string{"tip": "true"})
+		treeStatePaleHangBody, treeStatePaleHangTip = pb, pt
+		treeStatePaleHangOK = okPB && okPT
+
+		treeStateKelpPlant, treeStateKelpPlantOK = nameToStateID("minecraft:kelp_plant", nil)
+		for age := 0; age < len(treeStateKelpHead); age++ {
+			if id, ok := nameToStateID("minecraft:kelp", map[string]string{"age": strconv.Itoa(age)}); ok {
+				treeStateKelpHead[age] = id
+			}
+		}
+
+		treeStateSeagrass, treeStateSeagrassOK = nameToStateID("minecraft:seagrass", nil)
+		lo, okLo := nameToStateID("minecraft:tall_seagrass", map[string]string{"half": "lower"})
+		hi, okHi := nameToStateID("minecraft:tall_seagrass", map[string]string{"half": "upper"})
+		treeStateTallSeagrassLo, treeStateTallSeagrassHi = lo, hi
+		treeStateTallSeagrassOK = okLo && okHi
+
+		for p := 1; p <= 4; p++ {
+			if id, ok := nameToStateID("minecraft:sea_pickle", map[string]string{"pickles": strconv.Itoa(p), "waterlogged": "true"}); ok {
+				treeStateSeaPickle[p] = id
+			}
+		}
+
+		treeStatePodzol, treeStatePodzolOK = nameToStateID("minecraft:podzol", nil)
+		treeStateBambooStalk, _ = nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "none", "stage": "0"})
+		treeStateBambooTopLarge, _ = nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "large", "stage": "1"})
+		treeStateBambooMidLarge, _ = nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "large", "stage": "0"})
+		treeStateBambooSmall, _ = nameToStateID("minecraft:bamboo", map[string]string{"age": "1", "leaves": "small", "stage": "0"})
+	})
+}
+
+type compiledStateProviderKind uint8
+
+const (
+	cspFallback compiledStateProviderKind = iota
+	cspSimple
+	cspWeighted
+	cspRuleBased
+)
+
+type compiledWeightedEntry struct {
+	weight  int
+	stateID uint16
+}
+
+type compiledRuleEntry struct {
+	predicate json.RawMessage
+	then      *compiledStateProvider
+}
+
+type compiledStateProvider struct {
+	kind        compiledStateProviderKind
+	spec        worldgen.StateProviderSpec
+	simpleID    uint16
+	weighted    []compiledWeightedEntry
+	totalWeight int
+	rules       []compiledRuleEntry
+	fallback    *compiledStateProvider
+}
+
+type compiledMangroveRootPlacer struct {
+	typ              string
+	trunkOffsetY     worldgen.NestedIntProvider
+	hasTrunkOffset   bool
+	maxRootWidth     int
+	maxRootLength    int
+	randomSkewChance float32
+	canGrowThrough   *[totalBlockStates]bool
+	muddyRootsIn     *[totalBlockStates]bool
+	rootProv         *compiledStateProvider
+	muddyProv        *compiledStateProvider
+	hasAbove         bool
+	aboveProv        *compiledStateProvider
+	aboveChance      float32
+	parseErr         error
+	fullCompileErr   error
+	fullCompiled     bool
+	compileOnceMu    sync.Mutex
+}
+
+type treeFeatureCache struct {
+	set      *worldgen.FeatureSet
+	tagFlags [totalBlockStates]uint16
+
+	provMu    sync.RWMutex
+	provCache map[string]*compiledStateProvider
+
+	blockListMu    sync.RWMutex
+	blockListCache map[string]*[totalBlockStates]bool
+
+	mangroveMu    sync.RWMutex
+	mangroveCache map[string]*compiledMangroveRootPlacer
+
+	coralBlocksOnce sync.Once
+	coralBlockIDs   []uint16
+	coralIDs        []uint16
+	wallCoralIDs    [4][]uint16 // [north, east, south, west]
+}
+
+var (
+	defaultTreeFeatureCache atomic.Pointer[treeFeatureCache]
+	treeFeatureCacheMu      sync.RWMutex
+	treeFeatureCaches       = map[*worldgen.FeatureSet]*treeFeatureCache{}
+)
+
+func getTreeFeatureCache(set *worldgen.FeatureSet) *treeFeatureCache {
+	initTreeStaticTables()
+	if cur := defaultTreeFeatureCache.Load(); cur != nil && cur.set == set {
+		return cur
+	}
+	treeFeatureCacheMu.RLock()
+	c := treeFeatureCaches[set]
+	treeFeatureCacheMu.RUnlock()
+	if c != nil {
+		return c
+	}
+
+	built := &treeFeatureCache{
+		set:            set,
+		provCache:      make(map[string]*compiledStateProvider, 64),
+		blockListCache: make(map[string]*[totalBlockStates]bool, 16),
+		mangroveCache:  make(map[string]*compiledMangroveRootPlacer, 4),
+	}
+	if set != nil {
+		tagSpecs := [...]struct {
+			name string
+			bit  uint16
+		}{
+			{"minecraft:leaves", tfLeaf},
+			{"minecraft:replaceable_by_trees", tfReplaceableByTrees},
+			{"minecraft:logs", tfLog},
+			{"minecraft:replaceable_by_mushrooms", tfReplaceableByMushrooms},
+			{"minecraft:cannot_support_kelp", tfCannotSupportKelp},
+			{"minecraft:cannot_support_seagrass", tfCannotSupportSeagrass},
+			{"minecraft:supports_bamboo", tfSupportsBamboo},
+			{"minecraft:beneath_bamboo_podzol_replaceable", tfBeneathBambooPodzol},
+			{"minecraft:supports_vegetation", tfSupportsVegetation},
+			{"minecraft:supports_mangrove_propagule", tfSupportsMangrovePropagule},
+			{"minecraft:replaceable", tfReplaceable},
+			{"minecraft:corals", tfCorals},
+		}
+		for _, ts := range tagSpecs {
+			if tbl := getBlockTagStateTable(set, ts.name); tbl != nil {
+				for id := 0; id < totalBlockStates; id++ {
+					if tbl[id] {
+						built.tagFlags[id] |= ts.bit
+					}
+				}
+			}
+		}
+	}
+
+	treeFeatureCacheMu.Lock()
+	if existing := treeFeatureCaches[set]; existing != nil {
+		treeFeatureCacheMu.Unlock()
+		return existing
+	}
+	treeFeatureCaches[set] = built
+	treeFeatureCacheMu.Unlock()
+	defaultTreeFeatureCache.CompareAndSwap(nil, built)
+	return built
+}
+
+func (c *treeFeatureCache) initCorals() {
+	c.coralBlocksOnce.Do(func() {
+		if c.set == nil {
+			return
+		}
+		for _, name := range flattenBlockTag(c.set, "minecraft:coral_blocks", nil) {
+			if id, ok := nameToStateID(name, nil); ok {
+				c.coralBlockIDs = append(c.coralBlockIDs, id)
+			} else {
+				c.coralBlockIDs = append(c.coralBlockIDs, 0)
+			}
+		}
+		for _, name := range flattenBlockTag(c.set, "minecraft:corals", nil) {
+			if id, ok := nameToStateID(name, nil); ok {
+				c.coralIDs = append(c.coralIDs, id)
+			} else {
+				c.coralIDs = append(c.coralIDs, 0)
+			}
+		}
+		wallNames := flattenBlockTag(c.set, "minecraft:wall_corals", nil)
+		facings := [4]string{"north", "east", "south", "west"}
+		for fi, f := range facings {
+			ids := make([]uint16, len(wallNames))
+			for i, name := range wallNames {
+				if id, ok := nameToStateID(name, map[string]string{"facing": f, "waterlogged": "true"}); ok {
+					ids[i] = id
+				}
+			}
+			c.wallCoralIDs[fi] = ids
+		}
+	})
+}
+
+func (c *treeFeatureCache) compileStateProviderSpec(spec worldgen.StateProviderSpec) *compiledStateProvider {
+	switch spec.Type {
+	case "simple":
+		if id, ok := nameToStateID(spec.State.Name, spec.State.Properties); ok {
+			return &compiledStateProvider{kind: cspSimple, spec: spec, simpleID: id}
+		}
+	case "weighted":
+		total := 0
+		entries := make([]compiledWeightedEntry, 0, len(spec.Entries))
+		allOK := true
+		for _, e := range spec.Entries {
+			id, ok := nameToStateID(e.State.Name, e.State.Properties)
+			if !ok {
+				allOK = false
+				break
+			}
+			total += e.Weight
+			entries = append(entries, compiledWeightedEntry{weight: e.Weight, stateID: id})
+		}
+		if allOK && total > 0 {
+			return &compiledStateProvider{kind: cspWeighted, spec: spec, weighted: entries, totalWeight: total}
+		}
+	case "rule_based":
+		rules := make([]compiledRuleEntry, len(spec.Rules))
+		allOK := true
+		for i, rule := range spec.Rules {
+			thenP, err := c.getCompiledStateProvider(rule.Then)
+			if err != nil {
+				allOK = false
+				break
+			}
+			rules[i] = compiledRuleEntry{predicate: rule.Predicate, then: thenP}
+		}
+		if allOK {
+			var fb *compiledStateProvider
+			if spec.Fallback != nil {
+				fb = c.compileStateProviderSpec(*spec.Fallback)
+			}
+			return &compiledStateProvider{kind: cspRuleBased, spec: spec, rules: rules, fallback: fb}
+		}
+	}
+	return &compiledStateProvider{kind: cspFallback, spec: spec}
+}
+
+func (c *treeFeatureCache) getCompiledStateProvider(raw json.RawMessage) (*compiledStateProvider, error) {
+	key := string(raw)
+	c.provMu.RLock()
+	if p, ok := c.provCache[key]; ok {
+		c.provMu.RUnlock()
+		return p, nil
+	}
+	c.provMu.RUnlock()
+
+	spec, err := c.set.StateProvider(raw)
+	if err != nil {
+		return nil, err
+	}
+	p := c.compileStateProviderSpec(spec)
+	c.provMu.Lock()
+	if existing, ok := c.provCache[key]; ok {
+		c.provMu.Unlock()
+		return existing, nil
+	}
+	c.provCache[key] = p
+	c.provMu.Unlock()
+	return p, nil
+}
+
+func (c *treeFeatureCache) getBlockListOrTagTable(raw json.RawMessage) (*[totalBlockStates]bool, error) {
+	key := string(raw)
+	c.blockListMu.RLock()
+	if tbl, ok := c.blockListCache[key]; ok {
+		c.blockListMu.RUnlock()
+		return tbl, nil
+	}
+	c.blockListMu.RUnlock()
+
+	entries, err := parseBlockListOrTag(raw)
+	if err != nil {
+		return nil, err
+	}
+	stateByIDOnce.Do(buildStateTable)
+	tbl := new([totalBlockStates]bool)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry, "#") {
+			if tagTbl := getBlockTagStateTable(c.set, entry); tagTbl != nil {
+				for id := 0; id < totalBlockStates; id++ {
+					if tagTbl[id] {
+						tbl[id] = true
+					}
+				}
+			}
+		} else {
+			for _, id := range idsByName[entry] {
+				if int(id) < totalBlockStates {
+					tbl[id] = true
+				}
+			}
+		}
+	}
+	c.blockListMu.Lock()
+	if existing, ok := c.blockListCache[key]; ok {
+		c.blockListMu.Unlock()
+		return existing, nil
+	}
+	c.blockListCache[key] = tbl
+	c.blockListMu.Unlock()
+	return tbl, nil
+}
+
+func (c *treeFeatureCache) getMangroveRootPlacer(raw json.RawMessage) (*compiledMangroveRootPlacer, error) {
+	key := string(raw)
+	c.mangroveMu.RLock()
+	if m, ok := c.mangroveCache[key]; ok {
+		c.mangroveMu.RUnlock()
+		return m, m.parseErr
+	}
+	c.mangroveMu.RUnlock()
+
+	var cfg mangroveRootPlacerConfig
+	m := &compiledMangroveRootPlacer{}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		m.parseErr = err
+		return nil, err
+	}
+	m.typ = cfg.Type
+	m.maxRootWidth = cfg.MangroveRootPlacement.MaxRootWidth
+	m.maxRootLength = cfg.MangroveRootPlacement.MaxRootLength
+	m.randomSkewChance = cfg.MangroveRootPlacement.RandomSkewChance
+	if len(cfg.TrunkOffsetY) > 0 {
+		var dummy worldgen.TreeTrunkPlacer
+		dummy.Fields = map[string]json.RawMessage{"trunk_offset_y": cfg.TrunkOffsetY}
+		if prov, ok, err := dummy.Provider("trunk_offset_y"); err == nil && ok {
+			m.trunkOffsetY = prov
+			m.hasTrunkOffset = true
+		}
+	}
+	if cfg.Type == "minecraft:mangrove_root_placer" {
+		if tbl, err := c.getBlockListOrTagTable(cfg.MangroveRootPlacement.CanGrowThrough); err == nil {
+			m.canGrowThrough = tbl
+		} else {
+			m.fullCompileErr = err
+		}
+		if m.fullCompileErr == nil {
+			if tbl, err := c.getBlockListOrTagTable(cfg.MangroveRootPlacement.MuddyRootsIn); err == nil {
+				m.muddyRootsIn = tbl
+			} else {
+				m.fullCompileErr = err
+			}
+		}
+		if m.fullCompileErr == nil {
+			if p, err := c.getCompiledStateProvider(cfg.RootProvider); err == nil {
+				m.rootProv = p
+			} else {
+				m.fullCompileErr = err
+			}
+		}
+		if m.fullCompileErr == nil {
+			if p, err := c.getCompiledStateProvider(cfg.MangroveRootPlacement.MuddyRootsProvider); err == nil {
+				m.muddyProv = p
+			} else {
+				m.fullCompileErr = err
+			}
+		}
+		if m.fullCompileErr == nil && cfg.AboveRootPlacement != nil {
+			m.hasAbove = true
+			m.aboveChance = cfg.AboveRootPlacement.AboveRootPlacementChance
+			if p, err := c.getCompiledStateProvider(cfg.AboveRootPlacement.AboveRootProvider); err == nil {
+				m.aboveProv = p
+			} else {
+				m.fullCompileErr = err
+			}
+		}
+		m.fullCompiled = true
+	}
+
+	c.mangroveMu.Lock()
+	if existing, ok := c.mangroveCache[key]; ok {
+		c.mangroveMu.Unlock()
+		return existing, existing.parseErr
+	}
+	c.mangroveCache[key] = m
+	c.mangroveMu.Unlock()
+	return m, nil
+}
+
+func (r *decorationRegion) sampleCompiledStateProvider(set *worldgen.FeatureSet, p *compiledStateProvider, random worldgen.RandomSource, position worldgen.FeaturePosition) (uint16, error) {
+	switch p.kind {
+	case cspSimple:
+		return p.simpleID, nil
+	case cspWeighted:
+		roll := int(random.NextIntN(int32(p.totalWeight)))
+		for _, e := range p.weighted {
+			if roll < e.weight {
+				return e.stateID, nil
+			}
+			roll -= e.weight
+		}
+		return 0, fmt.Errorf("world: state provider %q produced no state", p.spec.Type)
+	default:
+		state, ok, err := r.sampleOptionalCompiledStateProvider(set, p, random, position)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return r.getBlock(position.X, position.Y, position.Z), nil
+		}
+		return state, nil
+	}
+}
+
+func (r *decorationRegion) sampleOptionalCompiledStateProvider(set *worldgen.FeatureSet, p *compiledStateProvider, random worldgen.RandomSource, position worldgen.FeaturePosition) (uint16, bool, error) {
+	switch p.kind {
+	case cspSimple:
+		return p.simpleID, true, nil
+	case cspWeighted:
+		roll := int(random.NextIntN(int32(p.totalWeight)))
+		for _, e := range p.weighted {
+			if roll < e.weight {
+				return e.stateID, true, nil
+			}
+			roll -= e.weight
+		}
+		return 0, false, fmt.Errorf("world: state provider %q produced no state", p.spec.Type)
+	case cspRuleBased:
+		for _, rule := range p.rules {
+			matched, err := r.testBlockPredicate(set, rule.predicate, position)
+			if err != nil {
+				return 0, false, err
+			}
+			if !matched {
+				continue
+			}
+			state, err := r.sampleCompiledStateProvider(set, rule.then, random, position)
+			return state, err == nil, err
+		}
+		if p.fallback != nil {
+			state, err := r.sampleCompiledStateProvider(set, p.fallback, random, position)
+			return state, err == nil, err
+		}
+		return 0, false, nil
+	default:
+		return r.sampleOptionalStateProvider(set, p.spec, random, position)
+	}
+}
 
 // Tree placement through the region. Every loop bound, draw and test below was read
 // from javap -p -c output against versions/26.1.2/server-26.1.2.jar for TreeFeature,
@@ -68,14 +810,27 @@ type treePlacer struct {
 	set    *worldgen.FeatureSet
 	random worldgen.RandomSource
 	config worldgen.TreeFeatureConfig
+	tags   *treeFeatureCache
 
 	// placements records what this tree wrote, in write order. TreeDecorator.Context
 	// rebuilds its logs and leaves lists from exactly this, and both AlterGround-
 	// Decorator and BeehiveDecorator read y values out of the lists.
 	placements    []treePlacement
 	decorations   []pos3
+	attachments   []trunkAttachment
+	fancyCoords   []fancyFoliageCoord
 	leafPositions map[[3]int]bool
 	isFallenTree  bool
+
+	// Cached compiled state providers and per-tree placer parameters.
+	trunkProv         *compiledStateProvider
+	foliageProv       *compiledStateProvider
+	belowTrunkProv    *compiledStateProvider
+	growThroughTbl    *[totalBlockStates]bool
+	growThroughLoaded bool
+	cherryWideBottom  float32
+	cherryCornerHole  float32
+	cherryHolesLoaded bool
 
 	// trunkHeight, foliageHeight and foliageRadius are sampled in that order by
 	// TreeFeature.doPlace; the per-attachment offset comes after them, drawn once
@@ -89,6 +844,92 @@ type treePlacer struct {
 	foliageHeight      int
 	foliageRadius      int
 	heightAboveFoliage int // doPlace's (trunkHeight - foliageHeight), the foliageRadius argument
+}
+
+var treePlacerPool = sync.Pool{
+	New: func() any {
+		return &treePlacer{
+			placements:  make([]treePlacement, 0, 256),
+			decorations: make([]pos3, 0, 32),
+			attachments: make([]trunkAttachment, 0, 16),
+			fancyCoords: make([]fancyFoliageCoord, 0, 16),
+		}
+	},
+}
+
+func acquireTreePlacer(r *decorationRegion, set *worldgen.FeatureSet, random worldgen.RandomSource, config worldgen.TreeFeatureConfig) *treePlacer {
+	p := treePlacerPool.Get().(*treePlacer)
+	p.r = r
+	p.set = set
+	p.random = random
+	p.config = config
+	p.tags = getTreeFeatureCache(set)
+	p.placements = p.placements[:0]
+	p.decorations = p.decorations[:0]
+	p.attachments = p.attachments[:0]
+	p.fancyCoords = p.fancyCoords[:0]
+	if p.leafPositions != nil {
+		clear(p.leafPositions)
+	}
+	p.isFallenTree = false
+	p.trunkProv = nil
+	p.foliageProv = nil
+	p.belowTrunkProv = nil
+	p.growThroughTbl = nil
+	p.growThroughLoaded = false
+	p.cherryWideBottom = 0
+	p.cherryCornerHole = 0
+	p.cherryHolesLoaded = false
+	p.trunkHeight = 0
+	p.foliageHeight = 0
+	p.foliageRadius = 0
+	p.heightAboveFoliage = 0
+	return p
+}
+
+func releaseTreePlacer(p *treePlacer) {
+	if cap(p.placements) > 4096 {
+		p.placements = make([]treePlacement, 0, 256)
+	} else {
+		p.placements = p.placements[:0]
+	}
+	if cap(p.decorations) > 1024 {
+		p.decorations = make([]pos3, 0, 32)
+	} else {
+		p.decorations = p.decorations[:0]
+	}
+	if cap(p.attachments) > 256 {
+		p.attachments = make([]trunkAttachment, 0, 16)
+	} else {
+		p.attachments = p.attachments[:0]
+	}
+	if cap(p.fancyCoords) > 256 {
+		p.fancyCoords = make([]fancyFoliageCoord, 0, 16)
+	} else {
+		p.fancyCoords = p.fancyCoords[:0]
+	}
+	if len(p.leafPositions) > 1024 {
+		p.leafPositions = nil
+	} else if p.leafPositions != nil {
+		clear(p.leafPositions)
+	}
+	p.r = nil
+	p.set = nil
+	p.random = nil
+	p.config = worldgen.TreeFeatureConfig{}
+	p.tags = nil
+	p.trunkProv = nil
+	p.foliageProv = nil
+	p.belowTrunkProv = nil
+	p.growThroughTbl = nil
+	treePlacerPool.Put(p)
+}
+
+func (t *treePlacer) ensureTags() *treeFeatureCache {
+	if t.tags == nil {
+		t.tags = getTreeFeatureCache(t.set)
+	}
+	return t.tags
 }
 
 // sampleHeights performs doPlace's sampling preamble, in doPlace's order, before a
@@ -190,13 +1031,16 @@ func (t *treePlacer) trunkHeightFromPlacer() (int, error) {
 	// bound still consumes a draw; skipping it here would desynchronise every
 	// later position in the feature.
 	height := base
-	for _, field := range []string{"height_rand_a", "height_rand_b"} {
-		bound, ok := t.config.TrunkPlacer.Scalar(field)
-		if !ok {
-			return 0, fmt.Errorf("world: %q has no scalar %s", t.config.TrunkPlacer.Type, field)
-		}
-		height += int(t.random.NextIntN(int32(bound + 1)))
+	boundA, ok := t.config.TrunkPlacer.Scalar("height_rand_a")
+	if !ok {
+		return 0, fmt.Errorf("world: %q has no scalar height_rand_a", t.config.TrunkPlacer.Type)
 	}
+	height += int(t.random.NextIntN(int32(boundA + 1)))
+	boundB, ok := t.config.TrunkPlacer.Scalar("height_rand_b")
+	if !ok {
+		return 0, fmt.Errorf("world: %q has no scalar height_rand_b", t.config.TrunkPlacer.Type)
+	}
+	height += int(t.random.NextIntN(int32(boundB + 1)))
 	return height, nil
 }
 
@@ -232,23 +1076,17 @@ func (t *treePlacer) validTreePos(x, y, z int) bool {
 	if isAirState(id) {
 		return true
 	}
-	name, ok := stateByID(id)
-	if !ok {
-		return false
-	}
-	return flattenBlockTagContains(t.set, "minecraft:leaves", name.Name) ||
-		flattenBlockTagContains(t.set, "minecraft:replaceable_by_trees", name.Name)
+	tags := t.ensureTags()
+	return int(id) < totalBlockStates && tags.tagFlags[id]&(tfLeaf|tfReplaceableByTrees) != 0
 }
 
 // isPersistentLeaf is the guard tryPlaceLeaf tests first. getValueOrElse on a block
 // without the property yields false, so ordinary terrain is never "persistent" and
 // only persistent leaves are protected.
 func (t *treePlacer) isPersistentLeaf(x, y, z int) bool {
-	name, ok := stateByID(t.stateAt(x, y, z))
-	if !ok {
-		return false
-	}
-	return name.Properties["persistent"] == "true"
+	initTreeStaticTables()
+	id := t.stateAt(x, y, z)
+	return int(id) < totalBlockStates && treeStaticFlags[id]&treeFlagPersistentLeaf != 0
 }
 
 // placeLeaf is FoliagePlacer.tryPlaceLeaf.
@@ -262,46 +1100,53 @@ func (t *treePlacer) placeLeaf(x, y, z int, skip drawFreeCell) (bool, error) {
 	if skip != cellIsPlaceable {
 		return false, nil
 	}
-	if t.isPersistentLeaf(x, y, z) {
+	tags := t.ensureTags()
+	existing := t.stateAt(x, y, z)
+	if int(existing) < totalBlockStates {
+		if treeStaticFlags[existing]&treeFlagPersistentLeaf != 0 {
+			return false, nil
+		}
+		if !isAirState(existing) && tags.tagFlags[existing]&(tfLeaf|tfReplaceableByTrees) == 0 {
+			return false, nil
+		}
+	} else if !isAirState(existing) {
 		return false, nil
 	}
-	if !t.validTreePos(x, y, z) {
-		return false, nil
+	prov := t.foliageProv
+	if prov == nil {
+		var err error
+		prov, err = tags.getCompiledStateProvider(t.config.FoliageProvider.Raw)
+		if err != nil {
+			return false, err
+		}
+		t.foliageProv = prov
 	}
-	spec, err := t.set.StateProvider(t.config.FoliageProvider.Raw)
+	state, err := t.r.sampleCompiledStateProvider(t.set, prov, t.random, worldgen.FeaturePosition{X: x, Y: y, Z: z})
 	if err != nil {
 		return false, err
 	}
-	state, err := t.r.sampleStateProvider(t.set, spec, t.random, worldgen.FeaturePosition{X: x, Y: y, Z: z})
-	if err != nil {
-		return false, err
-	}
-	name, ok := stateByID(state)
-	if !ok {
+	if int(state) >= totalBlockStates || stateByIDTable[state].Name == "" {
 		return false, fmt.Errorf("world: foliage provider returned unknown state %d", state)
 	}
-	if _, hasWaterlogged := name.Properties["waterlogged"]; hasWaterlogged {
+	if treeStaticFlags[state]&treeFlagHasWaterlogged != 0 {
 		// isFluidAtPosition(FluidState::isSourceOfType(WATER)): source water only,
 		// so flowing water beside a canopy does not wet it.
-		wet := isWaterSourceState(t.stateAt(x, y, z))
-		merged := map[string]string{}
-		for k, v := range name.Properties {
-			merged[k] = v
-		}
-		if wet {
-			merged["waterlogged"] = "true"
-		} else {
-			merged["waterlogged"] = "false"
-		}
-		if resolved, ok := nameToStateID(name.Name, merged); ok {
-			state = resolved
+		wet := int(existing) < totalBlockStates && treeStaticFlags[existing]&treeFlagWaterSource != 0
+		if wi := treeWaterlogIdx[state]; wi != 0 {
+			if wet {
+				state = treeWaterlogVariants[wi-1][1]
+			} else {
+				state = treeWaterlogVariants[wi-1][0]
+			}
 		}
 	}
 	t.r.setBlock(x, y, z, state)
-	if t.leafPositions == nil {
-		t.leafPositions = make(map[[3]int]bool)
+	if t.config.FoliagePlacer.Type == "minecraft:cherry_foliage_placer" {
+		if t.leafPositions == nil {
+			t.leafPositions = make(map[[3]int]bool, 128)
+		}
+		t.leafPositions[[3]int{x, y, z}] = true
 	}
-	t.leafPositions[[3]int{x, y, z}] = true
 	// TreeFeature$1.set records every leaf it writes, whether or not the world
 	// accepted it, and BeehiveDecorator reads the first of them.
 	t.placements = append(t.placements, treePlacement{x: x, y: y, z: z})
@@ -429,16 +1274,21 @@ func (t *treePlacer) shouldSkipLocation(ax, y, az, radius int, doubleTrunk bool)
 		// Two tests: the far corner of the double-trunk square, then the circle.
 		return ax+az >= 7 || ax*ax+az*az > radius*radius
 	case "minecraft:cherry_foliage_placer":
-		wideBottom, _ := t.config.FoliagePlacer.Float("wide_bottom_layer_hole_chance")
-		cornerHole, _ := t.config.FoliagePlacer.Float("corner_hole_chance")
-		if y == -1 && (ax == radius || az == radius) && t.random.NextFloat() < float32(wideBottom) {
+		if !t.cherryHolesLoaded {
+			wideBottom, _ := t.config.FoliagePlacer.Float("wide_bottom_layer_hole_chance")
+			cornerHole, _ := t.config.FoliagePlacer.Float("corner_hole_chance")
+			t.cherryWideBottom = float32(wideBottom)
+			t.cherryCornerHole = float32(cornerHole)
+			t.cherryHolesLoaded = true
+		}
+		if y == -1 && (ax == radius || az == radius) && t.random.NextFloat() < t.cherryWideBottom {
 			return true
 		}
 		corner := ax == radius && az == radius
 		if radius > 2 {
-			return corner || (ax+az > radius*2-2 && t.random.NextFloat() < float32(cornerHole))
+			return corner || (ax+az > radius*2-2 && t.random.NextFloat() < t.cherryCornerHole)
 		}
-		return corner && t.random.NextFloat() < float32(cornerHole)
+		return corner && t.random.NextFloat() < t.cherryCornerHole
 	case "minecraft:dark_oak_foliage_placer":
 		// Two row rules and nothing else, both on folded coordinates against the
 		// row's own radius. The bottom row of a SINGLE trunk loses exactly its far
@@ -485,12 +1335,17 @@ func (t *treePlacer) placeBelowTrunk(x, y, z int) error {
 	if len(t.config.BelowTrunkProvider) == 0 {
 		return nil
 	}
-	spec, err := t.set.StateProvider(t.config.BelowTrunkProvider)
-	if err != nil {
-		return err
+	prov := t.belowTrunkProv
+	if prov == nil {
+		var err error
+		prov, err = t.ensureTags().getCompiledStateProvider(t.config.BelowTrunkProvider)
+		if err != nil {
+			return err
+		}
+		t.belowTrunkProv = prov
 	}
 	position := worldgen.FeaturePosition{X: x, Y: y, Z: z}
-	state, ok, err := t.r.sampleOptionalStateProvider(t.set, spec, t.random, position)
+	state, ok, err := t.r.sampleOptionalCompiledStateProvider(t.set, prov, t.random, position)
 	if err != nil {
 		return err
 	}
@@ -521,33 +1376,45 @@ func (t *treePlacer) placeLogWithAxis(x, y, z int, axis string) error {
 	return err
 }
 
+func stateWithAxisFast(state uint16, axis string) uint16 {
+	initTreeStaticTables()
+	if int(state) < totalBlockStates {
+		if ai := treeAxisIdx[state]; ai != 0 {
+			switch axis {
+			case "x":
+				return treeAxisVariants[ai-1][0]
+			case "y":
+				return treeAxisVariants[ai-1][1]
+			case "z":
+				return treeAxisVariants[ai-1][2]
+			}
+		}
+	}
+	return state
+}
+
 func (t *treePlacer) placeLogBoolWithAxis(x, y, z int, axis string) (bool, error) {
 	if !t.validTreePos(x, y, z) {
 		return false, nil
 	}
-	spec, err := t.set.StateProvider(t.config.TrunkProvider.Raw)
-	if err != nil {
-		return false, err
+	prov := t.trunkProv
+	if prov == nil {
+		var err error
+		prov, err = t.ensureTags().getCompiledStateProvider(t.config.TrunkProvider.Raw)
+		if err != nil {
+			return false, err
+		}
+		t.trunkProv = prov
 	}
-	state, err := t.r.sampleStateProvider(t.set, spec, t.random, worldgen.FeaturePosition{X: x, Y: y, Z: z})
+	state, err := t.r.sampleCompiledStateProvider(t.set, prov, t.random, worldgen.FeaturePosition{X: x, Y: y, Z: z})
 	if err != nil {
 		return false, err
 	}
 	if axis != "" {
-		name, ok := stateByID(state)
-		if !ok {
+		if int(state) >= totalBlockStates || stateByIDTable[state].Name == "" {
 			return false, fmt.Errorf("world: trunk provider returned unknown state %d", state)
 		}
-		if _, has := name.Properties["axis"]; has {
-			merged := map[string]string{}
-			for k, v := range name.Properties {
-				merged[k] = v
-			}
-			merged["axis"] = axis
-			if resolved, ok := nameToStateID(name.Name, merged); ok {
-				state = resolved
-			}
-		}
+		state = stateWithAxisFast(state, axis)
 	}
 	t.r.setBlock(x, y, z, state)
 	// The trunk placer's setter is the BiConsumer that fills Context's logs list, so
@@ -588,14 +1455,12 @@ func (t *treePlacer) supportsAllParts() error {
 		return &unmodelledPart{kind: "foliage_placer", name: t.config.FoliagePlacer.Type}
 	}
 	if len(t.config.RootPlacer) > 0 {
-		var head struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal(t.config.RootPlacer, &head); err != nil {
+		m, err := t.ensureTags().getMangroveRootPlacer(t.config.RootPlacer)
+		if err != nil {
 			return err
 		}
-		if head.Type != "minecraft:mangrove_root_placer" {
-			return &unmodelledPart{kind: "root_placer", name: head.Type}
+		if m.typ != "minecraft:mangrove_root_placer" {
+			return &unmodelledPart{kind: "root_placer", name: m.typ}
 		}
 	}
 	return nil
@@ -606,18 +1471,28 @@ func (t *treePlacer) supportsAllParts() error {
 // validTreePos, and the difference is visible on the second column of a mega tree
 // that overlaps a previous tree's leaves-turned-logs.
 func (t *treePlacer) isFree(x, y, z int) bool {
-	if t.validTreePos(x, y, z) {
+	id := t.stateAt(x, y, z)
+	if isAirState(id) {
+		return true
+	}
+	tags := t.ensureTags()
+	if int(id) < totalBlockStates && tags.tagFlags[id]&(tfLeaf|tfReplaceableByTrees|tfLog) != 0 {
 		return true
 	}
 	if t.config.TrunkPlacer.Type == "minecraft:upwards_branching_trunk_placer" {
-		if raw, ok := t.config.TrunkPlacer.Fields["can_grow_through"]; ok {
-			if list, err := parseBlockListOrTag(raw); err == nil && t.matchesBlockListOrTag(x, y, z, list) {
-				return true
+		if !t.growThroughLoaded {
+			t.growThroughLoaded = true
+			if raw, ok := t.config.TrunkPlacer.Fields["can_grow_through"]; ok {
+				if tbl, err := tags.getBlockListOrTagTable(raw); err == nil {
+					t.growThroughTbl = tbl
+				}
 			}
 		}
+		if t.growThroughTbl != nil && int(id) < totalBlockStates && t.growThroughTbl[id] {
+			return true
+		}
 	}
-	name, ok := stateByID(t.stateAt(x, y, z))
-	return ok && flattenBlockTagContains(t.set, "minecraft:logs", name.Name)
+	return false
 }
 
 // placeLogIfFreeAt is TrunkPlacer.placeLogIfFree, the gate GiantTrunkPlacer uses.
@@ -650,7 +1525,8 @@ func (t *treePlacer) placeTrunk(x, y, z int) error {
 		}
 		// StraightTrunkPlacer returns one attachment at pos.above(height) with
 		// radius offset 0 and doubleTrunk false, and consumes no draws.
-		attachments = []trunkAttachment{{x: x, y: y + t.trunkHeight, z: z}}
+		attachments = append(t.attachments[:0], trunkAttachment{x: x, y: y + t.trunkHeight, z: z})
+		t.attachments = attachments
 	case "minecraft:giant_trunk_placer":
 		var err error
 		attachments, err = t.placeGiantTrunk(x, y, z)
@@ -720,7 +1596,11 @@ func (t *treePlacer) placeTrunk(x, y, z int) error {
 // darkOakDirections is Direction.Plane.HORIZONTAL in iteration order - NORTH, EAST,
 // SOUTH, WEST - the order Util.getRandom indexes with nextInt(4). Each entry is the
 // (stepX, stepZ) the trunk drifts by.
-var darkOakDirections = [][2]int{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}
+var darkOakDirections = [4][2]int{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}
+
+var tree2x2Corners = [4][2]int{{0, 0}, {1, 0}, {0, 1}, {1, 1}}
+
+var giantTrunkExtraCorners = [3][2]int{{1, 0}, {1, 1}, {0, 1}}
 
 // placeDarkOakTrunk is DarkOakTrunkPlacer.placeTrunk: a 2x2 column that leans by at
 // most two cells near the top, a canopy on the drifted crown, and one branch per cell
@@ -736,8 +1616,7 @@ var darkOakDirections = [][2]int{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}
 //     crown attachment sits at the drifted one and at topY = y + height - 1, i.e. on
 //     the topmost trunk cell rather than above it.
 func (t *treePlacer) placeDarkOakTrunk(x, y, z int) ([]trunkAttachment, error) {
-	corners := [][2]int{{0, 0}, {1, 0}, {0, 1}, {1, 1}}
-	for _, c := range corners {
+	for _, c := range tree2x2Corners {
 		if err := t.placeBelowTrunk(x+c[0], y-1, z+c[1]); err != nil {
 			return nil, err
 		}
@@ -760,14 +1639,14 @@ func (t *treePlacer) placeDarkOakTrunk(x, y, z int) ([]trunkAttachment, error) {
 			// blocked row still moves the column - the lean survives its gaps.
 			continue
 		}
-		for _, c := range corners {
+		for _, c := range tree2x2Corners {
 			if err := t.placeLogAt(curX+c[0], y+row, curZ+c[1]); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	attachments := []trunkAttachment{{x: curX, y: topY, z: curZ, doubleTrunk: true}}
+	attachments := append(t.attachments[:0], trunkAttachment{x: curX, y: topY, z: curZ, doubleTrunk: true})
 	for dx := -1; dx <= 2; dx++ {
 		for dz := -1; dz <= 2; dz++ {
 			if dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1 {
@@ -785,6 +1664,7 @@ func (t *treePlacer) placeDarkOakTrunk(x, y, z int) ([]trunkAttachment, error) {
 			attachments = append(attachments, trunkAttachment{x: x + dx, y: topY, z: z + dz})
 		}
 	}
+	t.attachments = attachments
 	return attachments, nil
 }
 
@@ -796,8 +1676,8 @@ func (t *treePlacer) isAirOrLeaves(x, y, z int) bool {
 	if isAirState(id) {
 		return true
 	}
-	name, ok := stateByID(id)
-	return ok && flattenBlockTagContains(t.set, "minecraft:leaves", name.Name)
+	tags := t.ensureTags()
+	return int(id) < totalBlockStates && tags.tagFlags[id]&tfLeaf != 0
 }
 
 // fancyFoliageCoord is FancyTrunkPlacer.FoliageCoords: an attachment plus the y of
@@ -829,7 +1709,7 @@ func (t *treePlacer) placeFancyTrunk(x, y, z int) ([]trunkAttachment, error) {
 	limbs := min(1, floorFloat64(1.382+math.Pow(float64(cluster)/clusterDensity, 2.0)))
 	limit := y + top
 
-	coords := []fancyFoliageCoord{{at: trunkAttachment{x: x, y: y + cluster - 5, z: z}, branchBase: limit}}
+	coords := append(t.fancyCoords[:0], fancyFoliageCoord{at: trunkAttachment{x: x, y: y + cluster - 5, z: z}, branchBase: limit})
 	for row := cluster - 5; row >= 0; row-- {
 		shape := fancyTreeShape(cluster, row)
 		if shape < 0 {
@@ -881,12 +1761,14 @@ func (t *treePlacer) placeFancyTrunk(x, y, z int) ([]trunkAttachment, error) {
 			return nil, err
 		}
 	}
-	var out []trunkAttachment
+	t.fancyCoords = coords
+	out := t.attachments[:0]
 	for _, c := range coords {
 		if t.trimFancyBranches(cluster, c.branchBase-y) {
 			out = append(out, c.at)
 		}
 	}
+	t.attachments = out
 	return out, nil
 }
 
@@ -1213,7 +2095,7 @@ func (t *treePlacer) placeForkingTrunk(x, y, z int) ([]trunkAttachment, error) {
 	leanHeight := t.trunkHeight - int(t.random.NextIntN(4)) - 1
 	leanSteps := 3 - int(t.random.NextIntN(3))
 
-	var attachments []trunkAttachment
+	attachments := t.attachments[:0]
 	tx, tz := x, z
 	eySet := false
 	ey := 0
@@ -1263,6 +2145,7 @@ func (t *treePlacer) placeForkingTrunk(x, y, z int) ([]trunkAttachment, error) {
 			attachments = append(attachments, trunkAttachment{x: tx, y: ey, z: tz})
 		}
 	}
+	t.attachments = attachments
 	return attachments, nil
 }
 
@@ -1270,7 +2153,7 @@ func (t *treePlacer) placeForkingTrunk(x, y, z int) ([]trunkAttachment, error) {
 // (0,0), (1,0), (0,1), (1,1) order, then for each row i < trunkHeight, (0,i,0)
 // always and (1,i,0), (1,i,1), (0,i,1) only when i < trunkHeight - 1.
 func (t *treePlacer) placeGiantTrunk(x, y, z int) ([]trunkAttachment, error) {
-	for _, c := range [][2]int{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+	for _, c := range tree2x2Corners {
 		if err := t.placeBelowTrunk(x+c[0], y-1, z+c[1]); err != nil {
 			return nil, err
 		}
@@ -1280,7 +2163,7 @@ func (t *treePlacer) placeGiantTrunk(x, y, z int) ([]trunkAttachment, error) {
 			return nil, err
 		}
 		if i < t.trunkHeight-1 {
-			for _, c := range [][2]int{{1, 0}, {1, 1}, {0, 1}} {
+			for _, c := range giantTrunkExtraCorners {
 				if err := t.placeLogIfFreeAt(x+c[0], y+i, z+c[1]); err != nil {
 					return nil, err
 				}
@@ -1290,7 +2173,9 @@ func (t *treePlacer) placeGiantTrunk(x, y, z int) ([]trunkAttachment, error) {
 	// new FoliageAttachment(pos.above(height), 0, true): the offset is 0, not 1.
 	// A double trunk widens its rows through placeLeavesRow's extra column, and
 	// nothing else, so adding a radius here would square the canopy twice.
-	return []trunkAttachment{{x: x, y: y + t.trunkHeight, z: z, doubleTrunk: true}}, nil
+	attachments := append(t.attachments[:0], trunkAttachment{x: x, y: y + t.trunkHeight, z: z, doubleTrunk: true})
+	t.attachments = attachments
+	return attachments, nil
 }
 
 // placeMegaJungleTrunk is MegaJungleTrunkPlacer.placeTrunk.
@@ -1311,6 +2196,7 @@ func (t *treePlacer) placeMegaJungleTrunk(x, y, z int) ([]trunkAttachment, error
 		}
 		attachments = append(attachments, trunkAttachment{x: x + bx, y: y + branchHeight, z: z + bz, radiusExtra: -2})
 	}
+	t.attachments = attachments
 	return attachments, nil
 }
 
@@ -1363,7 +2249,7 @@ func (t *treePlacer) placeCherryTrunk(x, y, z int) ([]trunkAttachment, error) {
 			return nil, err
 		}
 	}
-	var attachments []trunkAttachment
+	attachments := t.attachments[:0]
 	if hasMiddle {
 		attachments = append(attachments, trunkAttachment{x: x, y: y + actualTrunkHeight, z: z})
 	}
@@ -1386,6 +2272,7 @@ func (t *treePlacer) placeCherryTrunk(x, y, z int) ([]trunkAttachment, error) {
 		}
 		attachments = append(attachments, secondAt)
 	}
+	t.attachments = attachments
 	return attachments, nil
 }
 
@@ -1462,7 +2349,7 @@ func (t *treePlacer) placeBendingTrunk(x, y, z int) ([]trunkAttachment, error) {
 	if err := t.placeBelowTrunk(px, py-1, pz); err != nil {
 		return nil, err
 	}
-	var attachments []trunkAttachment
+	attachments := t.attachments[:0]
 	for i := 0; i <= logHeight; i++ {
 		if i+1 >= logHeight+int(t.random.NextIntN(2)) {
 			px += dir[0]
@@ -1489,6 +2376,7 @@ func (t *treePlacer) placeBendingTrunk(x, y, z int) ([]trunkAttachment, error) {
 		px += dir[0]
 		pz += dir[1]
 	}
+	t.attachments = attachments
 	return attachments, nil
 }
 
@@ -1510,15 +2398,15 @@ func (t *treePlacer) placeUpwardsBranchingTrunk(x, y, z int) ([]trunkAttachment,
 	if !ok {
 		return nil, fmt.Errorf("world: upwards_branching_trunk_placer missing can_grow_through")
 	}
-	growThroughList, err := parseBlockListOrTag(rawGrowThrough)
+	growThroughTbl, err := t.ensureTags().getBlockListOrTagTable(rawGrowThrough)
 	if err != nil {
 		return nil, err
 	}
 
-	var attachments []trunkAttachment
+	attachments := t.attachments[:0]
 	for heightPos := 0; heightPos < t.trunkHeight; heightPos++ {
 		cy := y + heightPos
-		placed, err := t.placeLogUpwardsBranching(x, cy, z, growThroughList)
+		placed, err := t.placeLogUpwardsBranchingTbl(x, cy, z, growThroughTbl)
 		if err != nil {
 			return nil, err
 		}
@@ -1527,7 +2415,7 @@ func (t *treePlacer) placeUpwardsBranchingTrunk(x, y, z int) ([]trunkAttachment,
 			branchLen := extraBranchLength.Sample(t.random)
 			branchPos := max(0, branchLen-extraBranchLength.Sample(t.random)-1)
 			branchSteps := extraBranchSteps.Sample(t.random)
-			if err := t.placeUpwardsBranch(x, cy, z, branchDir, branchPos, branchSteps, growThroughList, &attachments); err != nil {
+			if err := t.placeUpwardsBranchTbl(x, cy, z, branchDir, branchPos, branchSteps, growThroughTbl, &attachments); err != nil {
 				return nil, err
 			}
 		}
@@ -1535,6 +2423,7 @@ func (t *treePlacer) placeUpwardsBranchingTrunk(x, y, z int) ([]trunkAttachment,
 			attachments = append(attachments, trunkAttachment{x: x, y: cy + 1, z: z})
 		}
 	}
+	t.attachments = attachments
 	return attachments, nil
 }
 
@@ -1543,6 +2432,40 @@ func (t *treePlacer) placeUpwardsBranch(
 	dir [2]int,
 	branchPos, branchSteps int,
 	growThroughList []string,
+	attachments *[]trunkAttachment,
+) error {
+	tags := t.ensureTags()
+	var tbl *[totalBlockStates]bool
+	if len(growThroughList) > 0 {
+		stateByIDOnce.Do(buildStateTable)
+		t2 := new([totalBlockStates]bool)
+		for _, entry := range growThroughList {
+			if strings.HasPrefix(entry, "#") {
+				if tagTbl := getBlockTagStateTable(tags.set, entry); tagTbl != nil {
+					for id := 0; id < totalBlockStates; id++ {
+						if tagTbl[id] {
+							t2[id] = true
+						}
+					}
+				}
+			} else {
+				for _, id := range idsByName[entry] {
+					if int(id) < totalBlockStates {
+						t2[id] = true
+					}
+				}
+			}
+		}
+		tbl = t2
+	}
+	return t.placeUpwardsBranchTbl(x, cy, z, dir, branchPos, branchSteps, tbl, attachments)
+}
+
+func (t *treePlacer) placeUpwardsBranchTbl(
+	x, cy, z int,
+	dir [2]int,
+	branchPos, branchSteps int,
+	growThroughTbl *[totalBlockStates]bool,
 	attachments *[]trunkAttachment,
 ) error {
 	yPos := cy + branchPos
@@ -1554,7 +2477,7 @@ func (t *treePlacer) placeUpwardsBranch(
 			xPos += dir[0]
 			zPos += dir[1]
 			yPos = placementY
-			placed, err := t.placeLogUpwardsBranching(xPos, placementY, zPos, growThroughList)
+			placed, err := t.placeLogUpwardsBranchingTbl(xPos, placementY, zPos, growThroughTbl)
 			if err != nil {
 				return err
 			}
@@ -1577,15 +2500,22 @@ func (t *treePlacer) placeUpwardsBranch(
 	return nil
 }
 
-func (t *treePlacer) placeLogUpwardsBranching(x, y, z int, growThroughList []string) (bool, error) {
-	if !t.validTreePosOrGrowThrough(x, y, z, growThroughList) {
+func (t *treePlacer) placeLogUpwardsBranchingTbl(x, y, z int, growThroughTbl *[totalBlockStates]bool) (bool, error) {
+	id := t.stateAt(x, y, z)
+	tags := t.ensureTags()
+	if !isAirState(id) && !(int(id) < totalBlockStates && (tags.tagFlags[id]&(tfLeaf|tfReplaceableByTrees) != 0 || (growThroughTbl != nil && growThroughTbl[id]))) {
 		return false, nil
 	}
-	spec, err := t.set.StateProvider(t.config.TrunkProvider.Raw)
-	if err != nil {
-		return false, err
+	prov := t.trunkProv
+	if prov == nil {
+		var err error
+		prov, err = tags.getCompiledStateProvider(t.config.TrunkProvider.Raw)
+		if err != nil {
+			return false, err
+		}
+		t.trunkProv = prov
 	}
-	state, err := t.r.sampleStateProvider(t.set, spec, t.random, worldgen.FeaturePosition{X: x, Y: y, Z: z})
+	state, err := t.r.sampleCompiledStateProvider(t.set, prov, t.random, worldgen.FeaturePosition{X: x, Y: y, Z: z})
 	if err != nil {
 		return false, err
 	}
@@ -1655,51 +2585,38 @@ type mangroveRootPlacerConfig struct {
 }
 
 func (t *treePlacer) sampleTrunkOriginY(originY int) (int, error) {
-	var cfg mangroveRootPlacerConfig
-	if err := json.Unmarshal(t.config.RootPlacer, &cfg); err != nil {
+	m, err := t.ensureTags().getMangroveRootPlacer(t.config.RootPlacer)
+	if err != nil {
 		return 0, err
 	}
-	var dummy worldgen.TreeTrunkPlacer
-	dummy.Fields = map[string]json.RawMessage{"trunk_offset_y": cfg.TrunkOffsetY}
-	prov, ok, err := dummy.Provider("trunk_offset_y")
-	if err != nil || !ok {
+	if !m.hasTrunkOffset {
 		return 0, fmt.Errorf("world: mangrove_root_placer missing trunk_offset_y")
 	}
-	return originY + prov.Sample(t.random), nil
+	return originY + m.trunkOffsetY.Sample(t.random), nil
 }
 
 func (t *treePlacer) placeMangroveRoots(origin worldgen.FeaturePosition, trunkOriginY int) (bool, error) {
-	var cfg mangroveRootPlacerConfig
-	if err := json.Unmarshal(t.config.RootPlacer, &cfg); err != nil {
-		return false, err
-	}
-	canGrowThrough, err := parseBlockListOrTag(cfg.MangroveRootPlacement.CanGrowThrough)
+	tags := t.ensureTags()
+	m, err := tags.getMangroveRootPlacer(t.config.RootPlacer)
 	if err != nil {
 		return false, err
 	}
-	muddyRootsIn, err := parseBlockListOrTag(cfg.MangroveRootPlacement.MuddyRootsIn)
-	if err != nil {
-		return false, err
+	if m.fullCompileErr != nil {
+		return false, m.fullCompileErr
 	}
-	rootSpec, err := t.set.StateProvider(cfg.RootProvider)
-	if err != nil {
-		return false, err
-	}
-	muddySpec, err := t.set.StateProvider(cfg.MangroveRootPlacement.MuddyRootsProvider)
-	if err != nil {
-		return false, err
-	}
-	var aboveSpec worldgen.StateProviderSpec
-	hasAbove := cfg.AboveRootPlacement != nil
-	if hasAbove {
-		aboveSpec, err = t.set.StateProvider(cfg.AboveRootPlacement.AboveRootProvider)
-		if err != nil {
-			return false, err
-		}
-	}
+	canGrowThrough := m.canGrowThrough
+	muddyRootsIn := m.muddyRootsIn
+	rootProv := m.rootProv
+	muddyProv := m.muddyProv
+	hasAbove := m.hasAbove
+	aboveProv := m.aboveProv
 
 	canPlaceRoot := func(x, y, z int) bool {
-		return t.validTreePosOrGrowThrough(x, y, z, canGrowThrough)
+		id := t.stateAt(x, y, z)
+		if isAirState(id) {
+			return true
+		}
+		return int(id) < totalBlockStates && (tags.tagFlags[id]&(tfLeaf|tfReplaceableByTrees) != 0 || (canGrowThrough != nil && canGrowThrough[id]))
 	}
 
 	for cy := origin.Y; cy < trunkOriginY; cy++ {
@@ -1708,17 +2625,22 @@ func (t *treePlacer) placeMangroveRoots(origin worldgen.FeaturePosition, trunkOr
 		}
 	}
 
-	rootPositions := [][3]int{{origin.X, trunkOriginY - 1, origin.Z}}
+	rootPositions := make([][3]int, 1, 32)
+	rootPositions[0] = [3]int{origin.X, trunkOriginY - 1, origin.Z}
 	trunkOrigin := [3]int{origin.X, trunkOriginY, origin.Z}
+	maxLen := m.maxRootLength
+	maxWidth := m.maxRootWidth
+	skewChance := m.randomSkewChance
 
 	var simulateRoots func(pos [3]int, dir [2]int, positions *[][3]int, layer int) bool
 	simulateRoots = func(pos [3]int, dir [2]int, positions *[][3]int, layer int) bool {
-		maxLen := cfg.MangroveRootPlacement.MaxRootLength
 		if layer == maxLen || len(*positions) > maxLen {
 			return false
 		}
-		potentials := t.potentialMangroveRootPositions(pos, dir, trunkOrigin, cfg.MangroveRootPlacement.MaxRootWidth, cfg.MangroveRootPlacement.RandomSkewChance)
-		for _, p := range potentials {
+		var potBuf [2][3]int
+		nPot := t.potentialMangroveRootPositionsInto(pos, dir, trunkOrigin, maxWidth, skewChance, &potBuf)
+		for i := 0; i < nPot; i++ {
+			p := potBuf[i]
 			if canPlaceRoot(p[0], p[1], p[2]) {
 				*positions = append(*positions, p)
 				if !simulateRoots(p, dir, positions, layer+1) {
@@ -1729,9 +2651,10 @@ func (t *treePlacer) placeMangroveRoots(origin worldgen.FeaturePosition, trunkOr
 		return true
 	}
 
+	var positionsInDirBuf [32][3]int
 	for _, dir := range darkOakDirections {
 		startPos := [3]int{trunkOrigin[0] + dir[0], trunkOrigin[1], trunkOrigin[2] + dir[1]}
-		var positionsInDir [][3]int
+		positionsInDir := positionsInDirBuf[:0]
 		if !simulateRoots(startPos, dir, &positionsInDir, 0) {
 			return false, nil
 		}
@@ -1741,98 +2664,95 @@ func (t *treePlacer) placeMangroveRoots(origin worldgen.FeaturePosition, trunkOr
 
 	for _, pos := range rootPositions {
 		px, py, pz := pos[0], pos[1], pos[2]
-		if t.matchesBlockListOrTag(px, py, pz, muddyRootsIn) {
-			state, err := t.r.sampleStateProvider(t.set, muddySpec, t.random, worldgen.FeaturePosition{X: px, Y: py, Z: pz})
+		existing := t.stateAt(px, py, pz)
+		if muddyRootsIn != nil && int(existing) < totalBlockStates && muddyRootsIn[existing] {
+			state, err := t.r.sampleCompiledStateProvider(t.set, muddyProv, t.random, worldgen.FeaturePosition{X: px, Y: py, Z: pz})
 			if err != nil {
 				return false, err
 			}
-			state = t.waterlogRootState(px, py, pz, state)
+			state = waterlogRootStateFromExisting(existing, state)
 			t.r.setBlock(px, py, pz, state)
 			t.placements = append(t.placements, treePlacement{x: px, y: py, z: pz, isRoot: true})
 			continue
 		}
-		if !canPlaceRoot(px, py, pz) {
+		if !isAirState(existing) && !(int(existing) < totalBlockStates && (tags.tagFlags[existing]&(tfLeaf|tfReplaceableByTrees) != 0 || (canGrowThrough != nil && canGrowThrough[existing]))) {
 			continue
 		}
-		state, err := t.r.sampleStateProvider(t.set, rootSpec, t.random, worldgen.FeaturePosition{X: px, Y: py, Z: pz})
+		state, err := t.r.sampleCompiledStateProvider(t.set, rootProv, t.random, worldgen.FeaturePosition{X: px, Y: py, Z: pz})
 		if err != nil {
 			return false, err
 		}
-		state = t.waterlogRootState(px, py, pz, state)
+		state = waterlogRootStateFromExisting(existing, state)
 		t.r.setBlock(px, py, pz, state)
 		t.placements = append(t.placements, treePlacement{x: px, y: py, z: pz, isRoot: true})
 		if hasAbove {
 			ax, ay, az := px, py+1, pz
-			if t.random.NextFloat() < cfg.AboveRootPlacement.AboveRootPlacementChance && isAirState(t.stateAt(ax, ay, az)) {
-				aboveState, err := t.r.sampleStateProvider(t.set, aboveSpec, t.random, worldgen.FeaturePosition{X: ax, Y: ay, Z: az})
-				if err != nil {
-					return false, err
+			if t.random.NextFloat() < m.aboveChance {
+				aboveExisting := t.stateAt(ax, ay, az)
+				if isAirState(aboveExisting) {
+					aboveState, err := t.r.sampleCompiledStateProvider(t.set, aboveProv, t.random, worldgen.FeaturePosition{X: ax, Y: ay, Z: az})
+					if err != nil {
+						return false, err
+					}
+					aboveState = waterlogRootStateFromExisting(aboveExisting, aboveState)
+					t.r.setBlock(ax, ay, az, aboveState)
+					t.placements = append(t.placements, treePlacement{x: ax, y: ay, z: az, isRoot: true})
 				}
-				aboveState = t.waterlogRootState(ax, ay, az, aboveState)
-				t.r.setBlock(ax, ay, az, aboveState)
-				t.placements = append(t.placements, treePlacement{x: ax, y: ay, z: az, isRoot: true})
 			}
 		}
 	}
 	return true, nil
 }
 
-func (t *treePlacer) potentialMangroveRootPositions(pos [3]int, prevDir [2]int, rootOrigin [3]int, maxRootWidth int, randomSkewChance float32) [][3]int {
+func (t *treePlacer) potentialMangroveRootPositionsInto(pos [3]int, prevDir [2]int, rootOrigin [3]int, maxRootWidth int, randomSkewChance float32, dst *[2][3]int) int {
 	below := [3]int{pos[0], pos[1] - 1, pos[2]}
 	nextTo := [3]int{pos[0] + prevDir[0], pos[1], pos[2] + prevDir[1]}
 	width := abs(pos[0]-rootOrigin[0]) + abs(pos[1]-rootOrigin[1]) + abs(pos[2]-rootOrigin[2])
 	if width > maxRootWidth-3 && width <= maxRootWidth {
 		if t.random.NextFloat() < randomSkewChance {
-			return [][3]int{below, {nextTo[0], nextTo[1] - 1, nextTo[2]}}
+			dst[0] = below
+			dst[1] = [3]int{nextTo[0], nextTo[1] - 1, nextTo[2]}
+			return 2
 		}
-		return [][3]int{below}
+		dst[0] = below
+		return 1
 	}
 	if width > maxRootWidth {
-		return [][3]int{below}
+		dst[0] = below
+		return 1
 	}
 	if t.random.NextFloat() < randomSkewChance {
-		return [][3]int{below}
+		dst[0] = below
+		return 1
 	}
 	if t.random.NextBoolean() {
-		return [][3]int{nextTo}
+		dst[0] = nextTo
+		return 1
 	}
-	return [][3]int{below}
+	dst[0] = below
+	return 1
 }
 
-func (t *treePlacer) waterlogRootState(x, y, z int, state uint16) uint16 {
-	name, ok := stateByID(state)
-	if !ok {
-		return state
-	}
-	if _, has := name.Properties["waterlogged"]; !has {
-		return state
-	}
-	wet := isWaterFluidState(t.stateAt(x, y, z))
-	merged := make(map[string]string, len(name.Properties))
-	for k, v := range name.Properties {
-		merged[k] = v
-	}
-	if wet {
-		merged["waterlogged"] = "true"
-	} else {
-		merged["waterlogged"] = "false"
-	}
-	if resolved, ok := nameToStateID(name.Name, merged); ok {
-		return resolved
+func waterlogRootStateFromExisting(existing, state uint16) uint16 {
+	initTreeStaticTables()
+	if int(state) < totalBlockStates && treeStaticFlags[state]&treeFlagHasWaterlogged != 0 {
+		if wi := treeWaterlogIdx[state]; wi != 0 {
+			if int(existing) < totalBlockStates && treeStaticFlags[existing]&treeFlagWaterFluid != 0 {
+				return treeWaterlogVariants[wi-1][1]
+			}
+			return treeWaterlogVariants[wi-1][0]
+		}
 	}
 	return state
 }
 
+func (t *treePlacer) waterlogRootState(x, y, z int, state uint16) uint16 {
+	return waterlogRootStateFromExisting(t.stateAt(x, y, z), state)
+}
+
 func isWaterFluidState(id uint16) bool {
-	name, ok := stateByID(id)
-	if !ok {
-		return false
-	}
-	if name.Name == "minecraft:water" || name.Name == "minecraft:kelp" || name.Name == "minecraft:kelp_plant" ||
-		name.Name == "minecraft:seagrass" || name.Name == "minecraft:tall_seagrass" || name.Name == "minecraft:bubble_column" {
-		return true
-	}
-	return name.Properties["waterlogged"] == "true"
+	initTreeStaticTables()
+	return int(id) < totalBlockStates && treeStaticFlags[id]&treeFlagWaterFluid != 0
 }
 
 // floorFloat32 is Mth.floor(float): Java's narrowing cast truncates toward zero and
@@ -1861,9 +2781,6 @@ func floorFloat32(v float32) int {
 }
 
 func isWaterSourceState(id uint16) bool {
-	name, ok := stateByID(id)
-	if !ok {
-		return false
-	}
-	return name.Name == "minecraft:water" && name.Properties["level"] == "0"
+	initTreeStaticTables()
+	return int(id) < totalBlockStates && treeStaticFlags[id]&treeFlagWaterSource != 0
 }
