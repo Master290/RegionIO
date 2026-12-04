@@ -60,34 +60,79 @@ type List struct {
 
 func (List) ID() byte { return TagList }
 
+// compoundIndexThreshold is the entry count above which Compound lazily builds
+// a hash index map for O(1) lookups. Compounds up to this size use linear scan
+// over keys, avoiding a map allocation for the vast majority of small NBT
+// compounds (palette entries, block properties, section headers, items).
+const compoundIndexThreshold = 8
+
 // Compound is an ordered set of named tags. Insertion order is preserved so
 // that encoding is deterministic (the protocol does not require any order).
 type Compound struct {
 	keys []string
-	m    map[string]Tag
+	vals []Tag
+	idx  map[string]int
 }
 
 func (*Compound) ID() byte { return TagCompound }
 
 // NewCompound returns an empty compound ready for Set.
 func NewCompound() *Compound {
-	return &Compound{m: make(map[string]Tag)}
+	return &Compound{}
 }
 
 // Set inserts or replaces the tag for name, preserving first-insertion order,
 // and returns the compound for chaining.
 func (c *Compound) Set(name string, t Tag) *Compound {
-	if _, ok := c.m[name]; !ok {
+	if c.idx != nil {
+		if i, ok := c.idx[name]; ok {
+			c.vals[i] = t
+			return c
+		}
+		c.idx[name] = len(c.keys)
 		c.keys = append(c.keys, name)
+		c.vals = append(c.vals, t)
+		return c
 	}
-	c.m[name] = t
+	for i, k := range c.keys {
+		if k == name {
+			c.vals[i] = t
+			return c
+		}
+	}
+	if c.keys == nil {
+		c.keys = make([]string, 1, 4)
+		c.vals = make([]Tag, 1, 4)
+		c.keys[0] = name
+		c.vals[0] = t
+		return c
+	}
+	c.keys = append(c.keys, name)
+	c.vals = append(c.vals, t)
+	if len(c.keys) > compoundIndexThreshold {
+		idx := make(map[string]int, len(c.keys)+4)
+		for i, k := range c.keys {
+			idx[k] = i
+		}
+		c.idx = idx
+	}
 	return c
 }
 
 // Get returns the tag for name and whether it is present.
 func (c *Compound) Get(name string) (Tag, bool) {
-	t, ok := c.m[name]
-	return t, ok
+	if c.idx != nil {
+		if i, ok := c.idx[name]; ok {
+			return c.vals[i], true
+		}
+		return nil, false
+	}
+	for i, k := range c.keys {
+		if k == name {
+			return c.vals[i], true
+		}
+	}
+	return nil, false
 }
 
 // Len returns the number of entries.

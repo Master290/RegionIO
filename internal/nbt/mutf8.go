@@ -13,11 +13,22 @@ var errBadMUTF8 = errors.New("nbt: invalid modified UTF-8")
 // NUL (0x00) is excluded because Java modified UTF-8 encodes U+0000 as 0xC0 0x80.
 func isPureMUTF8ASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] == 0 || s[i] >= 0x80 {
+		if byte(s[i]-1) >= 0x7F {
 			return false
 		}
 	}
 	return true
+}
+
+// asciiPrefixLen returns the index of the first byte in b that is not in
+// 0x01..0x7F, or len(b) if every byte is pure modified-UTF-8 ASCII.
+func asciiPrefixLen(b []byte) int {
+	for i, c := range b {
+		if byte(c-1) >= 0x7F {
+			return i
+		}
+	}
+	return len(b)
 }
 
 // encodeModifiedUTF8 encodes s as Java modified UTF-8: ASCII (0x01..0x7F) stays
@@ -91,17 +102,16 @@ func decodeModifiedUTF8(b []byte) (string, error) {
 	if len(b) == 0 {
 		return "", nil
 	}
-	i := 0
-	for i < len(b) {
-		c := b[i]
-		if c == 0 || c >= 0x80 {
-			break
-		}
-		i++
-	}
+	i := asciiPrefixLen(b)
 	if i == len(b) {
 		return string(b), nil
 	}
+	return decodeModifiedUTF8Slow(b, i)
+}
+
+// decodeModifiedUTF8Slow decodes b starting from the first non-ASCII byte at
+// index i (b[:i] is already verified to be pure 0x01..0x7F ASCII).
+func decodeModifiedUTF8Slow(b []byte, i int) (string, error) {
 
 	var stackBuf [128]byte
 	var out []byte

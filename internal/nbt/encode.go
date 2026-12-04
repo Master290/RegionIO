@@ -119,8 +119,8 @@ func estimatePayloadSize(t Tag, depth int) int {
 			return 0
 		}
 		n := 1 // trailing TagEnd
-		for k, elem := range v.m {
-			n += 1 + 2 + len(k) + estimatePayloadSize(elem, depth+1)
+		for i, k := range v.keys {
+			n += 1 + 2 + len(k) + estimatePayloadSize(v.vals[i], depth+1)
 		}
 		return n
 	default:
@@ -272,8 +272,8 @@ func appendCompound(dst []byte, c *Compound) ([]byte, error) {
 	if c == nil {
 		return nil, ErrNilTag
 	}
-	for _, k := range c.keys {
-		t := c.m[k]
+	for i, k := range c.keys {
+		t := c.vals[i]
 		id, err := tagID(t)
 		if err != nil {
 			return nil, err

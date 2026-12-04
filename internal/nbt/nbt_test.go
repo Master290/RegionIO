@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -236,5 +238,415 @@ func TestMarshalErrRejectsInvalidAndUnsupportedTags(t *testing.T) {
 	gotList, ok := dec.(*Compound).Get("nums")
 	if !ok || len(gotList.(List).Elems) != 2 {
 		t.Fatalf("decoded *List = %+v, ok=%v", gotList, ok)
+	}
+}
+
+func TestCompoundThresholdTransitions(t *testing.T) {
+	// Empty NewCompound and zero-value Compound behave identically.
+	for _, c := range []*Compound{NewCompound(), {}} {
+		if c.Len() != 0 || c.Keys() != nil {
+			t.Fatalf("empty compound Len=%d Keys=%v, want 0/nil", c.Len(), c.Keys())
+		}
+		if _, ok := c.Get("missing"); ok {
+			t.Fatal("empty compound reported present key")
+		}
+		if c.idx != nil {
+			t.Fatal("empty compound unexpectedly allocated index map")
+		}
+	}
+
+	c := NewCompound()
+	wantKeys := make([]string, 0, 24)
+	wantVals := make(map[string]Int, 24)
+
+	// Fill up to compoundIndexThreshold: must remain linear (no idx map).
+	for i := 0; i < compoundIndexThreshold; i++ {
+		k := fmt.Sprintf("k%02d", i)
+		c.Set(k, Int(int32(i)))
+		wantKeys = append(wantKeys, k)
+		wantVals[k] = Int(int32(i))
+		if c.idx != nil {
+			t.Fatalf("compound built idx map early at len=%d (threshold=%d)", c.Len(), compoundIndexThreshold)
+		}
+	}
+
+	// Overwrite first, middle, and last keys in linear mode: order and len stay exact.
+	for _, i := range []int{0, compoundIndexThreshold / 2, compoundIndexThreshold - 1} {
+		k := fmt.Sprintf("k%02d", i)
+		v := Int(int32(1000 + i))
+		c.Set(k, v)
+		wantVals[k] = v
+	}
+	if c.idx != nil {
+		t.Fatal("overwrite in linear mode should not build idx map")
+	}
+	if !reflect.DeepEqual(c.Keys(), wantKeys) {
+		t.Fatalf("linear keys = %v, want %v", c.Keys(), wantKeys)
+	}
+
+	// Cross the threshold: idx map must be built lazily and preserve all entries.
+	for i := compoundIndexThreshold; i < 24; i++ {
+		k := fmt.Sprintf("k%02d", i)
+		c.Set(k, Int(int32(i)))
+		wantKeys = append(wantKeys, k)
+		wantVals[k] = Int(int32(i))
+		if c.idx == nil {
+			t.Fatalf("compound did not build idx map at len=%d", c.Len())
+		}
+	}
+
+	// Overwrite both pre-threshold and post-threshold keys in indexed mode.
+	for _, i := range []int{0, 3, compoundIndexThreshold, 23} {
+		k := fmt.Sprintf("k%02d", i)
+		v := Int(int32(2000 + i))
+		c.Set(k, v)
+		wantVals[k] = v
+	}
+	if c.Len() != len(wantKeys) || !reflect.DeepEqual(c.Keys(), wantKeys) {
+		t.Fatalf("indexed keys = %v (len %d), want %v", c.Keys(), c.Len(), wantKeys)
+	}
+	for k, want := range wantVals {
+		got, ok := c.Get(k)
+		if !ok || got != want {
+			t.Fatalf("Get(%q) = (%v, %v), want (%v, true)", k, got, ok, want)
+		}
+	}
+	if _, ok := c.Get("nonexistent"); ok {
+		t.Fatal("Get(nonexistent) returned true")
+	}
+
+	// Round-trip compounds across sizes spanning below, at, and above the threshold.
+	for _, size := range []int{0, 1, 2, compoundIndexThreshold - 1, compoundIndexThreshold, compoundIndexThreshold + 1, 20} {
+		orig := NewCompound()
+		for i := 0; i < size; i++ {
+			orig.Set(fmt.Sprintf("field_%d", i), Int(int32(i*3-10)))
+		}
+		enc := Marshal(orig)
+		decTag, err := Unmarshal(enc)
+		if err != nil {
+			t.Fatalf("Unmarshal(size=%d): %v", size, err)
+		}
+		dec := decTag.(*Compound)
+		if dec.Len() != size {
+			t.Fatalf("size=%d: decoded Len=%d", size, dec.Len())
+		}
+		if size > 0 && !reflect.DeepEqual(dec.Keys(), orig.Keys()) {
+			t.Fatalf("size=%d: keys=%v want=%v", size, dec.Keys(), orig.Keys())
+		}
+		if (size > compoundIndexThreshold) != (dec.idx != nil) {
+			t.Fatalf("size=%d: dec.idx!=nil is %v, want %v", size, dec.idx != nil, size > compoundIndexThreshold)
+		}
+		if !bytes.Equal(Marshal(dec), enc) {
+			t.Fatalf("size=%d: round-trip bytes mismatch", size)
+		}
+	}
+}
+
+func TestUnmarshalCompoundDuplicateKeysPreserveFirstOrder(t *testing.T) {
+	// Helper to emit raw wire bytes for a compound with duplicate keys.
+	encodeEntries := func(entries []struct {
+		k string
+		v Int
+	}) []byte {
+		var raw []byte
+		raw = append(raw, TagCompound)
+		for _, e := range entries {
+			raw = append(raw, TagInt)
+			raw = binary.BigEndian.AppendUint16(raw, uint16(len(e.k)))
+			raw = append(raw, e.k...)
+			raw = binary.BigEndian.AppendUint32(raw, uint32(e.v))
+		}
+		raw = append(raw, TagEnd)
+		return raw
+	}
+
+	// Case 1: <= threshold unique keys even with > threshold wire entries.
+	smallDup := encodeEntries([]struct {
+		k string
+		v Int
+	}{
+		{"a", 1}, {"b", 2}, {"a", 10}, {"c", 3}, {"b", 20},
+		{"a", 100}, {"d", 4}, {"e", 5}, {"f", 6}, {"c", 30},
+	})
+	decTag, err := Unmarshal(smallDup)
+	if err != nil {
+		t.Fatalf("Unmarshal(smallDup): %v", err)
+	}
+	dec := decTag.(*Compound)
+	wantOrder := []string{"a", "b", "c", "d", "e", "f"}
+	if !reflect.DeepEqual(dec.Keys(), wantOrder) {
+		t.Fatalf("smallDup keys = %v, want %v", dec.Keys(), wantOrder)
+	}
+	if v, _ := dec.Get("a"); v != Int(100) {
+		t.Fatalf("smallDup[a] = %v, want 100", v)
+	}
+	if v, _ := dec.Get("b"); v != Int(20) {
+		t.Fatalf("smallDup[b] = %v, want 20", v)
+	}
+	if v, _ := dec.Get("c"); v != Int(30) {
+		t.Fatalf("smallDup[c] = %v, want 30", v)
+	}
+
+	// Case 2: > threshold unique keys with duplicates before and after spill.
+	var largeEntries []struct {
+		k string
+		v Int
+	}
+	var wantLargeOrder []string
+	for i := 0; i < 12; i++ {
+		k := fmt.Sprintf("k%d", i)
+		largeEntries = append(largeEntries, struct {
+			k string
+			v Int
+		}{k, Int(int32(i))})
+		wantLargeOrder = append(wantLargeOrder, k)
+	}
+	largeEntries = append(largeEntries,
+		struct {
+			k string
+			v Int
+		}{"k0", 900},
+		struct {
+			k string
+			v Int
+		}{"k11", 911},
+	)
+	decLargeTag, err := Unmarshal(encodeEntries(largeEntries))
+	if err != nil {
+		t.Fatalf("Unmarshal(largeDup): %v", err)
+	}
+	decLarge := decLargeTag.(*Compound)
+	if !reflect.DeepEqual(decLarge.Keys(), wantLargeOrder) {
+		t.Fatalf("largeDup keys = %v, want %v", decLarge.Keys(), wantLargeOrder)
+	}
+	if v, _ := decLarge.Get("k0"); v != Int(900) {
+		t.Fatalf("largeDup[k0] = %v, want 900", v)
+	}
+	if v, _ := decLarge.Get("k11"); v != Int(911) {
+		t.Fatalf("largeDup[k11] = %v, want 911", v)
+	}
+}
+
+func TestUnmarshalInterningAndPrimitiveSafety(t *testing.T) {
+	negZeroF := Float(math.Float32frombits(0x80000000))
+	negZeroD := Double(math.Float64frombits(0x8000000000000000))
+
+	root := NewCompound().
+		// Interned keys and interned string values.
+		Set("Name", String("minecraft:stone")).
+		Set("Status", String("minecraft:full")).
+		Set("Properties", NewCompound().
+			Set("axis", String("y")).
+			Set("waterlogged", String("false")).
+			Set("facing", String("north")).
+			Set("custom_prop", String("custom_value_xyz"))).
+		// Empty and non-ASCII strings.
+		Set("empty_str", String("")).
+		Set("unicode_key_café", String("héllo 😀\x00world")).
+		// Primitive edge values (cached boundaries + uncached + signed zeros).
+		Set("b_min", Byte(-128)).
+		Set("b_zero", Byte(0)).
+		Set("b_max", Byte(127)).
+		Set("s_below", Short(cachedShortMin-1)).
+		Set("s_min", Short(cachedShortMin)).
+		Set("s_max", Short(cachedShortMax)).
+		Set("s_above", Short(cachedShortMax+1)).
+		Set("i_below", Int(cachedIntMin-1)).
+		Set("i_min", Int(cachedIntMin)).
+		Set("i_neg1", Int(-1)).
+		Set("i_max", Int(cachedIntMax)).
+		Set("i_above", Int(cachedIntMax+1)).
+		Set("l_neg", Long(-1)).
+		Set("l_zero", Long(0)).
+		Set("l_max", Long(cachedLongMax)).
+		Set("l_above", Long(cachedLongMax+1)).
+		Set("f_zero", Float(0)).
+		Set("f_negzero", negZeroF).
+		Set("f_one", Float(1)).
+		Set("f_five", Float(5)).
+		Set("f_twenty", Float(20)).
+		Set("f_fly", Float(0.05)).
+		Set("f_walk", Float(0.1)).
+		Set("f_other", Float(-12.375)).
+		Set("d_zero", Double(0)).
+		Set("d_negzero", negZeroD).
+		Set("d_other", Double(42.125)).
+		// Empty arrays and lists.
+		Set("empty_ba", ByteArray{}).
+		Set("empty_ia", IntArray{}).
+		Set("empty_la", LongArray{}).
+		Set("empty_list", List{ElemID: TagCompound})
+
+	// Test both Unmarshal and UnmarshalNamed, mutating input bytes in place after decoding.
+	for _, named := range []bool{false, true} {
+		var raw []byte
+		if named {
+			raw = MarshalNamed("Level", root)
+		} else {
+			raw = Marshal(root)
+		}
+		origCopy := append([]byte(nil), raw...)
+
+		var decTag Tag
+		var decName string
+		var err error
+		if named {
+			decName, decTag, err = UnmarshalNamed(raw)
+		} else {
+			decTag, err = Unmarshal(raw)
+		}
+		if err != nil {
+			t.Fatalf("named=%v decode failed: %v", named, err)
+		}
+
+		// Clobber every byte of the input slice; decoded strings/arrays must remain untouched.
+		for i := range raw {
+			raw[i] = 'X'
+		}
+
+		if named && decName != "Level" {
+			t.Fatalf("root name corrupted after input mutation: %q", decName)
+		}
+		dec := decTag.(*Compound)
+
+		// Verify negative zero sign bits survived caching checks.
+		gotNegF, _ := dec.Get("f_negzero")
+		if math.Float32bits(float32(gotNegF.(Float))) != 0x80000000 {
+			t.Fatalf("f_negzero bits = %#x, want 0x80000000", math.Float32bits(float32(gotNegF.(Float))))
+		}
+		gotNegD, _ := dec.Get("d_negzero")
+		if math.Float64bits(float64(gotNegD.(Double))) != 0x8000000000000000 {
+			t.Fatalf("d_negzero bits = %#x, want 0x8000000000000000", math.Float64bits(float64(gotNegD.(Double))))
+		}
+
+		var reenc []byte
+		if named {
+			reenc = MarshalNamed(decName, dec)
+		} else {
+			reenc = Marshal(dec)
+		}
+		if !bytes.Equal(reenc, origCopy) {
+			t.Fatalf("named=%v round-trip mismatch after mutating input buffer", named)
+		}
+	}
+}
+
+func TestUnmarshalDecodedSlabSliceIsolation(t *testing.T) {
+	// Decode a large chunk-like compound so decoder slabs are active.
+	raw := Marshal(buildBenchChunkCompound())
+	orig := append([]byte(nil), raw...)
+
+	decTag, err := Unmarshal(raw)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	root := decTag.(*Compound)
+	secListTag, ok := root.Get("sections")
+	if !ok {
+		t.Fatal("missing sections")
+	}
+	secList := secListTag.(List)
+	if len(secList.Elems) < 2 {
+		t.Fatal("expected multiple sections")
+	}
+
+	// Snapshot section[1] before mutating section[0] and its palette entries.
+	sec1Before := Marshal(secList.Elems[1])
+
+	// Mutate section[0] and every small sub-compound inside it by appending new keys.
+	sec0 := secList.Elems[0].(*Compound)
+	sec0.Set("extra_section_key", Int(12345))
+	bs0, _ := sec0.Get("block_states")
+	bs0.(*Compound).Set("extra_bs_key", String("mutated"))
+	pal0, _ := bs0.(*Compound).Get("palette")
+	pal0List := pal0.(List)
+	for _, elem := range pal0List.Elems {
+		elem.(*Compound).Set("extra_pal_key", Byte(7))
+	}
+	// Appending to a slab-backed List.Elems must not overwrite neighboring slices.
+	_ = append(pal0List.Elems, NewCompound().Set("injected", Int(1)))
+
+	// Verify section[1] was completely unaffected by mutations to section[0].
+	sec1After := Marshal(secList.Elems[1])
+	if !bytes.Equal(sec1Before, sec1After) {
+		t.Fatal("mutating section[0] corrupted sibling section[1] via slab aliasing")
+	}
+
+	// Verify appending to empty decoded containers does not pollute future decodes.
+	emptyRaw := Marshal(NewCompound().
+		Set("ba", ByteArray{}).
+		Set("ia", IntArray{}).
+		Set("la", LongArray{}).
+		Set("ls", List{ElemID: TagInt}))
+	e1, err := Unmarshal(emptyRaw)
+	if err != nil {
+		t.Fatalf("Unmarshal(emptyRaw): %v", err)
+	}
+	ec1 := e1.(*Compound)
+	ba, _ := ec1.Get("ba")
+	ia, _ := ec1.Get("ia")
+	la, _ := ec1.Get("la")
+	ls, _ := ec1.Get("ls")
+	_ = append(ba.(ByteArray), 1, 2, 3)
+	_ = append(ia.(IntArray), 4, 5)
+	_ = append(la.(LongArray), 6, 7)
+	_ = append(ls.(List).Elems, Int(8))
+
+	e2, err := Unmarshal(emptyRaw)
+	if err != nil {
+		t.Fatalf("Unmarshal(emptyRaw #2): %v", err)
+	}
+	if !bytes.Equal(Marshal(e2), emptyRaw) {
+		t.Fatal("empty container mutation polluted subsequent Unmarshal")
+	}
+	_ = orig
+}
+
+func TestUnmarshalMalformedInputs(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+		want error
+	}{
+		{"truncated_byte", []byte{TagByte}, errTruncated},
+		{"truncated_short", []byte{TagShort, 0x01}, errTruncated},
+		{"truncated_int", []byte{TagInt, 0, 1, 2}, errTruncated},
+		{"truncated_long", []byte{TagLong, 0, 1, 2, 3, 4, 5, 6}, errTruncated},
+		{"truncated_float", []byte{TagFloat, 0, 1}, errTruncated},
+		{"truncated_double", []byte{TagDouble, 0, 1, 2, 3}, errTruncated},
+		{"truncated_string_len", []byte{TagString, 0x00}, errTruncated},
+		{"truncated_string_body", []byte{TagString, 0x00, 0x05, 'a', 'b'}, errTruncated},
+		{"bad_mutf8_string_value", []byte{TagString, 0x00, 0x01, 0xFF}, errBadMUTF8},
+		{"bad_mutf8_compound_key", []byte{TagCompound, TagByte, 0x00, 0x01, 0xFF, 0x00, TagEnd}, errBadMUTF8},
+		{"compound_missing_end", []byte{TagCompound, TagByte, 0x00, 0x01, 'a', 0x01}, errTruncated},
+		{"compound_bad_child_tag", []byte{TagCompound, 0x7F, 0x00, 0x01, 'a', TagEnd}, errBadTag},
+		{"truncated_byte_array_len", []byte{TagByteArray, 0, 0}, errTruncated},
+		{"truncated_byte_array_body", []byte{TagByteArray, 0, 0, 0, 4, 1, 2}, errTruncated},
+		{"truncated_int_array_body", []byte{TagIntArray, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0}, errTruncated},
+		{"truncated_long_array_body", []byte{TagLongArray, 0, 0, 0, 1, 0, 0, 0, 0}, errTruncated},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Unmarshal(tc.raw); !errors.Is(err, tc.want) {
+				t.Fatalf("Unmarshal(%x) err = %v, want %v", tc.raw, err, tc.want)
+			}
+		})
+	}
+
+	// UnmarshalNamed with truncated root name and malformed MUTF-8 root name.
+	if _, _, err := UnmarshalNamed([]byte{TagCompound, 0x00, 0x04, 'a', 'b'}); !errors.Is(err, errTruncated) {
+		t.Fatalf("UnmarshalNamed(truncated root name) = %v, want errTruncated", err)
+	}
+	if _, _, err := UnmarshalNamed([]byte{TagCompound, 0x00, 0x01, 0xFF, TagEnd}); !errors.Is(err, errBadMUTF8) {
+		t.Fatalf("UnmarshalNamed(bad MUTF-8 root name) = %v, want errBadMUTF8", err)
+	}
+	// Empty list with out-of-range elemID (not in emptyListTags table) still decodes safely.
+	tag, err := Unmarshal([]byte{TagList, 0x7F, 0, 0, 0, 0})
+	if err != nil {
+		t.Fatalf("Unmarshal(empty list unknown elemID): %v", err)
+	}
+	l := tag.(List)
+	if l.ElemID != 0x7F || len(l.Elems) != 0 || l.Elems == nil {
+		t.Fatalf("empty list = %#v, want ElemID=0x7F non-nil empty Elems", l)
 	}
 }
