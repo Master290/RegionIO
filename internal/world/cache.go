@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regionio/internal/protocol"
@@ -37,15 +38,25 @@ type BatchGenerator func(cx, cz int32) (map[[2]int32]*Chunk, error)
 //
 // Generation can be expensive; it runs outside the lock to avoid blocking other
 // chunk requests.
-type Cache struct {
-	threshold int32
-	gen       Generator
-	batchGen  BatchGenerator
-	store     *Store // nil = in-memory only (tests, flat worlds)
-	maxChunks int    // LRU capacity; 0 = unbounded
-	dimType   *DimensionType
+type lruEntry struct {
+	key       [2]int32
+	listEpoch uint64        // guarded by c.mu
+	epoch     atomic.Uint64 // stamped atomically on RLock hits and under c.mu in touch
+}
 
-	mu               sync.Mutex
+type Cache struct {
+	threshold     int32
+	gen           Generator
+	batchGen      BatchGenerator
+	store         *Store // nil = in-memory only (tests, flat worlds)
+	maxChunks     int    // LRU capacity; 0 = unbounded
+	dimType       *DimensionType
+	dimTypeAtomic atomic.Pointer[DimensionType]
+	hasBatchGen   atomic.Bool
+	hasCanonical  atomic.Bool
+	accessEpoch   atomic.Uint64
+
+	mu               sync.RWMutex
 	lightMu          sync.RWMutex
 	chunks           map[[2]int32]*Chunk
 	frames           map[[2]int32][]byte
@@ -58,7 +69,7 @@ type Cache struct {
 	// Streamers may have their own workers, but they share this admission gate.
 	frameSlots chan struct{}
 	// LRU bookkeeping: order is MRU(front)→LRU(back); index gives O(1) lookup.
-	order         *list.List // elements are *[2]int32; nil when maxChunks==0
+	order         *list.List // elements are *lruEntry; nil when maxChunks==0
 	index         map[[2]int32]*list.Element
 	loads         map[[2]int32]*chunkLoad
 	batchLoads    map[[2]int32]*batchLoad
@@ -78,20 +89,19 @@ func (c *Cache) SetPersistGenerated(enabled bool) {
 
 // SetDimensionType configures the dimension type for this world cache.
 func (c *Cache) SetDimensionType(dt DimensionType) {
+	dtCopy := dt
 	c.mu.Lock()
-	c.dimType = &dt
+	c.dimType = &dtCopy
+	c.dimTypeAtomic.Store(&dtCopy)
 	if c.store != nil {
-		c.store.dimType = &dt
+		c.store.dimType = &dtCopy
 	}
 	c.mu.Unlock()
 }
 
 // DimensionType returns the configured dimension type, defaulting to OverworldDimensionType.
 func (c *Cache) DimensionType() DimensionType {
-	c.mu.Lock()
-	dt := c.dimType
-	c.mu.Unlock()
-	if dt != nil {
+	if dt := c.dimTypeAtomic.Load(); dt != nil {
 		return *dt
 	}
 	return OverworldDimensionType
@@ -123,10 +133,7 @@ func (c *Cache) yBounds() (minY, maxY int) {
 	if c == nil {
 		return MinY, MinY + WorldHeight
 	}
-	c.mu.Lock()
-	dt := c.dimType
-	c.mu.Unlock()
-	if dt != nil && dt.Height > 0 {
+	if dt := c.dimTypeAtomic.Load(); dt != nil && dt.Height > 0 {
 		return int(dt.MinY), int(dt.MinY + dt.Height)
 	}
 	return MinY, MinY + WorldHeight
@@ -156,6 +163,8 @@ func (c *Cache) SetBatchGenerator(gen BatchGenerator) {
 	c.batchGen = gen
 	c.batchAnchor = nil
 	c.filteredBatch = lookupFilteredBatchGenerator(gen)
+	c.hasBatchGen.Store(gen != nil)
+	c.hasCanonical.Store(false)
 	c.mu.Unlock()
 }
 
@@ -164,15 +173,14 @@ func (c *Cache) SetCanonicalBatchGenerator(gen BatchGenerator, anchor func(int32
 	c.batchGen = gen
 	c.batchAnchor = anchor
 	c.filteredBatch = nil
+	c.hasBatchGen.Store(gen != nil)
+	c.hasCanonical.Store(anchor != nil)
 	c.mu.Unlock()
 }
 
 // HasBatchGenerator reports whether batch generation is configured on this cache.
 func (c *Cache) HasBatchGenerator() bool {
-	c.mu.Lock()
-	ok := c.batchGen != nil
-	c.mu.Unlock()
-	return ok
+	return c.hasBatchGen.Load()
 }
 
 // chunkLoad coordinates concurrent misses for the same coordinate. The first
@@ -247,21 +255,43 @@ func NewCacheWithLimit(threshold int32, gen Generator, store *Store, maxChunks i
 	return c
 }
 
-// touch marks key as most-recently-used. Must be called under c.mu.
+// touch marks key as most-recently-used. Must be called under c.mu.Lock().
 func (c *Cache) touch(key [2]int32) {
 	if c.maxChunks <= 0 {
 		return
 	}
+	ep := c.accessEpoch.Add(2)
 	if e, ok := c.index[key]; ok {
+		entry := e.Value.(*lruEntry)
+		entry.listEpoch = ep
+		entry.epoch.Store(ep)
 		c.order.MoveToFront(e)
 	} else {
-		c.index[key] = c.order.PushFront(&key)
+		entry := &lruEntry{key: key, listEpoch: ep}
+		entry.epoch.Store(ep)
+		c.index[key] = c.order.PushFront(entry)
+	}
+}
+
+// markReadLocked records a lock-free LRU recency stamp while holding c.mu.RLock().
+// Repeated reads between touch calls only perform atomic loads, avoiding cache-line
+// contention across parallel readers while keeping LRU eviction order accurate.
+func (c *Cache) markReadLocked(key [2]int32) {
+	if c.index == nil {
+		return
+	}
+	if e := c.index[key]; e != nil {
+		entry := e.Value.(*lruEntry)
+		want := c.accessEpoch.Load() + 1
+		if entry.epoch.Load() != want {
+			entry.epoch.Store(want)
+		}
 	}
 }
 
 // evictIfNeeded drops least-recently-used chunks until len(chunks) <= maxChunks.
 // Dirty chunks are skipped (moved back to MRU and the eviction halts) so the
-// autosave can persist them first. Must be called under c.mu.
+// autosave can persist them first. Must be called under c.mu.Lock().
 func (c *Cache) evictIfNeeded() {
 	if c.maxChunks <= 0 || len(c.chunks) <= c.maxChunks {
 		return
@@ -272,8 +302,26 @@ func (c *Cache) evictIfNeeded() {
 		if back == nil {
 			return
 		}
+		entry := back.Value.(*lruEntry)
+		if ep := entry.epoch.Load(); ep > entry.listEpoch {
+			entry.listEpoch = ep
+			if prev := back.Prev(); prev != nil {
+				cur := prev
+				for cur != nil && cur.Value.(*lruEntry).listEpoch < ep {
+					cur = cur.Prev()
+				}
+				if cur == nil {
+					c.order.MoveToFront(back)
+					continue
+				}
+				if cur != prev {
+					c.order.MoveAfter(back, cur)
+					continue
+				}
+			}
+		}
 		remaining--
-		key := *back.Value.(*[2]int32)
+		key := entry.key
 		if c.tickets[key] > 0 || c.inflight[key] > 0 {
 			c.order.MoveToFront(back)
 			continue
@@ -318,14 +366,20 @@ func (c *Cache) chunkAt(cx, cz int32) *Chunk {
 // chunkAtErr is the error-preserving form used by network and mutation paths.
 // A corrupt or unreadable stored chunk is never replaced by generated terrain.
 func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
-	c.mu.Lock()
-	canonical := c.batchAnchor != nil
-	c.mu.Unlock()
-	if canonical {
+	if c.hasCanonical.Load() {
 		return c.chunkAtCanonicalErr(cx, cz)
 	}
 
 	key := [2]int32{cx, cz}
+
+	if c.maxChunks == 0 {
+		c.mu.RLock()
+		ch := c.chunks[key]
+		c.mu.RUnlock()
+		if ch != nil {
+			return ch, nil
+		}
+	}
 
 	c.mu.Lock()
 	for {
@@ -377,10 +431,10 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 			if filteredBatch != nil {
 				batch, err = filteredBatch(cx, cz, func(nx, nz int32) bool {
 					nKey := [2]int32{nx, nz}
-					c.mu.Lock()
+					c.mu.RLock()
 					_, exists := c.chunks[nKey]
 					inTickets := len(c.tickets) == 0 || c.tickets[nKey] > 0
-					c.mu.Unlock()
+					c.mu.RUnlock()
 					return !exists && inTickets
 				})
 			} else {
@@ -488,6 +542,14 @@ func validateCanonicalBatch(anchor [2]int32, batch map[[2]int32]*Chunk) error {
 
 func (c *Cache) chunkAtCanonicalErr(cx, cz int32) (*Chunk, error) {
 	key := [2]int32{cx, cz}
+	if c.maxChunks == 0 {
+		c.mu.RLock()
+		chunk := c.chunks[key]
+		c.mu.RUnlock()
+		if chunk != nil {
+			return chunk, nil
+		}
+	}
 	c.mu.Lock()
 	if chunk := c.chunks[key]; chunk != nil {
 		c.touch(key)
@@ -638,6 +700,30 @@ func (c *Cache) FrameErrContext(ctx context.Context, cx, cz int32) ([]byte, erro
 	}
 	key := [2]int32{cx, cz}
 	for {
+		if c.maxChunks == 0 {
+			c.mu.RLock()
+			if f, ok := c.frames[key]; ok {
+				c.mu.RUnlock()
+				return f, nil
+			}
+			fl := c.frameLoads[key]
+			c.mu.RUnlock()
+			if fl == nil {
+				break
+			}
+			select {
+			case <-fl.done:
+				if fl.err != nil {
+					return nil, fl.err
+				}
+				if !fl.stale && fl.frame != nil {
+					return fl.frame, nil
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
+		}
 		c.mu.Lock()
 		if f, ok := c.frames[key]; ok {
 			c.touch(key)
@@ -682,6 +768,35 @@ func (c *Cache) PreloadErrContext(ctx context.Context, cx, cz int32) error {
 	}
 	key := [2]int32{cx, cz}
 	for {
+		if c.maxChunks == 0 {
+			c.mu.RLock()
+			if _, ok := c.chunks[key]; ok {
+				c.mu.RUnlock()
+				return nil
+			}
+			var waitCh <-chan struct{}
+			if c.batchAnchor != nil {
+				if pending := c.batchLoads[c.batchAnchor(cx, cz)]; pending != nil {
+					waitCh = pending.done
+				}
+			} else if pending := c.loads[key]; pending != nil {
+				waitCh = pending.done
+			} else if c.batchGen != nil {
+				if neighbor := c.adjacentBatchLoadLocked(cx, cz); neighbor != nil {
+					waitCh = neighbor.done
+				}
+			}
+			c.mu.RUnlock()
+			if waitCh == nil {
+				break
+			}
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			continue
+		}
 		c.mu.Lock()
 		if _, ok := c.chunks[key]; ok {
 			c.touch(key)
@@ -980,18 +1095,18 @@ func cacheSpiralOrder(cx, cz int32, radius int) [][2]int32 {
 // IsChunkLoaded reports whether a chunk is currently resident in the live
 // cache. It does not load, generate, touch, or retain the chunk.
 func (c *Cache) IsChunkLoaded(cx, cz int32) bool {
-	c.mu.Lock()
+	c.mu.RLock()
 	_, ok := c.chunks[[2]int32{cx, cz}]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	return ok
 }
 
 // HasFrame reports whether a framed level_chunk packet is currently cached for
 // (cx, cz). It does not load, generate, light, touch, or retain the chunk.
 func (c *Cache) HasFrame(cx, cz int32) bool {
-	c.mu.Lock()
+	c.mu.RLock()
 	_, ok := c.frames[[2]int32{cx, cz}]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	return ok
 }
 
@@ -1067,11 +1182,27 @@ func (c *Cache) frameErr(cx, cz int32) ([]byte, error) {
 // GetBlock returns the block state at world coordinates (x, y, z).
 // It loads or generates the chunk if necessary.
 func (c *Cache) GetBlock(x, y, z int) uint16 {
-	if y < c.minY() || y >= c.maxY() {
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return 0 // StateAir
 	}
 	cx := int32(x >> 4)
 	cz := int32(z >> 4)
+	key := [2]int32{cx, cz}
+
+	c.mu.RLock()
+	ch := c.chunks[key]
+	if ch != nil {
+		c.markReadLocked(key)
+		c.mu.RUnlock()
+		return ch.GetBlock(x, y, z)
+	}
+	c.mu.RUnlock()
+
+	return c.getBlockSlow(x, y, z, cx, cz)
+}
+
+func (c *Cache) getBlockSlow(x, y, z int, cx, cz int32) uint16 {
 	key := [2]int32{cx, cz}
 	c.startUse(key)
 	defer c.endUse(key)
@@ -1089,18 +1220,27 @@ func (c *Cache) SafeSpawnY(x, z int) (int, bool) {
 	cx := int32(x >> 4)
 	cz := int32(z >> 4)
 	key := [2]int32{cx, cz}
-	c.startUse(key)
-	defer c.endUse(key)
-	ch, err := c.chunkAtErr(cx, cz)
-	if err != nil {
-		return 0, false
+
+	c.mu.RLock()
+	ch := c.chunks[key]
+	if ch != nil {
+		c.markReadLocked(key)
+	}
+	c.mu.RUnlock()
+
+	if ch == nil {
+		c.startUse(key)
+		defer c.endUse(key)
+		var err error
+		ch, err = c.chunkAtErr(cx, cz)
+		if err != nil {
+			return 0, false
+		}
 	}
 
-	minY := c.minY()
-	topY := c.maxY() - 3
-	c.mu.Lock()
-	dt := c.dimType
-	c.mu.Unlock()
+	minY, maxY := c.yBounds()
+	topY := maxY - 3
+	dt := c.dimTypeAtomic.Load()
 	if dt != nil && dt.HasCeiling && dt.LogicalHeight > 0 {
 		if ceilingScan := int(dt.MinY+dt.LogicalHeight) - 4; ceilingScan < topY {
 			topY = ceilingScan
@@ -1154,7 +1294,8 @@ type ChunkPos struct {
 // light changed. Lighting operations are serialized so concurrent edits cannot
 // publish mutually stale propagation results.
 func (c *Cache) SetBlockWithLight(x, y, z int, state uint16) (bool, []ChunkPos) {
-	if y < c.minY() || y >= c.maxY() {
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return false, nil
 	}
 	cx := int32(x >> 4)
