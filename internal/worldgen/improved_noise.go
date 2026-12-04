@@ -1,9 +1,7 @@
 package worldgen
 
-import "math"
-
 // gradient is SimplexNoise.GRADIENT: the 16 (with repeats) 3D gradient vectors
-// used by Perlin gradient hashing.
+// used by Perlin/Simplex gradient hashing.
 var gradient = [16][3]float64{
 	{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0},
 	{1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
@@ -11,11 +9,20 @@ var gradient = [16][3]float64{
 	{1, 1, 0}, {0, -1, 1}, {-1, 1, 0}, {0, -1, -1},
 }
 
+// gradX, gradY, gradZ split SimplexNoise.GRADIENT into flat 16-entry tables so
+// gradient dot products load single float64 scalars directly without copying a
+// [3]float64 struct onto the stack or multiplying the index by 3.
+var (
+	gradX = [16]float64{1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0}
+	gradY = [16]float64{1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1}
+	gradZ = [16]float64{0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1}
+)
+
 // ImprovedNoise is a single Perlin noise octave (ImprovedNoise), with random
 // offsets and a 256-entry permutation table.
 type ImprovedNoise struct {
 	Xo, Yo, Zo float64
-	p          [256]int
+	p          [256]uint8
 }
 
 // NewImprovedNoise constructs an ImprovedNoise, consuming three doubles for the
@@ -27,7 +34,7 @@ func NewImprovedNoise(r RandomSource) *ImprovedNoise {
 		Zo: r.NextDouble() * 256.0,
 	}
 	for i := 0; i < 256; i++ {
-		n.p[i] = i
+		n.p[i] = uint8(i)
 	}
 	for i := 0; i < 256; i++ {
 		j := int(r.NextIntN(int32(256 - i)))
@@ -36,67 +43,178 @@ func NewImprovedNoise(r RandomSource) *ImprovedNoise {
 	return n
 }
 
-func (n *ImprovedNoise) perm(i int) int { return n.p[i&255] & 255 }
-
 // Noise samples 3D Perlin noise at (x, y, z).
+// Kept as a self-contained leaf function with zero calls and uint8 permutation
+// wraparound indexing so all temporaries stay in XMM/GP registers.
 func (n *ImprovedNoise) Noise(x, y, z float64) float64 {
-	return n.NoiseY(x, y, z, 0, 0)
+	d := x + n.Xo
+	e := y + n.Yo
+	f := z + n.Zo
+
+	i := int(d)
+	fi := float64(i)
+	if fi > d {
+		i--
+		fi -= 1.0
+	}
+	j := int(e)
+	fj := float64(j)
+	if fj > e {
+		j--
+		fj -= 1.0
+	}
+	k := int(f)
+	fk := float64(k)
+	if fk > f {
+		k--
+		fk -= 1.0
+	}
+
+	dx := d - fi
+	dy := e - fj
+	dz := f - fk
+
+	gx := uint8(i)
+	gy := uint8(j)
+	gz := uint8(k)
+
+	p := &n.p
+	a := p[gx]
+	b := p[gx+1]
+	aa := p[a+gy]
+	ab := p[a+gy+1]
+	ba := p[b+gy]
+	bb := p[b+gy+1]
+
+	dx1 := dx - 1
+	dy1 := dy - 1
+	dz1 := dz - 1
+
+	h000 := p[aa+gz] & 15
+	h100 := p[ba+gz] & 15
+	h010 := p[ab+gz] & 15
+	h110 := p[bb+gz] & 15
+	h001 := p[aa+gz+1] & 15
+	h101 := p[ba+gz+1] & 15
+	h011 := p[ab+gz+1] & 15
+	h111 := p[bb+gz+1] & 15
+
+	d000 := gradX[h000]*dx + gradY[h000]*dy + gradZ[h000]*dz
+	d100 := gradX[h100]*dx1 + gradY[h100]*dy + gradZ[h100]*dz
+	d010 := gradX[h010]*dx + gradY[h010]*dy1 + gradZ[h010]*dz
+	d110 := gradX[h110]*dx1 + gradY[h110]*dy1 + gradZ[h110]*dz
+	d001 := gradX[h001]*dx + gradY[h001]*dy + gradZ[h001]*dz1
+	d101 := gradX[h101]*dx1 + gradY[h101]*dy + gradZ[h101]*dz1
+	d011 := gradX[h011]*dx + gradY[h011]*dy1 + gradZ[h011]*dz1
+	d111 := gradX[h111]*dx1 + gradY[h111]*dy1 + gradZ[h111]*dz1
+
+	r := dx * dx * dx * (dx*(dx*6-15) + 10)
+	s := dy * dy * dy * (dy*(dy*6-15) + 10)
+	t := dz * dz * dz * (dz*(dz*6-15) + 10)
+
+	l00 := d000 + r*(d100-d000)
+	l10 := d010 + r*(d110-d010)
+	l01 := d001 + r*(d101-d001)
+	l11 := d011 + r*(d111-d011)
+	l0 := l00 + s*(l10-l00)
+	l1 := l01 + s*(l11-l01)
+	return l0 + t*(l1-l0)
 }
 
 // NoiseY is the 5-argument variant used by BlendedNoise: yScale/yFudge "smear"
 // the Y gradient sampling while the smoothstep still uses the true Y fraction.
+// Pure leaf function (zero CALLs): for |q| >= 2^52 every IEEE-754 float64 is
+// already an integer (including ±Inf and NaN), so math.Floor(q) == q.
 func (n *ImprovedNoise) NoiseY(x, y, z, yScale, yFudge float64) float64 {
 	d := x + n.Xo
 	e := y + n.Yo
 	f := z + n.Zo
-	i := int(math.Floor(d))
-	j := int(math.Floor(e))
-	k := int(math.Floor(f))
-	xr := d - float64(i)
-	yr := e - float64(j)
-	zr := f - float64(k)
 
-	var yrFudge float64
+	i := int(d)
+	fi := float64(i)
+	if fi > d {
+		i--
+		fi -= 1.0
+	}
+	j := int(e)
+	fj := float64(j)
+	if fj > e {
+		j--
+		fj -= 1.0
+	}
+	k := int(f)
+	fk := float64(k)
+	if fk > f {
+		k--
+		fk -= 1.0
+	}
+
+	dx := d - fi
+	yr := e - fj
+	dz := f - fk
+
+	dy := yr
 	if yScale != 0.0 {
 		fudgeLimit := yr
 		if yFudge >= 0.0 && yFudge < yr {
 			fudgeLimit = yFudge
 		}
-		yrFudge = math.Floor(fudgeLimit/yScale+1.0e-7) * yScale
+		q := fudgeLimit/yScale + 1.0e-7
+		qf := q
+		if q >= -4503599627370496.0 && q < 4503599627370496.0 {
+			qf = float64(int64(q))
+			if qf > q {
+				qf -= 1.0
+			}
+		}
+		dy = yr - qf*yScale
 	}
-	return n.sampleAndLerp(i, j, k, xr, yr-yrFudge, zr, yr)
-}
 
-// sampleAndLerp uses dyGrad for gradient hashing and dySmooth for the Y
-// smoothstep (they differ only in the 5-arg "smear" path).
-func (n *ImprovedNoise) sampleAndLerp(gx, gy, gz int, dx, dyGrad, dz, dySmooth float64) float64 {
-	dy := dyGrad
-	a := n.perm(gx)
-	b := n.perm(gx + 1)
-	aa := n.perm(a + gy)
-	ab := n.perm(a + gy + 1)
-	ba := n.perm(b + gy)
-	bb := n.perm(b + gy + 1)
+	gx := uint8(i)
+	gy := uint8(j)
+	gz := uint8(k)
 
-	d000 := grad(n.perm(aa+gz), dx, dy, dz)
-	d100 := grad(n.perm(ba+gz), dx-1, dy, dz)
-	d010 := grad(n.perm(ab+gz), dx, dy-1, dz)
-	d110 := grad(n.perm(bb+gz), dx-1, dy-1, dz)
-	d001 := grad(n.perm(aa+gz+1), dx, dy, dz-1)
-	d101 := grad(n.perm(ba+gz+1), dx-1, dy, dz-1)
-	d011 := grad(n.perm(ab+gz+1), dx, dy-1, dz-1)
-	d111 := grad(n.perm(bb+gz+1), dx-1, dy-1, dz-1)
+	p := &n.p
+	a := p[gx]
+	b := p[gx+1]
+	aa := p[a+gy]
+	ab := p[a+gy+1]
+	ba := p[b+gy]
+	bb := p[b+gy+1]
 
-	r := smoothstep(dx)
-	s := smoothstep(dySmooth)
-	t := smoothstep(dz)
-	return lerp3(r, s, t, d000, d100, d010, d110, d001, d101, d011, d111)
-}
+	dx1 := dx - 1
+	dy1 := dy - 1
+	dz1 := dz - 1
 
-// grad is GradientNoise: dot of the hashed gradient vector with (x, y, z).
-func grad(hash int, x, y, z float64) float64 {
-	g := gradient[hash&15]
-	return g[0]*x + g[1]*y + g[2]*z
+	h000 := p[aa+gz] & 15
+	h100 := p[ba+gz] & 15
+	h010 := p[ab+gz] & 15
+	h110 := p[bb+gz] & 15
+	h001 := p[aa+gz+1] & 15
+	h101 := p[ba+gz+1] & 15
+	h011 := p[ab+gz+1] & 15
+	h111 := p[bb+gz+1] & 15
+
+	d000 := gradX[h000]*dx + gradY[h000]*dy + gradZ[h000]*dz
+	d100 := gradX[h100]*dx1 + gradY[h100]*dy + gradZ[h100]*dz
+	d010 := gradX[h010]*dx + gradY[h010]*dy1 + gradZ[h010]*dz
+	d110 := gradX[h110]*dx1 + gradY[h110]*dy1 + gradZ[h110]*dz
+	d001 := gradX[h001]*dx + gradY[h001]*dy + gradZ[h001]*dz1
+	d101 := gradX[h101]*dx1 + gradY[h101]*dy + gradZ[h101]*dz1
+	d011 := gradX[h011]*dx + gradY[h011]*dy1 + gradZ[h011]*dz1
+	d111 := gradX[h111]*dx1 + gradY[h111]*dy1 + gradZ[h111]*dz1
+
+	r := dx * dx * dx * (dx*(dx*6-15) + 10)
+	s := yr * yr * yr * (yr*(yr*6-15) + 10)
+	t := dz * dz * dz * (dz*(dz*6-15) + 10)
+
+	l00 := d000 + r*(d100-d000)
+	l10 := d010 + r*(d110-d010)
+	l01 := d001 + r*(d101-d001)
+	l11 := d011 + r*(d111-d011)
+	l0 := l00 + s*(l10-l00)
+	l1 := l01 + s*(l11-l01)
+	return l0 + t*(l1-l0)
 }
 
 // smoothstep is Mth.smoothstep: 6t^5 - 15t^4 + 10t^3.

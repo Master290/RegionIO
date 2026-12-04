@@ -1,15 +1,26 @@
 package worldgen
 
+import "math"
+
 // BlendedNoise is the old_blended_noise density function: the legacy 3D
 // terrain noise built from min/max limit noises and a main noise. Transcribed
 // from the official BlendedNoise; the building-block noises are validated
 // bit-for-bit against captured reference values.
 type BlendedNoise struct {
-	minLimit, maxLimit, main             *PerlinNoise
-	xzScale, yScale, xzFactor, yFactor   float64
-	smearScaleMultiplier                 float64
-	xzMultiplier, yMultiplier            float64
-	maxValue                             float64
+	minLimit, maxLimit, main           *PerlinNoise
+	xzScale, yScale, xzFactor, yFactor float64
+	smearScaleMultiplier               float64
+	xzMultiplier, yMultiplier          float64
+	limitSmear, mainSmear              float64
+	maxValue                           float64
+
+	// Contiguous reverse-ordered octave arrays (octave 0 = highest frequency)
+	// eliminate pointer chasing, slice bounds checks, and nil checks in Compute.
+	mainOcts      [8]ImprovedNoise
+	minOcts       [16]ImprovedNoise
+	maxOcts       [16]ImprovedNoise
+	mainSmearPow  [8]float64
+	limitSmearPow [16]float64
 }
 
 // NewBlendedNoise builds a BlendedNoise from r (legacy seeding: three Perlin
@@ -27,7 +38,23 @@ func NewBlendedNoise(r RandomSource, xzScale, yScale, xzFactor, yFactor, smearSc
 	}
 	b.xzMultiplier = 684.412 * xzScale
 	b.yMultiplier = 684.412 * yScale
+	b.limitSmear = b.yMultiplier * b.smearScaleMultiplier
+	b.mainSmear = b.limitSmear / b.yFactor
 	b.maxValue = b.minLimit.MaxBrokenValue(b.yMultiplier)
+
+	pow := 1.0
+	for i := 0; i < 8; i++ {
+		b.mainOcts[i] = *b.main.GetOctaveNoise(i)
+		b.mainSmearPow[i] = b.mainSmear * pow
+		pow *= 0.5
+	}
+	pow = 1.0
+	for i := 0; i < 16; i++ {
+		b.minOcts[i] = *b.minLimit.GetOctaveNoise(i)
+		b.maxOcts[i] = *b.maxLimit.GetOctaveNoise(i)
+		b.limitSmearPow[i] = b.limitSmear * pow
+		pow *= 0.5
+	}
 	return b
 }
 
@@ -44,49 +71,105 @@ func legacyOctaves(r RandomSource, firstOctave, lastOctave int) *PerlinNoise {
 
 // Compute samples the blended noise at (x, y, z).
 func (b *BlendedNoise) Compute(c FunctionContext) float64 {
-	limitX := c.X * b.xzMultiplier
-	limitY := c.Y * b.yMultiplier
-	limitZ := c.Z * b.xzMultiplier
+	return b.computeXYZ(c.X, c.Y, c.Z)
+}
+
+// computeXYZ evaluates BlendedNoise directly from scalar coordinates.
+// Dividing by exact power-of-2 pow (1, 1/2, ..., 2^-15) is bit-identical in
+// IEEE-754 to multiplying by invPow (1, 2, ..., 2^15), avoiding hardware DIVSD.
+func (b *BlendedNoise) computeXYZ(x, y, z float64) float64 {
+	limitX := x * b.xzMultiplier
+	limitY := y * b.yMultiplier
+	limitZ := z * b.xzMultiplier
 	mainX := limitX / b.xzFactor
 	mainY := limitY / b.yFactor
 	mainZ := limitZ / b.xzFactor
-	limitSmear := b.yMultiplier * b.smearScaleMultiplier
-	mainSmear := limitSmear / b.yFactor
 
 	mainNoiseValue := 0.0
 	pow := 1.0
-	for i := 0; i < 8; i++ {
-		if oct := b.main.GetOctaveNoise(i); oct != nil {
-			mainNoiseValue += oct.NoiseY(wrap(mainX*pow), wrap(mainY*pow), wrap(mainZ*pow), mainSmear*pow, mainY*pow) / pow
+	invPow := 1.0
+	if math.Abs(mainX) <= wrapSafeLimit && math.Abs(mainY) <= wrapSafeLimit && math.Abs(mainZ) <= wrapSafeLimit {
+		for i := 0; i < 8; i++ {
+			my := mainY * pow
+			mainNoiseValue += b.mainOcts[i].NoiseY(mainX*pow, my, mainZ*pow, b.mainSmearPow[i], my) * invPow
+			pow *= 0.5
+			invPow *= 2.0
 		}
-		pow /= 2.0
+	} else {
+		for i := 0; i < 8; i++ {
+			my := mainY * pow
+			mainNoiseValue += b.mainOcts[i].NoiseY(wrap(mainX*pow), wrap(my), wrap(mainZ*pow), b.mainSmearPow[i], my) * invPow
+			pow *= 0.5
+			invPow *= 2.0
+		}
 	}
 
-	factor := (mainNoiseValue/10.0 + 1.0) / 2.0
+	factor := (mainNoiseValue/10.0 + 1.0) * 0.5
 	isMax := factor >= 1.0
 	isMin := factor <= 0.0
 
 	blendMin, blendMax := 0.0, 0.0
 	pow = 1.0
-	for i := 0; i < 16; i++ {
-		wx := wrap(limitX * pow)
-		wy := wrap(limitY * pow)
-		wz := wrap(limitZ * pow)
-		yScalePow := limitSmear * pow
-		if !isMax {
-			if oct := b.minLimit.GetOctaveNoise(i); oct != nil {
-				blendMin += oct.NoiseY(wx, wy, wz, yScalePow, limitY*pow) / pow
+	invPow = 1.0
+	noWrap := math.Abs(limitX) <= wrapSafeLimit && math.Abs(limitY) <= wrapSafeLimit && math.Abs(limitZ) <= wrapSafeLimit
+	if noWrap {
+		if isMax {
+			for i := 0; i < 16; i++ {
+				ly := limitY * pow
+				blendMax += b.maxOcts[i].NoiseY(limitX*pow, ly, limitZ*pow, b.limitSmearPow[i], ly) * invPow
+				pow *= 0.5
+				invPow *= 2.0
+			}
+		} else if isMin {
+			for i := 0; i < 16; i++ {
+				ly := limitY * pow
+				blendMin += b.minOcts[i].NoiseY(limitX*pow, ly, limitZ*pow, b.limitSmearPow[i], ly) * invPow
+				pow *= 0.5
+				invPow *= 2.0
+			}
+		} else {
+			for i := 0; i < 16; i++ {
+				lx := limitX * pow
+				ly := limitY * pow
+				lz := limitZ * pow
+				yScalePow := b.limitSmearPow[i]
+				blendMin += b.minOcts[i].NoiseY(lx, ly, lz, yScalePow, ly) * invPow
+				blendMax += b.maxOcts[i].NoiseY(lx, ly, lz, yScalePow, ly) * invPow
+				pow *= 0.5
+				invPow *= 2.0
 			}
 		}
-		if !isMin {
-			if oct := b.maxLimit.GetOctaveNoise(i); oct != nil {
-				blendMax += oct.NoiseY(wx, wy, wz, yScalePow, limitY*pow) / pow
+	} else {
+		if isMax {
+			for i := 0; i < 16; i++ {
+				ly := limitY * pow
+				blendMax += b.maxOcts[i].NoiseY(wrap(limitX*pow), wrap(ly), wrap(limitZ*pow), b.limitSmearPow[i], ly) * invPow
+				pow *= 0.5
+				invPow *= 2.0
+			}
+		} else if isMin {
+			for i := 0; i < 16; i++ {
+				ly := limitY * pow
+				blendMin += b.minOcts[i].NoiseY(wrap(limitX*pow), wrap(ly), wrap(limitZ*pow), b.limitSmearPow[i], ly) * invPow
+				pow *= 0.5
+				invPow *= 2.0
+			}
+		} else {
+			for i := 0; i < 16; i++ {
+				wx := wrap(limitX * pow)
+				ly := limitY * pow
+				wy := wrap(ly)
+				wz := wrap(limitZ * pow)
+				yScalePow := b.limitSmearPow[i]
+				blendMin += b.minOcts[i].NoiseY(wx, wy, wz, yScalePow, ly) * invPow
+				blendMax += b.maxOcts[i].NoiseY(wx, wy, wz, yScalePow, ly) * invPow
+				pow *= 0.5
+				invPow *= 2.0
 			}
 		}
-		pow /= 2.0
 	}
 
-	return clampedLerp(factor, blendMin/512.0, blendMax/512.0) / 128.0
+	return clampedLerp(factor, blendMin*(1.0/512.0), blendMax*(1.0/512.0)) * (1.0 / 128.0)
 }
 
 // clampedLerp is Mth.clampedLerp(factor, min, max): min if factor<0, max if
