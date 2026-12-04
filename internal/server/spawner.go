@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
-	"sort"
 	"sync"
 	"time"
 
@@ -156,10 +155,72 @@ type trackedEntity struct {
 	seenTick            uint64
 }
 
+const viewerDenseWindow = 4096
+
 type viewerEntityState struct {
-	tracked  []trackedEntity
-	index    map[int32]int
-	seenTick uint64
+	tracked    []trackedEntity
+	denseBase  int32
+	denseIndex []int32       // idx+1 (0 = absent) for id in [denseBase, denseBase+len(denseIndex))
+	overflow   map[int32]int // fallback for IDs outside dense window
+	seenTick   uint64
+}
+
+func (st *viewerEntityState) lookup(id int32) (int, bool) {
+	if off := int64(id) - int64(st.denseBase); off >= 0 && off < int64(len(st.denseIndex)) {
+		if v := st.denseIndex[off]; v > 0 {
+			return int(v - 1), true
+		}
+		return 0, false
+	}
+	if st.overflow != nil {
+		idx, ok := st.overflow[id]
+		return idx, ok
+	}
+	return 0, false
+}
+
+func (st *viewerEntityState) setIndex(id int32, idx int) {
+	if len(st.tracked) == 0 && len(st.overflow) == 0 {
+		if id >= 0 && id < viewerDenseWindow {
+			st.denseBase = 0
+		} else {
+			st.denseBase = (id - viewerDenseWindow/4) &^ 63
+		}
+	}
+	if off := int64(id) - int64(st.denseBase); off >= 0 && off < viewerDenseWindow {
+		if int(off) >= len(st.denseIndex) {
+			need := int(off) + 1
+			newLen := len(st.denseIndex)
+			if newLen < 64 {
+				newLen = 64
+			}
+			for newLen < need {
+				newLen *= 2
+			}
+			if newLen > viewerDenseWindow {
+				newLen = viewerDenseWindow
+			}
+			grown := make([]int32, newLen)
+			copy(grown, st.denseIndex)
+			st.denseIndex = grown
+		}
+		st.denseIndex[off] = int32(idx + 1)
+		return
+	}
+	if st.overflow == nil {
+		st.overflow = make(map[int32]int, 8)
+	}
+	st.overflow[id] = idx
+}
+
+func (st *viewerEntityState) deleteIndex(id int32) {
+	if off := int64(id) - int64(st.denseBase); off >= 0 && off < int64(len(st.denseIndex)) {
+		st.denseIndex[off] = 0
+		return
+	}
+	if st.overflow != nil {
+		delete(st.overflow, id)
+	}
 }
 
 type viewerTarget struct {
@@ -170,21 +231,74 @@ type viewerTarget struct {
 	send    PacketSender
 }
 
+type tickSpatialRef struct {
+	id      int32
+	dim     string
+	x, y, z float64
+}
+
+type preparedSyncEntity struct {
+	id       int32
+	entIdx   int32
+	cx, cz   int32
+	curX     int64
+	curY     int64
+	curZ     int64
+	yaw      byte
+	pitch    byte
+	onGround bool
+}
+
+type syncChunkBucket struct {
+	key    uint64
+	cx, cz int32
+	head   int32
+}
+
+// Bitmask of entity families present in the current tick's entity snapshot.
+// Gates specialized Server.Tick* passes that otherwise scan all entities via
+// AppendAll(nil) only to return immediately when no entities of that family exist.
+const (
+	tickPresIronGolem uint32 = 1 << iota
+	tickPresSnowGolem
+	tickPresBat
+	tickPresNautilus
+	tickPresSniffer
+	tickPresArmadillo
+	tickPresCamel
+	tickPresBreeze
+	tickPresAllay
+	tickPresFrog
+	tickPresTadpole
+	tickPresAxolotl
+	tickPresGoat
+	tickPresBee
+	tickPresUndeadOrSilverfish
+	tickPresVillagerGolemPanic
+)
+
 // EntityTracker maintains per-viewer entity visibility and fixed-point base
 // coordinates so movement updates use compact delta packets, despawns are
 // batched, and steady-state ticks avoid heap allocations.
 type EntityTracker struct {
-	mu             sync.Mutex
-	viewers        map[[16]byte]*viewerEntityState
-	mobStates      map[int32]*mobMemory
-	viewerBuf      []viewerTarget
-	playerTargets  []playerTarget
-	allEntitiesBuf []world.Entity
-	visibleBuf     []world.Entity
-	removeBuf      []int32
-	pktBuf         []byte
-	tickID         uint64
-	aiTickID       uint64
+	mu              sync.Mutex
+	viewers         map[[16]byte]*viewerEntityState
+	mobStates       map[int32]*mobMemory
+	viewerBuf       []viewerTarget
+	playerTargets   []playerTarget
+	allEntitiesBuf  []world.Entity
+	visibleBuf      []world.Entity
+	felineBuf       []tickSpatialRef
+	armadilloBuf    []tickSpatialRef
+	syncEntitiesBuf []world.Entity
+	syncPreparedBuf []preparedSyncEntity
+	syncNext        []int32
+	syncBuckets     []syncChunkBucket
+	syncChunkMap    map[uint64]int32
+	removeBuf       []int32
+	pktBuf          []byte
+	tickID          uint64
+	aiTickID        uint64
 }
 
 // NewEntityTracker constructs an EntityTracker with preallocated scratch buffers.
@@ -196,6 +310,7 @@ func NewEntityTracker() *EntityTracker {
 		playerTargets:  make([]playerTarget, 0, 16),
 		allEntitiesBuf: make([]world.Entity, 0, 64),
 		visibleBuf:     make([]world.Entity, 0, 64),
+		syncChunkMap:   make(map[uint64]int32, 64),
 		removeBuf:      make([]int32, 0, 32),
 		pktBuf:         make([]byte, 0, 128),
 	}
@@ -209,14 +324,45 @@ type deferredProjectileHit2612 struct {
 	consumeProjectile bool
 }
 
+type deferredCreeperExplosion struct {
+	id      int32
+	x, y, z float64
+}
+
+func (s *Server) chunksForDim(dim string) *world.Cache {
+	if s == nil {
+		return nil
+	}
+	if (dim == "" || dim == world.DimensionOverworld) && s.chunks != nil {
+		return s.chunks
+	}
+	return s.DimensionChunks(dim)
+}
+
+func canonicalNameFast(name string) string {
+	if len(name) > 10 && name[:10] == "minecraft:" {
+		for i := 10; i < len(name); i++ {
+			c := name[i]
+			if (c >= 'A' && c <= 'Z') || c <= ' ' {
+				return canonicalResourceName(name)
+			}
+		}
+		return name
+	}
+	return canonicalResourceName(name)
+}
+
 // TickAndBroadcast steps all entities in s and broadcasts resulting visibility
 // and delta-movement packets.
 func (t *EntityTracker) TickAndBroadcast(s *Server, rng *rand.Rand) {
 	t.mu.Lock()
-	projHits := t.stepEntitiesLocked(s, rng)
+	projHits, creeperExplosions, present := t.stepEntitiesLocked(s, rng)
 	t.mu.Unlock()
 
 	if s != nil {
+		for _, exp := range creeperExplosions {
+			s.TriggerCreeperExplosion(exp.id, exp.x, exp.y, exp.z)
+		}
 		for _, h := range projHits {
 			switch h.kind {
 			case 1:
@@ -253,30 +399,60 @@ func (t *EntityTracker) TickAndBroadcast(s *Server, rng *rand.Rand) {
 		s.TickFireworkRockets()
 		s.TickBabyMobs()
 		s.TickTamedMobs(rng)
-		s.TickIronGolems(rng)
-		s.TickSnowGolems(rng)
+		if present&tickPresIronGolem != 0 {
+			s.TickIronGolems(rng)
+		}
+		if present&tickPresSnowGolem != 0 {
+			s.TickSnowGolems(rng)
+		}
 		s.TickCopperGolems(rng)
-		s.TickBats(rng)
-		s.TickNautiluses(rng)
+		if present&tickPresBat != 0 {
+			s.TickBats(rng)
+		}
+		if present&tickPresNautilus != 0 {
+			s.TickNautiluses(rng)
+		}
 		s.TickHappyGhasts(rng)
 		s.TickPillagerPatrolSpawner(rng)
-		s.TickVillagerGolemSpawning(rng)
+		if present&tickPresVillagerGolemPanic != 0 {
+			s.TickVillagerGolemSpawning(rng)
+		}
 		s.TickPhantomSpawner(rng)
 		s.TickPhantoms(rng)
-		s.TickSniffers(rng)
+		if present&tickPresSniffer != 0 {
+			s.TickSniffers(rng)
+		}
 		s.TickSnifferEggs(rng)
-		s.TickArmadillos(rng)
-		s.TickCamels(rng)
-		s.TickBreezes(rng)
+		if present&tickPresArmadillo != 0 {
+			s.TickArmadillos(rng)
+		}
+		if present&tickPresCamel != 0 {
+			s.TickCamels(rng)
+		}
+		if present&tickPresBreeze != 0 {
+			s.TickBreezes(rng)
+		}
 		s.TickWindCharges()
-		s.TickAllays(rng)
-		s.TickFrogs(rng)
-		s.TickTadpoles(rng)
-		s.TickAxolotls(rng)
-		s.TickGoats(rng)
+		if present&tickPresAllay != 0 {
+			s.TickAllays(rng)
+		}
+		if present&tickPresFrog != 0 {
+			s.TickFrogs(rng)
+		}
+		if present&tickPresTadpole != 0 {
+			s.TickTadpoles(rng)
+		}
+		if present&tickPresAxolotl != 0 {
+			s.TickAxolotls(rng)
+		}
+		if present&tickPresGoat != 0 {
+			s.TickGoats(rng)
+		}
 		s.TickEquinesAndLlamas(rng)
 		s.TickLlamaSpits()
-		s.TickBees(rng)
+		if present&tickPresBee != 0 {
+			s.TickBees(rng)
+		}
 		s.TickBeehives(rng)
 		s.TickFoxesPandasAndOcelots(rng)
 		s.TickRabbits(rng)
@@ -285,15 +461,78 @@ func (t *EntityTracker) TickAndBroadcast(s *Server, rng *rand.Rand) {
 		s.TickAquaticMobs(rng)
 		s.TickShulkersAndBullets(rng)
 		s.TickIllagersWitchesRavagersAndVexes(rng)
-		s.TickUndeadAndSilverfish(rng)
+		if present&tickPresUndeadOrSilverfish != 0 {
+			s.TickUndeadAndSilverfish(rng)
+		}
 		s.TickEndermenAndEndermites(rng)
 		s.TickBlazesGhastsAndMagmaCubes(rng)
-		s.TickMobsInCauldrons()
+		s.tickMobsInCauldronsFast()
 	}
 
 	t.mu.Lock()
 	t.syncLocked(s)
 	t.mu.Unlock()
+}
+
+var cauldronEntitiesPool = sync.Pool{
+	New: func() any {
+		buf := make([]world.Entity, 0, 128)
+		return &buf
+	},
+}
+
+func (s *Server) tickMobsInCauldronsFast() {
+	if s == nil || s.entities == nil {
+		return
+	}
+	bufPtr := cauldronEntitiesPool.Get().(*[]world.Entity)
+	allEnts := s.entities.AppendAll((*bufPtr)[:0])
+	defer func() {
+		clear(allEnts)
+		*bufPtr = allEnts[:0]
+		cauldronEntitiesPool.Put(bufPtr)
+	}()
+
+	for i := range allEnts {
+		mob := &allEnts[i]
+		if mob.IsItem() || isBoatOrRaftEntityType(mob.TypeName) {
+			s.StepEntityFluidAndBubbleColumn(mob.ID)
+			continue
+		}
+		if mob.IsExperienceOrb() || mob.TypeName == EntityTypeFishingBobber || IsDecorationEntity(mob.TypeName) ||
+			IsStandardProjectileEntityType(mob.TypeName) || IsWindChargeEntityType(mob.TypeName) ||
+			mob.TypeName == EntityTypeLlamaSpit || mob.TypeName == EntityTypeLightning || IsVehicleEntity(mob.TypeName) {
+			continue
+		}
+		s.StepEntityFluidAndBubbleColumn(mob.ID)
+		dim := mob.EffectiveDimension()
+		cache := s.chunksForDim(dim)
+		if cache == nil {
+			continue
+		}
+		bx := int(math.Floor(mob.X))
+		by := int(math.Floor(mob.Y))
+		bz := int(math.Floor(mob.Z))
+		if by < world.MinY || by >= world.MinY+world.WorldHeight {
+			continue
+		}
+		blk := cache.GetBlock(bx, by, bz)
+		if blk != world.StateAir {
+			if IsCauldronBlock(blk) {
+				s.HandleEntityInsideCauldron(dim, mob.ID, bx, by, bz, s.IsEntityOnFire(mob.ID))
+			}
+			if world.BlockName(blk) == "minecraft:tripwire" {
+				s.OnEntityStepTripwire(dim, bx, by, bz)
+			}
+		}
+		if !IsFireImmuneMob(mob.TypeName) && !s.HasEntityEffect(mob.ID, EffectFireResistance) {
+			if dmg, ok := s.CampfireContactDamageAt(dim, bx, by, bz); ok && dmg > 0 {
+				s.applyEnvironmentalPanicDamageToMob(mob, dmg)
+			} else if fDmg, fOK := s.FireDamageAtPosition(dim, mob.X, mob.Y, mob.Z, 0.6, 1.8); fOK && fDmg > 0 {
+				s.applyEnvironmentalPanicDamageToMob(mob, fDmg)
+			}
+		}
+	}
 }
 
 // Sync performs one visibility and movement broadcast pass across all players.
@@ -313,21 +552,231 @@ func (t *EntityTracker) currentAITickID() uint64 {
 	return id
 }
 
-func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferredProjectileHit2612 {
+func (t *EntityTracker) findNearestFelineLocked(dim string, x, y, z, radius float64) (fx, fz float64, found bool) {
+	if len(t.felineBuf) == 0 || radius <= 0 {
+		return 0, 0, false
+	}
+	maxDistSq := radius * radius
+	bestDistSq := maxDistSq + 1.0
+	for i := range t.felineBuf {
+		f := &t.felineBuf[i]
+		if f.dim != dim {
+			continue
+		}
+		dx := f.x - x
+		dy := f.y - y
+		dz := f.z - z
+		dSq := dx*dx + dy*dy + dz*dz
+		if dSq <= maxDistSq && dSq < bestDistSq {
+			bestDistSq = dSq
+			fx, fz = f.x, f.z
+			found = true
+		}
+	}
+	return fx, fz, found
+}
+
+func (t *EntityTracker) findNearestUnrolledArmadilloLocked(s *Server, dim string, x, y, z, radius float64) (ax, az float64, found bool) {
+	if len(t.armadilloBuf) == 0 || radius <= 0 {
+		return 0, 0, false
+	}
+	maxDistSq := radius * radius
+	bestDistSq := maxDistSq + 1.0
+	for i := range t.armadilloBuf {
+		a := &t.armadilloBuf[i]
+		if a.dim != dim {
+			continue
+		}
+		if s.IsArmadilloRolledUp(a.id) {
+			continue
+		}
+		dx := a.x - x
+		dy := a.y - y
+		dz := a.z - z
+		dSq := dx*dx + dy*dy + dz*dz
+		if dSq <= maxDistSq && dSq < bestDistSq {
+			bestDistSq = dSq
+			ax, az = a.x, a.z
+			found = true
+		}
+	}
+	return ax, az, found
+}
+
+func (t *EntityTracker) stepHostileSpiderFamilyLocked(
+	s *Server,
+	dimension string,
+	spiderType string,
+	chunks *world.Cache,
+	rng *rand.Rand,
+	mem *mobMemory,
+	targets []playerTarget,
+	x float64,
+	feetY int,
+	z float64,
+	yaw float32,
+) (nextX, nextY, nextZ float64, nextYaw float32, attackTarget *PlayerSession, leaped bool) {
+	width, height, _ := SpiderDimensionsForType2612(spiderType)
+	if mem.attackCooldown > 0 {
+		mem.attackCooldown--
+	}
+	if mem.leapCooldown > 0 {
+		mem.leapCooldown--
+	}
+	if mem.repathCooldown > 0 {
+		mem.repathCooldown--
+	}
+
+	if s != nil && len(t.armadilloBuf) > 0 {
+		if ax, az, armOK := t.findNearestUnrolledArmadilloLocked(s, dimension, x, float64(feetY), z, SpiderArmadilloAvoidRange); armOK {
+			awayX := x - ax
+			awayZ := z - az
+			dist := math.Hypot(awayX, awayZ)
+			if dist < 1e-4 {
+				awayX, dist = 1.0, 1.0
+			}
+			tx := x + (awayX/dist)*SpiderChaseSpeed
+			tz := z + (awayZ/dist)*SpiderChaseSpeed
+			nextYaw = yawToward(awayX, awayZ)
+			if chunks != nil {
+				if nx, ny, nz, stepOK := tryApplyHorizontalStepSized2612(chunks, x, feetY, z, tx, tz, width, height); stepOK {
+					return nx, float64(ny), nz, nextYaw, nil, false
+				}
+			}
+			return tx, float64(feetY), tz, nextYaw, nil, false
+		}
+	}
+
+	if mem.provoked && mem.state == mobStateChase && !s.IsSpiderHostile(x, feetY, z, false) {
+		if rng != nil && rng.Intn(SpiderDaylightDeaggroDenominator) == 0 {
+			mem.provoked = false
+		}
+	}
+	if !s.IsSpiderHostile(x, feetY, z, mem.provoked) {
+		if mem.state == mobStateChase {
+			mem.state = mobStateIdle
+			mem.stateTicks = 20
+			mem.waypoints = mem.waypoints[:0]
+			mem.waypointIdx = 0
+		}
+		nextX, nextY, nextZ, nextYaw = stepWanderAI(chunks, rng, mem, x, feetY, z, yaw, SpiderWanderSpeed)
+		return nextX, nextY, nextZ, nextYaw, nil, false
+	}
+
+	target, found := selectTargetWithinRange(targets, x, float64(feetY), z, SpiderAggroRange)
+	if !found {
+		if mem.state == mobStateChase {
+			mem.state = mobStateIdle
+			mem.stateTicks = 20
+			mem.waypoints = mem.waypoints[:0]
+			mem.waypointIdx = 0
+		}
+		nextX, nextY, nextZ, nextYaw = stepWanderAI(chunks, rng, mem, x, feetY, z, yaw, SpiderWanderSpeed)
+		return nextX, nextY, nextZ, nextYaw, nil, false
+	}
+
+	mem.state = mobStateChase
+	dx := target.x - x
+	dz := target.z - z
+	horizDist := math.Hypot(dx, dz)
+
+	speed := SpiderChaseSpeed
+	if horizDist >= SpiderLeapMinDist && horizDist <= SpiderLeapMaxDist && mem.leapCooldown <= 0 {
+		speed = SpiderLeapSpeed
+		mem.leapCooldown = SpiderLeapCooldownTicks
+		leaped = true
+	}
+
+	nextX, nextY, nextZ, nextYaw = stepHostileChaseTowardSized2612(
+		chunks, mem, x, feetY, z, yaw,
+		target.x, target.y, target.z,
+		speed, SpiderAttackStopDist, width, height,
+	)
+
+	finalDX := target.x - nextX
+	finalDY := math.Abs(target.y - nextY)
+	finalDZ := target.z - nextZ
+	finalHoriz := math.Hypot(finalDX, finalDZ)
+	if finalHoriz <= SpiderAttackReach && finalDY <= SpiderAttackVerticalReach && mem.attackCooldown <= 0 {
+		attackTarget = target.session
+		mem.attackCooldown = SpiderAttackCooldownTicks
+	}
+	return nextX, nextY, nextZ, nextYaw, attackTarget, leaped
+}
+
+func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferredProjectileHit2612, []deferredCreeperExplosion, uint32) {
 	var projHits []deferredProjectileHit2612
+	var creeperExplosions []deferredCreeperExplosion
 	t.aiTickID++
 	aiTick := t.aiTickID
 	t.playerTargets = s.appendPlayerTargets(t.playerTargets[:0])
 	t.allEntitiesBuf = s.entities.AppendAll(t.allEntitiesBuf[:0])
+	t.felineBuf = t.felineBuf[:0]
+	t.armadilloBuf = t.armadilloBuf[:0]
+
+	var present uint32
+	villagerCount := 0
+	for i := range t.allEntitiesBuf {
+		e := &t.allEntitiesBuf[i]
+		norm := canonicalNameFast(e.TypeName)
+		switch norm {
+		case MobTypeIronGolem:
+			present |= tickPresIronGolem
+		case MobTypeSnowGolem:
+			present |= tickPresSnowGolem
+		case MobTypeBat:
+			present |= tickPresBat
+		case MobTypeNautilus, MobTypeZombieNautilus:
+			present |= tickPresNautilus
+		case MobTypeVillager:
+			villagerCount++
+		case MobTypeSniffer:
+			present |= tickPresSniffer
+		case MobTypeArmadillo:
+			present |= tickPresArmadillo
+			t.armadilloBuf = append(t.armadilloBuf, tickSpatialRef{
+				id: e.ID, dim: e.EffectiveDimension(), x: e.X, y: e.Y, z: e.Z,
+			})
+		case MobTypeCamel, MobTypeCamelHusk:
+			present |= tickPresCamel
+		case MobTypeBreeze:
+			present |= tickPresBreeze
+		case MobTypeAllay:
+			present |= tickPresAllay
+		case MobTypeFrog:
+			present |= tickPresFrog
+		case MobTypeTadpole:
+			present |= tickPresTadpole
+		case MobTypeAxolotl:
+			present |= tickPresAxolotl
+		case MobTypeGoat:
+			present |= tickPresGoat
+		case MobTypeBee:
+			present |= tickPresBee
+		case MobTypeCat, MobTypeOcelot:
+			t.felineBuf = append(t.felineBuf, tickSpatialRef{
+				id: e.ID, dim: e.EffectiveDimension(), x: e.X, y: e.Y, z: e.Z,
+			})
+		case MobTypeHusk, MobTypeZombie, MobTypeDrowned, MobTypeSkeleton, MobTypeStray, MobTypeWitherSkeleton, MobTypeSilverfish:
+			present |= tickPresUndeadOrSilverfish
+		default:
+			if IsStandardProjectileEntityType(norm) {
+				present |= tickPresUndeadOrSilverfish
+			}
+		}
+	}
+	if villagerCount >= VillagerGolemPanicCount {
+		present |= tickPresVillagerGolemPanic
+	}
 
 	for i := range t.allEntitiesBuf {
-		snapshot := t.allEntitiesBuf[i]
-		yBelow := int(math.Floor(snapshot.Y - 0.1))
-		blockBelow := s.chunks.GetBlock(int(math.Floor(snapshot.X)), yBelow, int(math.Floor(snapshot.Z)))
+		snapshot := &t.allEntitiesBuf[i]
 
 		if snapshot.IsItem() {
+			yBelow := int(math.Floor(snapshot.Y - 0.1))
+			blockBelow := s.chunks.GetBlock(int(math.Floor(snapshot.X)), yBelow, int(math.Floor(snapshot.Z)))
 			dim := snapshot.EffectiveDimension()
-			cache := s.DimensionChunks(dim)
+			cache := s.chunksForDim(dim)
 			bx, by, bz := int(math.Floor(snapshot.X)), int(math.Floor(snapshot.Y)), int(math.Floor(snapshot.Z))
 			if cache != nil {
 				curVX := float64(snapshot.VelocityX) / 8000.0
@@ -387,13 +836,13 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 				nx, ny, nz := snapshot.X+vx, snapshot.Y+vy, snapshot.Z+vz
 				dim := snapshot.EffectiveDimension()
 				hitProjectileTarget := false
-				projCanon := canonicalResourceName(snapshot.TypeName)
+				projCanon := canonicalNameFast(snapshot.TypeName)
 				for j := range t.allEntitiesBuf {
 					cand := &t.allEntitiesBuf[j]
 					if cand.ID == snapshot.ID || cand.EffectiveDimension() != dim {
 						continue
 					}
-					candCanon := canonicalResourceName(cand.TypeName)
+					candCanon := canonicalNameFast(cand.TypeName)
 					if candCanon == MobTypeEnderman {
 						if math.Abs(cand.X-nx) <= 1.0 && ny >= cand.Y-0.2 && ny <= cand.Y+EndermanHeight && math.Abs(cand.Z-nz) <= 1.0 {
 							s.TryEndermanDodgeProjectile(cand.ID, snapshot.TypeName, rng)
@@ -451,7 +900,7 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 				if hitProjectileTarget {
 					continue
 				}
-				if cache := s.DimensionChunks(dim); cache != nil {
+				if cache := s.chunksForDim(dim); cache != nil {
 					bx, by, bz := int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))
 					if by >= world.MinY && by < world.MinY+world.WorldHeight {
 						blk := cache.GetBlock(bx, by, bz)
@@ -525,6 +974,8 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 		if s.EntityMountedVehicle(snapshot.ID) > 0 {
 			continue
 		}
+		yBelow := int(math.Floor(snapshot.Y - 0.1))
+		blockBelow := s.chunks.GetBlock(int(math.Floor(snapshot.X)), yBelow, int(math.Floor(snapshot.Z)))
 		if isPassableBlock(blockBelow) || blockBelow == world.StateWater {
 			if snapshot.TypeName == MobTypeStrider && world.BlockName(blockBelow) == "minecraft:lava" {
 				// Striders walk on top of lava without sinking!
@@ -538,7 +989,7 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 					mem.attackCooldown--
 				}
 				dim := snapshot.EffectiveDimension()
-				if cache := s.DimensionChunks(dim); cache != nil {
+				if cache := s.chunksForDim(dim); cache != nil {
 					bx, by, bz := int(math.Floor(snapshot.X)), int(math.Floor(snapshot.Y)), int(math.Floor(snapshot.Z))
 					curVX := float64(snapshot.VelocityX) / 8000.0
 					curVY := float64(snapshot.VelocityY) / 8000.0
@@ -621,7 +1072,7 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 				)
 			}
 		case MobTypeCreeper:
-			if _, fx, _, fz, ok := s.HasCatOrOcelotNearPosition(snapshot.EffectiveDimension(), snapshot.X, float64(feetY), snapshot.Z, CatCreeperRepelRange); ok {
+			if fx, fz, ok := t.findNearestFelineLocked(snapshot.EffectiveDimension(), snapshot.X, float64(feetY), snapshot.Z, CatCreeperRepelRange); ok {
 				if mem.creeperFuseTicks > 0 {
 					if mem.creeperSwellDir != -1 {
 						mem.creeperSwellDir = -1
@@ -668,8 +1119,9 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 				swellDir = mem.creeperSwellDir
 			}
 		case MobTypeSpider, MobTypeCaveSpider:
-			nextX, nextY, nextZ, nextYaw, attackTarget, leaped = s.stepHostileSpiderFamilyAIInDimension(
-				snapshot.EffectiveDimension(), snapshot.TypeName, s.DimensionChunks(snapshot.EffectiveDimension()), rng, mem, t.playerTargets,
+			dim := snapshot.EffectiveDimension()
+			nextX, nextY, nextZ, nextYaw, attackTarget, leaped = t.stepHostileSpiderFamilyLocked(
+				s, dim, snapshot.TypeName, s.chunksForDim(dim), rng, mem, t.playerTargets,
 				snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 			)
 			attackDmg = SpiderAttackDamage
@@ -754,30 +1206,66 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 
 		if exploded {
 			delete(t.mobStates, snapshot.ID)
-			t.mu.Unlock()
-			s.TriggerCreeperExplosion(snapshot.ID, nextX, nextY, nextZ)
-			t.mu.Lock()
+			creeperExplosions = append(creeperExplosions, deferredCreeperExplosion{
+				id: snapshot.ID, x: nextX, y: nextY, z: nextZ,
+			})
 			continue
 		}
 
-		s.entities.Update(snapshot.ID, func(e *world.Entity) {
-			e.OnGround = !leaped
-			if leaped {
-				e.VelocityY = 3200
-			} else {
-				e.VelocityY = 0
-			}
-			e.X = nextX
-			e.Y = nextY
-			e.Z = nextZ
-			e.Yaw = nextYaw
-			e.HeadYaw = nextYaw
-		})
+		targetOnGround := !leaped
+		targetVelY := int16(0)
+		if leaped {
+			targetVelY = 3200
+		}
+		movedOrChanged := nextX != snapshot.X || nextY != snapshot.Y || nextZ != snapshot.Z ||
+			nextYaw != snapshot.Yaw || snapshot.HeadYaw != nextYaw ||
+			snapshot.OnGround != targetOnGround || snapshot.VelocityY != targetVelY
+
+		var feetBlk uint16
+		var feetBlkKnown bool
+		var tbx, tby, tbz int
 		if s.chunks != nil {
-			tbx, tby, tbz := int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))
-			if tby >= world.MinY && tby < world.MinY+world.WorldHeight && world.BlockName(s.chunks.GetBlock(tbx, tby, tbz)) == "minecraft:tripwire" {
-				s.OnEntityStepTripwire(snapshot.EffectiveDimension(), tbx, tby, tbz)
+			tbx, tby, tbz = int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))
+			if tby >= world.MinY && tby < world.MinY+world.WorldHeight {
+				feetBlk = s.chunks.GetBlock(tbx, tby, tbz)
+				feetBlkKnown = true
 			}
+		}
+
+		if movedOrChanged || !feetBlkKnown || feetBlk != world.StateAir || snapshot.EffectiveDimension() != world.DimensionOverworld {
+			s.entities.Update(snapshot.ID, func(e *world.Entity) {
+				e.OnGround = targetOnGround
+				e.VelocityY = targetVelY
+				e.X = nextX
+				e.Y = nextY
+				e.Z = nextZ
+				e.Yaw = nextYaw
+				e.HeadYaw = nextYaw
+			})
+			if movedOrChanged {
+				if len(t.felineBuf) > 0 && (snapshot.TypeName == MobTypeCat || snapshot.TypeName == MobTypeOcelot) {
+					for fi := range t.felineBuf {
+						if t.felineBuf[fi].id == snapshot.ID {
+							t.felineBuf[fi].x = nextX
+							t.felineBuf[fi].y = nextY
+							t.felineBuf[fi].z = nextZ
+							break
+						}
+					}
+				} else if len(t.armadilloBuf) > 0 && snapshot.TypeName == MobTypeArmadillo {
+					for ai := range t.armadilloBuf {
+						if t.armadilloBuf[ai].id == snapshot.ID {
+							t.armadilloBuf[ai].x = nextX
+							t.armadilloBuf[ai].y = nextY
+							t.armadilloBuf[ai].z = nextZ
+							break
+						}
+					}
+				}
+			}
+		}
+		if feetBlkKnown && feetBlk != world.StateAir && world.BlockName(feetBlk) == "minecraft:tripwire" {
+			s.OnEntityStepTripwire(snapshot.EffectiveDimension(), tbx, tby, tbz)
 		}
 
 		if swellChanged {
@@ -810,7 +1298,7 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) []deferred
 	t.pruneMobStates(aiTick)
 	s.TickFishingBobbers(rng)
 	s.TickDecorations()
-	return projHits
+	return projHits, creeperExplosions, present
 }
 
 func (s *Server) appendViewerTargets(dst []viewerTarget) []viewerTarget {
@@ -855,174 +1343,363 @@ func (s *Server) appendViewerTargets(dst []viewerTarget) []viewerTarget {
 	return dst
 }
 
+func (t *EntityTracker) syncEntityForViewerLocked(
+	s *Server,
+	viewer *viewerTarget,
+	state *viewerEntityState,
+	tickID uint64,
+	ent *world.Entity,
+	curX, curY, curZ int64,
+	curYaw, curPitch byte,
+) {
+	idx, exists := state.lookup(ent.ID)
+	if !exists {
+		state.setIndex(ent.ID, len(state.tracked))
+		state.tracked = append(state.tracked, trackedEntity{
+			id:       ent.ID,
+			baseX:    curX,
+			baseY:    curY,
+			baseZ:    curZ,
+			yaw:      curYaw,
+			pitch:    curPitch,
+			onGround: ent.OnGround,
+			seenTick: tickID,
+		})
+		if viewer.send != nil {
+			if ent.TypeName == EntityTypeFishingBobber {
+				t.pktBuf = s.EncodeFishingBobberAddEntityPacket(t.pktBuf[:0], ent)
+			} else if IsDecorationEntity(ent.TypeName) {
+				t.pktBuf = s.EncodeDecorationAddEntityPacket(t.pktBuf[:0], ent)
+			} else {
+				t.pktBuf = encodeAddEntityPacket(t.pktBuf[:0], ent)
+			}
+			_ = viewer.send(protocol.PlayAddEntity, t.pktBuf)
+			if ent.TypeName == MobTypeVillager {
+				_ = viewer.send(PlaySetEntityDataCB, s.VillagerEntityDataPacket(ent.ID))
+			} else if ent.TypeName == EntityTypeFishingBobber {
+				if metaPkt := s.FishingBobberEntityDataPacket(ent.ID); len(metaPkt) > 0 {
+					_ = viewer.send(PlaySetEntityDataCB, metaPkt)
+				}
+			} else if IsDecorationEntity(ent.TypeName) {
+				if metaPkt := s.DecorationEntityDataPacket(ent.ID); len(metaPkt) > 0 {
+					_ = viewer.send(PlaySetEntityDataCB, metaPkt)
+				}
+				if ent.TypeName == EntityTypeArmorStand {
+					if eqPkt := s.ArmorStandEquipmentPacket(ent.ID); len(eqPkt) > 0 {
+						_ = viewer.send(protocol.PlaySetEquipment, eqPkt)
+					}
+				}
+			} else if IsBossOrBossSupportEntity(ent.TypeName) {
+				if metaPkt := s.BossOrSupportEntityDataPacket(ent.ID, ent.TypeName); len(metaPkt) > 0 {
+					_ = viewer.send(PlaySetEntityDataCB, metaPkt)
+				}
+			} else if IsTameableMob(ent.TypeName) {
+				if metaPkt := s.TamedMobEntityDataPacket(ent.ID, ent.TypeName); len(metaPkt) > 0 {
+					_ = viewer.send(PlaySetEntityDataCB, metaPkt)
+				}
+				if eqPkt := s.EquineBodyEquipmentPacket(ent.ID); len(eqPkt) > 0 {
+					_ = viewer.send(protocol.PlaySetEquipment, eqPkt)
+				}
+			} else if ent.TypeName == MobTypeIronGolem {
+				_ = viewer.send(PlaySetEntityDataCB, EncodeIronGolemDataPacket(ent.ID, s.IsIronGolemPlayerCreated(ent.ID)))
+			}
+			if mem := t.mobStates[ent.ID]; mem != nil && mem.ageTicks < 0 {
+				_ = viewer.send(PlaySetEntityDataCB, EncodeAgeableMobDataPacket(ent.ID, true))
+			}
+		}
+		return
+	}
+
+	tr := &state.tracked[idx]
+	tr.seenTick = tickID
+	if curX == tr.baseX && curY == tr.baseY && curZ == tr.baseZ &&
+		curYaw == tr.yaw && curPitch == tr.pitch && ent.OnGround == tr.onGround {
+		return
+	}
+
+	dx := curX - tr.baseX
+	dy := curY - tr.baseY
+	dz := curZ - tr.baseZ
+	moved := dx != 0 || dy != 0 || dz != 0
+	rotated := curYaw != tr.yaw || curPitch != tr.pitch
+
+	if dx < math.MinInt16 || dx > math.MaxInt16 ||
+		dy < math.MinInt16 || dy > math.MaxInt16 ||
+		dz < math.MinInt16 || dz > math.MaxInt16 {
+		tr.baseX = curX
+		tr.baseY = curY
+		tr.baseZ = curZ
+		tr.yaw = curYaw
+		tr.pitch = curPitch
+		tr.onGround = ent.OnGround
+		if viewer.send != nil {
+			t.pktBuf = encodeTeleportEntityPacket(t.pktBuf[:0], ent)
+			_ = viewer.send(protocol.PlayTeleportEntity, t.pktBuf)
+		}
+		return
+	}
+
+	if moved && rotated {
+		tr.baseX = curX
+		tr.baseY = curY
+		tr.baseZ = curZ
+		tr.yaw = curYaw
+		tr.pitch = curPitch
+		tr.onGround = ent.OnGround
+		if viewer.send != nil {
+			t.pktBuf = encodeMovePosRotPacket(t.pktBuf[:0], ent.ID, int16(dx), int16(dy), int16(dz), curYaw, curPitch, ent.OnGround)
+			_ = viewer.send(protocol.PlayMoveEntityPosRot, t.pktBuf)
+		}
+	} else if moved {
+		tr.baseX = curX
+		tr.baseY = curY
+		tr.baseZ = curZ
+		tr.onGround = ent.OnGround
+		if viewer.send != nil {
+			t.pktBuf = encodeMovePosPacket(t.pktBuf[:0], ent.ID, int16(dx), int16(dy), int16(dz), ent.OnGround)
+			_ = viewer.send(protocol.PlayMoveEntityPos, t.pktBuf)
+		}
+	} else {
+		tr.yaw = curYaw
+		tr.pitch = curPitch
+		tr.onGround = ent.OnGround
+		if viewer.send != nil {
+			t.pktBuf = encodeMoveRotPacket(t.pktBuf[:0], ent.ID, curYaw, curPitch, ent.OnGround)
+			_ = viewer.send(protocol.PlayMoveEntityRot, t.pktBuf)
+		}
+	}
+}
+
+func (t *EntityTracker) syncPreparedForViewerLocked(
+	s *Server,
+	viewer *viewerTarget,
+	state *viewerEntityState,
+	tickID uint64,
+	pe *preparedSyncEntity,
+) {
+	idx, exists := state.lookup(pe.id)
+	if !exists {
+		t.syncEntityForViewerLocked(s, viewer, state, tickID, &t.syncEntitiesBuf[pe.entIdx], pe.curX, pe.curY, pe.curZ, pe.yaw, pe.pitch)
+		return
+	}
+
+	tr := &state.tracked[idx]
+	tr.seenTick = tickID
+	if pe.curX == tr.baseX && pe.curY == tr.baseY && pe.curZ == tr.baseZ &&
+		pe.yaw == tr.yaw && pe.pitch == tr.pitch && pe.onGround == tr.onGround {
+		return
+	}
+
+	dx := pe.curX - tr.baseX
+	dy := pe.curY - tr.baseY
+	dz := pe.curZ - tr.baseZ
+	moved := dx != 0 || dy != 0 || dz != 0
+	rotated := pe.yaw != tr.yaw || pe.pitch != tr.pitch
+
+	if dx < math.MinInt16 || dx > math.MaxInt16 ||
+		dy < math.MinInt16 || dy > math.MaxInt16 ||
+		dz < math.MinInt16 || dz > math.MaxInt16 {
+		tr.baseX = pe.curX
+		tr.baseY = pe.curY
+		tr.baseZ = pe.curZ
+		tr.yaw = pe.yaw
+		tr.pitch = pe.pitch
+		tr.onGround = pe.onGround
+		if viewer.send != nil {
+			t.pktBuf = encodeTeleportEntityPacket(t.pktBuf[:0], &t.syncEntitiesBuf[pe.entIdx])
+			_ = viewer.send(protocol.PlayTeleportEntity, t.pktBuf)
+		}
+		return
+	}
+
+	if moved && rotated {
+		tr.baseX = pe.curX
+		tr.baseY = pe.curY
+		tr.baseZ = pe.curZ
+		tr.yaw = pe.yaw
+		tr.pitch = pe.pitch
+		tr.onGround = pe.onGround
+		if viewer.send != nil {
+			t.pktBuf = encodeMovePosRotPacket(t.pktBuf[:0], pe.id, int16(dx), int16(dy), int16(dz), pe.yaw, pe.pitch, pe.onGround)
+			_ = viewer.send(protocol.PlayMoveEntityPosRot, t.pktBuf)
+		}
+	} else if moved {
+		tr.baseX = pe.curX
+		tr.baseY = pe.curY
+		tr.baseZ = pe.curZ
+		tr.onGround = pe.onGround
+		if viewer.send != nil {
+			t.pktBuf = encodeMovePosPacket(t.pktBuf[:0], pe.id, int16(dx), int16(dy), int16(dz), pe.onGround)
+			_ = viewer.send(protocol.PlayMoveEntityPos, t.pktBuf)
+		}
+	} else {
+		tr.yaw = pe.yaw
+		tr.pitch = pe.pitch
+		tr.onGround = pe.onGround
+		if viewer.send != nil {
+			t.pktBuf = encodeMoveRotPacket(t.pktBuf[:0], pe.id, pe.yaw, pe.pitch, pe.onGround)
+			_ = viewer.send(protocol.PlayMoveEntityRot, t.pktBuf)
+		}
+	}
+}
+
+func (t *EntityTracker) flushDespawnsForViewerLocked(viewer *viewerTarget, state *viewerEntityState, tickID uint64) {
+	t.removeBuf = t.removeBuf[:0]
+	for k := 0; k < len(state.tracked); {
+		if state.tracked[k].seenTick == tickID {
+			k++
+			continue
+		}
+		removedID := state.tracked[k].id
+		t.removeBuf = append(t.removeBuf, removedID)
+		state.deleteIndex(removedID)
+		last := len(state.tracked) - 1
+		if k != last {
+			movedEntry := state.tracked[last]
+			state.tracked[k] = movedEntry
+			state.setIndex(movedEntry.id, k)
+		}
+		state.tracked = state.tracked[:last]
+	}
+	if len(t.removeBuf) > 0 && viewer.send != nil {
+		t.pktBuf = encodeRemoveEntitiesPacket(t.pktBuf[:0], t.removeBuf)
+		_ = viewer.send(protocol.PlayRemoveEntities, t.pktBuf)
+	}
+}
+
 func (t *EntityTracker) syncLocked(s *Server) {
 	t.tickID++
 	tickID := t.tickID
 	t.viewerBuf = s.appendViewerTargets(t.viewerBuf[:0])
-
-	for i := range t.viewerBuf {
-		viewer := &t.viewerBuf[i]
-		state := t.viewers[viewer.uuid]
-		if state == nil {
-			state = &viewerEntityState{
-				tracked: make([]trackedEntity, 0, 16),
-				index:   make(map[int32]int, 16),
-			}
-			t.viewers[viewer.uuid] = state
+	if len(t.viewerBuf) == 0 {
+		if len(t.viewers) > 0 {
+			clear(t.viewers)
 		}
-		state.seenTick = tickID
+		return
+	}
 
-		// Query only the chunks within the viewer's tracking radius.
-		t.visibleBuf = s.entities.AppendInChunkRange(t.visibleBuf[:0], viewer.cx, viewer.cz, viewer.radius)
+	totalEntities := s.entities.Count()
+	useSharedSnapshot := len(t.viewerBuf) > 1 && totalEntities > 0 && totalEntities <= len(t.viewerBuf)*256
 
-		for j := range t.visibleBuf {
-			ent := &t.visibleBuf[j]
-			curX := encodeFixedCoord(ent.X)
-			curY := encodeFixedCoord(ent.Y)
-			curZ := encodeFixedCoord(ent.Z)
-			curYaw := encodeAngleByte(ent.Yaw)
-			curPitch := encodeAngleByte(ent.Pitch)
+	if useSharedSnapshot {
+		// Fetch entities ONCE for all viewers and precompute fixed-point coords,
+		// angles, and intrusive chunk buckets with zero per-tick allocations.
+		t.syncEntitiesBuf = s.entities.AppendAll(t.syncEntitiesBuf[:0])
+		n := len(t.syncEntitiesBuf)
+		if cap(t.syncPreparedBuf) < n {
+			t.syncPreparedBuf = make([]preparedSyncEntity, n)
+			t.syncNext = make([]int32, n)
+		} else {
+			t.syncPreparedBuf = t.syncPreparedBuf[:n]
+			t.syncNext = t.syncNext[:n]
+		}
+		for i := range t.syncBuckets {
+			delete(t.syncChunkMap, t.syncBuckets[i].key)
+		}
+		t.syncBuckets = t.syncBuckets[:0]
+		if t.syncChunkMap == nil {
+			t.syncChunkMap = make(map[uint64]int32, 64)
+		}
 
-			idx, exists := state.index[ent.ID]
-			if !exists {
-				state.index[ent.ID] = len(state.tracked)
-				state.tracked = append(state.tracked, trackedEntity{
-					id:       ent.ID,
-					baseX:    curX,
-					baseY:    curY,
-					baseZ:    curZ,
-					yaw:      curYaw,
-					pitch:    curPitch,
-					onGround: ent.OnGround,
-					seenTick: tickID,
-				})
-				if viewer.send != nil {
-					if ent.TypeName == EntityTypeFishingBobber {
-						t.pktBuf = s.EncodeFishingBobberAddEntityPacket(t.pktBuf[:0], ent)
-					} else if IsDecorationEntity(ent.TypeName) {
-						t.pktBuf = s.EncodeDecorationAddEntityPacket(t.pktBuf[:0], ent)
-					} else {
-						t.pktBuf = encodeAddEntityPacket(t.pktBuf[:0], ent)
-					}
-					_ = viewer.send(protocol.PlayAddEntity, t.pktBuf)
-					if ent.TypeName == MobTypeVillager {
-						_ = viewer.send(PlaySetEntityDataCB, s.VillagerEntityDataPacket(ent.ID))
-					} else if ent.TypeName == EntityTypeFishingBobber {
-						if metaPkt := s.FishingBobberEntityDataPacket(ent.ID); len(metaPkt) > 0 {
-							_ = viewer.send(PlaySetEntityDataCB, metaPkt)
-						}
-					} else if IsDecorationEntity(ent.TypeName) {
-						if metaPkt := s.DecorationEntityDataPacket(ent.ID); len(metaPkt) > 0 {
-							_ = viewer.send(PlaySetEntityDataCB, metaPkt)
-						}
-						if ent.TypeName == EntityTypeArmorStand {
-							if eqPkt := s.ArmorStandEquipmentPacket(ent.ID); len(eqPkt) > 0 {
-								_ = viewer.send(protocol.PlaySetEquipment, eqPkt)
-							}
-						}
-					} else if IsBossOrBossSupportEntity(ent.TypeName) {
-						if metaPkt := s.BossOrSupportEntityDataPacket(ent.ID, ent.TypeName); len(metaPkt) > 0 {
-							_ = viewer.send(PlaySetEntityDataCB, metaPkt)
-						}
-					} else if IsTameableMob(ent.TypeName) {
-						if metaPkt := s.TamedMobEntityDataPacket(ent.ID, ent.TypeName); len(metaPkt) > 0 {
-							_ = viewer.send(PlaySetEntityDataCB, metaPkt)
-						}
-						if eqPkt := s.EquineBodyEquipmentPacket(ent.ID); len(eqPkt) > 0 {
-							_ = viewer.send(protocol.PlaySetEquipment, eqPkt)
-						}
-					} else if ent.TypeName == MobTypeIronGolem {
-						_ = viewer.send(PlaySetEntityDataCB, EncodeIronGolemDataPacket(ent.ID, s.IsIronGolemPlayerCreated(ent.ID)))
-					}
-					if mem := t.mobStates[ent.ID]; mem != nil && mem.ageTicks < 0 {
-						_ = viewer.send(PlaySetEntityDataCB, EncodeAgeableMobDataPacket(ent.ID, true))
-					}
-				}
-				continue
+		for i := range t.syncEntitiesBuf {
+			ent := &t.syncEntitiesBuf[i]
+			cx := int32(int64(math.Floor(ent.X)) >> 4)
+			cz := int32(int64(math.Floor(ent.Z)) >> 4)
+			t.syncPreparedBuf[i] = preparedSyncEntity{
+				id:       ent.ID,
+				entIdx:   int32(i),
+				cx:       cx,
+				cz:       cz,
+				curX:     encodeFixedCoord(ent.X),
+				curY:     encodeFixedCoord(ent.Y),
+				curZ:     encodeFixedCoord(ent.Z),
+				yaw:      encodeAngleByte(ent.Yaw),
+				pitch:    encodeAngleByte(ent.Pitch),
+				onGround: ent.OnGround,
 			}
-
-			tr := &state.tracked[idx]
-			tr.seenTick = tickID
-			dx := curX - tr.baseX
-			dy := curY - tr.baseY
-			dz := curZ - tr.baseZ
-			moved := dx != 0 || dy != 0 || dz != 0
-			rotated := curYaw != tr.yaw || curPitch != tr.pitch
-			groundChanged := ent.OnGround != tr.onGround
-
-			if !moved && !rotated && !groundChanged {
-				continue
+			key := (uint64(uint32(cx)) << 32) | uint64(uint32(cz))
+			bIdx, ok := t.syncChunkMap[key]
+			if !ok {
+				bIdx = int32(len(t.syncBuckets))
+				t.syncBuckets = append(t.syncBuckets, syncChunkBucket{key: key, cx: cx, cz: cz, head: -1})
+				t.syncChunkMap[key] = bIdx
 			}
+			t.syncNext[i] = t.syncBuckets[bIdx].head
+			t.syncBuckets[bIdx].head = int32(i)
+		}
 
-			if dx < math.MinInt16 || dx > math.MaxInt16 ||
-				dy < math.MinInt16 || dy > math.MaxInt16 ||
-				dz < math.MinInt16 || dz > math.MaxInt16 {
-				tr.baseX = curX
-				tr.baseY = curY
-				tr.baseZ = curZ
-				tr.yaw = curYaw
-				tr.pitch = curPitch
-				tr.onGround = ent.OnGround
-				if viewer.send != nil {
-					t.pktBuf = encodeTeleportEntityPacket(t.pktBuf[:0], ent)
-					_ = viewer.send(protocol.PlayTeleportEntity, t.pktBuf)
+		for i := range t.viewerBuf {
+			viewer := &t.viewerBuf[i]
+			state := t.viewers[viewer.uuid]
+			if state == nil {
+				state = &viewerEntityState{
+					tracked: make([]trackedEntity, 0, 16),
 				}
-				continue
+				t.viewers[viewer.uuid] = state
 			}
+			state.seenTick = tickID
 
-			if moved && rotated {
-				tr.baseX = curX
-				tr.baseY = curY
-				tr.baseZ = curZ
-				tr.yaw = curYaw
-				tr.pitch = curPitch
-				tr.onGround = ent.OnGround
-				if viewer.send != nil {
-					t.pktBuf = encodeMovePosRotPacket(t.pktBuf[:0], ent.ID, int16(dx), int16(dy), int16(dz), curYaw, curPitch, ent.OnGround)
-					_ = viewer.send(protocol.PlayMoveEntityPosRot, t.pktBuf)
-				}
-			} else if moved {
-				tr.baseX = curX
-				tr.baseY = curY
-				tr.baseZ = curZ
-				tr.onGround = ent.OnGround
-				if viewer.send != nil {
-					t.pktBuf = encodeMovePosPacket(t.pktBuf[:0], ent.ID, int16(dx), int16(dy), int16(dz), ent.OnGround)
-					_ = viewer.send(protocol.PlayMoveEntityPos, t.pktBuf)
+			minX, maxX := viewer.cx-viewer.radius, viewer.cx+viewer.radius
+			minZ, maxZ := viewer.cz-viewer.radius, viewer.cz+viewer.radius
+			side := int(viewer.radius)*2 + 1
+			gridCells := side * side
+
+			if len(t.syncBuckets) <= gridCells {
+				for b := range t.syncBuckets {
+					bucket := &t.syncBuckets[b]
+					if bucket.cx < minX || bucket.cx > maxX || bucket.cz < minZ || bucket.cz > maxZ {
+						continue
+					}
+					for idx := bucket.head; idx >= 0; idx = t.syncNext[idx] {
+						t.syncPreparedForViewerLocked(s, viewer, state, tickID, &t.syncPreparedBuf[idx])
+					}
 				}
 			} else {
-				tr.yaw = curYaw
-				tr.pitch = curPitch
-				tr.onGround = ent.OnGround
-				if viewer.send != nil {
-					t.pktBuf = encodeMoveRotPacket(t.pktBuf[:0], ent.ID, curYaw, curPitch, ent.OnGround)
-					_ = viewer.send(protocol.PlayMoveEntityRot, t.pktBuf)
+				for cx := minX; cx <= maxX; cx++ {
+					rowBase := uint64(uint32(cx)) << 32
+					for cz := minZ; cz <= maxZ; cz++ {
+						bIdx, ok := t.syncChunkMap[rowBase|uint64(uint32(cz))]
+						if !ok {
+							continue
+						}
+						for idx := t.syncBuckets[bIdx].head; idx >= 0; idx = t.syncNext[idx] {
+							t.syncPreparedForViewerLocked(s, viewer, state, tickID, &t.syncPreparedBuf[idx])
+						}
+					}
 				}
 			}
-		}
 
-		// Collect all entities that left this viewer's range or were despawned,
-		// and send a single batched PlayRemoveEntities packet.
-		t.removeBuf = t.removeBuf[:0]
-		for k := 0; k < len(state.tracked); {
-			if state.tracked[k].seenTick == tickID {
-				k++
-				continue
-			}
-			removedID := state.tracked[k].id
-			t.removeBuf = append(t.removeBuf, removedID)
-			delete(state.index, removedID)
-			last := len(state.tracked) - 1
-			if k != last {
-				movedEntry := state.tracked[last]
-				state.tracked[k] = movedEntry
-				state.index[movedEntry.id] = k
-			}
-			state.tracked = state.tracked[:last]
+			t.flushDespawnsForViewerLocked(viewer, state, tickID)
 		}
-		if len(t.removeBuf) > 0 && viewer.send != nil {
-			t.pktBuf = encodeRemoveEntitiesPacket(t.pktBuf[:0], t.removeBuf)
-			_ = viewer.send(protocol.PlayRemoveEntities, t.pktBuf)
+	} else {
+		// Pre-size visibleBuf so EntityManager.AppendInChunkRange always takes
+		// its single-pass zero-allocation fast path.
+		if cap(t.visibleBuf) < totalEntities {
+			t.visibleBuf = make([]world.Entity, 0, totalEntities)
+		}
+		for i := range t.viewerBuf {
+			viewer := &t.viewerBuf[i]
+			state := t.viewers[viewer.uuid]
+			if state == nil {
+				state = &viewerEntityState{
+					tracked: make([]trackedEntity, 0, 16),
+				}
+				t.viewers[viewer.uuid] = state
+			}
+			state.seenTick = tickID
+
+			// Query only the chunks within the viewer's tracking radius.
+			t.visibleBuf = s.entities.AppendInChunkRange(t.visibleBuf[:0], viewer.cx, viewer.cz, viewer.radius)
+			for j := range t.visibleBuf {
+				ent := &t.visibleBuf[j]
+				t.syncEntityForViewerLocked(
+					s, viewer, state, tickID, ent,
+					encodeFixedCoord(ent.X), encodeFixedCoord(ent.Y), encodeFixedCoord(ent.Z),
+					encodeAngleByte(ent.Yaw), encodeAngleByte(ent.Pitch),
+				)
+			}
+
+			t.flushDespawnsForViewerLocked(viewer, state, tickID)
 		}
 	}
 
@@ -1159,17 +1836,7 @@ func (s *Server) LightAt(x, y, z int) (skyLight, blockLight byte) {
 	if s == nil || s.chunks == nil || y < world.MinY || y >= world.MinY+world.WorldHeight {
 		return 0, 0
 	}
-	cx := int32(x >> 4)
-	cz := int32(z >> 4)
-	raw, err := s.chunks.LightUpdate(cx, cz)
-	if err != nil {
-		return 0, 0
-	}
-	sky, block, ok := decodeLightFromUpdate(raw, x, y, z)
-	if !ok {
-		return 0, 0
-	}
-	return sky, block
+	return s.chunks.EnsureLightAt(x, y, z)
 }
 
 // EffectiveLightAt returns the raw sky light, raw block light, and the effective
@@ -1299,13 +1966,13 @@ func (s *Server) spawnMobNearPlayer(rng *rand.Rand, pigType, zombieType int) boo
 
 const (
 	// Vanilla 26.1.2 natural mob spawning distances (blocks).
-	naturalSpawnMinPlayerDist   = 24.0
-	naturalSpawnMinPlayerDistSq = naturalSpawnMinPlayerDist * naturalSpawnMinPlayerDist
-	naturalSpawnSampleMinDist   = 24.5
-	naturalSpawnSampleMaxDist   = 56.0
-	naturalSpawnAttemptsPerCat  = 8
+	naturalSpawnMinPlayerDist    = 24.0
+	naturalSpawnMinPlayerDistSq  = naturalSpawnMinPlayerDist * naturalSpawnMinPlayerDist
+	naturalSpawnSampleMinDist    = 24.5
+	naturalSpawnSampleMaxDist    = 56.0
+	naturalSpawnAttemptsPerCat   = 8
 	naturalSpawnMaxPlayersPerDim = 4
-	naturalSpawnLocalCapChunks  = 8
+	naturalSpawnLocalCapChunks   = 8
 )
 
 var naturalSpawnCategoriesOrder = [...]MobCategory2612{
@@ -1354,7 +2021,7 @@ func (s *Server) naturalSpawnBiomeNameAt(dim string, cache *world.Cache, x, y, z
 	if cache == nil {
 		return defaultBiomeForDimension2612(normDim)
 	}
-	biomeName := canonicalResourceName(biomeResourceNameByID(cache.GetBiomeAt(x, y, z)))
+	biomeName := canonicalNameFast(biomeResourceNameByID(cache.GetBiomeAt(x, y, z)))
 	if biomeName == "" {
 		return defaultBiomeForDimension2612(normDim)
 	}
@@ -1374,9 +2041,9 @@ func (s *Server) naturalSpawnLightAt(dim string, cache *world.Cache, x, y, z int
 		return 0, 0, 0, false
 	}
 	normDim := world.NormalizeDimension(dim)
-	skyRaw := byte(cache.SkyLightAt(x, y, z))
 	blockLight = byte(cache.BlockLightAt(x, y, z))
 	if normDim == world.DimensionOverworld {
+		skyRaw := byte(cache.SkyLightAt(x, y, z))
 		canSeeSky = skyRaw == 15
 		darken := s.SkyDarkening()
 		if skyRaw > darken {
@@ -1405,6 +2072,74 @@ func isDespawnableMobEntity(e *world.Entity) bool {
 	}
 }
 
+type spawnPlayer struct {
+	entityID int32
+	dim      string
+	x, y, z  float64
+	cx, cz   int32
+}
+
+type naturalSpawnScratch struct {
+	sessions      []*PlayerSession
+	allPlayers    []spawnPlayer
+	dimPlayers    [3][]spawnPlayer // 0=overworld, 1=the_end, 2=the_nether (alphabetical)
+	extraDimNames []string
+	extraDimPl    [][]spawnPlayer
+	allEntities   []world.Entity
+	localCounts   [][MobCategoryCount2612]int
+	potentialCalc PotentialCalculator2612
+}
+
+var naturalSpawnScratchPool = sync.Pool{
+	New: func() any {
+		return &naturalSpawnScratch{
+			sessions:    make([]*PlayerSession, 0, 16),
+			allPlayers:  make([]spawnPlayer, 0, 16),
+			allEntities: make([]world.Entity, 0, 128),
+			localCounts: make([][MobCategoryCount2612]int, 0, 16),
+		}
+	},
+}
+
+func (s *Server) appendActiveSpawnPlayers(sessionsBuf []*PlayerSession, dst []spawnPlayer) ([]*PlayerSession, []spawnPlayer) {
+	sessionsBuf = sessionsBuf[:0]
+	s.playersMu.RLock()
+	for _, player := range s.players {
+		if player != nil && player.IsJoined() {
+			sessionsBuf = append(sessionsBuf, player)
+		}
+	}
+	s.playersMu.RUnlock()
+
+	dst = dst[:0]
+	for _, session := range sessionsBuf {
+		if session.RemovedAfterDeath() || session.HiddenForEndCredits() {
+			continue
+		}
+		session.mu.RLock()
+		gm := session.gameMode
+		hp := session.health
+		pos := session.position
+		eid := session.EntityID
+		session.mu.RUnlock()
+		if gm == GameModeSpectator || hp <= 0 {
+			continue
+		}
+		dim := world.NormalizeDimension(session.Dimension())
+		dst = append(dst, spawnPlayer{
+			entityID: eid,
+			dim:      dim,
+			x:        pos[0],
+			y:        pos[1],
+			z:        pos[2],
+			cx:       int32(int64(math.Floor(pos[0])) >> 4),
+			cz:       int32(int64(math.Floor(pos[2])) >> 4),
+		})
+	}
+	clear(sessionsBuf)
+	return sessionsBuf[:0], dst
+}
+
 func nearestPlayerDistSq(players []PlayerSnapshot, x, y, z float64) float64 {
 	best := math.Inf(1)
 	for i := range players {
@@ -1417,6 +2152,82 @@ func nearestPlayerDistSq(players []PlayerSnapshot, x, y, z float64) float64 {
 		}
 	}
 	return best
+}
+
+func nearestSpawnPlayerDistSq(players []spawnPlayer, x, y, z float64) float64 {
+	best := math.Inf(1)
+	for i := range players {
+		p := &players[i]
+		dx := x - p.x
+		dy := y - p.y
+		dz := z - p.z
+		d2 := dx*dx + dy*dy + dz*dz
+		if d2 < best {
+			best = d2
+		}
+	}
+	return best
+}
+
+func nearestSpawnPlayerHorizDistSq(players []spawnPlayer, x, z float64) float64 {
+	best := math.Inf(1)
+	for i := range players {
+		p := &players[i]
+		dx := x - p.x
+		dz := z - p.z
+		d2 := dx*dx + dz*dz
+		if d2 < best {
+			best = d2
+		}
+	}
+	return best
+}
+
+func addLocalMobCap(players []spawnPlayer, localCounts [][MobCategoryCount2612]int, cat MobCategory2612, cx, cz int32) {
+	for i := range players {
+		dx := cx - players[i].cx
+		if dx < 0 {
+			dx = -dx
+		}
+		dz := cz - players[i].cz
+		if dz < 0 {
+			dz = -dz
+		}
+		if dx <= naturalSpawnLocalCapChunks && dz <= naturalSpawnLocalCapChunks {
+			localCounts[i][cat]++
+		}
+	}
+}
+
+func canSpawnLocalChunk(players []spawnPlayer, localCounts [][MobCategoryCount2612]int, cat MobCategory2612, globalCount, spawnableChunks int, cx, cz int32) bool {
+	if cat == MobCategoryMisc {
+		return false
+	}
+	limit := cat.MaxInstancesPerChunk()
+	if limit < 0 {
+		return false
+	}
+	if globalCount >= GlobalMobCategoryCap2612(cat, spawnableChunks) {
+		return false
+	}
+	hasNearby := false
+	for i := range players {
+		dx := cx - players[i].cx
+		if dx < 0 {
+			dx = -dx
+		}
+		dz := cz - players[i].cz
+		if dz < 0 {
+			dz = -dz
+		}
+		if dx <= naturalSpawnLocalCapChunks && dz <= naturalSpawnLocalCapChunks {
+			hasNearby = true
+			if localCounts[i][cat] < limit {
+				return true
+			}
+		}
+	}
+	return !hasNearby
 }
 
 func nearbyPlayerIDsForChunk(players []PlayerSnapshot, cx, cz int32, dst []int32) []int32 {
@@ -1439,24 +2250,245 @@ func nearbyPlayerIDsForChunk(players []PlayerSnapshot, cx, cz int32, dst []int32
 	return dst
 }
 
+type chunkRectInterval struct {
+	z0, z1 int32
+}
+
+// sortInt32NonEscaping sorts a in-place without boxing a into an interface{},
+// allowing caller stack buffers to remain on the stack.
+func sortInt32NonEscaping(a []int32) {
+	if len(a) <= 24 {
+		for i := 1; i < len(a); i++ {
+			v := a[i]
+			j := i - 1
+			for j >= 0 && a[j] > v {
+				a[j+1] = a[j]
+				j--
+			}
+			a[j+1] = v
+		}
+		return
+	}
+	// Iterative heapsort: O(N log N) worst-case, zero heap allocations, no escape.
+	n := len(a)
+	siftDown := func(lo, hi int) {
+		root := lo
+		for {
+			child := 2*root + 1
+			if child >= hi {
+				break
+			}
+			if child+1 < hi && a[child] < a[child+1] {
+				child++
+			}
+			if a[root] >= a[child] {
+				return
+			}
+			a[root], a[child] = a[child], a[root]
+			root = child
+		}
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDown(i, n)
+	}
+	for i := n - 1; i > 0; i-- {
+		a[0], a[i] = a[i], a[0]
+		siftDown(0, i)
+	}
+}
+
+func sortChunkRectIntervalsNonEscaping(a []chunkRectInterval) {
+	if len(a) <= 24 {
+		for i := 1; i < len(a); i++ {
+			v := a[i]
+			j := i - 1
+			for j >= 0 && a[j].z0 > v.z0 {
+				a[j+1] = a[j]
+				j--
+			}
+			a[j+1] = v
+		}
+		return
+	}
+	n := len(a)
+	siftDown := func(lo, hi int) {
+		root := lo
+		for {
+			child := 2*root + 1
+			if child >= hi {
+				break
+			}
+			if child+1 < hi && a[child].z0 < a[child+1].z0 {
+				child++
+			}
+			if a[root].z0 >= a[child].z0 {
+				return
+			}
+			a[root], a[child] = a[child], a[root]
+			root = child
+		}
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDown(i, n)
+	}
+	for i := n - 1; i > 0; i-- {
+		a[0], a[i] = a[i], a[0]
+		siftDown(0, i)
+	}
+}
+
+func countSpawnableChunksFromCoords(coords [][2]int32) int {
+	n := len(coords)
+	if n <= 1 {
+		return NaturalSpawnerMagicNumber
+	}
+
+	var xsStack [64]int32
+	var xs []int32
+	if n*2 <= len(xsStack) {
+		xs = xsStack[:0]
+	} else {
+		xs = make([]int32, 0, n*2)
+	}
+	for i := range coords {
+		cx := coords[i][0]
+		xs = append(xs, cx-naturalSpawnLocalCapChunks, cx+naturalSpawnLocalCapChunks+1)
+	}
+	sortInt32NonEscaping(xs)
+	uniqX := xs[:1]
+	for i := 1; i < len(xs); i++ {
+		if xs[i] != uniqX[len(uniqX)-1] {
+			uniqX = append(uniqX, xs[i])
+		}
+	}
+
+	var zStack [32]chunkRectInterval
+	var zBuf []chunkRectInterval
+	if n <= len(zStack) {
+		zBuf = zStack[:0]
+	} else {
+		zBuf = make([]chunkRectInterval, 0, n)
+	}
+
+	var total int64
+	for xi := 0; xi+1 < len(uniqX); xi++ {
+		x0 := uniqX[xi]
+		x1 := uniqX[xi+1]
+		zBuf = zBuf[:0]
+		for i := range coords {
+			cx := coords[i][0]
+			if cx-naturalSpawnLocalCapChunks <= x0 && cx+naturalSpawnLocalCapChunks+1 >= x1 {
+				cz := coords[i][1]
+				zBuf = append(zBuf, chunkRectInterval{
+					z0: cz - naturalSpawnLocalCapChunks,
+					z1: cz + naturalSpawnLocalCapChunks + 1,
+				})
+			}
+		}
+		if len(zBuf) == 0 {
+			continue
+		}
+		sortChunkRectIntervalsNonEscaping(zBuf)
+		var coveredZ int64
+		curStart := zBuf[0].z0
+		curEnd := zBuf[0].z1
+		for i := 1; i < len(zBuf); i++ {
+			if zBuf[i].z0 <= curEnd {
+				if zBuf[i].z1 > curEnd {
+					curEnd = zBuf[i].z1
+				}
+			} else {
+				coveredZ += int64(curEnd - curStart)
+				curStart = zBuf[i].z0
+				curEnd = zBuf[i].z1
+			}
+		}
+		coveredZ += int64(curEnd - curStart)
+		total += int64(x1-x0) * coveredZ
+	}
+	if total < NaturalSpawnerMagicNumber {
+		return NaturalSpawnerMagicNumber
+	}
+	return int(total)
+}
+
+func mobCategoryFast(norm string) MobCategory2612 {
+	switch norm {
+	case MobTypeBat:
+		return MobCategoryAmbient
+	case MobTypeAxolotl:
+		return MobCategoryAxolotls
+	case MobTypeGlowSquid:
+		return MobCategoryUndergroundWaterCreature
+	case MobTypeSquid, MobTypeDolphin, MobTypeNautilus:
+		return MobCategoryWaterCreature
+	case MobTypeCod, MobTypeSalmon, MobTypeTropicalFish, MobTypePufferfish:
+		return MobCategoryWaterAmbient
+	case MobTypeZombie, MobTypeZombieVillager, MobTypeHusk, MobTypeDrowned,
+		MobTypeSkeleton, MobTypeStray, MobTypeBogged, MobTypeParched, MobTypeWitherSkeleton,
+		MobTypeCreeper, MobTypeSpider, MobTypeCaveSpider, MobTypeEnderman, MobTypeEndermite,
+		MobTypeSilverfish, MobTypeSlime, MobTypeMagmaCube, MobTypeBlaze, MobTypeGhast,
+		MobTypePhantom, MobTypeBreeze, MobTypeWitch, MobTypeVindicator, MobTypePillager,
+		MobTypeEvoker, MobTypeRavager, MobTypeVex, MobTypeIllusioner,
+		MobTypeGuardian, MobTypeElderGuardian, MobTypeShulker,
+		MobTypePiglin, MobTypePiglinBrute, MobTypeZombifiedPiglin, MobTypeHoglin, MobTypeZoglin,
+		MobTypeWarden, MobTypeWither, MobTypeEnderDragon, MobTypeCreaking, MobTypeZombieNautilus, MobTypeCamelHusk:
+		return MobCategoryMonster
+	case MobTypePig, MobTypeCow, MobTypeMooshroom, MobTypeSheep, MobTypeChicken,
+		MobTypeRabbit, MobTypeHorse, MobTypeDonkey, MobTypeMule, MobTypeSkeletonHorse, MobTypeZombieHorse,
+		MobTypeLlama, MobTypeTraderLlama, MobTypeCamel, MobTypeSniffer, MobTypeArmadillo,
+		MobTypeWolf, MobTypeCat, MobTypeOcelot, MobTypeParrot, MobTypeFox, MobTypePanda,
+		MobTypeBee, MobTypeGoat, MobTypeFrog, MobTypeTadpole, MobTypeTurtle, MobTypeStrider,
+		MobTypeAllay, MobTypeHappyGhast, "minecraft:polar_bear":
+		return MobCategoryCreature
+	default:
+		return MobCategoryMisc
+	}
+}
+
+func hasBiomeSpawnCostCandidateFast(norm string) bool {
+	switch norm {
+	case MobTypeSkeleton, MobTypeGhast, MobTypeEnderman, MobTypeStrider:
+		return true
+	default:
+		return false
+	}
+}
+
+func countSpawnableChunksForSpawnPlayers(players []spawnPlayer) int {
+	if len(players) <= 1 {
+		return NaturalSpawnerMagicNumber
+	}
+	var stackCoords [32][2]int32
+	var coords [][2]int32
+	if len(players) <= len(stackCoords) {
+		coords = stackCoords[:len(players)]
+	} else {
+		coords = make([][2]int32, len(players))
+	}
+	for i := range players {
+		coords[i] = [2]int32{players[i].cx, players[i].cz}
+	}
+	return countSpawnableChunksFromCoords(coords)
+}
+
 func countSpawnableChunksForPlayers(players []PlayerSnapshot) int {
 	if len(players) <= 1 {
 		return NaturalSpawnerMagicNumber
 	}
-	seen := make(map[[2]int32]struct{}, len(players)*NaturalSpawnerMagicNumber)
+	var stackCoords [32][2]int32
+	var coords [][2]int32
+	if len(players) <= len(stackCoords) {
+		coords = stackCoords[:len(players)]
+	} else {
+		coords = make([][2]int32, len(players))
+	}
 	for i := range players {
 		pcx := int32(int64(math.Floor(players[i].X)) >> 4)
 		pcz := int32(int64(math.Floor(players[i].Z)) >> 4)
-		for dx := int32(-naturalSpawnLocalCapChunks); dx <= naturalSpawnLocalCapChunks; dx++ {
-			for dz := int32(-naturalSpawnLocalCapChunks); dz <= naturalSpawnLocalCapChunks; dz++ {
-				seen[[2]int32{pcx + dx, pcz + dz}] = struct{}{}
-			}
-		}
+		coords[i] = [2]int32{pcx, pcz}
 	}
-	if len(seen) < NaturalSpawnerMagicNumber {
-		return NaturalSpawnerMagicNumber
-	}
-	return len(seen)
+	return countSpawnableChunksFromCoords(coords)
 }
 
 func resolveNaturalSpawnYForCategory(dim string, cache *world.Cache, cat MobCategory2612, x, z int, playerY int) (int, bool) {
@@ -1500,10 +2532,16 @@ func resolveNaturalSpawnYForCategory(dim string, cache *world.Cache, cat MobCate
 			if lowScan < minY+1 {
 				lowScan = minY + 1
 			}
+			if topScan < lowScan {
+				return 0, false
+			}
+			cur := cache.GetBlock(x, topScan, z)
 			for y := topScan; y >= lowScan; y-- {
-				if cache.GetBlock(x, y-1, z) == world.StateLava && isPassableBlock(cache.GetBlock(x, y, z)) {
+				below := cache.GetBlock(x, y-1, z)
+				if below == world.StateLava && isPassableBlock(cur) {
 					return y, true
 				}
+				cur = below
 			}
 			return 0, false
 		}
@@ -1521,10 +2559,16 @@ func resolveNaturalSpawnYForCategory(dim string, cache *world.Cache, cat MobCate
 		if lowScan < minY+1 {
 			lowScan = minY + 1
 		}
+		if topScan < lowScan {
+			return 0, false
+		}
+		cur := cache.GetBlock(x, topScan, z)
 		for y := topScan; y >= lowScan; y-- {
-			if isPassableBlock(cache.GetBlock(x, y, z)) && isSolidGroundBlock(cache.GetBlock(x, y-1, z)) {
+			below := cache.GetBlock(x, y-1, z)
+			if isPassableBlock(cur) && isSolidGroundBlock(below) {
 				return y, true
 			}
+			cur = below
 		}
 		return 0, false
 
@@ -1557,7 +2601,7 @@ func (s *Server) canSpawnMobEntryAt(
 		if !isColumnPassableAt(cache, x, y, z) {
 			return canSeeSky, false
 		}
-		if canonicalResourceName(mobType) == MobTypeStrider {
+		if canonicalNameFast(mobType) == MobTypeStrider {
 			return canSeeSky, true
 		}
 		return canSeeSky, internalLight >= PassiveMinLightLevel
@@ -1585,8 +2629,26 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 	if s == nil || s.entities == nil || !s.DoMobSpawning() {
 		return 0
 	}
-	allPlayers := s.PlayerSnapshots()
-	if len(allPlayers) == 0 {
+
+	sc := naturalSpawnScratchPool.Get().(*naturalSpawnScratch)
+	defer func() {
+		// Clear references to external slices/strings before returning to pool.
+		clear(sc.allEntities)
+		sc.allEntities = sc.allEntities[:0]
+		sc.allPlayers = sc.allPlayers[:0]
+		for i := range sc.dimPlayers {
+			sc.dimPlayers[i] = sc.dimPlayers[i][:0]
+		}
+		for i := range sc.extraDimPl {
+			sc.extraDimPl[i] = sc.extraDimPl[i][:0]
+		}
+		sc.extraDimNames = sc.extraDimNames[:0]
+		sc.potentialCalc.charges = sc.potentialCalc.charges[:0]
+		naturalSpawnScratchPool.Put(sc)
+	}()
+
+	sc.sessions, sc.allPlayers = s.appendActiveSpawnPlayers(sc.sessions, sc.allPlayers)
+	if len(sc.allPlayers) == 0 {
 		return 0
 	}
 
@@ -1594,24 +2656,71 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 	}
 
-	playersByDim := make(map[string][]PlayerSnapshot, 3)
-	for i := range allPlayers {
-		p := allPlayers[i]
-		if p.GameMode == GameModeSpectator || p.Health <= 0 || p.RemovedAfterDeath {
-			continue
-		}
-		dim := world.NormalizeDimension(p.Dimension)
-		playersByDim[dim] = append(playersByDim[dim], p)
+	// Partition players by dimension in canonical alphabetical order:
+	// 0: minecraft:overworld, 1: minecraft:the_end, 2: minecraft:the_nether.
+	for i := range sc.dimPlayers {
+		sc.dimPlayers[i] = sc.dimPlayers[i][:0]
 	}
-	if len(playersByDim) == 0 {
-		return 0
+	sc.extraDimNames = sc.extraDimNames[:0]
+	for i := range sc.extraDimPl {
+		sc.extraDimPl[i] = sc.extraDimPl[i][:0]
+	}
+	for i := range sc.allPlayers {
+		p := sc.allPlayers[i]
+		switch p.dim {
+		case world.DimensionOverworld:
+			sc.dimPlayers[0] = append(sc.dimPlayers[0], p)
+		case world.DimensionEnd:
+			sc.dimPlayers[1] = append(sc.dimPlayers[1], p)
+		case world.DimensionNether:
+			sc.dimPlayers[2] = append(sc.dimPlayers[2], p)
+		default:
+			idx := -1
+			for ei, name := range sc.extraDimNames {
+				if name == p.dim {
+					idx = ei
+					break
+				}
+			}
+			if idx < 0 {
+				idx = len(sc.extraDimNames)
+				sc.extraDimNames = append(sc.extraDimNames, p.dim)
+				if idx >= len(sc.extraDimPl) {
+					sc.extraDimPl = append(sc.extraDimPl, nil)
+				}
+			}
+			sc.extraDimPl[idx] = append(sc.extraDimPl[idx], p)
+		}
 	}
 
-	dims := make([]string, 0, len(playersByDim))
-	for dim := range playersByDim {
-		dims = append(dims, dim)
+	var stdDimNames = [3]string{world.DimensionOverworld, world.DimensionEnd, world.DimensionNether}
+	type dimWorkItem struct {
+		dim     string
+		players []spawnPlayer
 	}
-	sort.Strings(dims)
+	var workStack [4]dimWorkItem
+	work := workStack[:0]
+	for i := 0; i < 3; i++ {
+		if len(sc.dimPlayers[i]) > 0 {
+			work = append(work, dimWorkItem{dim: stdDimNames[i], players: sc.dimPlayers[i]})
+		}
+	}
+	for i, name := range sc.extraDimNames {
+		if len(sc.extraDimPl[i]) > 0 {
+			work = append(work, dimWorkItem{dim: name, players: sc.extraDimPl[i]})
+		}
+	}
+	if len(sc.extraDimNames) > 0 {
+		for i := 1; i < len(work); i++ {
+			v := work[i]
+			j := i - 1
+			for j >= 0 && work[j].dim > v.dim {
+				work[j+1] = work[j]
+				j--
+			}
+			work[j+1] = v
+		}
+	}
 
 	diff := s.Difficulty()
 	allowMonsters := diff != DifficultyPeaceful && s.SpawnMonsters()
@@ -1627,42 +2736,65 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 		baseSampleMax = simDistBlocks
 	}
 
-	allEntities := s.entities.All()
-	var nearbyBuf []int32
+	sc.allEntities = s.entities.AppendAll(sc.allEntities[:0])
 	totalSpawned := 0
 
-	for _, dim := range dims {
-		dimPlayers := playersByDim[dim]
-		cache := s.DimensionChunks(dim)
+	for _, item := range work {
+		dim := item.dim
+		dimPlayers := item.players
+		cache := s.chunksForDim(dim)
 		if cache == nil {
 			continue
 		}
 
-		spawnableChunks := countSpawnableChunksForPlayers(dimPlayers)
+		spawnableChunks := countSpawnableChunksForSpawnPlayers(dimPlayers)
 		var globalCounts [MobCategoryCount2612]int
-		localCalc := NewLocalMobCapCalculator2612()
-		var potentialCalc PotentialCalculator2612
+		if cap(sc.localCounts) < len(dimPlayers) {
+			sc.localCounts = make([][MobCategoryCount2612]int, len(dimPlayers))
+		} else {
+			sc.localCounts = sc.localCounts[:len(dimPlayers)]
+			clear(sc.localCounts)
+		}
+		sc.potentialCalc.charges = sc.potentialCalc.charges[:0]
 
 		// Pass 1: distance/Peaceful despawn check + per-category cap & potential energy tally.
-		for i := range allEntities {
-			e := &allEntities[i]
-			if e.EffectiveDimension() != dim || !isDespawnableMobEntity(e) {
+		for i := range sc.allEntities {
+			e := &sc.allEntities[i]
+			if e.EffectiveDimension() != dim || e.IsItem() || e.IsExperienceOrb() {
 				continue
 			}
-			cat := MobCategoryForEntityType(e.TypeName)
+			norm := canonicalNameFast(e.TypeName)
+			cat := mobCategoryFast(norm)
 			if cat == MobCategoryMisc {
 				continue
 			}
-			distSq := nearestPlayerDistSq(dimPlayers, e.X, e.Y, e.Z)
-			nearestDist := math.Sqrt(distSq)
-			isPassenger := s.EntityMountedVehicle(e.ID) > 0
-			tamed := s.IsMobTamed(e.ID)
-			leashed := s.IsEntityLeashed(e.ID)
-			if shouldDespawn, _ := EvaluateMobDespawn2612(
-				e.TypeName, nearestDist, 0,
-				false, false, tamed, leashed, isPassenger,
-				diff, rng,
-			); shouldDespawn {
+
+			// Fast path: with noActionTicks=0, EvaluateMobDespawn2612 only despawns
+			// monsters on Peaceful (except EnderDragon) or non-persistent mobs strictly
+			// beyond cat.DespawnDistance(). Skipping EntityMountedVehicle/IsMobTamed/
+			// IsEntityLeashed locks and math.Sqrt when despawn is impossible is exact.
+			despawned := false
+			if diff == DifficultyPeaceful && cat == MobCategoryMonster {
+				if norm != MobTypeEnderDragon {
+					despawned = true
+				}
+			} else if !cat.IsPersistent() {
+				distSq := nearestSpawnPlayerDistSq(dimPlayers, e.X, e.Y, e.Z)
+				despawnDist := float64(cat.DespawnDistance())
+				if distSq > despawnDist*despawnDist {
+					isPassenger := s.EntityMountedVehicle(e.ID) > 0
+					tamed := s.IsMobTamed(e.ID)
+					leashed := s.IsEntityLeashed(e.ID)
+					if shouldDespawn, _ := EvaluateMobDespawn2612(
+						norm, math.Sqrt(distSq), 0,
+						false, false, tamed, leashed, isPassenger,
+						diff, rng,
+					); shouldDespawn {
+						despawned = true
+					}
+				}
+			}
+			if despawned {
 				s.entities.Remove(e.ID)
 				continue
 			}
@@ -1670,16 +2802,15 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 			globalCounts[cat]++
 			ecx := int32(int64(math.Floor(e.X)) >> 4)
 			ecz := int32(int64(math.Floor(e.Z)) >> 4)
-			nearbyBuf = nearbyPlayerIDsForChunk(dimPlayers, ecx, ecz, nearbyBuf)
-			localCalc.AddMob(cat, nearbyBuf)
+			addLocalMobCap(dimPlayers, sc.localCounts, cat, ecx, ecz)
 
-			if hasBiomeSpawnCostCandidate2612(e.TypeName) {
+			if hasBiomeSpawnCostCandidateFast(norm) {
 				ebx := int(math.Floor(e.X))
 				eby := int(math.Floor(e.Y))
 				ebz := int(math.Floor(e.Z))
 				eBiome := s.naturalSpawnBiomeNameAt(dim, cache, ebx, eby, ebz)
-				if cost, hasCost := BiomeMobSpawnCost2612(eBiome, e.TypeName); hasCost {
-					potentialCalc.AddCharge(ebx, eby, ebz, cost.Charge)
+				if cost, hasCost := BiomeMobSpawnCost2612(eBiome, norm); hasCost {
+					sc.potentialCalc.AddCharge(ebx, eby, ebz, cost.Charge)
 				}
 			}
 		}
@@ -1693,6 +2824,14 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 		// Pass 2: category-capped, biome-aware pack spawning around players.
 		for _, cat := range naturalSpawnCategoriesOrder {
 			if cat == MobCategoryMonster && !allowMonsters {
+				continue
+			}
+			// Nether biomes only have Monster + Creature (Strider) spawn tables;
+			// End biomes only have Monster (Enderman) spawn tables.
+			if dim == world.DimensionEnd && cat != MobCategoryMonster {
+				continue
+			}
+			if dim == world.DimensionNether && cat != MobCategoryMonster && cat != MobCategoryCreature {
 				continue
 			}
 			if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, nil, nil) {
@@ -1717,27 +2856,29 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 				if len(dimPlayers) > anchorLimit {
 					anchor = dimPlayers[rng.Intn(len(dimPlayers))]
 				}
-				anchorY := int(math.Floor(anchor.Y))
+				anchorY := int(math.Floor(anchor.y))
 
 				for attempt := 0; attempt < naturalSpawnAttemptsPerCat; attempt++ {
 					angle := rng.Float64() * 2 * math.Pi
 					dist := naturalSpawnSampleMinDist + rng.Float64()*(sampleMax-naturalSpawnSampleMinDist)
-					ax := int(math.Floor(anchor.X + math.Cos(angle)*dist))
-					az := int(math.Floor(anchor.Z + math.Sin(angle)*dist))
+					ax := int(math.Floor(anchor.x + math.Cos(angle)*dist))
+					az := int(math.Floor(anchor.z + math.Sin(angle)*dist))
+
+					acx := int32(ax >> 4)
+					acz := int32(az >> 4)
+					if !canSpawnLocalChunk(dimPlayers, sc.localCounts, cat, globalCounts[cat], spawnableChunks, acx, acz) {
+						continue
+					}
+					if nearestSpawnPlayerHorizDistSq(dimPlayers, float64(ax)+0.5, float64(az)+0.5) > despawnDistSq {
+						continue
+					}
 
 					ay, ok := resolveNaturalSpawnYForCategory(dim, cache, cat, ax, az, anchorY)
 					if !ok {
 						continue
 					}
-					d2 := nearestPlayerDistSq(dimPlayers, float64(ax)+0.5, float64(ay), float64(az)+0.5)
+					d2 := nearestSpawnPlayerDistSq(dimPlayers, float64(ax)+0.5, float64(ay), float64(az)+0.5)
 					if d2 < naturalSpawnMinPlayerDistSq || d2 > despawnDistSq {
-						continue
-					}
-
-					acx := int32(ax >> 4)
-					acz := int32(az >> 4)
-					nearbyBuf = nearbyPlayerIDsForChunk(dimPlayers, acx, acz, nearbyBuf)
-					if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, localCalc, nearbyBuf) {
 						continue
 					}
 
@@ -1756,8 +2897,9 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 					if maxPackTries < 4 {
 						maxPackTries = 4
 					}
+					capCX, capCZ := acx, acz
 					for tryIdx := 0; tryIdx < maxPackTries && spawnedInPack < packSize; tryIdx++ {
-						if !CanSpawnForCategory2612(cat, globalCounts[cat], spawnableChunks, localCalc, nearbyBuf) {
+						if !canSpawnLocalChunk(dimPlayers, sc.localCounts, cat, globalCounts[cat], spawnableChunks, capCX, capCZ) {
 							break
 						}
 						mx, my, mz := ax, ay, az
@@ -1770,7 +2912,7 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 								continue
 							}
 						}
-						md2 := nearestPlayerDistSq(dimPlayers, float64(mx)+0.5, float64(my), float64(mz)+0.5)
+						md2 := nearestSpawnPlayerDistSq(dimPlayers, float64(mx)+0.5, float64(my), float64(mz)+0.5)
 						if md2 < naturalSpawnMinPlayerDistSq || md2 > despawnDistSq {
 							continue
 						}
@@ -1780,7 +2922,7 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 							mBiome = s.naturalSpawnBiomeNameAt(dim, cache, mx, my, mz)
 						}
 						cost, hasCost := BiomeMobSpawnCost2612(mBiome, entry.TypeName)
-						if hasCost && !potentialCalc.CanSpawnWithinEnergyBudget(mx, my, mz, cost) {
+						if hasCost && !sc.potentialCalc.CanSpawnWithinEnergyBudget(mx, my, mz, cost) {
 							continue
 						}
 
@@ -1800,19 +2942,18 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 
 						mcx := int32(mx >> 4)
 						mcz := int32(mz >> 4)
-						mNearby := nearbyPlayerIDsForChunk(dimPlayers, mcx, mcz, nearbyBuf)
-						nearbyBuf = mNearby
+						capCX, capCZ = mcx, mcz
 						for _, sid := range spawnedIDs {
 							if ent := s.entities.Get(sid); ent != nil {
 								eCat := MobCategoryForEntityType(ent.TypeName)
 								if eCat != MobCategoryMisc {
 									globalCounts[eCat]++
-									localCalc.AddMob(eCat, mNearby)
+									addLocalMobCap(dimPlayers, sc.localCounts, eCat, mcx, mcz)
 								}
 							}
 						}
 						if hasCost {
-							potentialCalc.AddCharge(mx, my, mz, cost.Charge)
+							sc.potentialCalc.AddCharge(mx, my, mz, cost.Charge)
 						}
 						spawnedInPack++
 						totalSpawned += len(spawnedIDs)
@@ -1923,4 +3064,3 @@ func readSectionNibble(r *protocol.Reader, mask uint64, targetBit uint, nibbleId
 	}
 	return val, nil
 }
-
