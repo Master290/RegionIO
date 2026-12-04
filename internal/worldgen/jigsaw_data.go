@@ -211,13 +211,13 @@ func (e *PoolElementDef) SetProjectionRecursive(proj string) {
 
 func (e *PoolElementDef) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ElementType            string          `json:"element_type"`
-		Location               string          `json:"location"`
-		Processors             json.RawMessage `json:"processors"`
-		Projection             string          `json:"projection"`
-		OverrideLiquidSettings string          `json:"override_liquid_settings"`
+		ElementType            string           `json:"element_type"`
+		Location               string           `json:"location"`
+		Processors             json.RawMessage  `json:"processors"`
+		Projection             string           `json:"projection"`
+		OverrideLiquidSettings string           `json:"override_liquid_settings"`
 		Elements               []PoolElementDef `json:"elements"`
-		Feature                string          `json:"feature"`
+		Feature                string           `json:"feature"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -262,10 +262,11 @@ type WeightedPoolElement struct {
 
 // TemplatePoolDef is one StructureTemplatePool loaded from data/minecraft/worldgen/template_pool.
 type TemplatePoolDef struct {
-	Name     string                `json:"-"`
-	Fallback string                `json:"fallback"`
-	Elements []WeightedPoolElement `json:"elements"`
-	Expanded []PoolElementDef      `json:"-"`
+	Name         string                `json:"-"`
+	Fallback     string                `json:"fallback"`
+	FallbackPool *TemplatePoolDef      `json:"-"`
+	Elements     []WeightedPoolElement `json:"elements"`
+	Expanded     []PoolElementDef      `json:"-"`
 }
 
 // JigsawDataRegistry holds all vanilla template_pool and processor_list definitions.
@@ -341,6 +342,11 @@ func LoadJigsawDataRegistry() (*JigsawDataRegistry, error) {
 				reg.ProcessorLists[key] = wrapper.Processors
 			}
 		}
+		for _, pool := range reg.Pools {
+			if pool.Fallback != "" {
+				pool.FallbackPool = reg.GetPool(pool.Fallback)
+			}
+		}
 		jigsawRegistry = reg
 	})
 	return jigsawRegistry, jigsawRegErr
@@ -354,7 +360,10 @@ func (r *JigsawDataRegistry) ResolveProcessors(elem PoolElementDef) []ProcessorD
 	if elem.ProcessorsRef == "" || elem.ProcessorsRef == "minecraft:empty" {
 		return nil
 	}
-	key := "minecraft:" + strings.TrimPrefix(elem.ProcessorsRef, "minecraft:")
+	key := elem.ProcessorsRef
+	if !strings.HasPrefix(key, "minecraft:") {
+		key = "minecraft:" + key
+	}
 	return r.ProcessorLists[key]
 }
 
@@ -363,30 +372,27 @@ func (r *JigsawDataRegistry) GetPool(name string) *TemplatePoolDef {
 	if name == "" {
 		return nil
 	}
-	key := "minecraft:" + strings.TrimPrefix(name, "minecraft:")
-	return r.Pools[key]
+	if !strings.HasPrefix(name, "minecraft:") {
+		name = "minecraft:" + name
+	}
+	return r.Pools[name]
 }
 
 // Beardifier kernel and fast inverse square root (net.minecraft.world.level.levelgen.Beardifier).
-var (
-	beardKernelOnce sync.Once
-	beardKernel     [24 * 24 * 24]float32
-)
+var beardKernel [24 * 24 * 24]float32
 
-func ensureBeardKernel() {
-	beardKernelOnce.Do(func() {
-		for zi := 0; zi < 24; zi++ {
-			for xi := 0; xi < 24; xi++ {
-				for yi := 0; yi < 24; yi++ {
-					dx := float64(xi - 12)
-					dy := float64(yi-12) + 0.5
-					dz := float64(zi - 12)
-					dSq := dx*dx + dy*dy + dz*dz
-					beardKernel[zi*24*24+xi*24+yi] = float32(math.Pow(math.E, -dSq/16.0))
-				}
+func init() {
+	for zi := 0; zi < 24; zi++ {
+		for xi := 0; xi < 24; xi++ {
+			for yi := 0; yi < 24; yi++ {
+				dx := float64(xi - 12)
+				dy := float64(yi-12) + 0.5
+				dz := float64(zi - 12)
+				dSq := dx*dx + dy*dy + dz*dz
+				beardKernel[zi*24*24+xi*24+yi] = float32(math.Pow(math.E, -dSq/16.0))
 			}
 		}
-	})
+	}
 }
 
 // MthFastInvSqrt ports net.minecraft.util.Mth.fastInvSqrt(double).
@@ -404,10 +410,9 @@ func BeardContribution(dx, dy, dz, dyFromGround int) float64 {
 	kx := dx + 12
 	ky := dy + 12
 	kz := dz + 12
-	if kx < 0 || kx >= 24 || ky < 0 || ky >= 24 || kz < 0 || kz >= 24 {
+	if uint(kx) >= 24 || uint(ky) >= 24 || uint(kz) >= 24 {
 		return 0.0
 	}
-	ensureBeardKernel()
 	yOffset := float64(dyFromGround) + 0.5
 	distSq := float64(dx*dx) + yOffset*yOffset + float64(dz*dz)
 	factor := -yOffset * MthFastInvSqrt(distSq/2.0) / 2.0
@@ -416,10 +421,14 @@ func BeardContribution(dx, dy, dz, dyFromGround int) float64 {
 
 // BuryContribution ports Beardifier.getBuryContribution(dx, dy, dz).
 func BuryContribution(dx, dy, dz float64) float64 {
-	dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
-	if dist <= 0.0 {
+	dSq := dx*dx + dy*dy + dz*dz
+	if dSq <= 0.0 {
 		return 1.0
 	}
+	if dSq >= 36.0 {
+		return 0.0
+	}
+	dist := math.Sqrt(dSq)
 	if dist >= 6.0 {
 		return 0.0
 	}

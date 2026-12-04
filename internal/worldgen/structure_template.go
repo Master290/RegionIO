@@ -3,9 +3,12 @@ package worldgen
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"sync"
 
 	"regionio/internal/nbt"
 )
@@ -58,11 +61,12 @@ func LoadResolvedTemplate(path string, resolve func(name string, props map[strin
 	if err != nil {
 		return nil, [3]int{}, err
 	}
-	raw, err = readMaybeGzipBytes(raw)
+	data, release, err := readMaybeGzipPooled(raw)
 	if err != nil {
 		return nil, [3]int{}, err
 	}
-	return LoadResolvedTemplateBytes(raw, resolve)
+	defer release()
+	return LoadResolvedTemplateBytes(data, resolve)
 }
 
 // EmbeddedStructureTemplate reads a template from the embedded structure archive
@@ -158,11 +162,15 @@ func isRandomizableContainerBlock(name string) bool {
 // LoadResolvedTemplateFullBytes parses a template NBT in a single pass, returning
 // all resolved block palettes, template entities, and the template bounding size.
 func LoadResolvedTemplateFullBytes(raw []byte, resolve func(name string, props map[string]string) (uint16, bool)) ([][]TemplateBlockInfo, []TemplateEntityInfo, [3]int, error) {
-	raw, err := readMaybeGzipBytes(raw)
+	data, release, err := readMaybeGzipPooled(raw)
 	if err != nil {
 		return nil, nil, [3]int{}, err
 	}
-	_, root, err := nbt.UnmarshalNamed(raw)
+	defer release()
+	if palettes, entities, size, ok := fastParseTemplateNBT(data, resolve, true, true); ok {
+		return palettes, entities, size, nil
+	}
+	_, root, err := nbt.UnmarshalNamed(data)
 	if err != nil {
 		return nil, nil, [3]int{}, err
 	}
@@ -178,11 +186,15 @@ func LoadResolvedTemplateFullBytes(raw []byte, resolve func(name string, props m
 // LoadResolvedTemplatePalettesBytes parses a template NBT (handling both single
 // "palette" and multi-palette "palettes") into one []TemplateBlockInfo per palette.
 func LoadResolvedTemplatePalettesBytes(raw []byte, resolve func(name string, props map[string]string) (uint16, bool)) ([][]TemplateBlockInfo, [3]int, error) {
-	raw, err := readMaybeGzipBytes(raw)
+	data, release, err := readMaybeGzipPooled(raw)
 	if err != nil {
 		return nil, [3]int{}, err
 	}
-	_, root, err := nbt.UnmarshalNamed(raw)
+	defer release()
+	if palettes, _, size, ok := fastParseTemplateNBT(data, resolve, true, false); ok {
+		return palettes, size, nil
+	}
+	_, root, err := nbt.UnmarshalNamed(data)
 	if err != nil {
 		return nil, [3]int{}, err
 	}
@@ -192,6 +204,32 @@ func LoadResolvedTemplatePalettesBytes(raw []byte, resolve func(name string, pro
 	}
 	out, size := parseTemplatePalettesFromCompound(comp, resolve)
 	return out, size, nil
+}
+
+func buildJigsawBlockTag(pe resolvedPaletteEntry, nc *nbt.Compound) *JigsawBlockTag {
+	orient := pe.props["orientation"]
+	if orient == "" {
+		orient = "north_up"
+	}
+	joint := nbtStringOr(nc, "joint", "")
+	if joint != "rollable" && joint != "aligned" {
+		if orient == "up_north" || orient == "up_east" || orient == "up_south" || orient == "up_west" ||
+			orient == "down_north" || orient == "down_east" || orient == "down_south" || orient == "down_west" {
+			joint = "rollable"
+		} else {
+			joint = "aligned"
+		}
+	}
+	return &JigsawBlockTag{
+		Orientation:       orient,
+		Name:              nbtStringOr(nc, "name", "minecraft:empty"),
+		Target:            nbtStringOr(nc, "target", "minecraft:empty"),
+		Pool:              nbtStringOr(nc, "pool", "minecraft:empty"),
+		FinalState:        nbtStringOr(nc, "final_state", "minecraft:air"),
+		Joint:             joint,
+		SelectionPriority: nbtIntOr(nc, "selection_priority", 0),
+		PlacementPriority: nbtIntOr(nc, "placement_priority", 0),
+	}
 }
 
 func parseTemplatePalettesFromCompound(comp *nbt.Compound, resolve func(name string, props map[string]string) (uint16, bool)) ([][]TemplateBlockInfo, [3]int) {
@@ -266,29 +304,7 @@ func parseTemplatePalettesFromCompound(comp *nbt.Compound, resolve func(name str
 								info.Marker = string(mt.(nbt.String))
 							}
 							if pe.name == "minecraft:jigsaw" {
-								orient := pe.props["orientation"]
-								if orient == "" {
-									orient = "north_up"
-								}
-								joint := nbtStringOr(nc, "joint", "")
-								if joint != "rollable" && joint != "aligned" {
-									if orient == "up_north" || orient == "up_east" || orient == "up_south" || orient == "up_west" ||
-										orient == "down_north" || orient == "down_east" || orient == "down_south" || orient == "down_west" {
-										joint = "rollable"
-									} else {
-										joint = "aligned"
-									}
-								}
-								info.Jigsaw = &JigsawBlockTag{
-									Orientation:       orient,
-									Name:              nbtStringOr(nc, "name", "minecraft:empty"),
-									Target:            nbtStringOr(nc, "target", "minecraft:empty"),
-									Pool:              nbtStringOr(nc, "pool", "minecraft:empty"),
-									FinalState:        nbtStringOr(nc, "final_state", "minecraft:air"),
-									Joint:             joint,
-									SelectionPriority: nbtIntOr(nc, "selection_priority", 0),
-									PlacementPriority: nbtIntOr(nc, "placement_priority", 0),
-								}
+								info.Jigsaw = buildJigsawBlockTag(pe, nc)
 							}
 						}
 					}
@@ -303,11 +319,15 @@ func parseTemplatePalettesFromCompound(comp *nbt.Compound, resolve func(name str
 
 // LoadResolvedTemplateEntitiesBytes parses the "entities" list of a StructureTemplate NBT.
 func LoadResolvedTemplateEntitiesBytes(raw []byte) ([]TemplateEntityInfo, error) {
-	raw, err := readMaybeGzipBytes(raw)
+	data, release, err := readMaybeGzipPooled(raw)
 	if err != nil {
 		return nil, err
 	}
-	_, root, err := nbt.UnmarshalNamed(raw)
+	defer release()
+	if _, entities, _, ok := fastParseTemplateNBT(data, nil, false, true); ok {
+		return entities, nil
+	}
+	_, root, err := nbt.UnmarshalNamed(data)
 	if err != nil {
 		return nil, err
 	}
@@ -380,6 +400,784 @@ func LoadResolvedTemplateBytes(raw []byte, resolve func(name string, props map[s
 	return palettes[0], size, nil
 }
 
+// --- Fast streaming binary NBT parser for StructureTemplate ---
+
+type rawTemplateBlock struct {
+	pos      [3]int32
+	stateIdx int32
+	nbtIdx   int32 // -1: no nbt tag, -2: non-compound nbt tag, >=0: index into nbts
+}
+
+var (
+	gzipReaderPool = sync.Pool{}
+	gzipBufPool    = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+	rawBlockSlicePool = sync.Pool{
+		New: func() any {
+			s := make([]rawTemplateBlock, 0, 512)
+			return &s
+		},
+	}
+)
+
+func readMaybeGzipPooled(b []byte) ([]byte, func(), error) {
+	if len(b) < 2 || b[0] != 0x1f || b[1] != 0x8b {
+		return b, func() {}, nil
+	}
+	var gr *gzip.Reader
+	var err error
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		gr = pooled.(*gzip.Reader)
+		err = gr.Reset(bytes.NewReader(b))
+	} else {
+		gr, err = gzip.NewReader(bytes.NewReader(b))
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	buf := gzipBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if len(b) >= 18 {
+		isize := int(binary.LittleEndian.Uint32(b[len(b)-4:]))
+		if isize > len(b) && isize <= 16<<20 {
+			buf.Grow(isize + bytes.MinRead)
+		}
+	}
+	_, readErr := buf.ReadFrom(gr)
+	closeErr := gr.Close()
+	gzipReaderPool.Put(gr)
+	if readErr != nil {
+		buf.Reset()
+		gzipBufPool.Put(buf)
+		return nil, nil, readErr
+	}
+	if closeErr != nil {
+		buf.Reset()
+		gzipBufPool.Put(buf)
+		return nil, nil, closeErr
+	}
+	release := func() {
+		if buf.Cap() <= 4<<20 {
+			buf.Reset()
+			gzipBufPool.Put(buf)
+		}
+	}
+	return buf.Bytes(), release, nil
+}
+
+type tmplNBTReader struct {
+	b      []byte
+	pos    int
+	subBuf []byte
+}
+
+func isPureASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if byte(c-1) >= 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *tmplNBTReader) readU8() (byte, bool) {
+	if r.pos >= len(r.b) {
+		return 0, false
+	}
+	v := r.b[r.pos]
+	r.pos++
+	return v, true
+}
+
+func (r *tmplNBTReader) readU16() (int, bool) {
+	if r.pos+2 > len(r.b) {
+		return 0, false
+	}
+	v := int(binary.BigEndian.Uint16(r.b[r.pos:]))
+	r.pos += 2
+	return v, true
+}
+
+func (r *tmplNBTReader) readI32() (int32, bool) {
+	if r.pos+4 > len(r.b) {
+		return 0, false
+	}
+	v := int32(binary.BigEndian.Uint32(r.b[r.pos:]))
+	r.pos += 4
+	return v, true
+}
+
+func (r *tmplNBTReader) readRawString() ([]byte, bool) {
+	n, ok := r.readU16()
+	if !ok || r.pos+n > len(r.b) {
+		return nil, false
+	}
+	s := r.b[r.pos : r.pos+n]
+	r.pos += n
+	return s, true
+}
+
+func (r *tmplNBTReader) readASCIIString() (string, bool) {
+	raw, ok := r.readRawString()
+	if !ok || !isPureASCIIBytes(raw) {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func (r *tmplNBTReader) skipPayload(tagID byte, depth int) bool {
+	if depth > 512 {
+		return false
+	}
+	switch tagID {
+	case nbt.TagEnd:
+		return true
+	case nbt.TagByte:
+		if r.pos+1 > len(r.b) {
+			return false
+		}
+		r.pos++
+		return true
+	case nbt.TagShort:
+		if r.pos+2 > len(r.b) {
+			return false
+		}
+		r.pos += 2
+		return true
+	case nbt.TagInt, nbt.TagFloat:
+		if r.pos+4 > len(r.b) {
+			return false
+		}
+		r.pos += 4
+		return true
+	case nbt.TagLong, nbt.TagDouble:
+		if r.pos+8 > len(r.b) {
+			return false
+		}
+		r.pos += 8
+		return true
+	case nbt.TagByteArray:
+		n, ok := r.readI32()
+		if !ok || n < 0 || r.pos+int(n) > len(r.b) {
+			return false
+		}
+		r.pos += int(n)
+		return true
+	case nbt.TagString:
+		n, ok := r.readU16()
+		if !ok || r.pos+n > len(r.b) {
+			return false
+		}
+		r.pos += n
+		return true
+	case nbt.TagIntArray:
+		n, ok := r.readI32()
+		if !ok || n < 0 || int64(n)*4 > int64(len(r.b)-r.pos) {
+			return false
+		}
+		r.pos += int(n) * 4
+		return true
+	case nbt.TagLongArray:
+		n, ok := r.readI32()
+		if !ok || n < 0 || int64(n)*8 > int64(len(r.b)-r.pos) {
+			return false
+		}
+		r.pos += int(n) * 8
+		return true
+	case nbt.TagList:
+		elemID, ok := r.readU8()
+		if !ok {
+			return false
+		}
+		n, ok := r.readI32()
+		if !ok || n < 0 {
+			return false
+		}
+		switch elemID {
+		case nbt.TagEnd:
+			return n == 0
+		case nbt.TagByte:
+			if int64(n) > int64(len(r.b)-r.pos) {
+				return false
+			}
+			r.pos += int(n)
+			return true
+		case nbt.TagShort:
+			if int64(n)*2 > int64(len(r.b)-r.pos) {
+				return false
+			}
+			r.pos += int(n) * 2
+			return true
+		case nbt.TagInt, nbt.TagFloat:
+			if int64(n)*4 > int64(len(r.b)-r.pos) {
+				return false
+			}
+			r.pos += int(n) * 4
+			return true
+		case nbt.TagLong, nbt.TagDouble:
+			if int64(n)*8 > int64(len(r.b)-r.pos) {
+				return false
+			}
+			r.pos += int(n) * 8
+			return true
+		default:
+			for i := int32(0); i < n; i++ {
+				if !r.skipPayload(elemID, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+	case nbt.TagCompound:
+		for {
+			tid, ok := r.readU8()
+			if !ok {
+				return false
+			}
+			if tid == nbt.TagEnd {
+				return true
+			}
+			if _, ok := r.readRawString(); !ok {
+				return false
+			}
+			if !r.skipPayload(tid, depth+1) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+}
+
+func (r *tmplNBTReader) decodeSubCompound() (*nbt.Compound, bool) {
+	start := r.pos
+	if !r.skipPayload(nbt.TagCompound, 1) {
+		return nil, false
+	}
+	end := r.pos
+	need := 1 + (end - start)
+	if cap(r.subBuf) < need {
+		r.subBuf = make([]byte, need)
+	} else {
+		r.subBuf = r.subBuf[:need]
+	}
+	r.subBuf[0] = nbt.TagCompound
+	copy(r.subBuf[1:], r.b[start:end])
+	tag, _, err := nbt.UnmarshalPrefix(r.subBuf)
+	if err != nil {
+		return nil, false
+	}
+	nc, ok := tag.(*nbt.Compound)
+	return nc, ok
+}
+
+func (r *tmplNBTReader) readPaletteList(resolve func(name string, props map[string]string) (uint16, bool)) ([]resolvedPaletteEntry, bool) {
+	elemID, ok := r.readU8()
+	if !ok {
+		return nil, false
+	}
+	count, ok := r.readI32()
+	if !ok || count < 0 {
+		return nil, false
+	}
+	if count == 0 {
+		return nil, true
+	}
+	if elemID != nbt.TagCompound {
+		return nil, false
+	}
+	palette := make([]resolvedPaletteEntry, 0, count)
+	for i := int32(0); i < count; i++ {
+		var name string
+		var props map[string]string
+		for {
+			tid, ok := r.readU8()
+			if !ok {
+				return nil, false
+			}
+			if tid == nbt.TagEnd {
+				break
+			}
+			key, ok := r.readRawString()
+			if !ok {
+				return nil, false
+			}
+			if len(key) == 4 && string(key) == "Name" {
+				if tid != nbt.TagString {
+					return nil, false
+				}
+				s, ok := r.readASCIIString()
+				if !ok {
+					return nil, false
+				}
+				name = s
+			} else if len(key) == 10 && string(key) == "Properties" {
+				if tid != nbt.TagCompound {
+					return nil, false
+				}
+				for {
+					ptid, ok := r.readU8()
+					if !ok {
+						return nil, false
+					}
+					if ptid == nbt.TagEnd {
+						break
+					}
+					pk, ok := r.readASCIIString()
+					if !ok {
+						return nil, false
+					}
+					if ptid != nbt.TagString {
+						return nil, false
+					}
+					pv, ok := r.readASCIIString()
+					if !ok {
+						return nil, false
+					}
+					if props == nil {
+						props = make(map[string]string, 4)
+					}
+					props[pk] = pv
+				}
+			} else {
+				if !r.skipPayload(tid, 2) {
+					return nil, false
+				}
+			}
+		}
+		id, valid := resolve(name, props)
+		palette = append(palette, resolvedPaletteEntry{
+			id:    id,
+			valid: valid,
+			name:  name,
+			props: props,
+		})
+	}
+	return palette, true
+}
+
+func fastParseTemplateNBT(
+	data []byte,
+	resolve func(name string, props map[string]string) (uint16, bool),
+	wantPalettes bool,
+	wantEntities bool,
+) ([][]TemplateBlockInfo, []TemplateEntityInfo, [3]int, bool) {
+	r := tmplNBTReader{b: data}
+	rootType, ok := r.readU8()
+	if !ok || rootType != nbt.TagCompound {
+		return nil, nil, [3]int{}, false
+	}
+	if _, ok := r.readRawString(); !ok {
+		return nil, nil, [3]int{}, false
+	}
+
+	var size [3]int
+	var singlePalette []resolvedPaletteEntry
+	var multiPalettes [][]resolvedPaletteEntry
+	var hasMultiPalettes bool
+	var entities []TemplateEntityInfo
+
+	var rawBlocksPtr *[]rawTemplateBlock
+	var rawBlocks []rawTemplateBlock
+	var hasBlocks bool
+	var blockNBTs []*nbt.Compound
+	defer func() {
+		if rawBlocksPtr != nil {
+			if cap(rawBlocks) <= 65536 {
+				*rawBlocksPtr = rawBlocks[:0]
+				rawBlockSlicePool.Put(rawBlocksPtr)
+			}
+		}
+	}()
+
+	for {
+		tid, ok := r.readU8()
+		if !ok {
+			return nil, nil, [3]int{}, false
+		}
+		if tid == nbt.TagEnd {
+			break
+		}
+		key, ok := r.readRawString()
+		if !ok {
+			return nil, nil, [3]int{}, false
+		}
+		switch string(key) {
+		case "size":
+			if !wantPalettes {
+				if !r.skipPayload(tid, 1) {
+					return nil, nil, [3]int{}, false
+				}
+				continue
+			}
+			if tid != nbt.TagList {
+				if !r.skipPayload(tid, 1) {
+					return nil, nil, [3]int{}, false
+				}
+				continue
+			}
+			elemID, ok := r.readU8()
+			if !ok {
+				return nil, nil, [3]int{}, false
+			}
+			n, ok := r.readI32()
+			if !ok || n < 0 {
+				return nil, nil, [3]int{}, false
+			}
+			if elemID == nbt.TagInt && n == 3 {
+				x, ok1 := r.readI32()
+				y, ok2 := r.readI32()
+				z, ok3 := r.readI32()
+				if !ok1 || !ok2 || !ok3 {
+					return nil, nil, [3]int{}, false
+				}
+				size = [3]int{int(x), int(y), int(z)}
+			} else {
+				for i := int32(0); i < n; i++ {
+					if !r.skipPayload(elemID, 2) {
+						return nil, nil, [3]int{}, false
+					}
+				}
+			}
+
+		case "palette":
+			if !wantPalettes || tid != nbt.TagList {
+				if !r.skipPayload(tid, 1) {
+					return nil, nil, [3]int{}, false
+				}
+				continue
+			}
+			pal, ok := r.readPaletteList(resolve)
+			if !ok {
+				return nil, nil, [3]int{}, false
+			}
+			singlePalette = pal
+
+		case "palettes":
+			if !wantPalettes || tid != nbt.TagList {
+				if !r.skipPayload(tid, 1) {
+					return nil, nil, [3]int{}, false
+				}
+				continue
+			}
+			elemID, ok := r.readU8()
+			if !ok {
+				return nil, nil, [3]int{}, false
+			}
+			n, ok := r.readI32()
+			if !ok || n < 0 {
+				return nil, nil, [3]int{}, false
+			}
+			if n > 0 && elemID != nbt.TagList {
+				return nil, nil, [3]int{}, false
+			}
+			multiPalettes = make([][]resolvedPaletteEntry, 0, n)
+			for i := int32(0); i < n; i++ {
+				pal, ok := r.readPaletteList(resolve)
+				if !ok {
+					return nil, nil, [3]int{}, false
+				}
+				multiPalettes = append(multiPalettes, pal)
+			}
+			hasMultiPalettes = len(multiPalettes) > 0
+
+		case "blocks":
+			if !wantPalettes || tid != nbt.TagList {
+				if !r.skipPayload(tid, 1) {
+					return nil, nil, [3]int{}, false
+				}
+				continue
+			}
+			elemID, ok := r.readU8()
+			if !ok {
+				return nil, nil, [3]int{}, false
+			}
+			n, ok := r.readI32()
+			if !ok || n < 0 {
+				return nil, nil, [3]int{}, false
+			}
+			hasBlocks = true
+			if n == 0 {
+				continue
+			}
+			if elemID != nbt.TagCompound {
+				return nil, nil, [3]int{}, false
+			}
+			rawBlocksPtr = rawBlockSlicePool.Get().(*[]rawTemplateBlock)
+			rawBlocks = (*rawBlocksPtr)[:0]
+			if cap(rawBlocks) < int(n) {
+				rawBlocks = make([]rawTemplateBlock, 0, n)
+			}
+			for i := int32(0); i < n; i++ {
+				rb := rawTemplateBlock{nbtIdx: -1}
+				for {
+					btid, ok := r.readU8()
+					if !ok {
+						return nil, nil, [3]int{}, false
+					}
+					if btid == nbt.TagEnd {
+						break
+					}
+					bkey, ok := r.readRawString()
+					if !ok {
+						return nil, nil, [3]int{}, false
+					}
+					switch string(bkey) {
+					case "state":
+						if btid != nbt.TagInt {
+							return nil, nil, [3]int{}, false
+						}
+						v, ok := r.readI32()
+						if !ok {
+							return nil, nil, [3]int{}, false
+						}
+						rb.stateIdx = v
+					case "pos":
+						if btid != nbt.TagList {
+							return nil, nil, [3]int{}, false
+						}
+						peid, ok := r.readU8()
+						if !ok {
+							return nil, nil, [3]int{}, false
+						}
+						pn, ok := r.readI32()
+						if !ok || pn < 0 {
+							return nil, nil, [3]int{}, false
+						}
+						if peid == nbt.TagInt && pn == 3 {
+							x, ok1 := r.readI32()
+							y, ok2 := r.readI32()
+							z, ok3 := r.readI32()
+							if !ok1 || !ok2 || !ok3 {
+								return nil, nil, [3]int{}, false
+							}
+							rb.pos = [3]int32{x, y, z}
+						} else {
+							for k := int32(0); k < pn; k++ {
+								if !r.skipPayload(peid, 3) {
+									return nil, nil, [3]int{}, false
+								}
+							}
+						}
+					case "nbt":
+						if btid == nbt.TagCompound {
+							nc, ok := r.decodeSubCompound()
+							if !ok {
+								return nil, nil, [3]int{}, false
+							}
+							rb.nbtIdx = int32(len(blockNBTs))
+							blockNBTs = append(blockNBTs, nc)
+						} else {
+							if !r.skipPayload(btid, 2) {
+								return nil, nil, [3]int{}, false
+							}
+							rb.nbtIdx = -2
+						}
+					default:
+						if !r.skipPayload(btid, 2) {
+							return nil, nil, [3]int{}, false
+						}
+					}
+				}
+				rawBlocks = append(rawBlocks, rb)
+			}
+
+		case "entities":
+			if !wantEntities || tid != nbt.TagList {
+				if !r.skipPayload(tid, 1) {
+					return nil, nil, [3]int{}, false
+				}
+				continue
+			}
+			elemID, ok := r.readU8()
+			if !ok {
+				return nil, nil, [3]int{}, false
+			}
+			n, ok := r.readI32()
+			if !ok || n < 0 {
+				return nil, nil, [3]int{}, false
+			}
+			if n == 0 {
+				continue
+			}
+			if elemID != nbt.TagCompound {
+				return nil, nil, [3]int{}, false
+			}
+			entities = make([]TemplateEntityInfo, 0, n)
+			for i := int32(0); i < n; i++ {
+				var info TemplateEntityInfo
+				for {
+					etid, ok := r.readU8()
+					if !ok {
+						return nil, nil, [3]int{}, false
+					}
+					if etid == nbt.TagEnd {
+						break
+					}
+					ekey, ok := r.readRawString()
+					if !ok {
+						return nil, nil, [3]int{}, false
+					}
+					switch string(ekey) {
+					case "pos":
+						if etid != nbt.TagList {
+							if !r.skipPayload(etid, 2) {
+								return nil, nil, [3]int{}, false
+							}
+							continue
+						}
+						peid, ok := r.readU8()
+						if !ok {
+							return nil, nil, [3]int{}, false
+						}
+						pn, ok := r.readI32()
+						if !ok || pn < 0 {
+							return nil, nil, [3]int{}, false
+						}
+						if pn == 3 && peid == nbt.TagDouble {
+							if r.pos+24 > len(r.b) {
+								return nil, nil, [3]int{}, false
+							}
+							info.Pos[0] = math.Float64frombits(binary.BigEndian.Uint64(r.b[r.pos:]))
+							info.Pos[1] = math.Float64frombits(binary.BigEndian.Uint64(r.b[r.pos+8:]))
+							info.Pos[2] = math.Float64frombits(binary.BigEndian.Uint64(r.b[r.pos+16:]))
+							r.pos += 24
+						} else if pn == 3 && peid == nbt.TagFloat {
+							if r.pos+12 > len(r.b) {
+								return nil, nil, [3]int{}, false
+							}
+							info.Pos[0] = float64(math.Float32frombits(binary.BigEndian.Uint32(r.b[r.pos:])))
+							info.Pos[1] = float64(math.Float32frombits(binary.BigEndian.Uint32(r.b[r.pos+4:])))
+							info.Pos[2] = float64(math.Float32frombits(binary.BigEndian.Uint32(r.b[r.pos+8:])))
+							r.pos += 12
+						} else {
+							for k := int32(0); k < pn; k++ {
+								if !r.skipPayload(peid, 3) {
+									return nil, nil, [3]int{}, false
+								}
+							}
+						}
+					case "blockPos":
+						if etid != nbt.TagList {
+							if !r.skipPayload(etid, 2) {
+								return nil, nil, [3]int{}, false
+							}
+							continue
+						}
+						beid, ok := r.readU8()
+						if !ok {
+							return nil, nil, [3]int{}, false
+						}
+						bn, ok := r.readI32()
+						if !ok || bn < 0 {
+							return nil, nil, [3]int{}, false
+						}
+						if bn == 3 && beid == nbt.TagInt {
+							x, ok1 := r.readI32()
+							y, ok2 := r.readI32()
+							z, ok3 := r.readI32()
+							if !ok1 || !ok2 || !ok3 {
+								return nil, nil, [3]int{}, false
+							}
+							info.BlockPos = [3]int{int(x), int(y), int(z)}
+						} else {
+							for k := int32(0); k < bn; k++ {
+								if !r.skipPayload(beid, 3) {
+									return nil, nil, [3]int{}, false
+								}
+							}
+						}
+					case "nbt":
+						if etid == nbt.TagCompound {
+							nc, ok := r.decodeSubCompound()
+							if !ok {
+								return nil, nil, [3]int{}, false
+							}
+							info.NBT = nc
+							info.ID = nbtStringOr(nc, "id", "")
+						} else {
+							if !r.skipPayload(etid, 2) {
+								return nil, nil, [3]int{}, false
+							}
+						}
+					default:
+						if !r.skipPayload(etid, 2) {
+							return nil, nil, [3]int{}, false
+						}
+					}
+				}
+				if info.ID != "" {
+					entities = append(entities, info)
+				}
+			}
+
+		default:
+			if !r.skipPayload(tid, 1) {
+				return nil, nil, [3]int{}, false
+			}
+		}
+	}
+
+	if !wantPalettes {
+		return nil, entities, size, true
+	}
+
+	var palettes [][]resolvedPaletteEntry
+	if hasMultiPalettes {
+		palettes = multiPalettes
+	} else if singlePalette != nil {
+		palettes = [][]resolvedPaletteEntry{singlePalette}
+	}
+	if len(palettes) == 0 {
+		return nil, entities, size, true
+	}
+
+	out := make([][]TemplateBlockInfo, len(palettes))
+	if hasBlocks {
+		for pIdx, palette := range palettes {
+			blocks := make([]TemplateBlockInfo, 0, len(rawBlocks))
+			palLen := len(palette)
+			for i := range rawBlocks {
+				rb := rawBlocks[i]
+				sIdx := int(rb.stateIdx)
+				if sIdx < 0 || sIdx >= palLen {
+					continue
+				}
+				pe := palette[sIdx]
+				if !pe.valid {
+					continue
+				}
+				info := TemplateBlockInfo{
+					Pos:        [3]int{int(rb.pos[0]), int(rb.pos[1]), int(rb.pos[2])},
+					State:      pe.id,
+					BlockName:  pe.name,
+					BlockProps: pe.props,
+				}
+				if rb.nbtIdx != -1 {
+					info.HasNBT = true
+					info.IsRandomizableContainer = isRandomizableContainerBlock(pe.name)
+					if rb.nbtIdx >= 0 {
+						nc := blockNBTs[rb.nbtIdx]
+						info.NBT = nc
+						if mt, ok := nc.Get("metadata"); ok {
+							info.Marker = string(mt.(nbt.String))
+						}
+						if pe.name == "minecraft:jigsaw" {
+							info.Jigsaw = buildJigsawBlockTag(pe, nc)
+						}
+					}
+				}
+				blocks = append(blocks, info)
+			}
+			out[pIdx] = blocks
+		}
+	}
+	return out, entities, size, true
+}
+
 func readMaybeGzipBytes(b []byte) ([]byte, error) {
 	if len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b {
 		gr, err := gzip.NewReader(bytes.NewReader(b))
@@ -448,6 +1246,3 @@ func MthGetSeed(x, y, z int) int64 {
 	l = l*l*42317861 + l*11
 	return l >> 16
 }
-
-
-
