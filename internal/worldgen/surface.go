@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/bits"
 	"sync"
 )
 
@@ -17,6 +18,11 @@ import (
 // either a terminal block, a sequence (first match wins), a guarded condition,
 // or the special bandlands badlands-clay rule. Condition tests are the 11 types
 // present in the overworld rule tree.
+//
+// At load time the parsed rule tree is lowered into a flat bytecode slice of
+// 16-byte surfaceOps so Apply executes iteratively with zero interface dispatch
+// or recursion, and noise_threshold / bandlands offsets are sampled lazily once
+// per column (matching vanilla's LazyXZCondition).
 
 // NoWaterAbove is the "dry column" sentinel for SurfaceContext.WaterHeight,
 // matching the Integer.MIN_VALUE vanilla uses. A caller building a context by
@@ -79,11 +85,19 @@ type SurfaceContext struct {
 	// the interpolated preliminary surface level plus SurfaceDepth less 8.
 	// above_preliminary_surface tests Y against it.
 	MinSurfaceLevel int
-	// noiseValues holds one sample per noise the rule tree's noise_threshold
-	// conditions reference, refreshed once per column by BeginColumn. Vanilla
-	// caches these the same way, through LazyXZCondition.
+	// noiseValues holds one lazily-sampled value per noise the rule tree's
+	// noise_threshold conditions reference, invalidated per column by
+	// BeginColumn (matching vanilla's LazyXZCondition).
 	noiseValues []float64
 	noiseBuf    [16]float64
+	noiseValid  uint64
+	noiseX      int
+	noiseZ      int
+	// Per-column memoized clay_bands_offset shift for badlands columns.
+	bandPtr   *clayBands
+	bandX     int
+	bandZ     int
+	bandShift int
 }
 
 // SurfaceRule decides the block at a context. Apply returns ok=false when the
@@ -188,11 +202,6 @@ func (holeTest) Test(ctx *SurfaceContext) bool { return ctx.SurfaceDepth <= 0 }
 // waterTest passes when the block is clear of the water above it — either there
 // is none, or it sits far enough below the water's underside
 // (SurfaceRules.WaterConditionSource).
-//
-// The height compared against is the column's own water surface, not sea level.
-// Those differ wherever the aquifer put a pool at its own level: an underground
-// lake, a mountain tarn or a flooded cave sit nowhere near y=63, and measuring
-// them against sea level dressed dry stone as lakebed and lakebed as dry stone.
 type waterTest struct {
 	offset          int
 	surfaceDepthMul int
@@ -242,8 +251,7 @@ func (t yAboveTest) Test(ctx *SurfaceContext) bool {
 // stoneDepthTest passes when the block is within `offset` of the surface it
 // names: "floor" measures down from the top of the stone run (the ground you
 // walk on), "ceiling" measures up from its bottom (the roof of whatever cave or
-// ocean sits underneath). The overworld tree uses ceiling with offset 0 to dress
-// cave roofs — fourteen times, more than any other stone_depth form.
+// ocean sits underneath).
 type stoneDepthTest struct {
 	surfaceType     string // "floor" or "ceiling"
 	offset          int
@@ -268,13 +276,7 @@ func (t stoneDepthTest) Test(ctx *SurfaceContext) bool {
 }
 
 // noiseThresholdTest passes when its noise, sampled once per column at y=0, is
-// within [min,max]. slot indexes SurfaceContext.noiseValues, which the rule set
-// refreshes per column.
-//
-// Six of the seven noises the overworld tree uses were unsupported and fell
-// through as false, so calcite on stony peaks, ice and packed ice on frozen
-// peaks, powder snow, swamp water windows and gravel patches on stony shores
-// never appeared at all.
+// within [min,max]. slot indexes SurfaceContext.noiseValues.
 type noiseThresholdTest struct {
 	min, max float64
 	slot     int
@@ -292,13 +294,7 @@ func (t notTest) Test(ctx *SurfaceContext) bool { return !t.inner.Test(ctx) }
 
 // verticalGradientTest is the scattered transition between two layers: true
 // below one anchor, false above another, and in between a per-position coin
-// flip whose bias falls linearly with height. It draws the bedrock floor and
-// the stone-to-deepslate boundary.
-//
-// The anchors are resolved once at parse time, so this needs the world's height
-// bounds; the random factory is named by the rule (bedrock_floor, deepslate)
-// and forked from the world seed, so the same y gets the same answer every
-// time the chunk regenerates.
+// flip whose bias falls linearly with height.
 type verticalGradientTest struct {
 	trueAtAndBelow  int
 	falseAtAndAbove int
@@ -324,18 +320,229 @@ func (abovePreliminarySurfaceTest) Test(ctx *SurfaceContext) bool {
 	return ctx.Y >= ctx.MinSurfaceLevel
 }
 
+// ---- Compiled flat bytecode VM -----------------------------------------
+
+type surfaceOpKind uint8
+
+const (
+	opBlock surfaceOpKind = iota
+	opBandlands
+	opAbovePrelim
+	opSteep
+	opHole
+	opTemperature
+	opBiome1
+	opBiomeN
+	opWater
+	opYAbove
+	opStoneDepthFloor1
+	opStoneDepthFloorSD
+	opStoneDepthCeiling1
+	opStoneDepth
+	opNoiseThreshold
+	opVerticalGradient
+)
+
+// surfaceOp is a 16-byte instruction in the flattened rule program.
+type surfaceOp struct {
+	kind   surfaceOpKind
+	negate bool
+	flag   uint8
+	_      uint8
+	skip   int32
+	a      int32
+	b      int32
+}
+
+type compiledGradient struct {
+	probs      []float64
+	random     PositionalRandomFactory
+	xoroLo     uint64
+	xoroHi     uint64
+	legacySeed uint64
+	isXoro     bool
+	isLegacy   bool
+}
+
+func (g *compiledGradient) evalBand(x, y, z, trueAtAndBelow, falseAtAndAbove int) bool {
+	var nf float32
+	if g.isXoro {
+		lo := uint64(positionSeed(x, y, z)) ^ g.xoroLo
+		hi := g.xoroHi
+		if lo == 0 && hi == 0 {
+			lo, hi = goldenRatio64, silverRatio64
+		}
+		nf = float32((bits.RotateLeft64(lo+hi, 17)+lo)>>40) * 0x1.0p-24
+	} else if g.isLegacy {
+		seed := (uint64(positionSeed(x, y, z)^int64(g.legacySeed)) ^ lcgMultiplier) & lcgMask
+		seed = (seed*lcgMultiplier + lcgAddend) & lcgMask
+		nf = float32(int32(seed>>24)) * 0x1.0p-24
+	} else {
+		nf = nextFloatAt(g.random, x, y, z)
+	}
+	var prob float64
+	if len(g.probs) > 0 {
+		prob = g.probs[y-trueAtAndBelow]
+	} else {
+		prob = mapRange(float64(y), float64(trueAtAndBelow), float64(falseAtAndAbove), 1.0, 0.0)
+	}
+	return float64(nf) < prob
+}
+
+type surfaceCompiler struct {
+	ops         []surfaceOp
+	biomes      []string
+	noiseRanges [][2]float64
+	gradients   []compiledGradient
+	bands       []*clayBands
+}
+
+func (c *surfaceCompiler) compile(rule SurfaceRule) {
+	switch r := rule.(type) {
+	case blockRule:
+		c.ops = append(c.ops, surfaceOp{kind: opBlock, a: int32(r.state)})
+	case bandlandsRule:
+		idx := len(c.bands)
+		c.bands = append(c.bands, r.bands)
+		c.ops = append(c.ops, surfaceOp{kind: opBandlands, a: int32(idx)})
+	case sequenceRule:
+		for _, child := range r.rules {
+			c.compile(child)
+		}
+	case conditionRule:
+		neg := false
+		test := r.test
+		for {
+			nt, ok := test.(notTest)
+			if !ok {
+				break
+			}
+			neg = !neg
+			test = nt.inner
+		}
+		op := surfaceOp{negate: neg}
+		switch t := test.(type) {
+		case abovePreliminarySurfaceTest:
+			op.kind = opAbovePrelim
+		case steepTest:
+			op.kind = opSteep
+		case holeTest:
+			op.kind = opHole
+		case temperatureTest:
+			op.kind = opTemperature
+		case biomeTest:
+			if len(t.allowed) == 1 {
+				op.kind = opBiome1
+				op.a = int32(len(c.biomes))
+				c.biomes = append(c.biomes, t.allowed[0])
+			} else {
+				op.kind = opBiomeN
+				op.a = int32(len(c.biomes))
+				c.biomes = append(c.biomes, t.allowed...)
+				op.b = int32(len(c.biomes))
+			}
+		case waterTest:
+			op.kind = opWater
+			op.a = int32(t.offset)
+			op.b = int32(t.surfaceDepthMul)
+			if t.addStoneDepth {
+				op.flag = 1
+			}
+		case yAboveTest:
+			op.kind = opYAbove
+			op.a = int32(t.anchorY)
+			op.b = int32(t.surfaceDepthMul)
+			if t.addStoneDepth {
+				op.flag = 1
+			}
+		case stoneDepthTest:
+			isCeiling := t.surfaceType == "ceiling"
+			if t.offset == 0 && t.secondaryRange == 0 {
+				if !isCeiling && !t.addSurfaceDepth {
+					op.kind = opStoneDepthFloor1
+				} else if !isCeiling && t.addSurfaceDepth {
+					op.kind = opStoneDepthFloorSD
+				} else if isCeiling && !t.addSurfaceDepth {
+					op.kind = opStoneDepthCeiling1
+				} else {
+					op.kind = opStoneDepth
+					op.flag = 3
+				}
+			} else {
+				op.kind = opStoneDepth
+				op.a = int32(t.offset)
+				op.b = int32(t.secondaryRange)
+				if isCeiling {
+					op.flag |= 1
+				}
+				if t.addSurfaceDepth {
+					op.flag |= 2
+				}
+			}
+		case noiseThresholdTest:
+			op.kind = opNoiseThreshold
+			op.a = int32(t.slot)
+			op.b = int32(len(c.noiseRanges))
+			c.noiseRanges = append(c.noiseRanges, [2]float64{t.min, t.max})
+		case verticalGradientTest:
+			op.kind = opVerticalGradient
+			op.a = int32(t.trueAtAndBelow)
+			op.b = int32(t.falseAtAndAbove)
+			g := compiledGradient{random: t.random}
+			if xp, ok := t.random.(*xoroshiroPositional); ok {
+				g.isXoro = true
+				g.xoroLo = xp.seedLo
+				g.xoroHi = xp.seedHi
+			} else if lp, ok := t.random.(*legacyPositional); ok {
+				g.isLegacy = true
+				g.legacySeed = lp.seed
+			}
+			span := t.falseAtAndAbove - t.trueAtAndBelow
+			if span > 0 && span <= 256 {
+				g.probs = make([]float64, span)
+				for dy := 1; dy < span; dy++ {
+					g.probs[dy] = mapRange(float64(t.trueAtAndBelow+dy), float64(t.trueAtAndBelow), float64(t.falseAtAndAbove), 1.0, 0.0)
+				}
+			}
+			op.flag = uint8(len(c.gradients))
+			c.gradients = append(c.gradients, g)
+		}
+		pc := len(c.ops)
+		c.ops = append(c.ops, op)
+		c.compile(r.then)
+		c.ops[pc].skip = int32(len(c.ops))
+	}
+}
+
 // ---- Parser ------------------------------------------------------------
 
 // SurfaceRuleSet is a compiled surface rule tree together with the seeded
 // noises and random factories its conditions reference.
-//
-// The tree used to be parsed once, globally, and shared by every world: the
-// conditions that need the seed simply did not work. Binding it to a
-// RandomState is what lets noise_threshold sample a real noise and
-// vertical_gradient roll a real per-position coin.
 type SurfaceRuleSet struct {
-	root   SurfaceRule
-	noises []*NormalNoise
+	root        SurfaceRule
+	noises      []*NormalNoise
+	ops         []surfaceOp
+	biomes      []string
+	noiseRanges [][2]float64
+	gradients   []compiledGradient
+	bands       []*clayBands
+
+	// Structural fast path detected automatically at compile time when the
+	// program has the standard Overworld shape:
+	//   [0] if vertical_gradient -> [1] block
+	//   [2] if above_preliminary_surface -> ...
+	//   [N-2] if vertical_gradient -> [N-1] block
+	// When y < MinSurfaceLevel, ~90% of Overworld blocks resolve in 3-4 integer
+	// comparisons without entering the VM loop.
+	hasUndergroundFast bool
+	fastLeadLo         int
+	fastLeadHi         int
+	fastLeadGradIdx    uint8
+	fastLeadState      uint16
+	fastTrailLo        int
+	fastTrailHi        int
+	fastTrailGradIdx   uint8
+	fastTrailState     uint16
 }
 
 var surfaceContextPool = sync.Pool{
@@ -375,22 +582,188 @@ func ReleaseSurfaceContext(ctx *SurfaceContext) {
 	}
 	ctx.BiomeGetter = nil
 	ctx.BiomeFunc = nil
+	ctx.bandPtr = nil
 	surfaceContextPool.Put(ctx)
 }
 
-// BeginColumn samples every noise the tree references at (x, z) and stores the
-// column coordinates. Vanilla samples these lazily and caches them per column;
-// sampling all of them up front costs a handful of evaluations per column and
-// keeps the tree free of hidden state.
+// BeginColumn records the column coordinates and invalidates the lazy
+// per-column noise and clay-band caches. Individual noises are sampled on
+// demand when a noise_threshold condition for that slot is actually reached
+// (matching vanilla's LazyXZCondition).
 func (s *SurfaceRuleSet) BeginColumn(ctx *SurfaceContext, x, z int) {
 	ctx.X, ctx.Z = x, z
-	for i, n := range s.noises {
-		ctx.noiseValues[i] = n.GetValue(float64(x), 0, float64(z))
-	}
+	ctx.noiseValid = 0
+	ctx.noiseX, ctx.noiseZ = x, z
+	ctx.bandPtr = nil
 }
 
-// Apply runs the tree at the context's current position.
-func (s *SurfaceRuleSet) Apply(ctx *SurfaceContext) (uint16, bool) { return s.root.Apply(ctx) }
+// Apply runs the compiled surface rule program at the context's current position.
+func (s *SurfaceRuleSet) Apply(ctx *SurfaceContext) (uint16, bool) {
+	y := ctx.Y
+	pc := 0
+	if s.hasUndergroundFast {
+		if y < s.fastLeadHi {
+			if y <= s.fastLeadLo || s.gradients[s.fastLeadGradIdx].evalBand(ctx.X, y, ctx.Z, s.fastLeadLo, s.fastLeadHi) {
+				return s.fastLeadState, true
+			}
+		}
+		if y < ctx.MinSurfaceLevel {
+			if y < s.fastTrailHi {
+				if y <= s.fastTrailLo || s.gradients[s.fastTrailGradIdx].evalBand(ctx.X, y, ctx.Z, s.fastTrailLo, s.fastTrailHi) {
+					return s.fastTrailState, true
+				}
+			}
+			return 0, false
+		}
+		pc = 3
+	}
+
+	ops := s.ops
+	var biome string
+	biomeLoaded := false
+
+	for pc < len(ops) {
+		op := ops[pc]
+		var cond bool
+		switch op.kind {
+		case opBlock:
+			return uint16(op.a), true
+
+		case opBandlands:
+			b := s.bands[op.a]
+			if ctx.bandPtr != b || ctx.bandX != ctx.X || ctx.bandZ != ctx.Z {
+				ctx.bandShift = int(math.Floor(b.offset.GetValue(float64(ctx.X), 0, float64(ctx.Z))*4.0 + 0.5))
+				ctx.bandPtr = b
+				ctx.bandX, ctx.bandZ = ctx.X, ctx.Z
+			}
+			return b.bands[((y+ctx.bandShift)%clayBandCount+clayBandCount)%clayBandCount], true
+
+		case opAbovePrelim:
+			cond = y >= ctx.MinSurfaceLevel
+
+		case opStoneDepthFloor1:
+			cond = ctx.StoneDepthAbove <= 1
+
+		case opStoneDepthFloorSD:
+			cond = ctx.StoneDepthAbove <= 1+ctx.SurfaceDepth
+
+		case opStoneDepthCeiling1:
+			cond = ctx.StoneDepthBelow <= 1
+
+		case opStoneDepth:
+			depth := ctx.StoneDepthAbove
+			if op.flag&1 != 0 {
+				depth = ctx.StoneDepthBelow
+			}
+			limit := 1 + int(op.a)
+			if op.flag&2 != 0 {
+				limit += ctx.SurfaceDepth
+			}
+			if op.b != 0 {
+				limit += int(mapRange(ctx.SurfaceSecondary, -1.0, 1.0, 0.0, float64(op.b)))
+			}
+			cond = depth <= limit
+
+		case opBiome1:
+			if !biomeLoaded {
+				biome = ctx.Biome()
+				biomeLoaded = true
+			}
+			cond = biome == s.biomes[op.a]
+
+		case opBiomeN:
+			if !biomeLoaded {
+				biome = ctx.Biome()
+				biomeLoaded = true
+			}
+			for _, b := range s.biomes[op.a:op.b] {
+				if b == biome {
+					cond = true
+					break
+				}
+			}
+
+		case opWater:
+			if ctx.WaterHeight == NoWaterAbove {
+				cond = true
+			} else {
+				wy := y
+				if op.flag != 0 {
+					wy += ctx.StoneDepthAbove
+				}
+				cond = wy >= ctx.WaterHeight+int(op.a)+ctx.SurfaceDepth*int(op.b)
+			}
+
+		case opYAbove:
+			yy := y
+			if op.flag != 0 {
+				yy += ctx.StoneDepthAbove
+			}
+			cond = yy >= int(op.a)+ctx.SurfaceDepth*int(op.b)
+
+		case opNoiseThreshold:
+			slot := int(op.a)
+			var v float64
+			if slot < 64 {
+				if ctx.noiseX != ctx.X || ctx.noiseZ != ctx.Z {
+					ctx.noiseValid = 0
+					ctx.noiseX, ctx.noiseZ = ctx.X, ctx.Z
+				}
+				bit := uint64(1) << uint(slot)
+				if ctx.noiseValid&bit == 0 {
+					v = s.noises[slot].GetValue(float64(ctx.X), 0, float64(ctx.Z))
+					if slot < len(ctx.noiseBuf) {
+						ctx.noiseBuf[slot] = v
+					} else if slot < len(ctx.noiseValues) {
+						ctx.noiseValues[slot] = v
+					}
+					ctx.noiseValid |= bit
+				} else if slot < len(ctx.noiseBuf) {
+					v = ctx.noiseBuf[slot]
+				} else {
+					v = ctx.noiseValues[slot]
+				}
+			} else {
+				v = s.noises[slot].GetValue(float64(ctx.X), 0, float64(ctx.Z))
+			}
+			rng := s.noiseRanges[op.b]
+			cond = v >= rng[0] && v <= rng[1]
+
+		case opVerticalGradient:
+			if y <= int(op.a) {
+				cond = true
+			} else if y >= int(op.b) {
+				cond = false
+			} else {
+				cond = s.gradients[op.flag].evalBand(ctx.X, y, ctx.Z, int(op.a), int(op.b))
+			}
+
+		case opSteep:
+			cond = ctx.Steep
+
+		case opHole:
+			cond = ctx.SurfaceDepth <= 0
+
+		case opTemperature:
+			if !biomeLoaded {
+				biome = ctx.Biome()
+				biomeLoaded = true
+			}
+			seaLevel := ctx.SeaLevel
+			if seaLevel == 0 {
+				seaLevel = 63
+			}
+			cond = ColdEnoughToSnowAt(biome, ctx.X, y, ctx.Z, seaLevel)
+		}
+
+		if cond == op.negate {
+			pc = int(op.skip)
+		} else {
+			pc++
+		}
+	}
+	return 0, false
+}
 
 // surfaceParser carries the seed-dependent state a rule tree needs while it is
 // being built: where to get noises and random factories, and the world's height
@@ -623,9 +996,7 @@ func (p *surfaceParser) parseCondition(raw json.RawMessage) (ConditionTest, erro
 }
 
 // anchorJSON decodes a VerticalAnchor: exactly one of absolute, above_bottom or
-// below_top. Which one it was matters — reading the value without the kind made
-// every absolute anchor resolve as an offset from the world floor, which is why
-// the deepslate rule (absolute 0 to 8) collapsed onto y=-64 and never fired.
+// below_top.
 type anchorJSON struct {
 	kind  anchorKind
 	value int
@@ -681,6 +1052,33 @@ func (l *Loader) parseSurfaceRuleSet(raw json.RawMessage, minY, height int) (*Su
 	if err != nil {
 		return nil, err
 	}
-	return &SurfaceRuleSet{root: root, noises: p.noises}, nil
+	var comp surfaceCompiler
+	comp.compile(root)
+	rs := &SurfaceRuleSet{
+		root:        root,
+		noises:      p.noises,
+		ops:         comp.ops,
+		biomes:      comp.biomes,
+		noiseRanges: comp.noiseRanges,
+		gradients:   comp.gradients,
+		bands:       comp.bands,
+	}
+	n := len(comp.ops)
+	if n >= 5 &&
+		comp.ops[0].kind == opVerticalGradient && !comp.ops[0].negate && comp.ops[0].skip == 2 && comp.ops[0].a < comp.ops[0].b &&
+		comp.ops[1].kind == opBlock &&
+		comp.ops[2].kind == opAbovePrelim && !comp.ops[2].negate && int(comp.ops[2].skip) == n-2 &&
+		comp.ops[n-2].kind == opVerticalGradient && !comp.ops[n-2].negate && int(comp.ops[n-2].skip) == n && comp.ops[n-2].a < comp.ops[n-2].b &&
+		comp.ops[n-1].kind == opBlock {
+		rs.hasUndergroundFast = true
+		rs.fastLeadLo = int(comp.ops[0].a)
+		rs.fastLeadHi = int(comp.ops[0].b)
+		rs.fastLeadGradIdx = comp.ops[0].flag
+		rs.fastLeadState = uint16(comp.ops[1].a)
+		rs.fastTrailLo = int(comp.ops[n-2].a)
+		rs.fastTrailHi = int(comp.ops[n-2].b)
+		rs.fastTrailGradIdx = comp.ops[n-2].flag
+		rs.fastTrailState = uint16(comp.ops[n-1].a)
+	}
+	return rs, nil
 }
-
