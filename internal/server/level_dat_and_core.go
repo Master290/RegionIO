@@ -244,6 +244,7 @@ func (s *Server) ExportLevelData() LevelData {
 			ld.GameRules[def.Name] = valStr
 		}
 	}
+	ld.DataPacksEnabled, ld.DataPacksDisabled = s.DatapackPersistenceState()
 	return ld
 }
 
@@ -293,6 +294,9 @@ func (s *Server) ApplyLevelData(ld LevelData) {
 
 	if wb := s.WorldBorder(); wb != nil && ld.WorldBorder.Size > 0 {
 		wb.ApplySettings(ld.WorldBorder)
+	}
+	if len(ld.DataPacksEnabled) > 0 || len(ld.DataPacksDisabled) > 0 {
+		s.ApplyDatapackPersistenceState(ld.DataPacksEnabled, ld.DataPacksDisabled)
 	}
 }
 
@@ -751,6 +755,7 @@ func (s *Server) LoadLevelDat() error {
 		rawOld, errOld := os.ReadFile(path + "_old")
 		if errOld != nil {
 			if os.IsNotExist(errOld) {
+				s.autoLoadDatapacksIfPresent()
 				return nil
 			}
 			return errOld
@@ -763,12 +768,14 @@ func (s *Server) LoadLevelDat() error {
 		if rawOld, errOld := os.ReadFile(path + "_old"); errOld == nil {
 			if ldOld, errOld2 := UnmarshalLevelDat(rawOld); errOld2 == nil {
 				s.ApplyLevelData(ldOld)
+				s.autoLoadDatapacksIfPresent()
 				return nil
 			}
 		}
 		return err
 	}
 	s.ApplyLevelData(ld)
+	s.autoLoadDatapacksIfPresent()
 	return nil
 }
 

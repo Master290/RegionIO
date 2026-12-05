@@ -141,6 +141,7 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 				s.StepWanderingTraderSpawner2612(rng, 1)
 			}
 			s.TickDriedGhasts()
+			s.TickDatapackFunctions()
 			// Note: TickMobsInCauldrons is executed via the pooled fast-path
 			// s.tickMobsInCauldronsFast() inside tracker.TickAndBroadcast.
 			tracker.TickAndBroadcast(s, rng)

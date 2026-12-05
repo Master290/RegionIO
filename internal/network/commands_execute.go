@@ -1,6 +1,7 @@
 package network
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -436,7 +437,7 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 			return false, 0, 5, ""
 		}
 		state := cache.GetBlock(int(math.Floor(bx)), int(math.Floor(by)), int(math.Floor(bz)))
-		match := matchBlockPredicate(state, args[4])
+		match := matchBlockPredicateWithServer(srv, state, args[4])
 		if match {
 			return true, 1, 5, ""
 		}
@@ -711,7 +712,7 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 				slots := expandExecutePlayerSlots(p, slotPat)
 				for _, sl := range slots {
 					st := p.InventorySlot(sl)
-					if matchExecuteItemPredicate(p, sl, st, itemPred) {
+					if matchExecuteItemPredicateWithServer(srv, p, sl, st, itemPred) {
 						matchedCount += int(max(1, st.Count))
 					}
 				}
@@ -731,7 +732,7 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 			matchedCount := 0
 			for _, sl := range slots {
 				st, _, err := srv.GetBlockContainerSlotItem(ctx.Dimension, bx, by, bz, sl)
-				if err == nil && matchExecuteItemPredicate(nil, sl, st, itemPred) {
+				if err == nil && matchExecuteItemPredicateWithServer(srv, nil, sl, st, itemPred) {
 					matchedCount += int(max(1, st.Count))
 				}
 			}
@@ -1134,7 +1135,7 @@ func substituteFunctionMacros(line string, macroArgs *nbt.Compound) (string, err
 }
 
 func runFunctionLines(srv *server.Server, ctx CommandContext, fnName string, macroArgs *nbt.Compound) (executed int, returned bool, returnSuccess bool, returnVal int32, errMsg string) {
-	lines, ok := srv.GetFunction(fnName)
+	lines, ok := srv.ResolveFunctionLines(fnName)
 	if !ok {
 		return 0, false, false, 0, fmt.Sprintf("Unknown function %s", fnName)
 	}
@@ -1161,12 +1162,63 @@ func runFunctionLines(srv *server.Server, ctx CommandContext, fnName string, mac
 	return executed, false, true, int32(executed), ""
 }
 
+func runFunctionTag(srv *server.Server, ctx CommandContext, tagID string, macroArgs *nbt.Compound) (executed int, returned bool, returnSuccess bool, returnVal int32, errMsg string) {
+	members := srv.DatapackFunctionTagMembers(tagID)
+	if len(members) == 0 {
+		if !srv.HasDatapackFunctionTag(tagID) {
+			return 0, false, false, 0, fmt.Sprintf("Unknown function tag '#%s'", tagID)
+		}
+		return 0, false, true, 0, ""
+	}
+	var (
+		totalExecuted int
+		anyReturned   bool
+		anyReturnSucc bool
+		totalRetVal   int32
+	)
+	for _, member := range members {
+		ex, ret, retSucc, retVal, em := runFunctionLines(srv, ctx, member, macroArgs)
+		totalExecuted += ex
+		if em != "" {
+			// Skip missing optional tag targets gracefully, propagate macro/runtime errors.
+			if strings.HasPrefix(em, "Unknown function ") {
+				continue
+			}
+			return totalExecuted, false, false, 0, em
+		}
+		if ret {
+			anyReturned = true
+			if retSucc {
+				anyReturnSucc = true
+				totalRetVal += retVal
+			}
+		}
+	}
+	if anyReturned {
+		return totalExecuted, true, anyReturnSucc, totalRetVal, ""
+	}
+	return totalExecuted, false, true, int32(totalExecuted), ""
+}
+
 func evalExecuteFunction(srv *server.Server, ctx CommandContext, name string) (bool, int) {
-	norm := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(name, "#")))
+	ensureDatapackFunctionExecutor(srv)
+	trimmed := strings.TrimSpace(name)
+	isTag := strings.HasPrefix(trimmed, "#")
+	norm := strings.ToLower(strings.TrimPrefix(trimmed, "#"))
 	if !strings.Contains(norm, ":") {
 		norm = "minecraft:" + norm
 	}
-	_, returned, retSucc, retVal, errMsg := runFunctionLines(srv, ctx, norm, nil)
+	var (
+		returned bool
+		retSucc  bool
+		retVal   int32
+		errMsg   string
+	)
+	if isTag {
+		_, returned, retSucc, retVal, errMsg = runFunctionTag(srv, ctx, norm, nil)
+	} else {
+		_, returned, retSucc, retVal, errMsg = runFunctionLines(srv, ctx, norm, nil)
+	}
 	if errMsg != "" {
 		return false, 0
 	}
@@ -1179,12 +1231,37 @@ func evalExecuteFunction(srv *server.Server, ctx CommandContext, name string) (b
 	return true, 1
 }
 
+// EnsureDatapackFunctionExecutor wires srv's datapack #minecraft:load and
+// #minecraft:tick executor to ExecuteCommandWithContext.
+func EnsureDatapackFunctionExecutor(srv *server.Server) {
+	ensureDatapackFunctionExecutor(srv)
+}
+
+func ensureDatapackFunctionExecutor(srv *server.Server) {
+	if srv == nil {
+		return
+	}
+	srv.SetDatapackFunctionExecutor(func(fnID string) {
+		ctx := NewCommandContext(srv, nil)
+		_, _, _, _, _ = runFunctionLines(srv, ctx, fnID, nil)
+	})
+}
+
 func ensureScheduledFunctionRunner(srv *server.Server) {
 	if srv == nil {
 		return
 	}
+	ensureDatapackFunctionExecutor(srv)
 	srv.SetScheduledFunctionRunner(func(fnName string) {
 		ctx := NewCommandContext(srv, nil)
+		if strings.HasPrefix(strings.TrimSpace(fnName), "#") {
+			tagID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(fnName), "#"))
+			if !strings.Contains(tagID, ":") {
+				tagID = "minecraft:" + tagID
+			}
+			_, _, _, _, _ = runFunctionTag(srv, ctx, tagID, nil)
+			return
+		}
 		_, _, _, _, _ = runFunctionLines(srv, ctx, fnName, nil)
 	})
 }
@@ -1194,7 +1271,9 @@ func execFunction(srv *server.Server, ctx CommandContext, args []string) string 
 		return "Usage: /function <name> [<arguments>|with (block <pos>|entity <target>|storage <source>) [<path>]]"
 	}
 	ensureScheduledFunctionRunner(srv)
-	fnName := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(args[0], "#")))
+	rawName := strings.TrimSpace(args[0])
+	isTag := strings.HasPrefix(rawName, "#")
+	fnName := strings.ToLower(strings.TrimPrefix(rawName, "#"))
 	if !strings.Contains(fnName, ":") {
 		fnName = "minecraft:" + fnName
 	}
@@ -1222,6 +1301,19 @@ func execFunction(srv *server.Server, ctx CommandContext, args []string) string 
 			snbt := strings.Join(args[1:], " ")
 			macroArgs = parseSimpleSNBTCompound(snbt)
 		}
+	}
+	if isTag {
+		executed, returned, retSucc, retVal, errMsg := runFunctionTag(srv, ctx, fnName, macroArgs)
+		if errMsg != "" {
+			return errMsg
+		}
+		if returned {
+			if !retSucc {
+				return fmt.Sprintf("Function tag #%s failed", fnName)
+			}
+			return fmt.Sprintf("Returned %d", retVal)
+		}
+		return fmt.Sprintf("Executed %d command(s) from tag '#%s'", executed, fnName)
 	}
 	executed, returned, retSucc, retVal, errMsg := runFunctionLines(srv, ctx, fnName, macroArgs)
 	if errMsg != "" {
@@ -1539,6 +1631,10 @@ func expandExecuteBlockSlots(slotPattern string) []int {
 }
 
 func matchExecuteItemPredicate(session *server.PlayerSession, slot int, st world.ItemStack, rawPred string) bool {
+	return matchExecuteItemPredicateWithServer(nil, session, slot, st, rawPred)
+}
+
+func matchExecuteItemPredicateWithServer(srv *server.Server, session *server.PlayerSession, slot int, st world.ItemStack, rawPred string) bool {
 	p := strings.TrimSpace(rawPred)
 	if p == "*" {
 		return !st.IsEmpty()
@@ -1547,6 +1643,9 @@ func matchExecuteItemPredicate(session *server.PlayerSession, slot int, st world
 		return p == "minecraft:air" || p == "air"
 	}
 	if strings.HasPrefix(p, "#") {
+		if srv != nil && srv.IsInDatapackTag("item", p, st.ResolvedID()) {
+			return true
+		}
 		tag := strings.TrimPrefix(strings.ToLower(strings.TrimPrefix(p, "#")), "minecraft:")
 		short := strings.TrimPrefix(strings.ToLower(st.ResolvedID()), "minecraft:")
 		switch tag {
@@ -1599,6 +1698,11 @@ func matchExecuteItemPredicate(session *server.PlayerSession, slot int, st world
 }
 
 func evalExecutePredicate(srv *server.Server, ctx CommandContext, pred string) bool {
+	if srv != nil {
+		if raw, ok := srv.DatapackPredicate(pred); ok {
+			return evalDatapackPredicateJSON(srv, ctx, raw, 0)
+		}
+	}
 	p := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(pred)), "minecraft:")
 	switch p {
 	case "weather_check", "is_raining", "raining":
@@ -1626,6 +1730,185 @@ func evalExecutePredicate(srv *server.Server, ctx CommandContext, pred string) b
 	default:
 		return true
 	}
+}
+
+func evalDatapackPredicateJSON(srv *server.Server, ctx CommandContext, raw []byte, depth int) bool {
+	if depth > 16 || len(raw) == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return false
+	}
+	// Vanilla allows a predicate file to be a JSON array (implicit all_of).
+	if trimmed[0] == '[' {
+		var list []json.RawMessage
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return false
+		}
+		for _, item := range list {
+			if !evalDatapackPredicateJSON(srv, ctx, item, depth+1) {
+				return false
+			}
+		}
+		return len(list) > 0
+	}
+
+	var cond struct {
+		Condition  string            `json:"condition"`
+		Term       json.RawMessage   `json:"term"`
+		Terms      []json.RawMessage `json:"terms"`
+		Name       string            `json:"name"`
+		Raining    *bool             `json:"raining"`
+		Thundering *bool             `json:"thundering"`
+		Period     int64             `json:"period"`
+		Value      json.RawMessage   `json:"value"`
+		Predicate  json.RawMessage   `json:"predicate"`
+	}
+	if err := json.Unmarshal(raw, &cond); err != nil {
+		return false
+	}
+	cType := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cond.Condition)), "minecraft:")
+	switch cType {
+	case "all_of":
+		if len(cond.Terms) == 0 {
+			return false
+		}
+		for _, t := range cond.Terms {
+			if !evalDatapackPredicateJSON(srv, ctx, t, depth+1) {
+				return false
+			}
+		}
+		return true
+
+	case "any_of":
+		for _, t := range cond.Terms {
+			if evalDatapackPredicateJSON(srv, ctx, t, depth+1) {
+				return true
+			}
+		}
+		return false
+
+	case "inverted":
+		return !evalDatapackPredicateJSON(srv, ctx, cond.Term, depth+1)
+
+	case "reference":
+		if srv == nil || cond.Name == "" {
+			return false
+		}
+		refRaw, ok := srv.DatapackPredicate(cond.Name)
+		if !ok {
+			return false
+		}
+		return evalDatapackPredicateJSON(srv, ctx, refRaw, depth+1)
+
+	case "weather_check":
+		if srv == nil {
+			return false
+		}
+		w := srv.Weather()
+		if cond.Raining != nil && w.Raining != *cond.Raining {
+			return false
+		}
+		if cond.Thundering != nil && w.Thundering != *cond.Thundering {
+			return false
+		}
+		return true
+
+	case "time_check":
+		if srv == nil {
+			return false
+		}
+		_, dayTime := srv.WorldTime()
+		val := dayTime
+		if cond.Period > 0 {
+			val = dayTime % cond.Period
+			if val < 0 {
+				val += cond.Period
+			}
+		}
+		return matchJSONIntRange(val, cond.Value)
+
+	case "location_check":
+		var loc struct {
+			Dimension string `json:"dimension"`
+		}
+		if err := json.Unmarshal(cond.Predicate, &loc); err == nil && loc.Dimension != "" {
+			return normalizeDimensionFast(ctx.Dimension) == normalizeDimensionFast(loc.Dimension)
+		}
+		return true
+
+	case "entity_properties":
+		target, ok := ctx.Target()
+		if !ok {
+			return false
+		}
+		var ep struct {
+			Type  string `json:"type"`
+			Flags *struct {
+				IsSneaking  *bool `json:"is_sneaking"`
+				IsSprinting *bool `json:"is_sprinting"`
+			} `json:"flags"`
+		}
+		if err := json.Unmarshal(cond.Predicate, &ep); err != nil {
+			return false
+		}
+		if ep.Type != "" {
+			entType := "minecraft:player"
+			if !target.IsPlayer() {
+				entType = strings.ToLower(target.Entity.TypeName)
+			}
+			if strings.HasPrefix(ep.Type, "#") {
+				if srv == nil || !srv.IsInDatapackTag("entity_type", ep.Type, entType) {
+					return false
+				}
+			} else {
+				want := strings.ToLower(ep.Type)
+				if !strings.Contains(want, ":") {
+					want = "minecraft:" + want
+				}
+				if entType != want {
+					return false
+				}
+			}
+		}
+		if ep.Flags != nil && target.IsPlayer() {
+			if ep.Flags.IsSneaking != nil && target.Player.IsSneaking() != *ep.Flags.IsSneaking {
+				return false
+			}
+			if ep.Flags.IsSprinting != nil && target.Player.IsSprinting() != *ep.Flags.IsSprinting {
+				return false
+			}
+		}
+		return true
+
+	default:
+		return false
+	}
+}
+
+func matchJSONIntRange(val int64, raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var exact int64
+	if err := json.Unmarshal(raw, &exact); err == nil {
+		return val == exact
+	}
+	var rng struct {
+		Min *int64 `json:"min"`
+		Max *int64 `json:"max"`
+	}
+	if err := json.Unmarshal(raw, &rng); err == nil {
+		if rng.Min != nil && val < *rng.Min {
+			return false
+		}
+		if rng.Max != nil && val > *rng.Max {
+			return false
+		}
+		return rng.Min != nil || rng.Max != nil
+	}
+	return false
 }
 
 func execReturn(srv *server.Server, ctx CommandContext, args []string) string {

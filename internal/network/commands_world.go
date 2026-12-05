@@ -163,6 +163,10 @@ func validateBlockFilterSpec(raw string) error {
 }
 
 func matchBlockPredicate(state uint16, rawPred string) bool {
+	return matchBlockPredicateWithServer(nil, state, rawPred)
+}
+
+func matchBlockPredicateWithServer(srv *server.Server, state uint16, rawPred string) bool {
 	trimmed := strings.TrimSpace(rawPred)
 	isTag := strings.HasPrefix(trimmed, "#")
 	if isTag {
@@ -181,7 +185,8 @@ func matchBlockPredicate(state uint16, rawPred string) bool {
 		}
 	}
 	if isTag {
-		if !blockMatchesTag(actualName, blockName) {
+		matched := srv != nil && srv.IsInDatapackTag("block", blockName, actualName)
+		if !matched && !blockMatchesTag(actualName, blockName) {
 			return false
 		}
 	} else if actualName != blockName {
@@ -570,7 +575,7 @@ func execFill(srv *server.Server, ctx CommandContext, args []string) string {
 				if mode == "keep" && oldState != world.StateAir {
 					continue
 				}
-				if filter != "" && !matchBlockPredicate(oldState, filter) {
+				if filter != "" && !matchBlockPredicateWithServer(srv, oldState, filter) {
 					continue
 				}
 				if mode == "destroy" && oldState != world.StateAir && srv.DoTileDrops() {
@@ -745,7 +750,7 @@ func execClone(srv *server.Server, ctx CommandContext, args []string) string {
 				if maskMode == "masked" && st == world.StateAir {
 					continue
 				}
-				if maskMode == "filtered" && !matchBlockPredicate(st, filter) {
+				if maskMode == "filtered" && !matchBlockPredicateWithServer(srv, st, filter) {
 					continue
 				}
 				snapshot = append(snapshot, clonedCell{ox: ox, oy: oy, oz: oz, state: st})
@@ -3340,50 +3345,102 @@ func execSaveToggle(srv *server.Server, enable bool) string {
 
 func execReload(srv *server.Server) string {
 	if srv != nil {
+		ensureDatapackFunctionExecutor(srv)
+		srv.ReloadDatapacks()
 		syncCommandsToAllPlayers(srv)
 	}
 	return "Reloading!"
 }
 
 func execDatapack(args []string) string {
+	return execDatapackWithContext(nil, CommandContext{}, args)
+}
+
+func execDatapackWithContext(srv *server.Server, ctx CommandContext, args []string) string {
+	_ = ctx
+	if srv != nil {
+		ensureDatapackFunctionExecutor(srv)
+	}
 	if len(args) == 0 {
-		return "Usage: /datapack (list [available|enabled] | enable <name> | disable <name>)"
+		return "Usage: /datapack (list [available|enabled] | enable <name> [first|last|before <existing>|after <existing>] | disable <name>)"
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	switch sub {
 	case "list":
+		enabled := []string{server.VanillaDatapackID}
+		var available []string
+		if srv != nil {
+			enabled, available = srv.ListDatapacks()
+		}
+		formatEnabled := func() string {
+			if len(enabled) == 0 {
+				return "There are no data packs enabled"
+			}
+			return fmt.Sprintf("There are %d data pack(s) enabled: [%s]", len(enabled), strings.Join(enabled, ", "))
+		}
+		formatAvailable := func() string {
+			if len(available) == 0 {
+				return "There are no more data packs available"
+			}
+			return fmt.Sprintf("There are %d data pack(s) available: [%s]", len(available), strings.Join(available, ", "))
+		}
 		if len(args) == 1 {
-			return "There are 1 data pack(s) enabled: [vanilla]"
+			if len(available) == 0 {
+				return formatEnabled()
+			}
+			return formatEnabled() + ". " + formatAvailable()
 		}
 		filter := strings.ToLower(strings.TrimSpace(args[1]))
 		switch filter {
 		case "enabled":
-			return "There are 1 data pack(s) enabled: [vanilla]"
+			return formatEnabled()
 		case "available":
-			return "There are no more data packs available"
+			return formatAvailable()
 		default:
 			return "Usage: /datapack list [available|enabled]"
 		}
 	case "enable":
-		if len(args) < 2 {
-			return "Usage: /datapack enable <name>"
+		if len(args) < 2 || len(args) > 4 {
+			return "Usage: /datapack enable <name> [first|last|before <existing>|after <existing>]"
 		}
 		name := strings.Trim(strings.TrimSpace(args[1]), `"'`)
-		if strings.EqualFold(name, "vanilla") {
-			return "Data pack 'vanilla' is already enabled!"
+		mode := "last"
+		refPack := ""
+		if len(args) == 3 {
+			mode = strings.ToLower(strings.TrimSpace(args[2]))
+			if mode != "first" && mode != "last" {
+				return "Usage: /datapack enable <name> [first|last|before <existing>|after <existing>]"
+			}
+		} else if len(args) == 4 {
+			mode = strings.ToLower(strings.TrimSpace(args[2]))
+			if mode != "before" && mode != "after" {
+				return "Usage: /datapack enable <name> [first|last|before <existing>|after <existing>]"
+			}
+			refPack = strings.Trim(strings.TrimSpace(args[3]), `"'`)
 		}
-		return fmt.Sprintf("Unknown data pack '%s'", name)
+		if srv == nil {
+			if strings.EqualFold(name, server.VanillaDatapackID) {
+				return "Data pack 'vanilla' is already enabled!"
+			}
+			return fmt.Sprintf("Unknown data pack '%s'", name)
+		}
+		_, msg := srv.EnableDatapackWithPriority(name, mode, refPack)
+		return msg
 	case "disable":
 		if len(args) < 2 {
 			return "Usage: /datapack disable <name>"
 		}
 		name := strings.Trim(strings.TrimSpace(args[1]), `"'`)
-		if strings.EqualFold(name, "vanilla") {
-			return "Data pack 'vanilla' cannot be disabled"
+		if srv == nil {
+			if strings.EqualFold(name, server.VanillaDatapackID) {
+				return "Data pack 'vanilla' cannot be disabled"
+			}
+			return fmt.Sprintf("Unknown data pack '%s'", name)
 		}
-		return fmt.Sprintf("Unknown data pack '%s'", name)
+		_, msg := srv.DisableDatapack(name)
+		return msg
 	default:
-		return "Usage: /datapack (list [available|enabled] | enable <name> | disable <name>)"
+		return "Usage: /datapack (list [available|enabled] | enable <name> [first|last|before <existing>|after <existing>] | disable <name>)"
 	}
 }
 
