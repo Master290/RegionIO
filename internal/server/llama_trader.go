@@ -329,7 +329,14 @@ func (s *Server) tickSingleLlamaSpit(spitID int32) {
 		dy := (other.Y + 0.7) - nextY
 		dz := other.Z - nextZ
 		if dx*dx+dy*dy+dz*dz <= LlamaSpitHitboxRadius*LlamaSpitHitboxRadius*2.25 {
-			s.applyDamageToMob(other, LlamaSpitDamage, nil, 0.25, false, false)
+			if canonicalResourceName(other.TypeName) == MobTypeEnderman && s.TryEndermanDodgeProjectile(other.ID, EntityTypeLlamaSpit, nil) {
+				s.removeLlamaSpit(spitID, ent)
+				return
+			}
+			killed := s.applyDamageToMob(other, LlamaSpitDamage, nil, 0.25, false, false)
+			if !killed && canonicalResourceName(other.TypeName) == MobTypeWolf && shooterID > 0 {
+				s.OnWolfHitByLlamaSpit(other.ID, shooterID)
+			}
 			s.removeLlamaSpit(spitID, ent)
 			return
 		}

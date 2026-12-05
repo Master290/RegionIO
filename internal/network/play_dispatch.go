@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"regionio/internal/nbt"
@@ -14,6 +15,60 @@ import (
 	"regionio/internal/server"
 	"regionio/internal/world"
 )
+
+// Protocol 775 ServerboundMovePlayerPacket movement flags bitmask
+// (net.minecraft.network.protocol.game.ServerboundMovePlayerPacket).
+const (
+	MovePlayerFlagOnGround            byte = 0x01
+	MovePlayerFlagHorizontalCollision byte = 0x02
+)
+
+var playerHorizontalCollisionState sync.Map // map[*server.PlayerSession]bool (only true entries stored)
+
+// DecodeMovePlayerFlags decodes the protocol 775 movement packet flags byte
+// into onGround (bit 0) and horizontalCollision (bit 1).
+func DecodeMovePlayerFlags(flags byte) (onGround, horizontalCollision bool) {
+	return flags&MovePlayerFlagOnGround != 0, flags&MovePlayerFlagHorizontalCollision != 0
+}
+
+func setPlayerHorizontalCollision(session *server.PlayerSession, collided bool) {
+	if session == nil {
+		return
+	}
+	if collided {
+		playerHorizontalCollisionState.Store(session, true)
+	} else {
+		playerHorizontalCollisionState.Delete(session)
+	}
+}
+
+// PlayerHorizontalCollision reports the most recently received protocol 775
+// horizontalCollision flag (bit 1) for session.
+func PlayerHorizontalCollision(session *server.PlayerSession) bool {
+	if session == nil {
+		return false
+	}
+	v, ok := playerHorizontalCollisionState.Load(session)
+	if !ok {
+		return false
+	}
+	b, _ := v.(bool)
+	return b
+}
+
+// ClearPlayerHorizontalCollision clears any stored horizontalCollision state for session.
+func ClearPlayerHorizontalCollision(session *server.PlayerSession) {
+	if session != nil {
+		playerHorizontalCollisionState.Delete(session)
+	}
+}
+
+func (h *handler) horizontalCollision() bool {
+	if h == nil {
+		return false
+	}
+	return PlayerHorizontalCollision(h.session)
+}
 
 // handlePlay dispatches serverbound play packets. Most are tolerated for now;
 // teleport and keep-alive are acknowledged/logged.
@@ -70,7 +125,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
-		return h.onPlayerMove(x, y, z, yaw, pitch, flags&1 != 0)
+		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
+		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		return h.onPlayerMove(x, y, z, yaw, pitch, onGround)
 
 	case protocol.PlayMoveRot:
 		r := pkt.Body()
@@ -86,16 +143,20 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
+		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
+		setPlayerHorizontalCollision(h.session, horizontalCollision)
 		snapshot := h.session.Snapshot()
-		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, yaw, pitch, flags&1 != 0)
+		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, yaw, pitch, onGround)
 
 	case protocol.PlayMoveStatusOnly:
 		flags, err := pkt.Body().ReadByte()
 		if err != nil {
 			return err
 		}
+		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
+		setPlayerHorizontalCollision(h.session, horizontalCollision)
 		snapshot := h.session.Snapshot()
-		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, snapshot.Yaw, snapshot.Pitch, flags&1 != 0)
+		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, snapshot.Yaw, snapshot.Pitch, onGround)
 
 	case protocol.PlayPlayerAction:
 		return h.handlePlayerAction(pkt)

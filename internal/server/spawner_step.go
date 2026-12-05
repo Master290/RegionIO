@@ -444,6 +444,12 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 					bx, by, bz := int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))
 					if by >= world.MinY && by < world.MinY+world.WorldHeight {
 						blk := cache.GetBlock(bx, by, bz)
+						if world.IsPowderSnowBlock(blk) && s.IsEntityOnFire(snapshot.ID) {
+							if s.ExtinguishBurningProjectileInPowderSnow(dim, bx, by, bz, true, s.MobGriefing()) {
+								blk = cache.GetBlock(bx, by, bz)
+							}
+							s.SetEntityFireTicks(snapshot.ID, 0)
+						}
 						if (!isPassableBlock(blk) && blk != world.StateWater) || world.IsWoodenButtonBlock(blk) || world.IsBellBlock(blk) || world.IsChorusFlowerBlock(blk) {
 							_, _ = s.OnProjectileBlockImpact(dim, bx, by, bz, snapshot.X, snapshot.Y, snapshot.Z, nx, ny, nz, snapshot.ID, snapshot.TypeName)
 							s.entities.Update(snapshot.ID, func(e *world.Entity) {

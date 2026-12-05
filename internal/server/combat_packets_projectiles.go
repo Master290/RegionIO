@@ -388,6 +388,13 @@ func (s *Server) OnProjectileBlockImpact(
 	}
 	blk := cache.GetBlock(bx, by, bz)
 	onFire := projectileEntityID > 0 && s.IsEntityOnFire(projectileEntityID)
+	if onFire && world.IsPowderSnowBlock(blk) {
+		if s.ExtinguishBurningProjectileInPowderSnow(normDim, bx, by, bz, true, s.MobGriefing()) {
+			blk = cache.GetBlock(bx, by, bz)
+		}
+		s.SetEntityFireTicks(projectileEntityID, 0)
+		onFire = false
+	}
 	if world.IsTNTBlock(blk) {
 		_, _ = s.IgniteTNTWithProjectile(normDim, bx, by, bz, onFire, projectileType, nil)
 	}

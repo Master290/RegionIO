@@ -466,6 +466,18 @@ func (s *Server) resolveArrowTrajectory(
 			}
 			if hitState == world.StateWater || canonicalResourceName(world.BlockName(hitState)) == "minecraft:water" || canonicalResourceName(world.BlockName(hitState)) == "minecraft:bubble_column" {
 				onFire = false
+				if projID > 0 {
+					s.SetEntityFireTicks(projID, 0)
+				}
+			}
+			if onFire && world.IsPowderSnowBlock(hitState) {
+				if s.ExtinguishBurningProjectileInPowderSnow(dim, bx, by, bz, true, true) {
+					hitState = cache.GetBlock(bx, by, bz)
+				}
+				onFire = false
+				if projID > 0 {
+					s.SetEntityFireTicks(projID, 0)
+				}
 			}
 			if !isPassableBlock(hitState) && !isFluidProjectilePassable2612(hitState) {
 				shattered, targetPower := s.OnProjectileBlockImpact(dim, bx, by, bz, prevX, prevY, prevZ, rx, ry, rz, projID, arrowItemID)

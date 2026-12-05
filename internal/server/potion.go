@@ -1010,8 +1010,11 @@ func (s *Server) ApplySplashPotionAt(dim string, x, y, z float64, potionID strin
 						affected++
 					}
 					if isWaterSensitiveMob(ent.TypeName) {
-						live := s.entities.Get(ent.ID)
-						if live != nil {
+						if canonicalResourceName(ent.TypeName) == MobTypeEnderman {
+							if dealt, _ := s.OnWaterSplashHitEnderman(ent.ID, nil); dealt > 0 {
+								affected++
+							}
+						} else if live := s.entities.Get(ent.ID); live != nil {
 							s.damageOrKillMobFromEffect(live, WaterSplashSensitiveDamage)
 							affected++
 						}

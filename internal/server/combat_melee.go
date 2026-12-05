@@ -513,11 +513,31 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 }
 
 type mobDamageOptions struct {
-	enchantBonus    float32
-	breachLevel     int
-	fireAspectTicks int
-	lootingLevel    int
-	boaLevel        int
+	enchantBonus     float32
+	breachLevel      int
+	fireAspectTicks  int
+	lootingLevel     int
+	boaLevel         int
+	damageType       string
+	attackerEntityID int32
+}
+
+// DamageMobWithSource damages entityID by rawDamage under a named vanilla
+// damage source (e.g. "magic", "indirect_magic", "sonic_boom", "thorns",
+// "hot_floor", "in_fire"), applying Witch 85% magic resistance and recording
+// the last damage source category on Witches via OnWitchDamagedBySource2612.
+func (s *Server) DamageMobWithSource(entityID int32, rawDamage float32, damageType string, attackerEntityID int32) (dealt float32, killed bool) {
+	if s == nil || s.entities == nil || entityID <= 0 || rawDamage <= 0 {
+		return 0, false
+	}
+	target := s.entities.Get(entityID)
+	if target == nil {
+		return 0, false
+	}
+	return s.applyDamageToMobWithOptions(target, rawDamage, nil, 0, false, false, false, false, false, mobDamageOptions{
+		damageType:       damageType,
+		attackerEntityID: attackerEntityID,
+	})
 }
 
 func (s *Server) applyMaceSmashEffects(
@@ -661,6 +681,12 @@ func (s *Server) applyDamageToMobWithOptions(
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeAllay && s.IsAllayImmuneToAttacker(target.ID, attacker) {
 		return 0, false
+	}
+	if canonicalResourceName(target.TypeName) == MobTypeWitch && opts.damageType != "" {
+		damage = ComputeWitchDamageAfterMagicAbsorb2612(target.ID, opts.attackerEntityID, opts.damageType, damage)
+		if damage <= 0 {
+			return 0, false
+		}
 	}
 	effDamage, allowed := s.evaluateMobHurtInvulnerability(target.ID, damage)
 	if !allowed || effDamage <= 0 {
@@ -892,6 +918,21 @@ func (s *Server) applyDamageToMobWithOptions(
 			s.OnBlazeDamaged(target.ID, attacker)
 		} else if normTarget == MobTypeIronGolem {
 			s.OnIronGolemDamaged(target.ID, oldHP, newHP, attacker)
+		} else if normTarget == MobTypeWitch {
+			witchSource := opts.damageType
+			if witchSource == "" {
+				switch {
+				case ignitedByHit:
+					witchSource = "on_fire"
+				case isEnvironmentalPanic:
+					witchSource = "in_fire"
+				case attacker != nil:
+					witchSource = "player_attack"
+				default:
+					witchSource = "generic"
+				}
+			}
+			s.OnWitchDamagedBySource2612(target.ID, witchSource)
 		} else if IsZombieFamilyMob(normTarget) && attacker != nil {
 			_, _ = s.TrySpawnZombieReinforcement(target.ID, attacker, nil, false)
 		}

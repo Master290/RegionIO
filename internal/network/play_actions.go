@@ -161,6 +161,7 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 			h.syncHotbarFromSession()
 			return h.sendBlockChangedAck(seq)
 		}
+		skipInteractBlockWithHand := false
 		if cache := h.srv.PlayerChunks(h.session); cache != nil {
 			clickedState := cache.GetBlock(x, y, z)
 			if !isAdventure && server.IsChiseledBookshelfBlock(clickedState) && !h.session.IsSneaking() {
@@ -191,10 +192,19 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				}
 			}
 			if world.IsNoteBlock(clickedState) {
-				if handled, res := h.srv.InteractNoteBlock(h.session, x, y, z); handled {
-					h.broadcastBlockChanges(h.session.Dimension(), cache, res)
-					return h.sendBlockChangedAck(seq)
+				invSlot := h.syncHeldHandSlot(hand)
+				var held world.ItemStack
+				if invSlot >= 0 {
+					held = h.session.InventorySlot(invSlot)
 				}
+				if !(h.session.IsSneaking() && !held.IsEmpty()) {
+					if handled, res := h.srv.InteractNoteBlockOnFace(h.session, hand, server.BlockFaceDirectionName(face), x, y, z); handled {
+						h.srv.AwardCustomStat(h.session, server.StatTuneNoteBlock, 1)
+						h.broadcastBlockChanges(h.session.Dimension(), cache, res)
+						return h.sendBlockChangedAck(seq)
+					}
+				}
+				skipInteractBlockWithHand = true
 			}
 			if server.IsCauldronBlock(clickedState) {
 				invSlot := h.syncHeldHandSlot(hand)
@@ -349,16 +359,18 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				}
 			}
 		}
-		opened, _, err := h.srv.InteractBlockWithHand(h.session, h.session.Dimension(), x, y, z, int(face), int(hand))
-		if err != nil {
-			return err
-		}
-		if opened {
-			h.syncHotbarFromSession()
-			if hand == server.HandOffHand {
-				h.syncInventorySlot(server.OffHandContainerSlot)
+		if !skipInteractBlockWithHand {
+			opened, _, err := h.srv.InteractBlockWithHand(h.session, h.session.Dimension(), x, y, z, int(face), int(hand))
+			if err != nil {
+				return err
 			}
-			return h.sendBlockChangedAck(seq)
+			if opened {
+				h.syncHotbarFromSession()
+				if hand == server.HandOffHand {
+					h.syncInventorySlot(server.OffHandContainerSlot)
+				}
+				return h.sendBlockChangedAck(seq)
+			}
 		}
 	}
 
@@ -394,15 +406,17 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 						return h.sendBlockChangedAck(seq)
 					}
 				}
-				if handled, res := cache.InteractRedstoneBlock(x, y, z); handled {
-					h.srv.ApplyBlockUpdateResult(dim, res)
-					newState := cache.GetBlock(x, y, z)
-					evType := server.GameEventBlockDeactivate
-					if server.IsBlockActivatedState(newState) {
-						evType = server.GameEventBlockActivate
+				if !world.IsNoteBlock(clickedNow) {
+					if handled, res := cache.InteractRedstoneBlock(x, y, z); handled {
+						h.srv.ApplyBlockUpdateResult(dim, res)
+						newState := cache.GetBlock(x, y, z)
+						evType := server.GameEventBlockDeactivate
+						if server.IsBlockActivatedState(newState) {
+							evType = server.GameEventBlockActivate
+						}
+						h.srv.EmitPlayerBlockVibration(h.session, evType, dim, x, y, z, world.BlockName(newState))
+						return h.sendBlockChangedAck(seq)
 					}
-					h.srv.EmitPlayerBlockVibration(h.session, evType, dim, x, y, z, world.BlockName(newState))
-					return h.sendBlockChangedAck(seq)
 				}
 			}
 			if h.session != nil && !h.session.IsDead() {

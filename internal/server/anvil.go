@@ -525,15 +525,30 @@ func (s *Server) ProcessFallingBlockLandingsWithDrops(
 		placed := l.Placed || (!hasExactPos && !l.BrokenAfterFall)
 
 		if IsAnvilBlock(l.State) {
-			nextState, didDegrade, didBreak, _ := s.handleFallingAnvilLandingInternal(
-				normDim,
-				l.Pos.X, l.Pos.Y, l.Pos.Z,
-				entX, entY, entZ,
-				l.State,
-				fallDist,
-				placed,
-				rng,
+			var (
+				nextState  uint16
+				didDegrade bool
+				didBreak   bool
 			)
+			if placed && !hasExactPos {
+				nextState, didDegrade, didBreak, _ = s.HandleFallingAnvilLanding(
+					normDim,
+					l.Pos.X, l.Pos.Y, l.Pos.Z,
+					l.State,
+					fallDist,
+					rng,
+				)
+			} else {
+				nextState, didDegrade, didBreak, _ = s.handleFallingAnvilLandingInternal(
+					normDim,
+					l.Pos.X, l.Pos.Y, l.Pos.Z,
+					entX, entY, entZ,
+					l.State,
+					fallDist,
+					placed,
+					rng,
+				)
+			}
 			if !placed {
 				if didBreak {
 					// Vanilla FallingBlockEntity.causeFallDamage sets `cancelDrop = true`

@@ -9,11 +9,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"regionio/internal/nbt"
 	"regionio/internal/registry"
 	"regionio/internal/server"
 	"regionio/internal/world"
+	"regionio/internal/worldgen"
 )
 
 func parseBlockNameAndProps(raw string) (string, map[string]string, error) {
@@ -918,6 +920,209 @@ func execFillBiome(srv *server.Server, ctx CommandContext, args []string) string
 	return fmt.Sprintf("%d biome cell(s) set between %d, %d, %d and %d, %d, %d", count, qMinX, qMinY, qMinZ, qMaxX+3, qMaxY+3, qMaxZ+3)
 }
 
+type locateDensityKey struct {
+	dim  string
+	seed int64
+}
+
+var (
+	locateSetsOnce    sync.Once
+	locateSetsCached  *worldgen.StructureSets
+	locateDensityMu   sync.Mutex
+	locateDensityMap  = make(map[locateDensityKey]*worldgen.OverworldDensity)
+	locateDensityKeys []locateDensityKey
+)
+
+const maxLocateDensityCache = 8
+
+func cachedLocateStructureSets() *worldgen.StructureSets {
+	locateSetsOnce.Do(func() {
+		if sets, err := worldgen.LoadStructureSets(); err == nil {
+			locateSetsCached = sets
+		}
+	})
+	return locateSetsCached
+}
+
+func cachedLocateDimensionDensity(dim string, seed int64) *worldgen.OverworldDensity {
+	normDim := world.NormalizeDimension(dim)
+	key := locateDensityKey{dim: normDim, seed: seed}
+	locateDensityMu.Lock()
+	if od, ok := locateDensityMap[key]; ok {
+		locateDensityMu.Unlock()
+		return od
+	}
+	locateDensityMu.Unlock()
+
+	var (
+		od  *worldgen.OverworldDensity
+		err error
+	)
+	switch normDim {
+	case world.DimensionNether:
+		od, err = worldgen.LoadNetherFinalDensity(seed)
+	case world.DimensionEnd:
+		od, err = worldgen.LoadEndFinalDensity(seed)
+	default:
+		od, err = worldgen.LoadOverworldFinalDensity(seed)
+	}
+	if err != nil || od == nil {
+		return nil
+	}
+
+	locateDensityMu.Lock()
+	if existing, ok := locateDensityMap[key]; ok {
+		locateDensityMu.Unlock()
+		return existing
+	}
+	if len(locateDensityKeys) >= maxLocateDensityCache {
+		evict := locateDensityKeys[0]
+		locateDensityKeys = locateDensityKeys[1:]
+		delete(locateDensityMap, evict)
+	}
+	locateDensityMap[key] = od
+	locateDensityKeys = append(locateDensityKeys, key)
+	locateDensityMu.Unlock()
+	return od
+}
+
+func isNetherBiomeName(biomeName string) bool {
+	switch biomeName {
+	case "minecraft:nether_wastes", "minecraft:soul_sand_valley", "minecraft:crimson_forest",
+		"minecraft:warped_forest", "minecraft:basalt_deltas":
+		return true
+	default:
+		return false
+	}
+}
+
+func isEndBiomeName(biomeName string) bool {
+	switch biomeName {
+	case "minecraft:the_end", "minecraft:small_end_islands", "minecraft:end_midlands",
+		"minecraft:end_highlands", "minecraft:end_barrens":
+		return true
+	default:
+		return false
+	}
+}
+
+func biomeCanGenerateInDimension(dim, biomeName string) bool {
+	normDim := world.NormalizeDimension(dim)
+	switch normDim {
+	case world.DimensionNether:
+		return isNetherBiomeName(biomeName)
+	case world.DimensionEnd:
+		return isEndBiomeName(biomeName)
+	default:
+		return !isNetherBiomeName(biomeName) && !isEndBiomeName(biomeName)
+	}
+}
+
+func resolveLocateStructureDefs(sets *worldgen.StructureSets, rawTarget string) []*worldgen.StructureDef {
+	if sets == nil {
+		return nil
+	}
+	t := strings.ToLower(strings.TrimSpace(rawTarget))
+	isTag := strings.HasPrefix(t, "#")
+	t = strings.TrimPrefix(t, "#")
+	if t == "" {
+		return nil
+	}
+	if !strings.Contains(t, ":") {
+		t = "minecraft:" + t
+	}
+	var out []*worldgen.StructureDef
+	seen := make(map[string]bool)
+	addStruct := func(id string) {
+		if seen[id] {
+			return
+		}
+		if def := sets.Structures[id]; def != nil {
+			seen[id] = true
+			out = append(out, def)
+		}
+	}
+	addSet := func(setName string) {
+		s := sets.Sets[setName]
+		if s == nil {
+			return
+		}
+		for _, e := range s.Structures {
+			addStruct(e.Structure)
+		}
+	}
+	if isTag {
+		switch t {
+		case "minecraft:village":
+			addSet("minecraft:villages")
+		case "minecraft:mineshaft":
+			addSet("minecraft:mineshafts")
+		case "minecraft:shipwreck":
+			addSet("minecraft:shipwrecks")
+		case "minecraft:ocean_ruin":
+			addSet("minecraft:ocean_ruins")
+		case "minecraft:ruined_portal":
+			addSet("minecraft:ruined_portals")
+		case "minecraft:eye_of_ender_located":
+			addSet("minecraft:strongholds")
+		case "minecraft:on_ocean_explorer_maps":
+			addSet("minecraft:ocean_monuments")
+		case "minecraft:on_woodland_explorer_maps":
+			addSet("minecraft:woodland_mansions")
+		case "minecraft:on_trial_chambers_maps":
+			addSet("minecraft:trial_chambers")
+		case "minecraft:on_treasure_maps":
+			addSet("minecraft:buried_treasures")
+		case "minecraft:dolphin_located":
+			addSet("minecraft:buried_treasures")
+			addSet("minecraft:ocean_ruins")
+			addSet("minecraft:shipwrecks")
+		case "minecraft:cats_spawn_in", "minecraft:cats_spawn_as_black":
+			addSet("minecraft:swamp_huts")
+		}
+		return out
+	}
+	switch t {
+	case "minecraft:village":
+		addSet("minecraft:villages")
+		return out
+	case "minecraft:ocean_monument":
+		t = "minecraft:monument"
+	case "minecraft:woodland_mansion":
+		t = "minecraft:mansion"
+	case "minecraft:jungle_temple":
+		t = "minecraft:jungle_pyramid"
+	}
+	if _, ok := sets.Sets[t]; ok {
+		addSet(t)
+		return out
+	}
+	for _, s := range sets.Sets {
+		for _, e := range s.Structures {
+			if e.Structure == t {
+				addStruct(t)
+			}
+		}
+	}
+	return out
+}
+
+func isKnownLocateStructureTarget(sets *worldgen.StructureSets, rawTarget string) bool {
+	return len(resolveLocateStructureDefs(sets, rawTarget)) > 0
+}
+
+func structureCanGenerateInDimension(sets *worldgen.StructureSets, dim, rawTarget string) bool {
+	defs := resolveLocateStructureDefs(sets, rawTarget)
+	for _, def := range defs {
+		for _, b := range sets.BiomesFor(def) {
+			if biomeCanGenerateInDimension(dim, b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func execLocate(srv *server.Server, ctx CommandContext, args []string) string {
 	if len(args) != 2 {
 		return "Usage: /locate (structure <structure> | biome <biome> | poi <poi>)"
@@ -930,29 +1135,74 @@ func execLocate(srv *server.Server, ctx CommandContext, args []string) string {
 	ox := int(math.Floor(ctx.X))
 	oy := int(math.Floor(ctx.Y))
 	oz := int(math.Floor(ctx.Z))
-	cache := srv.DimensionChunks(ctx.Dimension)
+	dim := world.NormalizeDimension(ctx.Dimension)
+	cache := srv.DimensionChunks(dim)
 
 	switch sub {
 	case "biome":
-		wantID, canonName, ok := lookupBiomeRegistryID(strings.TrimPrefix(targetID, "#"))
-		if !ok {
-			return fmt.Sprintf("Unknown biome %q", args[1])
+		sets := cachedLocateStructureSets()
+		isTag := strings.HasPrefix(targetID, "#")
+		var wantID uint16
+		canonName := targetID
+		if isTag {
+			tagName := strings.TrimPrefix(targetID, "#")
+			if !strings.Contains(tagName, ":") {
+				tagName = "minecraft:" + tagName
+			}
+			canonName = "#" + tagName
+			if sets == nil || len(sets.BiomeTags[tagName]) == 0 {
+				return fmt.Sprintf("Unknown biome %q", args[1])
+			}
+		} else {
+			var ok bool
+			wantID, canonName, ok = lookupBiomeRegistryID(targetID)
+			if !ok {
+				return fmt.Sprintf("Unknown biome %q", args[1])
+			}
 		}
-		if cache != nil {
-			for r := 0; r <= 64; r += 4 {
+		// Fast local scan in loaded nearby chunks (captures /fillbiome edits and flat worlds immediately).
+		if cache != nil && !isTag {
+			for r := 0; r <= 16; r += 4 {
 				for dx := -r; dx <= r; dx += 4 {
 					for dz := -r; dz <= r; dz += 4 {
-						if math.Abs(float64(dx)) != float64(r) && math.Abs(float64(dz)) != float64(r) {
+						if r > 0 && math.Abs(float64(dx)) != float64(r) && math.Abs(float64(dz)) != float64(r) {
 							continue
 						}
 						bx, bz := ox+dx, oz+dz
-						if cache.GetBiome(bx, oy, bz) == wantID {
+						if cache.IsChunkLoaded(int32(bx>>4), int32(bz>>4)) && cache.GetBiome(bx, oy, bz) == wantID {
 							dist := int(math.Round(math.Hypot(float64(dx), float64(dz))))
 							return fmt.Sprintf("The nearest %s is at [%d, %d, %d] (%d blocks away)", canonName, bx, oy, bz, dist)
 						}
 					}
 				}
 			}
+		}
+		// Skip expensive full-spiral noise sampling when no target biome can naturally
+		// generate in this dimension (e.g. searching for a Nether biome in Overworld).
+		canGenerateInDim := false
+		if isTag {
+			tagName := strings.TrimPrefix(canonName, "#")
+			for _, b := range sets.BiomeTags[tagName] {
+				if biomeCanGenerateInDimension(dim, b) {
+					canGenerateInDim = true
+					break
+				}
+			}
+		} else {
+			canGenerateInDim = biomeCanGenerateInDimension(dim, canonName)
+		}
+		if !canGenerateInDim {
+			return fmt.Sprintf("Could not find a %s within reasonable distance", canonName)
+		}
+		// Sample the dimension's real worldgen biome source in expanding spirals (step 32 up to 6400 blocks).
+		od := cachedLocateDimensionDensity(dim, srv.Config().WorldSeed)
+		if fx, fy, fz, foundBiome, ok := world.LocateNearestBiome(od, cache, sets, canonName, ox, oy, oz, 6400, 32, 64); ok {
+			dist := int(math.Round(math.Hypot(float64(fx-ox), float64(fz-oz))))
+			displayName := foundBiome
+			if displayName == "" {
+				displayName = canonName
+			}
+			return fmt.Sprintf("The nearest %s is at [%d, %d, %d] (%d blocks away)", displayName, fx, fy, fz, dist)
 		}
 		return fmt.Sprintf("Could not find a %s within reasonable distance", canonName)
 
@@ -984,21 +1234,24 @@ func execLocate(srv *server.Server, ctx CommandContext, args []string) string {
 		return fmt.Sprintf("Could not find a %s within reasonable distance", targetID)
 
 	case "structure":
-		// Deterministic structure location based on world seed and structure grid.
-		seed := srv.Config().WorldSeed
-		h := int64(0)
-		for _, ch := range targetID {
-			h = h*31 + int64(ch)
+		sets := cachedLocateStructureSets()
+		if !isKnownLocateStructureTarget(sets, targetID) {
+			return fmt.Sprintf("Unknown structure %q", args[1])
 		}
-		spacing := 32 * 16
-		gx := (ox / spacing) * spacing
-		gz := (oz / spacing) * spacing
-		offX := int(((seed ^ h) & 0xFF))
-		offZ := int((((seed >> 8) ^ h) & 0xFF))
-		sx := gx + offX
-		sz := gz + offZ
-		dist := int(math.Round(math.Hypot(float64(sx-ox), float64(sz-oz))))
-		return fmt.Sprintf("The nearest %s is at [%d, ~, %d] (%d blocks away)", targetID, sx, sz, dist)
+		if !structureCanGenerateInDimension(sets, dim, targetID) {
+			return fmt.Sprintf("Could not find a %s within reasonable distance", targetID)
+		}
+		seed := srv.Config().WorldSeed
+		od := cachedLocateDimensionDensity(dim, seed)
+		if sx, _, sz, structID, ok := world.LocateNearestStructure(od, sets, seed, targetID, ox, oz, 20); ok {
+			dist := int(math.Round(math.Hypot(float64(sx-ox), float64(sz-oz))))
+			displayName := structID
+			if displayName == "" {
+				displayName = targetID
+			}
+			return fmt.Sprintf("The nearest %s is at [%d, ~, %d] (%d blocks away)", displayName, sx, sz, dist)
+		}
+		return fmt.Sprintf("Could not find a %s within reasonable distance", targetID)
 
 	default:
 		return "Usage: /locate (structure <structure> | biome <biome> | poi <poi>)"
@@ -1427,4 +1680,237 @@ func execRandom(srv *server.Server, ctx CommandContext, args []string) string {
 	default:
 		return "Usage: /random (value|roll|reset) ..."
 	}
+}
+
+var (
+	autoSaveMu       sync.RWMutex
+	autoSaveDisabled = make(map[*server.Server]bool)
+
+	stopwatchMu    sync.Mutex
+	serverStopMap  = make(map[*server.Server]map[string]time.Time)
+	stopwatchClock = time.Now
+)
+
+// IsServerAutoSaveEnabled reports whether automatic world saving is currently
+// enabled for srv (true by default unless disabled via /save-off).
+func IsServerAutoSaveEnabled(srv *server.Server) bool {
+	if srv == nil {
+		return true
+	}
+	autoSaveMu.RLock()
+	disabled := autoSaveDisabled[srv]
+	autoSaveMu.RUnlock()
+	return !disabled
+}
+
+// SetServerAutoSaveEnabled toggles the automatic saving state for srv and
+// reports whether the state changed.
+func SetServerAutoSaveEnabled(srv *server.Server, enabled bool) bool {
+	if srv == nil {
+		return false
+	}
+	autoSaveMu.Lock()
+	defer autoSaveMu.Unlock()
+	wasEnabled := !autoSaveDisabled[srv]
+	if wasEnabled == enabled {
+		return false
+	}
+	if enabled {
+		delete(autoSaveDisabled, srv)
+	} else {
+		autoSaveDisabled[srv] = true
+	}
+	return true
+}
+
+func execSaveToggle(srv *server.Server, enable bool) string {
+	changed := SetServerAutoSaveEnabled(srv, enable)
+	if enable {
+		if !changed {
+			return "Saving is already turned on"
+		}
+		return "Automatic saving is now enabled"
+	}
+	if !changed {
+		return "Saving is already turned off"
+	}
+	return "Automatic saving is now disabled"
+}
+
+func execReload(srv *server.Server) string {
+	if srv != nil {
+		syncCommandsToAllPlayers(srv)
+	}
+	return "Reloading!"
+}
+
+func execDatapack(args []string) string {
+	if len(args) == 0 {
+		return "Usage: /datapack (list [available|enabled] | enable <name> | disable <name>)"
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "list":
+		if len(args) == 1 {
+			return "There are 1 data pack(s) enabled: [vanilla]"
+		}
+		filter := strings.ToLower(strings.TrimSpace(args[1]))
+		switch filter {
+		case "enabled":
+			return "There are 1 data pack(s) enabled: [vanilla]"
+		case "available":
+			return "There are no more data packs available"
+		default:
+			return "Usage: /datapack list [available|enabled]"
+		}
+	case "enable":
+		if len(args) < 2 {
+			return "Usage: /datapack enable <name>"
+		}
+		name := strings.Trim(strings.TrimSpace(args[1]), `"'`)
+		if strings.EqualFold(name, "vanilla") {
+			return "Data pack 'vanilla' is already enabled!"
+		}
+		return fmt.Sprintf("Unknown data pack '%s'", name)
+	case "disable":
+		if len(args) < 2 {
+			return "Usage: /datapack disable <name>"
+		}
+		name := strings.Trim(strings.TrimSpace(args[1]), `"'`)
+		if strings.EqualFold(name, "vanilla") {
+			return "Data pack 'vanilla' cannot be disabled"
+		}
+		return fmt.Sprintf("Unknown data pack '%s'", name)
+	default:
+		return "Usage: /datapack (list [available|enabled] | enable <name> | disable <name>)"
+	}
+}
+
+func canonicalStopwatchID(raw string) string {
+	id := strings.ToLower(strings.TrimSpace(strings.Trim(raw, `"'`)))
+	if id == "" {
+		return ""
+	}
+	if !strings.Contains(id, ":") {
+		id = "minecraft:" + id
+	}
+	return id
+}
+
+func execStopwatch(srv *server.Server, args []string) string {
+	if len(args) < 2 {
+		return "Usage: /stopwatch (create <id> | query <id> [<scale>] | restart <id> | remove <id>)"
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	id := canonicalStopwatchID(args[1])
+	if id == "" {
+		return "Invalid stopwatch id"
+	}
+
+	stopwatchMu.Lock()
+	defer stopwatchMu.Unlock()
+	watches := serverStopMap[srv]
+
+	switch sub {
+	case "create":
+		if watches == nil {
+			watches = make(map[string]time.Time)
+			serverStopMap[srv] = watches
+		}
+		if _, exists := watches[id]; exists {
+			return fmt.Sprintf("Stopwatch %s already exists", id)
+		}
+		watches[id] = stopwatchClock()
+		return fmt.Sprintf("Created stopwatch %s", id)
+
+	case "query":
+		if watches == nil {
+			return fmt.Sprintf("Stopwatch %s does not exist", id)
+		}
+		start, exists := watches[id]
+		if !exists {
+			return fmt.Sprintf("Stopwatch %s does not exist", id)
+		}
+		scale := 1.0
+		if len(args) >= 3 {
+			v, err := strconv.ParseFloat(args[2], 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return fmt.Sprintf("Invalid stopwatch scale %q", args[2])
+			}
+			scale = v
+		}
+		elapsed := stopwatchClock().Sub(start).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if len(args) >= 3 && scale != 1.0 {
+			return fmt.Sprintf("Stopwatch %s has been running for %.2f second(s) (scaled: %.2f)", id, elapsed, elapsed*scale)
+		}
+		return fmt.Sprintf("Stopwatch %s has been running for %.2f second(s)", id, elapsed)
+
+	case "restart":
+		if watches == nil {
+			return fmt.Sprintf("Stopwatch %s does not exist", id)
+		}
+		if _, exists := watches[id]; !exists {
+			return fmt.Sprintf("Stopwatch %s does not exist", id)
+		}
+		watches[id] = stopwatchClock()
+		return fmt.Sprintf("Restarted stopwatch %s", id)
+
+	case "remove":
+		if watches == nil {
+			return fmt.Sprintf("Stopwatch %s does not exist", id)
+		}
+		if _, exists := watches[id]; !exists {
+			return fmt.Sprintf("Stopwatch %s does not exist", id)
+		}
+		delete(watches, id)
+		if len(watches) == 0 {
+			delete(serverStopMap, srv)
+		}
+		return fmt.Sprintf("Removed stopwatch %s", id)
+
+	default:
+		return "Usage: /stopwatch (create <id> | query <id> [<scale>] | restart <id> | remove <id>)"
+	}
+}
+
+func execSwing(srv *server.Server, ctx CommandContext, args []string) string {
+	if len(args) < 1 || len(args) > 2 {
+		return "Usage: /swing <targets> [mainhand|offhand]"
+	}
+	handName := "mainhand"
+	action := server.AnimateSwingMainHand
+	if len(args) == 2 {
+		switch strings.ToLower(strings.TrimSpace(args[1])) {
+		case "mainhand", "main_hand":
+			handName = "mainhand"
+			action = server.AnimateSwingMainHand
+		case "offhand", "off_hand":
+			handName = "offhand"
+			action = server.AnimateSwingOffHand
+		default:
+			return fmt.Sprintf("Invalid hand %q (expected mainhand or offhand)", args[1])
+		}
+	}
+	targets, err := ResolveTargets(srv, ctx, args[0])
+	if err != nil || len(targets) == 0 {
+		return "No entity was found"
+	}
+	for _, t := range targets {
+		eid := t.EntityID()
+		if eid <= 0 {
+			continue
+		}
+		x, _, z := t.Position()
+		cx := int32(int64(math.Floor(x)) >> 4)
+		cz := int32(int64(math.Floor(z)) >> 4)
+		dim := world.NormalizeDimension(t.Dimension())
+		srv.BroadcastDimensionChunk(dim, cx, cz, server.PlayAnimateCB, server.EncodeAnimatePacket(eid, action))
+	}
+	if len(targets) == 1 {
+		return fmt.Sprintf("Swung %s of %s", handName, targets[0].Name())
+	}
+	return fmt.Sprintf("Swung %s of %d entities", handName, len(targets))
 }

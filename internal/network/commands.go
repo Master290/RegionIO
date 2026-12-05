@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"regionio/internal/protocol"
 	"regionio/internal/server"
@@ -161,6 +163,10 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	// /save-all [flush]
 	saveFlush := literal("flush", true)
 	saveAllNode := literal("save-all", true, saveFlush)
+	saveOffNode := literal("save-off", true)
+	saveOnNode := literal("save-on", true)
+	versionNode := literal("version", true)
+	reloadNode := literal("reload", true)
 
 	// /stop
 	stopNode := literal("stop", true)
@@ -271,6 +277,9 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	triggerNode := greedyCmd("trigger")
 	functionNode := greedyCmd("function")
 	scheduleNode := greedyCmd("schedule")
+	datapackNode := greedyCmd("datapack")
+	stopwatchNode := greedyCmd("stopwatch")
+	swingNode := greedyCmd("swing")
 
 	nodes[rootIdx].Children = []int32{
 		tpNode,
@@ -284,7 +293,14 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 		gameruleNode,
 		seedNode,
 		saveAllNode,
+		saveOffNode,
+		saveOnNode,
 		stopNode,
+		versionNode,
+		reloadNode,
+		datapackNode,
+		stopwatchNode,
+		swingNode,
 		listNode,
 		spawnpointNode,
 		setworldspawnNode,
@@ -354,11 +370,35 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 
 func isNonOpCommand(name string) bool {
 	switch name {
-	case "help", "list", "me", "msg", "tell", "w", "teammsg", "tm", "trigger", "seed", "random":
+	case "help", "list", "me", "msg", "tell", "w", "teammsg", "tm", "trigger", "seed", "random", "version":
 		return true
 	default:
 		return false
 	}
+}
+
+func hasOpLevel(srv *server.Server, sender *server.PlayerSession, minLevel int) bool {
+	if srv == nil || sender == nil {
+		return true
+	}
+	if !srv.HasAdminPermission(sender) {
+		return false
+	}
+	ops := srv.Ops()
+	if len(ops) == 0 {
+		return true
+	}
+	name := strings.TrimSpace(sender.Profile.Name)
+	for _, op := range ops {
+		if strings.EqualFold(strings.TrimSpace(op.Name), name) {
+			lvl := op.Level
+			if lvl <= 0 {
+				lvl = 4
+			}
+			return lvl >= minLevel
+		}
+	}
+	return false
 }
 
 // CommandTreeForPermission builds the Brigadier command graph filtered for the
@@ -525,11 +565,13 @@ type ParsedCommand struct {
 }
 
 // ParseCommandLine strips an optional leading slash and splits a command line
-// into a lowercase command name and argument tokens.
+// into a lowercase command name and argument tokens, respecting single/double
+// quoted strings (with \"/\'/\\ escapes) and nested {...} / [...] SNBT or
+// selector brackets so spaces inside quotes, components, or SNBT are preserved.
 func ParseCommandLine(line string) (ParsedCommand, error) {
 	trimmed := strings.TrimSpace(line)
 	trimmed = strings.TrimPrefix(trimmed, "/")
-	fields := strings.Fields(trimmed)
+	fields := tokenizeCommandLine(trimmed)
 	if len(fields) == 0 {
 		return ParsedCommand{}, errors.New("empty command")
 	}
@@ -537,6 +579,105 @@ func ParseCommandLine(line string) (ParsedCommand, error) {
 		Name: strings.ToLower(fields[0]),
 		Args: fields[1:],
 	}, nil
+}
+
+func isSingleQuoteStartAfter(b byte) bool {
+	switch b {
+	case 0, '=', ':', ',', '[', '{', '(', '!', ' ', '\t':
+		return true
+	default:
+		return false
+	}
+}
+
+func tokenizeCommandLine(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	hasToken := false
+	var quote byte
+	braceDepth := 0
+	bracketDepth := 0
+	var prevByte byte
+
+	for i := 0; i < len(s); {
+		if quote != 0 {
+			ch := s[i]
+			if ch == '\\' && i+1 < len(s) {
+				cur.WriteByte(ch)
+				cur.WriteByte(s[i+1])
+				prevByte = s[i+1]
+				hasToken = true
+				i += 2
+				continue
+			}
+			if ch == quote {
+				cur.WriteByte(ch)
+				quote = 0
+				prevByte = ch
+				hasToken = true
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			cur.WriteRune(r)
+			prevByte = s[i+size-1]
+			hasToken = true
+			i += size
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if braceDepth == 0 && bracketDepth == 0 && unicode.IsSpace(r) {
+			if hasToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+			prevByte = 0
+			i += size
+			continue
+		}
+		if r == '"' {
+			quote = '"'
+			cur.WriteByte('"')
+			prevByte = '"'
+			hasToken = true
+			i++
+			continue
+		}
+		if r == '\'' {
+			if !hasToken || isSingleQuoteStartAfter(prevByte) {
+				quote = '\''
+			}
+			cur.WriteByte('\'')
+			prevByte = '\''
+			hasToken = true
+			i++
+			continue
+		}
+		switch r {
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		}
+		cur.WriteRune(r)
+		prevByte = s[i+size-1]
+		hasToken = true
+		i += size
+	}
+	if hasToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
 
 // ExecuteCommand parses and runs a command on behalf of sender (nil when
@@ -571,6 +712,8 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 		return execList(srv, parsed.Args)
 	case "seed":
 		return fmt.Sprintf("Seed: [%d]", srv.Config().WorldSeed)
+	case "version":
+		return "Minecraft 26.1.2 (protocol 775) — RegionIO"
 	case "tp", "teleport":
 		if !srv.HasAdminPermission(permSender) {
 			return "You do not have permission to use this command"
@@ -601,13 +744,43 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 	case "gamerule":
 		return srv.HandleGameRuleCommand(permSender, parsed.Args)
 	case "save-all":
-		if !srv.HasAdminPermission(permSender) {
+		if !hasOpLevel(srv, permSender, 4) {
 			return "You do not have permission to use this command"
 		}
 		if err := srv.SaveAll(); err != nil {
 			return fmt.Sprintf("Save failed: %v", err)
 		}
 		return "Saved the game"
+	case "save-off":
+		if !hasOpLevel(srv, permSender, 4) {
+			return "You do not have permission to use this command"
+		}
+		return execSaveToggle(srv, false)
+	case "save-on":
+		if !hasOpLevel(srv, permSender, 4) {
+			return "You do not have permission to use this command"
+		}
+		return execSaveToggle(srv, true)
+	case "reload":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execReload(srv)
+	case "datapack":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execDatapack(parsed.Args)
+	case "stopwatch":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execStopwatch(srv, parsed.Args)
+	case "swing":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execSwing(srv, ctx, parsed.Args)
 	case "stop":
 		if !srv.HasAdminPermission(permSender) {
 			return "You do not have permission to use this command"
@@ -917,14 +1090,14 @@ func firstArg(args []string) string {
 
 var allVanillaCommandNames = []string{
 	"advancement", "attribute", "ban", "ban-ip", "banlist", "bossbar",
-	"clear", "clone", "damage", "data", "defaultgamemode", "deop",
+	"clear", "clone", "damage", "data", "datapack", "defaultgamemode", "deop",
 	"difficulty", "effect", "enchant", "execute", "experience",
 	"fill", "fillbiome", "forceload", "function", "gamemode", "gamerule", "give",
 	"help", "item", "kick", "kill", "list", "locate", "loot", "me",
 	"msg", "op", "pardon", "pardon-ip", "particle", "place", "playsound",
-	"random", "recipe", "return", "ride", "rotate", "save-all", "say", "schedule", "scoreboard",
+	"random", "recipe", "reload", "return", "ride", "rotate", "save-all", "save-off", "save-on", "say", "schedule", "scoreboard",
 	"seed", "setblock", "setworldspawn", "spawnpoint", "spectate",
-	"spreadplayers", "stop", "stopsound", "summon", "tag", "team",
+	"spreadplayers", "stop", "stopsound", "stopwatch", "summon", "swing", "tag", "team",
 	"teammsg", "teleport", "tell", "tellraw", "tick", "time", "title",
-	"tm", "tp", "transfer", "trigger", "w", "weather", "whitelist", "worldborder", "xp",
+	"tm", "tp", "transfer", "trigger", "version", "w", "weather", "whitelist", "worldborder", "xp",
 }
