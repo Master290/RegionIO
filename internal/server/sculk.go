@@ -1,12 +1,14 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regionio/internal/world"
@@ -168,6 +170,20 @@ const (
 )
 
 func canonicalGameEvent(event string) string {
+	// Fast path for already-canonical "minecraft:<lowercase_ident>" constants.
+	if strings.HasPrefix(event, "minecraft:") && len(event) > len("minecraft:") {
+		clean := true
+		for i := len("minecraft:"); i < len(event); i++ {
+			c := event[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return event
+		}
+	}
 	s := strings.ToLower(strings.TrimSpace(event))
 	if s == "" {
 		return ""
@@ -178,16 +194,119 @@ func canonicalGameEvent(event string) string {
 	return s
 }
 
+// Read-only canonical vibration frequency lookup mirroring vanilla 26.1.2
+// `VIBRATION_FREQUENCY_FOR_EVENT` (55 entries) to avoid strings.ToLower/TrimSpace
+// on already-canonical game event constants.
+var sculkFreqByCanonicalEvent = map[string]int{
+	GameEventStep:               1,
+	GameEventSwim:               1,
+	GameEventFlap:               1,
+	GameEventResonate1:          1,
+	GameEventProjectileLand:     2,
+	GameEventHitGround:          2,
+	GameEventSplash:             2,
+	GameEventResonate2:          2,
+	GameEventItemInteractFinish: 3,
+	GameEventProjectileShoot:    3,
+	GameEventInstrumentPlay:     3,
+	GameEventResonate3:          3,
+	GameEventEntityAction:       4,
+	GameEventElytraGlide:        4,
+	GameEventUnequip:            4,
+	GameEventResonate4:          4,
+	GameEventEntityDismount:     5,
+	GameEventEquip:              5,
+	GameEventResonate5:          5,
+	GameEventEntityInteract:     6,
+	GameEventShear:              6,
+	GameEventEntityMount:        6,
+	GameEventResonate6:          6,
+	GameEventEntityDamage:       7,
+	GameEventResonate7:          7,
+	GameEventDrink:              8,
+	GameEventEat:                8,
+	GameEventResonate8:          8,
+	GameEventContainerClose:     9,
+	GameEventBlockClose:         9,
+	GameEventBlockDeactivate:    9,
+	GameEventBlockDetach:        9,
+	GameEventResonate9:          9,
+	GameEventContainerOpen:      10,
+	GameEventBlockOpen:          10,
+	GameEventBlockActivate:      10,
+	GameEventBlockAttach:        10,
+	GameEventPrimeFuse:          10,
+	GameEventNoteBlockPlay:      10,
+	GameEventResonate10:         10,
+	GameEventBlockChange:        11,
+	GameEventResonate11:         11,
+	GameEventBlockDestroy:       12,
+	GameEventFluidPickup:        12,
+	GameEventResonate12:         12,
+	GameEventBlockPlace:         13,
+	GameEventFluidPlace:         13,
+	GameEventResonate13:         13,
+	GameEventEntityPlace:        14,
+	GameEventLightningStrike:    14,
+	GameEventTeleport:           14,
+	GameEventResonate14:         14,
+	GameEventEntityDie:          15,
+	GameEventExplode:            15,
+	GameEventResonate15:         15,
+}
+
+var resonateEventByFreq = [16]string{
+	1:  GameEventResonate1,
+	2:  GameEventResonate2,
+	3:  GameEventResonate3,
+	4:  GameEventResonate4,
+	5:  GameEventResonate5,
+	6:  GameEventResonate6,
+	7:  GameEventResonate7,
+	8:  GameEventResonate8,
+	9:  GameEventResonate9,
+	10: GameEventResonate10,
+	11: GameEventResonate11,
+	12: GameEventResonate12,
+	13: GameEventResonate13,
+	14: GameEventResonate14,
+	15: GameEventResonate15,
+}
+
 // VibrationFrequency returns the exact vanilla 26.1.2 `VIBRATION_FREQUENCY_FOR_EVENT`
 // (`1..15`) for gameEvent, or `0` if gameEvent is not in `#minecraft:vibrations`.
 func VibrationFrequency(gameEvent string) int {
+	if f, ok := sculkFreqByCanonicalEvent[gameEvent]; ok {
+		return f
+	}
+	// Fast reject for known non-vibration canonical events and empty strings.
+	if gameEvent == "" || gameEvent == GameEventShriek || gameEvent == GameEventSculkSensorTendrilsClicking {
+		return 0
+	}
+	if strings.HasPrefix(gameEvent, "minecraft:") {
+		// Check if already canonical lowercase (if so, absent from table => 0).
+		clean := true
+		for i := len("minecraft:"); i < len(gameEvent); i++ {
+			c := gameEvent[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return 0
+		}
+	}
 	return world.VibrationFrequency(gameEvent)
 }
 
 // ResonateGameEvent returns the canonical "minecraft:resonate_<1..15>" game
 // event identifier for a vibration frequency in 1..15.
 func ResonateGameEvent(freq int) string {
-	return world.ResonateGameEvent(freq)
+	if freq < 1 || freq > 15 {
+		return ""
+	}
+	return resonateEventByFreq[freq]
 }
 
 // SculkSensorSignalForDistance calculates the redstone power output (1..15) of a
@@ -208,7 +327,108 @@ func VibrationTravelTicks(distance float64) int {
 	return int(math.Floor(float64(float32(distance))))
 }
 
-// --- Sculk Block State Wrappers ---
+// --- Sculk Block State Wrappers & Zero-Alloc Lookup Tables ---
+
+const (
+	sculkMetaKindShift     = 14
+	sculkMetaKindMask      = 3 << sculkMetaKindShift
+	sculkMetaKindSensor    = 1 << sculkMetaKindShift
+	sculkMetaKindShrieker  = 2 << sculkMetaKindShift
+	sculkMetaKindWool      = 3 << sculkMetaKindShift
+	sculkMetaWoolBit       = 1 << 0
+	sculkMetaWoolCarpetBit = 1 << 1
+)
+
+var (
+	sculkFastTablesOnce        sync.Once
+	sculkSensorStateTable      [3][16][2]uint16
+	calibratedSensorStateTable [4][3][16][2]uint16
+	sculkShriekerStateTable    [2][2][2]uint16
+	sculkBlockMetaTable        [65536]uint16
+	sculkPhaseNames            = [3]string{SculkSensorPhaseInactive, SculkSensorPhaseActive, SculkSensorPhaseCooldown}
+	sculkFacingNames           = [4]string{"north", "south", "west", "east"}
+)
+
+func initSculkFastTables() {
+	sculkFastTablesOnce.Do(func() {
+		for pi, phase := range sculkPhaseNames {
+			for p := 0; p <= 15; p++ {
+				for wi := 0; wi <= 1; wi++ {
+					wl := wi == 1
+					st := world.SculkSensorBlockState(phase, p, wl)
+					sculkSensorStateTable[pi][p][wi] = st
+					if st != world.StateAir {
+						meta := uint16(sculkMetaKindSensor) | uint16(p) | (uint16(pi) << 4)
+						if wl {
+							meta |= 1 << 6
+						}
+						sculkBlockMetaTable[st] = meta
+					}
+					for fi, facing := range sculkFacingNames {
+						cst := world.CalibratedSculkSensorBlockState(facing, phase, p, wl)
+						calibratedSensorStateTable[fi][pi][p][wi] = cst
+						if cst != world.StateAir {
+							meta := uint16(sculkMetaKindSensor) | uint16(p) | (uint16(pi) << 4) | (1 << 7) | (uint16(fi) << 8)
+							if wl {
+								meta |= 1 << 6
+							}
+							sculkBlockMetaTable[cst] = meta
+						}
+					}
+				}
+			}
+		}
+		for ci := 0; ci <= 1; ci++ {
+			for si := 0; si <= 1; si++ {
+				for wi := 0; wi <= 1; wi++ {
+					st := world.SculkShriekerBlockState(ci == 1, si == 1, wi == 1)
+					sculkShriekerStateTable[ci][si][wi] = st
+					if st != world.StateAir {
+						sculkBlockMetaTable[st] = uint16(sculkMetaKindShrieker) | uint16(ci) | (uint16(si) << 1) | (uint16(wi) << 2)
+					}
+				}
+			}
+		}
+		colors := [16]string{
+			"white", "orange", "magenta", "light_blue",
+			"yellow", "lime", "pink", "gray",
+			"light_gray", "cyan", "purple", "blue",
+			"brown", "green", "red", "black",
+		}
+		for _, c := range colors {
+			if st, ok := world.BlockStateIDByProperties("minecraft:"+c+"_wool", nil); ok && st != world.StateAir {
+				sculkBlockMetaTable[st] = uint16(sculkMetaKindWool) | sculkMetaWoolBit | sculkMetaWoolCarpetBit
+			}
+			if st, ok := world.BlockStateIDByProperties("minecraft:"+c+"_carpet", nil); ok && st != world.StateAir {
+				sculkBlockMetaTable[st] = uint16(sculkMetaKindWool) | sculkMetaWoolCarpetBit
+			}
+		}
+	})
+}
+
+func sculkPhaseIndex(phase string) int {
+	switch phase {
+	case SculkSensorPhaseActive:
+		return 1
+	case SculkSensorPhaseCooldown:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func sculkFacingIndex(facing string) int {
+	switch facing {
+	case "south":
+		return 1
+	case "west":
+		return 2
+	case "east":
+		return 3
+	default:
+		return 0
+	}
+}
 
 // SculkBlockState returns the block state ID for `minecraft:sculk`.
 func SculkBlockState() uint16 {
@@ -234,45 +454,97 @@ func IsSculkCatalystBlock(state uint16) bool {
 
 // SculkSensorBlockState returns the block state ID for `minecraft:sculk_sensor`.
 func SculkSensorBlockState(phase string, power int, waterlogged bool) uint16 {
-	return world.SculkSensorBlockState(phase, power, waterlogged)
+	initSculkFastTables()
+	if power < 0 {
+		power = 0
+	} else if power > 15 {
+		power = 15
+	}
+	wi := 0
+	if waterlogged {
+		wi = 1
+	}
+	return sculkSensorStateTable[sculkPhaseIndex(phase)][power][wi]
 }
 
 // CalibratedSculkSensorBlockState returns the block state ID for
 // `minecraft:calibrated_sculk_sensor`.
 func CalibratedSculkSensorBlockState(facing, phase string, power int, waterlogged bool) uint16 {
-	return world.CalibratedSculkSensorBlockState(facing, phase, power, waterlogged)
+	initSculkFastTables()
+	if power < 0 {
+		power = 0
+	} else if power > 15 {
+		power = 15
+	}
+	wi := 0
+	if waterlogged {
+		wi = 1
+	}
+	return calibratedSensorStateTable[sculkFacingIndex(facing)][sculkPhaseIndex(phase)][power][wi]
 }
 
 // ParseSculkSensorState extracts the properties of a `minecraft:sculk_sensor`
 // or `minecraft:calibrated_sculk_sensor` block state.
 func ParseSculkSensorState(state uint16) (phase string, power int, waterlogged, calibrated bool, facing string, ok bool) {
-	return world.ParseSculkSensorState(state)
+	initSculkFastTables()
+	meta := sculkBlockMetaTable[state]
+	if meta&sculkMetaKindMask != sculkMetaKindSensor {
+		return "", 0, false, false, "", false
+	}
+	power = int(meta & 0xF)
+	phase = sculkPhaseNames[(meta>>4)&3]
+	waterlogged = (meta & (1 << 6)) != 0
+	calibrated = (meta & (1 << 7)) != 0
+	if calibrated {
+		facing = sculkFacingNames[(meta>>8)&3]
+	}
+	return phase, power, waterlogged, calibrated, facing, true
 }
 
 // IsSculkSensorBlock reports whether state is `minecraft:sculk_sensor` or
 // `minecraft:calibrated_sculk_sensor`.
 func IsSculkSensorBlock(state uint16) bool {
-	return world.IsSculkSensorBlock(state)
+	initSculkFastTables()
+	return sculkBlockMetaTable[state]&sculkMetaKindMask == sculkMetaKindSensor
 }
 
 // IsCalibratedSculkSensorBlock reports whether state is `minecraft:calibrated_sculk_sensor`.
 func IsCalibratedSculkSensorBlock(state uint16) bool {
-	return world.IsCalibratedSculkSensorBlock(state)
+	initSculkFastTables()
+	meta := sculkBlockMetaTable[state]
+	return meta&sculkMetaKindMask == sculkMetaKindSensor && (meta&(1<<7)) != 0
 }
 
 // SculkShriekerBlockState returns the block state ID for `minecraft:sculk_shrieker`.
 func SculkShriekerBlockState(canSummon, shrieking, waterlogged bool) uint16 {
-	return world.SculkShriekerBlockState(canSummon, shrieking, waterlogged)
+	initSculkFastTables()
+	ci, si, wi := 0, 0, 0
+	if canSummon {
+		ci = 1
+	}
+	if shrieking {
+		si = 1
+	}
+	if waterlogged {
+		wi = 1
+	}
+	return sculkShriekerStateTable[ci][si][wi]
 }
 
 // ParseSculkShriekerState extracts the properties of a `minecraft:sculk_shrieker` block state.
 func ParseSculkShriekerState(state uint16) (canSummon, shrieking, waterlogged, ok bool) {
-	return world.ParseSculkShriekerState(state)
+	initSculkFastTables()
+	meta := sculkBlockMetaTable[state]
+	if meta&sculkMetaKindMask != sculkMetaKindShrieker {
+		return false, false, false, false
+	}
+	return (meta & 1) != 0, (meta & 2) != 0, (meta & 4) != 0, true
 }
 
 // IsSculkShriekerBlock reports whether state is `minecraft:sculk_shrieker`.
 func IsSculkShriekerBlock(state uint16) bool {
-	return world.IsSculkShriekerBlock(state)
+	initSculkFastTables()
+	return sculkBlockMetaTable[state]&sculkMetaKindMask == sculkMetaKindShrieker
 }
 
 // SculkVeinBlockState returns the block state ID for `minecraft:sculk_vein`
@@ -300,13 +572,17 @@ func IsSculkReplaceableBlock(state uint16) bool {
 // IsWoolBlock reports whether state is one of the 16 wool blocks (`*_wool`,
 // `#minecraft:occludes_vibration_signals`).
 func IsWoolBlock(state uint16) bool {
-	return world.IsWoolBlock(state)
+	initSculkFastTables()
+	meta := sculkBlockMetaTable[state]
+	return meta&sculkMetaKindMask == sculkMetaKindWool && (meta&sculkMetaWoolBit) != 0
 }
 
 // IsWoolOrCarpetBlock reports whether state is a wool block (`*_wool`) or wool
 // carpet (`*_carpet`) in vanilla `#minecraft:dampens_vibrations`.
 func IsWoolOrCarpetBlock(state uint16) bool {
-	return world.IsWoolOrCarpetBlock(state)
+	initSculkFastTables()
+	meta := sculkBlockMetaTable[state]
+	return meta&sculkMetaKindMask == sculkMetaKindWool && (meta&sculkMetaWoolCarpetBit) != 0
 }
 
 // IsWoolOrCarpetName reports whether blockOrItemName is a wool block or wool carpet.
@@ -390,6 +666,7 @@ type PlayerWardenTracker struct {
 	WarningLevel          int
 	CooldownTicks         int
 	TicksSinceLastWarning int
+	active                atomic.Bool
 }
 
 // WardenSummonHookFunc is the callback signature for Agent A to spawn a Warden
@@ -401,32 +678,199 @@ type WardenSummonHookFunc func(dim string, spawnX, spawnY, spawnZ float64, shrie
 // suppresses warning escalation when a Warden is within 48 blocks).
 type WardenPresentPredicateFunc func(dim string, x, y, z float64, radius float64) bool
 
+type sculkChunkKey struct {
+	dim string
+	cx  int32
+	cz  int32
+}
+
+type indexedSculkSensor struct {
+	x, y, z    int
+	calibrated bool
+	phase      string
+	power      int
+}
+
+type indexedSculkShrieker struct {
+	x, y, z   int
+	canSummon bool
+	shrieking bool
+}
+
+type sculkSectionSnapshot struct {
+	sensors   []indexedSculkSensor
+	shriekers []indexedSculkShrieker
+	woolBits  *[64]uint64 // nil when !hasWool or uncached fallback
+	woolMinX  uint8
+	woolMaxX  uint8
+	woolMinY  uint8
+	woolMaxY  uint8
+	woolMinZ  uint8
+	woolMaxZ  uint8
+	hasWool   bool
+}
+
+var emptySculkSectionSnapshot = &sculkSectionSnapshot{}
+
+type sculkChunkSections struct {
+	frame    []byte
+	sections [world.SectionCount]*sculkSectionSnapshot
+}
+
 type serverSculkState struct {
-	mu                sync.Mutex
-	loadedDisk        bool
-	tickCounter       int64
-	sensors           map[brewingKey]*SculkSensorBlockEntity
-	shriekers         map[brewingKey]*SculkShriekerBlockEntity
-	catalysts         map[brewingKey]*SculkCatalystBlockEntity
-	wardenSummonHook  WardenSummonHookFunc
-	wardenPresentHook WardenPresentPredicateFunc
+	mu                  sync.Mutex
+	loadedDisk          bool
+	tickCounter         int64
+	sensors             map[brewingKey]*SculkSensorBlockEntity
+	shriekers           map[brewingKey]*SculkShriekerBlockEntity
+	catalysts           map[brewingKey]*SculkCatalystBlockEntity
+	wardenSummonHook    WardenSummonHookFunc
+	wardenPresentHook   WardenPresentPredicateFunc
+	wardenHooksReady    atomic.Bool
+	overworldDimBound   atomic.Bool
+	boundRedstoneDims   atomic.Uint32
+	boundRedstoneCustom map[string]bool
+
+	chunkIndexMu sync.RWMutex
+	chunkIndex   map[sculkChunkKey]*sculkChunkSections
 }
 
 var (
 	serverSculkStates    sync.Map // map[*Server]*serverSculkState
 	playerWardenTrackers sync.Map // map[*PlayerSession]*PlayerWardenTracker
+
+	sculkBrewingKeySlicePool = sync.Pool{
+		New: func() any {
+			s := make([]brewingKey, 0, 32)
+			return &s
+		},
+	}
 )
+
+func getSculkKeySlice() *[]brewingKey {
+	p := sculkBrewingKeySlicePool.Get().(*[]brewingKey)
+	*p = (*p)[:0]
+	return p
+}
+
+func putSculkKeySlice(p *[]brewingKey) {
+	if p == nil {
+		return
+	}
+	s := *p
+	clear(s)
+	if cap(s) <= 4096 {
+		*p = s[:0]
+		sculkBrewingKeySlicePool.Put(p)
+	}
+}
 
 func (s *Server) sculkState() *serverSculkState {
 	if v, ok := serverSculkStates.Load(s); ok {
 		return v.(*serverSculkState)
 	}
 	actual, _ := serverSculkStates.LoadOrStore(s, &serverSculkState{
-		sensors:   make(map[brewingKey]*SculkSensorBlockEntity),
-		shriekers: make(map[brewingKey]*SculkShriekerBlockEntity),
-		catalysts: make(map[brewingKey]*SculkCatalystBlockEntity),
+		sensors:    make(map[brewingKey]*SculkSensorBlockEntity),
+		shriekers:  make(map[brewingKey]*SculkShriekerBlockEntity),
+		catalysts:  make(map[brewingKey]*SculkCatalystBlockEntity),
+		chunkIndex: make(map[sculkChunkKey]*sculkChunkSections),
 	})
 	return actual.(*serverSculkState)
+}
+
+func normalizeSculkDim(dim string) string {
+	switch dim {
+	case world.DimensionOverworld, world.DimensionNether, world.DimensionEnd:
+		return dim
+	case "":
+		return world.DimensionOverworld
+	default:
+		return world.NormalizeDimension(dim)
+	}
+}
+
+func (s *Server) sculkDimensionCache(normDim string) *world.Cache {
+	if s == nil {
+		return nil
+	}
+	if normDim == world.DimensionOverworld && s.chunks != nil {
+		st := s.sculkState()
+		if !st.overworldDimBound.Load() && st.overworldDimBound.CompareAndSwap(false, true) {
+			s.chunks.SetDimensionType(world.OverworldDimensionType)
+		}
+		return s.chunks
+	}
+	ds := s.dimState()
+	ds.mu.Lock()
+	c := ds.caches[normDim]
+	ds.mu.Unlock()
+	if c != nil {
+		return c
+	}
+	return s.DimensionChunks(normDim)
+}
+
+func (s *Server) ensureSculkRedstoneBound(normDim string) {
+	if s == nil {
+		return
+	}
+	s.ensureSculkRedstoneBoundWithState(s.sculkState(), normDim)
+}
+
+func (s *Server) ensureSculkRedstoneBoundWithState(st *serverSculkState, normDim string) {
+	if s == nil || st == nil {
+		return
+	}
+	var bit uint32
+	switch normDim {
+	case world.DimensionOverworld:
+		bit = 1 << 0
+	case world.DimensionNether:
+		bit = 1 << 1
+	case world.DimensionEnd:
+		bit = 1 << 2
+	}
+	if bit != 0 {
+		if st.boundRedstoneDims.Load()&bit != 0 {
+			return
+		}
+		s.BindNoteBlockAndJukeboxRedstone(normDim)
+		for {
+			old := st.boundRedstoneDims.Load()
+			if old&bit != 0 || st.boundRedstoneDims.CompareAndSwap(old, old|bit) {
+				break
+			}
+		}
+		return
+	}
+	st.mu.Lock()
+	if st.boundRedstoneCustom != nil && st.boundRedstoneCustom[normDim] {
+		st.mu.Unlock()
+		return
+	}
+	st.mu.Unlock()
+	s.BindNoteBlockAndJukeboxRedstone(normDim)
+	st.mu.Lock()
+	if st.boundRedstoneCustom == nil {
+		st.boundRedstoneCustom = make(map[string]bool, 2)
+	}
+	st.boundRedstoneCustom[normDim] = true
+	st.mu.Unlock()
+}
+
+func (s *Server) hasAnyActiveWardens() bool {
+	if s == nil {
+		return false
+	}
+	v, ok := serverWardens.Load(s)
+	if !ok {
+		return false
+	}
+	mgr := v.(*serverWardenManager)
+	mgr.mu.RLock()
+	n := len(mgr.wardens)
+	mgr.mu.RUnlock()
+	return n > 0
 }
 
 func getPlayerWardenTracker(session *PlayerSession) *PlayerWardenTracker {
@@ -515,19 +959,20 @@ func (s *Server) syncSensorPendingFromListener(be *SculkSensorBlockEntity, playe
 	if entID == 0 && p != nil {
 		entID = p.EntityID
 	}
-	be.Pending = &PendingVibration{
-		Event:          src.GameEvent,
-		Frequency:      VibrationFrequency(src.GameEvent),
-		SourceX:        src.Pos[0],
-		SourceY:        src.Pos[1],
-		SourceZ:        src.Pos[2],
-		Distance:       float64(src.Distance),
-		MaxDistance:    maxR,
-		TicksRemaining: ticks,
-		Player:         p,
-		EntityID:       entID,
-		IsResonance:    prevResonance || strings.HasPrefix(src.GameEvent, "minecraft:resonate_"),
+	if be.Pending == nil {
+		be.Pending = &PendingVibration{}
 	}
+	be.Pending.Event = src.GameEvent
+	be.Pending.Frequency = VibrationFrequency(src.GameEvent)
+	be.Pending.SourceX = src.Pos[0]
+	be.Pending.SourceY = src.Pos[1]
+	be.Pending.SourceZ = src.Pos[2]
+	be.Pending.Distance = float64(src.Distance)
+	be.Pending.MaxDistance = maxR
+	be.Pending.TicksRemaining = ticks
+	be.Pending.Player = p
+	be.Pending.EntityID = entID
+	be.Pending.IsResonance = prevResonance || strings.HasPrefix(src.GameEvent, "minecraft:resonate_")
 }
 
 func ensureSensorListenerSynced(be *SculkSensorBlockEntity) {
@@ -602,20 +1047,38 @@ func (s *Server) syncSculkFromWorldCaches() {
 	if s == nil {
 		return
 	}
-	dimCaches := make(map[string]*world.Cache, 3)
+	type dimCacheEntry struct {
+		dim   string
+		cache *world.Cache
+	}
+	var stackBuf [4]dimCacheEntry
+	entries := stackBuf[:0]
 	if s.chunks != nil {
-		dimCaches[world.DimensionOverworld] = s.chunks
+		entries = append(entries, dimCacheEntry{dim: world.DimensionOverworld, cache: s.chunks})
 	}
 	ds := s.dimState()
 	ds.mu.Lock()
 	for d, c := range ds.caches {
-		if c != nil {
-			dimCaches[world.NormalizeDimension(d)] = c
+		if c == nil {
+			continue
+		}
+		norm := normalizeSculkDim(d)
+		replaced := false
+		for i := range entries {
+			if entries[i].dim == norm {
+				entries[i].cache = c
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			entries = append(entries, dimCacheEntry{dim: norm, cache: c})
 		}
 	}
 	ds.mu.Unlock()
 
-	for dim, cache := range dimCaches {
+	for _, dc := range entries {
+		dim, cache := dc.dim, dc.cache
 		if cache == nil {
 			continue
 		}
@@ -781,6 +1244,20 @@ func (s *Server) StartSculkTicker(ctx context.Context) <-chan struct{} {
 	return done
 }
 
+func isSensorIdle(be *SculkSensorBlockEntity) bool {
+	return be == nil || (be.Phase == SculkSensorPhaseInactive && be.PhaseTicks <= 0 &&
+		be.Listener.Current == nil && be.Listener.Selector.Candidate == nil && be.Pending == nil)
+}
+
+func isShriekerIdle(be *SculkShriekerBlockEntity) bool {
+	return be == nil || (be.ShriekingTicks <= 0 &&
+		be.Listener.Current == nil && be.Listener.Selector.Candidate == nil)
+}
+
+func isCatalystIdle(be *SculkCatalystBlockEntity) bool {
+	return be == nil || (be.BloomTicks <= 0 && len(be.Cursors) == 0)
+}
+
 func (s *Server) tickSculkBlocks() {
 	st := s.sculkState()
 	st.mu.Lock()
@@ -788,38 +1265,95 @@ func (s *Server) tickSculkBlocks() {
 	st.tickCounter++
 	currentTick := st.tickCounter
 
-	sensorKeys := make([]brewingKey, 0, len(st.sensors))
-	for k := range st.sensors {
-		sensorKeys = append(sensorKeys, k)
+	var (
+		sensorKeysPtr   *[]brewingKey
+		shriekerKeysPtr *[]brewingKey
+		catalystKeysPtr *[]brewingKey
+	)
+	for k, be := range st.sensors {
+		if isSensorIdle(be) {
+			continue
+		}
+		if sensorKeysPtr == nil {
+			sensorKeysPtr = getSculkKeySlice()
+		}
+		*sensorKeysPtr = append(*sensorKeysPtr, k)
 	}
-	shriekerKeys := make([]brewingKey, 0, len(st.shriekers))
-	for k := range st.shriekers {
-		shriekerKeys = append(shriekerKeys, k)
+	for k, be := range st.shriekers {
+		if isShriekerIdle(be) {
+			continue
+		}
+		if shriekerKeysPtr == nil {
+			shriekerKeysPtr = getSculkKeySlice()
+		}
+		*shriekerKeysPtr = append(*shriekerKeysPtr, k)
 	}
-	catalystKeys := make([]brewingKey, 0, len(st.catalysts))
-	for k := range st.catalysts {
-		catalystKeys = append(catalystKeys, k)
+	for k, be := range st.catalysts {
+		if isCatalystIdle(be) {
+			continue
+		}
+		if catalystKeysPtr == nil {
+			catalystKeysPtr = getSculkKeySlice()
+		}
+		*catalystKeysPtr = append(*catalystKeysPtr, k)
 	}
 	st.mu.Unlock()
 
-	sortBrewingKeys(sensorKeys)
-	sortBrewingKeys(shriekerKeys)
-	sortBrewingKeys(catalystKeys)
+	// Fast O(1) exit when all tracked sculk sensors, shriekers, and catalysts are idle.
+	if sensorKeysPtr == nil && shriekerKeysPtr == nil && catalystKeysPtr == nil {
+		return
+	}
 
-	var resonances []resonanceEmission
-	var clicks []tendrilsClickEmission
+	var sensorKeys, shriekerKeys, catalystKeys []brewingKey
+	if sensorKeysPtr != nil {
+		defer putSculkKeySlice(sensorKeysPtr)
+		sensorKeys = *sensorKeysPtr
+		if len(sensorKeys) > 1 {
+			sortBrewingKeys(sensorKeys)
+		}
+	}
+	if shriekerKeysPtr != nil {
+		defer putSculkKeySlice(shriekerKeysPtr)
+		shriekerKeys = *shriekerKeysPtr
+		if len(shriekerKeys) > 1 {
+			sortBrewingKeys(shriekerKeys)
+		}
+	}
+	if catalystKeysPtr != nil {
+		defer putSculkKeySlice(catalystKeysPtr)
+		catalystKeys = *catalystKeysPtr
+		if len(catalystKeys) > 1 {
+			sortBrewingKeys(catalystKeys)
+		}
+	}
+
+	var resonancesBuf [8]resonanceEmission
+	resonances := resonancesBuf[:0]
+	var clicksBuf [8]tendrilsClickEmission
+	clicks := clicksBuf[:0]
 	dirty := false
+	hasPlayers := s.hasConnectedPlayers()
+
+	var lastDim string
+	var lastCache *world.Cache
+	resolveDimCache := func(dim string) *world.Cache {
+		if dim == lastDim && lastCache != nil {
+			return lastCache
+		}
+		lastDim = dim
+		lastCache = s.sculkDimensionCache(dim)
+		return lastCache
+	}
 
 	for _, k := range sensorKeys {
-		changed, resList, click := s.tickSingleSculkSensor(k, currentTick)
+		var changed, hasClick bool
+		var click tendrilsClickEmission
+		changed, resonances, click, hasClick = s.tickSingleSculkSensorWithCache(st, k, resolveDimCache(k.dim), currentTick, hasPlayers, resonances)
 		if changed {
 			dirty = true
 		}
-		if len(resList) > 0 {
-			resonances = append(resonances, resList...)
-		}
-		if click != nil {
-			clicks = append(clicks, *click)
+		if hasClick {
+			clicks = append(clicks, click)
 		}
 	}
 
@@ -841,7 +1375,7 @@ func (s *Server) tickSculkBlocks() {
 	}
 
 	for _, k := range shriekerKeys {
-		if s.tickSingleSculkShrieker(k, currentTick) {
+		if s.tickSingleSculkShriekerWithCache(st, k, resolveDimCache(k.dim), currentTick) {
 			dirty = true
 		}
 	}
@@ -858,16 +1392,28 @@ func (s *Server) tickSculkBlocks() {
 }
 
 func sortBrewingKeys(keys []brewingKey) {
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].dim != keys[j].dim {
-			return keys[i].dim < keys[j].dim
+	slices.SortFunc(keys, func(a, b brewingKey) int {
+		if a.dim != b.dim {
+			return cmp.Compare(a.dim, b.dim)
 		}
-		if keys[i].y != keys[j].y {
-			return keys[i].y < keys[j].y
+		if a.y != b.y {
+			if a.y < b.y {
+				return -1
+			}
+			return 1
 		}
-		if keys[i].z != keys[j].z {
-			return keys[i].z < keys[j].z
+		if a.z != b.z {
+			if a.z < b.z {
+				return -1
+			}
+			return 1
 		}
-		return keys[i].x < keys[j].x
+		if a.x < b.x {
+			return -1
+		}
+		if a.x > b.x {
+			return 1
+		}
+		return 0
 	})
 }

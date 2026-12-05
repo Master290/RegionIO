@@ -2,7 +2,6 @@ package server
 
 import (
 	"math"
-	"sort"
 
 	"regionio/internal/world"
 )
@@ -16,6 +15,7 @@ func (s *Server) SetWardenSummonHook(fn WardenSummonHookFunc) {
 	st := s.sculkState()
 	st.mu.Lock()
 	st.wardenSummonHook = fn
+	st.wardenHooksReady.Store(st.wardenSummonHook != nil && st.wardenPresentHook != nil)
 	st.mu.Unlock()
 }
 
@@ -28,6 +28,7 @@ func (s *Server) SetWardenPresentHook(fn WardenPresentPredicateFunc) {
 	st := s.sculkState()
 	st.mu.Lock()
 	st.wardenPresentHook = fn
+	st.wardenHooksReady.Store(st.wardenSummonHook != nil && st.wardenPresentHook != nil)
 	st.mu.Unlock()
 }
 
@@ -55,6 +56,7 @@ func (session *PlayerSession) SetPlayerWarningLevel(level int) {
 	tr := getPlayerWardenTracker(session)
 	tr.mu.Lock()
 	tr.WarningLevel = level
+	tr.active.Store(tr.WarningLevel > 0 || tr.CooldownTicks > 0)
 	tr.mu.Unlock()
 }
 
@@ -92,19 +94,31 @@ func (session *PlayerSession) SetPlayerWardenTrackerState(warningLevel, cooldown
 	tr.WarningLevel = warningLevel
 	tr.CooldownTicks = cooldownTicks
 	tr.TicksSinceLastWarning = ticksSinceLastWarning
+	tr.active.Store(tr.WarningLevel > 0 || tr.CooldownTicks > 0)
 	tr.mu.Unlock()
 }
 
 func (s *Server) tickPlayerWardenTrackers() {
+	var stackBuf [16]*PlayerWardenTracker
+	activeTrackers := stackBuf[:0]
+
 	s.playersMu.RLock()
-	sessions := make([]*PlayerSession, 0, len(s.players))
 	for _, sess := range s.players {
-		sessions = append(sessions, sess)
+		if sess == nil {
+			continue
+		}
+		v, ok := playerWardenTrackers.Load(sess)
+		if !ok {
+			continue
+		}
+		tr := v.(*PlayerWardenTracker)
+		if tr.active.Load() {
+			activeTrackers = append(activeTrackers, tr)
+		}
 	}
 	s.playersMu.RUnlock()
 
-	for _, sess := range sessions {
-		tr := getPlayerWardenTracker(sess)
+	for _, tr := range activeTrackers {
 		tr.mu.Lock()
 		if tr.CooldownTicks > 0 {
 			tr.CooldownTicks--
@@ -118,6 +132,7 @@ func (s *Server) tickPlayerWardenTrackers() {
 		} else {
 			tr.TicksSinceLastWarning = 0
 		}
+		tr.active.Store(tr.WarningLevel > 0 || tr.CooldownTicks > 0)
 		tr.mu.Unlock()
 	}
 }
@@ -160,9 +175,12 @@ func (s *Server) TriggerSculkShriekerAt(dim string, x, y, z int, player *PlayerS
 	if player.Snapshot().GameMode == GameModeSpectator {
 		return false
 	}
-	s.EnsureWardenSummonHook()
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	st := s.sculkState()
+	if !st.wardenHooksReady.Load() {
+		s.EnsureWardenSummonHook()
+	}
+	normDim := normalizeSculkDim(dim)
+	cache := s.sculkDimensionCache(normDim)
 	if cache == nil {
 		return false
 	}
@@ -171,7 +189,6 @@ func (s *Server) TriggerSculkShriekerAt(dim string, x, y, z int, player *PlayerS
 		return false
 	}
 
-	st := s.sculkState()
 	st.mu.Lock()
 	s.ensureSculkLoadedLocked(st)
 	key := makeBrewingKey(normDim, x, y, z)
@@ -218,11 +235,17 @@ func (s *Server) TriggerSculkShriekerAt(dim string, x, y, z int, player *PlayerS
 	be.ShriekingTicks = SculkShriekerDurationTicks
 	be.CooldownTicks = 0
 	be.TargetPlayer = player
-	beSnapshot := *be
-	beSnapshot.Listener = be.Listener.Clone()
+	ws := world.WorldSculkShriekerState{
+		X:              be.X,
+		Y:              be.Y,
+		Z:              be.Z,
+		WarningLevel:   be.WarningLevel,
+		ShriekingTicks: be.ShriekingTicks,
+		Listener:       be.Listener.Clone(),
+	}
 	st.mu.Unlock()
 
-	pushShriekerToWorldCache(cache, &beSnapshot)
+	cache.SetWorldSculkShriekerState(ws)
 
 	nextState := SculkShriekerBlockState(canSummon, true, waterlogged)
 	if valid, lightChunks := cache.SetBlockWithLight(x, y, z, nextState); valid {
@@ -231,15 +254,17 @@ func (s *Server) TriggerSculkShriekerAt(dim string, x, y, z int, player *PlayerS
 		cache.SetBlock(x, y, z, nextState)
 	}
 
-	cx := int32(x >> 4)
-	cz := int32(z >> 4)
-	if !waterlogged {
-		s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
-			EncodeSoundPacket(SoundSculkShriekerShriek, SoundSourceBlocks, sx, sy, sz, 2.0, 1.0, 0))
-	}
-	if wardenAlreadyPresent {
-		s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
-			EncodeSoundPacket(SoundWardenListeningAngry, SoundSourceHostile, sx, sy, sz, 10.0, 1.0, 0))
+	if s.hasConnectedPlayers() {
+		cx := int32(x >> 4)
+		cz := int32(z >> 4)
+		if !waterlogged {
+			s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
+				EncodeSoundPacket(SoundSculkShriekerShriek, SoundSourceBlocks, sx, sy, sz, 2.0, 1.0, 0))
+		}
+		if wardenAlreadyPresent {
+			s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
+				EncodeSoundPacket(SoundWardenListeningAngry, SoundSourceHostile, sx, sy, sz, 10.0, 1.0, 0))
+		}
 	}
 
 	// Emit `minecraft:shriek` (`warden_can_listen`).
@@ -255,7 +280,7 @@ func (s *Server) tryRespondSculkShrieker(dim string, x, y, z, warningLevel int, 
 	if s == nil || warningLevel <= 0 {
 		return
 	}
-	normDim := world.NormalizeDimension(dim)
+	normDim := normalizeSculkDim(dim)
 	st := s.sculkState()
 	st.mu.Lock()
 	summonHook := st.wardenSummonHook
@@ -272,7 +297,7 @@ func (s *Server) tryRespondSculkShrieker(dim string, x, y, z, warningLevel int, 
 		}
 		summoned = summonHook(normDim, spawnX, spawnY, spawnZ, x, y, z, targetPlayer)
 	}
-	if !summoned {
+	if !summoned && s.hasConnectedPlayers() {
 		switch warningLevel {
 		case 1:
 			s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
@@ -306,7 +331,7 @@ func (s *Server) OnBreakSculkShriekerAt(dim string, x, y, z int, brokenState uin
 		return
 	}
 	s.syncSculkFromWorldCaches()
-	normDim := world.NormalizeDimension(dim)
+	normDim := normalizeSculkDim(dim)
 	key := makeBrewingKey(normDim, x, y, z)
 	st := s.sculkState()
 	st.mu.Lock()
@@ -314,7 +339,7 @@ func (s *Server) OnBreakSculkShriekerAt(dim string, x, y, z int, brokenState uin
 	be := st.shriekers[key]
 	delete(st.shriekers, key)
 	st.mu.Unlock()
-	if cache := s.DimensionChunks(normDim); cache != nil {
+	if cache := s.sculkDimensionCache(normDim); cache != nil {
 		cache.DeleteWorldSculkShriekerState(x, y, z)
 	}
 	canSummon, shrieking, _, ok := ParseSculkShriekerState(brokenState)
@@ -342,17 +367,19 @@ func (s *Server) tryIncrementPlayerWarningLevel(dim string, sx, sy, sz int, play
 
 	// `WardenSpawnTracker.tryWarn`: search alive non-spectator players within 16 blocks (`PLAYER_SEARCH_RADIUS`),
 	// copy highest warning level, increment by 1, and copy updated tracker to all nearby players within 16 blocks!
+	var sessBuf [16]*PlayerSession
+	sessions := sessBuf[:0]
 	s.playersMu.RLock()
-	sessions := make([]*PlayerSession, 0, len(s.players))
 	for _, sess := range s.players {
 		sessions = append(sessions, sess)
 	}
 	s.playersMu.RUnlock()
 
 	cx, cy, cz := float64(sx)+0.5, float64(sy)+0.5, float64(sz)+0.5
-	var nearbyPlayers []*PlayerSession
+	var nearbyBuf [16]*PlayerSession
+	nearbyPlayers := nearbyBuf[:0]
 	for _, other := range sessions {
-		if other == nil || world.NormalizeDimension(other.Dimension()) != dim {
+		if other == nil || normalizeSculkDim(other.Dimension()) != dim {
 			continue
 		}
 		snap := other.Snapshot()
@@ -390,6 +417,7 @@ func (s *Server) tryIncrementPlayerWarningLevel(dim string, sx, sy, sz int, play
 	tr.WarningLevel = nextLevel
 	tr.CooldownTicks = WardenWarningCooldownTicks
 	tr.TicksSinceLastWarning = 0
+	tr.active.Store(true)
 	tr.mu.Unlock()
 
 	for _, near := range nearbyPlayers {
@@ -403,8 +431,9 @@ func (s *Server) tryIncrementPlayerWarningLevel(dim string, sx, sy, sz int, play
 }
 
 func (s *Server) applySculkShriekerDarkness(dim string, cx, cy, cz float64) {
+	var sessBuf [16]*PlayerSession
+	sessions := sessBuf[:0]
 	s.playersMu.RLock()
-	sessions := make([]*PlayerSession, 0, len(s.players))
 	for _, sess := range s.players {
 		sessions = append(sessions, sess)
 	}
@@ -412,7 +441,7 @@ func (s *Server) applySculkShriekerDarkness(dim string, cx, cy, cz float64) {
 
 	r2 := SculkShriekerDarknessRadius * SculkShriekerDarknessRadius
 	for _, sess := range sessions {
-		if sess == nil || world.NormalizeDimension(sess.Dimension()) != dim {
+		if sess == nil || normalizeSculkDim(sess.Dimension()) != dim {
 			continue
 		}
 		snap := sess.Snapshot()
@@ -450,26 +479,45 @@ func (s *Server) FindWardenSpawnPosition(dim string, sx, sy, sz int) (spawnX, sp
 	if s == nil {
 		return 0, 0, 0, false
 	}
-	cache := s.DimensionChunks(world.NormalizeDimension(dim))
+	cache := s.sculkDimensionCache(normalizeSculkDim(dim))
 	if cache == nil {
 		return 0, 0, 0, false
 	}
-	type spawnCand struct {
-		x, y, z int
-		dist2   int
-	}
-	var cands []spawnCand
+	var (
+		found     bool
+		bestX     int
+		bestY     int
+		bestZ     int
+		bestDist2 int
+	)
 	for dy := -6; dy <= 6; dy++ {
 		y := sy + dy
 		if y <= world.MinY || y+3 >= world.MinY+world.WorldHeight {
 			continue
 		}
+		dy2 := dy * dy * 2
 		for dz := -5; dz <= 5; dz++ {
+			z := sz + dz
+			dyz2 := dy2 + dz*dz
 			for dx := -5; dx <= 5; dx++ {
 				if dx == 0 && dy == 0 && dz == 0 {
 					continue
 				}
-				x, z := sx+dx, sz+dz
+				x := sx + dx
+				dist2 := dyz2 + dx*dx
+				if found {
+					if dist2 > bestDist2 {
+						continue
+					}
+					if dist2 == bestDist2 {
+						if y < bestY {
+							continue
+						}
+						if y == bestY && (z > bestZ || (z == bestZ && x >= bestX)) {
+							continue
+						}
+					}
+				}
 				below := cache.GetBlock(x, y-1, z)
 				if below == world.StateAir || below == world.StateWater || below == world.StateLava ||
 					IsSculkShriekerBlock(below) || world.IsSculkVeinBlock(below) {
@@ -478,43 +526,28 @@ func (s *Server) FindWardenSpawnPosition(dim string, sx, sy, sz int) (spawnX, sp
 				if isPassableWardenSpawnCell(cache.GetBlock(x, y, z)) &&
 					isPassableWardenSpawnCell(cache.GetBlock(x, y+1, z)) &&
 					isPassableWardenSpawnCell(cache.GetBlock(x, y+2, z)) {
-					cands = append(cands, spawnCand{
-						x:     x,
-						y:     y,
-						z:     z,
-						dist2: dx*dx + dy*dy*2 + dz*dz,
-					})
+					bestX, bestY, bestZ, bestDist2 = x, y, z, dist2
+					found = true
 				}
 			}
 		}
 	}
-	if len(cands) > 0 {
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].dist2 != cands[j].dist2 {
-				return cands[i].dist2 < cands[j].dist2
-			}
-			if cands[i].y != cands[j].y {
-				return cands[i].y > cands[j].y
-			}
-			if cands[i].z != cands[j].z {
-				return cands[i].z < cands[j].z
-			}
-			return cands[i].x < cands[j].x
-		})
-		best := cands[0]
-		return float64(best.x) + 0.5, float64(best.y), float64(best.z) + 0.5, true
+	if found {
+		return float64(bestX) + 0.5, float64(bestY), float64(bestZ) + 0.5, true
 	}
 	return float64(sx) + 0.5, float64(sy) + 1.0, float64(sz) + 0.5, false
 }
 
 func (s *Server) tickSingleSculkShrieker(k brewingKey, currentTick int64) bool {
-	cache := s.DimensionChunks(k.dim)
+	return s.tickSingleSculkShriekerWithCache(s.sculkState(), k, s.sculkDimensionCache(k.dim), currentTick)
+}
+
+func (s *Server) tickSingleSculkShriekerWithCache(st *serverSculkState, k brewingKey, cache *world.Cache, currentTick int64) bool {
 	if cache == nil {
 		return false
 	}
 	canSummon, shrieking, waterlogged, ok := ParseSculkShriekerState(cache.GetBlock(k.x, k.y, k.z))
 	if !ok {
-		st := s.sculkState()
 		st.mu.Lock()
 		delete(st.shriekers, k)
 		st.mu.Unlock()
@@ -522,7 +555,6 @@ func (s *Server) tickSingleSculkShrieker(k brewingKey, currentTick int64) bool {
 		return true
 	}
 
-	st := s.sculkState()
 	st.mu.Lock()
 	be := st.shriekers[k]
 	if be == nil {
@@ -538,7 +570,7 @@ func (s *Server) tickSingleSculkShrieker(k brewingKey, currentTick int64) bool {
 		finishShriek   bool
 		respWarnLevel  int
 		respTarget     *PlayerSession
-		beSnapshot     SculkShriekerBlockEntity
+		ws             world.WorldSculkShriekerState
 	)
 
 	// 1. `VibrationSystem$Ticker.tick` on `SculkShriekerBlockEntity`:
@@ -582,12 +614,20 @@ func (s *Server) tickSingleSculkShrieker(k brewingKey, currentTick int64) bool {
 		}
 	}
 
-	beSnapshot = *be
-	beSnapshot.Listener = be.Listener.Clone()
+	if changed {
+		ws = world.WorldSculkShriekerState{
+			X:              be.X,
+			Y:              be.Y,
+			Z:              be.Z,
+			WarningLevel:   be.WarningLevel,
+			ShriekingTicks: be.ShriekingTicks,
+			Listener:       be.Listener.Clone(),
+		}
+	}
 	st.mu.Unlock()
 
 	if changed {
-		pushShriekerToWorldCache(cache, &beSnapshot)
+		cache.SetWorldSculkShriekerState(ws)
 	}
 
 	if triggerFromVib && arrivedPlayer != nil {
