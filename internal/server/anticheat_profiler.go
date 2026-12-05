@@ -754,7 +754,7 @@ func (s *Server) ValidatePlayerMoveStep(session *PlayerSession, fromX, fromY, fr
 	dx := toX - fromX
 	dy := toY - fromY
 	dz := toZ - fromZ
-	return dx*dx+dy*dy+dz*dz <= MaxPlayerMoveStep*MaxPlayerMoveStep
+	return dx*dx+dz*dz <= MaxPlayerMoveStep*MaxPlayerMoveStep && math.Abs(dy) <= MaxPlayerElytraMoveStep
 }
 
 // ---------------------------------------------------------------------------

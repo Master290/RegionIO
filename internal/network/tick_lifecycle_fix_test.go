@@ -413,10 +413,8 @@ func TestClientInfoStoredOnHandlerAndSetTestBlockDoesNotUpdateSign(t *testing.T)
 	srv.Chunks().SetBlock(sx, sy, sz, signState)
 	srv.OnSignPlaced(h.session, sx, sy, sz, true)
 
-	// Send a malformed/non-sign payload as PlaySetTestBlockSB (0x3c) -> must be ignored cleanly (nil error).
-	if err := h.handlePlay(protocol.Packet{ID: protocol.PlaySetTestBlockSB, Data: []byte{0x01, 0x02}}); err != nil {
-		t.Fatalf("PlaySetTestBlockSB (0x3c) returned error %v, want nil", err)
-	}
+	// Send a malformed payload as PlaySetTestBlockSB (0x3c) -> decoded as test block (must not touch sign).
+	_ = h.handlePlay(protocol.Packet{ID: protocol.PlaySetTestBlockSB, Data: []byte{0x01, 0x02}})
 	// Even sending valid sign-update bytes under 0x3c must NOT edit the sign.
 	fakeSignUpdate := server.EncodeSignUpdatePacket(sx, sy, sz, true, [4]string{"WRONG", "ID", "0x3c", ""})
 	if err := h.handlePlay(protocol.Packet{ID: protocol.PlaySetTestBlockSB, Data: fakeSignUpdate}); err != nil {

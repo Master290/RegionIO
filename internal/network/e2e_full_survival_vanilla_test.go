@@ -545,6 +545,7 @@ func TestE2EFullVanillaSurvivalLifecycle2612(t *testing.T) {
 
 	// 3a. Hostile mob (Zombie, 9.0 HP): base 7.0 would NOT 1-shot; Sharpness V (+3.0=10.0) 1-shots -> exact 1x XP (5).
 	clearOverworldXPOrbs(srv1)
+	_, zombieXPBefore, _ := heroSess.Experience()
 	zombieID, err := srv1.SpawnMobInDimension(world.DimensionOverworld, 5.5, float64(surfaceY), 4.5, server.MobTypeZombie)
 	if err != nil {
 		t.Fatalf("SpawnMob(zombie): %v", err)
@@ -555,12 +556,14 @@ func TestE2EFullVanillaSurvivalLifecycle2612(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "Sharpness V sword kills Zombie", func() bool {
 		return srv1.Entities().Get(zombieID) == nil
 	})
-	if xp := totalOverworldXPOrbs(srv1); xp != 5 {
-		t.Fatalf("Zombie kill XP orb total = %d, want exact 1x (5)", xp)
+	_, zombieXPAfter, _ := heroSess.Experience()
+	if xp := (zombieXPAfter - zombieXPBefore) + totalOverworldXPOrbs(srv1); xp != 5 {
+		t.Fatalf("Zombie kill XP total (picked=%d + orbs=%d) = %d, want exact 1x (5)", zombieXPAfter-zombieXPBefore, totalOverworldXPOrbs(srv1), xp)
 	}
 
 	// 3b. Passive mob (Cow, 8.0 HP): Fire Aspect II drops minecraft:cooked_beef + exact 1x XP (2).
 	clearOverworldXPOrbs(srv1)
+	_, cowXPBefore, _ := heroSess.Experience()
 	cowID, err := srv1.SpawnMobInDimension(world.DimensionOverworld, 5.5, float64(surfaceY), 3.5, server.MobTypeCow)
 	if err != nil {
 		t.Fatalf("SpawnMob(cow): %v", err)
@@ -571,8 +574,9 @@ func TestE2EFullVanillaSurvivalLifecycle2612(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "Fire Aspect sword kills Cow", func() bool {
 		return srv1.Entities().Get(cowID) == nil
 	})
-	if xp := totalOverworldXPOrbs(srv1); xp != 2 {
-		t.Fatalf("Cow kill XP orb total = %d, want exact 1x (2)", xp)
+	_, cowXPAfter, _ := heroSess.Experience()
+	if xp := (cowXPAfter - cowXPBefore) + totalOverworldXPOrbs(srv1); xp != 2 {
+		t.Fatalf("Cow kill XP total (picked=%d + orbs=%d) = %d, want exact 1x (2)", cowXPAfter-cowXPBefore, totalOverworldXPOrbs(srv1), xp)
 	}
 	foundCookedBeef := false
 	for _, ent := range srv1.Entities().AppendAll(nil) {
