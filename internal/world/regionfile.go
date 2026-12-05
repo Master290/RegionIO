@@ -2,6 +2,7 @@ package world
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,16 +33,20 @@ const (
 // zeroSector supplies the zero padding that rounds a record up to a sector.
 var zeroSector [sectorSize]byte
 
+// zeroHeader supplies the initial zeroed 8 KiB header for new region files.
+var zeroHeader [headerSectors * sectorSize]byte
+
 // ErrChunkNotFound is returned when a chunk's offset is 0 (not stored) or the
 // region file does not exist.
 var ErrChunkNotFound = errors.New("world: chunk not found in region")
 
-// RegionFile is an open Anvil .mca file. It is safe for concurrent use: the
-// mutex serializes Read/Write since both move the file offset.
+// RegionFile is an open Anvil .mca file. It is safe for concurrent use:
+// ReadAt/WriteAt do not mutate the file offset, so an RWMutex lets concurrent
+// readers read and decompress in parallel while writes and Close stay exclusive.
 type RegionFile struct {
 	path       string
 	f          *os.File
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	offsets    [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
 	sectorRefs []uint16                // reference count per 4KiB sector; 0 = free
 }
@@ -68,13 +73,13 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 	totalSectors := headerSectors
 	if info.Size() < headerSectors*sectorSize {
 		// New/short file: write a zeroed header (two sectors).
-		if _, err := f.WriteAt(make([]byte, headerSectors*sectorSize), 0); err != nil {
+		if _, err := f.WriteAt(zeroHeader[:], 0); err != nil {
 			f.Close()
 			return nil, err
 		}
 	} else {
-		hdr := make([]byte, headerSectors*sectorSize)
-		if _, err := f.ReadAt(hdr, 0); err != nil {
+		var hdr [headerSectors * sectorSize]byte
+		if _, err := f.ReadAt(hdr[:], 0); err != nil {
 			f.Close()
 			return nil, err
 		}
@@ -99,56 +104,130 @@ func (r *RegionFile) ReadChunk(localX, localZ int) ([]byte, error) {
 		return nil, fmt.Errorf("world: local coordinates out of bounds")
 	}
 
-	// Only the file read needs the lock; inflating the payload does not touch
-	// the region, so concurrent readers decompress in parallel.
+	// Only the file read needs the read lock; inflating the payload does not
+	// touch the region, so concurrent readers read and decompress in parallel.
 	record := acquireCodecBuf()
 	defer releaseCodecBuf(record)
-	if err := r.readRecord(localX, localZ, record); err != nil {
+	payloadLen, err := r.readRecord(localX, localZ, record)
+	if err != nil {
 		return nil, err
 	}
-	raw := record.Bytes()
+	raw := record.Bytes()[4 : 4+payloadLen]
 	if raw[0] != compressionZlib {
 		return nil, fmt.Errorf("world: unsupported compression type %d", raw[0])
 	}
 	return zlibInflate(raw[1:])
 }
 
-// readRecord reads the on-disk record body (compression byte + compressed
-// payload) of a stored chunk into dst, which must be empty. It returns
-// ErrChunkNotFound for an absent chunk.
-func (r *RegionFile) readRecord(localX, localZ int, dst *bytes.Buffer) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// readChunkInto reads and inflates the chunk's NBT payload directly into dst
+// (which must be empty), avoiding the bytes.Clone copy ReadChunk makes for
+// external callers.
+func (r *RegionFile) readChunkInto(localX, localZ int, dst *bytes.Buffer) error {
+	if localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
+		return fmt.Errorf("world: local coordinates out of bounds")
+	}
+	record := acquireCodecBuf()
+	defer releaseCodecBuf(record)
+	payloadLen, err := r.readRecord(localX, localZ, record)
+	if err != nil {
+		return err
+	}
+	raw := record.Bytes()[4 : 4+payloadLen]
+	if raw[0] != compressionZlib {
+		return fmt.Errorf("world: unsupported compression type %d", raw[0])
+	}
+	return zlibInflateInto(dst, raw[1:])
+}
 
+// zlibInflateInto decompresses a zlib stream directly into dst using the shared
+// zlibReaderPool from compress.go. On error the reader is dropped rather than
+// returned to the pool.
+func zlibInflateInto(dst *bytes.Buffer, src []byte) error {
+	p, _ := zlibReaderPool.Get().(*pooledZlibReader)
+	if p == nil {
+		p = &pooledZlibReader{}
+		p.br.Reset(src)
+		zr, err := zlib.NewReader(&p.br)
+		if err != nil {
+			return err
+		}
+		p.zr = zr
+	} else {
+		p.br.Reset(src)
+		if err := p.zr.(zlib.Resetter).Reset(&p.br, nil); err != nil {
+			return err
+		}
+	}
+
+	// Pre-size dst for typical NBT expansion without exceeding the pool cap.
+	wantCap := len(src) * 6
+	if wantCap < 64*1024 {
+		wantCap = 64 * 1024
+	}
+	if wantCap > maxPooledCodecBufCap {
+		wantCap = maxPooledCodecBufCap
+	}
+	dst.Grow(wantCap)
+	if _, err := dst.ReadFrom(p.zr); err != nil {
+		_ = p.zr.Close()
+		return err
+	}
+	if err := p.zr.Close(); err != nil {
+		return err
+	}
+	p.br.Reset(nil)
+	zlibReaderPool.Put(p)
+	return nil
+}
+
+// readRecord reads the on-disk record (4-byte length prefix + compression byte
+// + compressed payload) of a stored chunk into dst, which must be empty, in a
+// single ReadAt syscall. It returns the payload length (compression byte +
+// compressed data) or ErrChunkNotFound for an absent chunk.
+func (r *RegionFile) readRecord(localX, localZ int, dst *bytes.Buffer) (int, error) {
+	r.mu.RLock()
 	loc := r.offsets[locationIndex(localX, localZ)]
 	if loc == 0 {
-		return ErrChunkNotFound
+		r.mu.RUnlock()
+		return 0, ErrChunkNotFound
 	}
 	sectorOffset := int(loc >> 8)
 	sectorCount := int(loc & 0xFF)
-	if sectorOffset < headerSectors {
-		return fmt.Errorf("world: invalid sector offset %d", sectorOffset)
+	if sectorOffset < headerSectors || sectorCount == 0 {
+		r.mu.RUnlock()
+		return 0, fmt.Errorf("world: invalid sector offset %d", sectorOffset)
 	}
 
-	// 4-byte length then payload (compression byte + compressed data).
-	var lenBuf [4]byte
-	if _, err := r.f.ReadAt(lenBuf[:], int64(sectorOffset)*sectorSize); err != nil {
-		return err
+	readSize := sectorCount * sectorSize
+	dst.Grow(readSize)
+	buf := dst.AvailableBuffer()[:readSize]
+	n, err := r.f.ReadAt(buf, int64(sectorOffset)*sectorSize)
+	r.mu.RUnlock()
+
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, err
 	}
-	length := int(binary.BigEndian.Uint32(lenBuf[:]))
+	if n < 4 {
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+	length := int(binary.BigEndian.Uint32(buf[:4]))
 	// length covers compression-type byte + compressed payload, and must fit
 	// within the allocated sectors (minus the 4 length bytes).
-	maxLen := sectorCount*sectorSize - 4
+	maxLen := readSize - 4
 	if length <= 0 || length > maxLen {
-		return fmt.Errorf("world: chunk length %d out of range (max %d)", length, maxLen)
+		return 0, fmt.Errorf("world: chunk length %d out of range (max %d)", length, maxLen)
 	}
-	dst.Grow(length)
-	raw := dst.AvailableBuffer()[:length]
-	if _, err := r.f.ReadAt(raw, int64(sectorOffset)*sectorSize+4); err != nil {
-		return err
+	if n < 4+length {
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.ErrUnexpectedEOF
 	}
-	dst.Write(raw)
-	return nil
+	dst.Write(buf[:4+length])
+	return length, nil
 }
 
 // WriteChunk stores the NBT payload for the chunk, allocating (or reusing)
@@ -161,7 +240,9 @@ func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 	// compression byte, zlib stream, then zero padding to a sector boundary.
 	rec := acquireCodecBuf()
 	defer releaseCodecBuf(rec)
-	rec.Write([]byte{0, 0, 0, 0, compressionZlib})
+	var hdr [5]byte
+	hdr[4] = compressionZlib
+	rec.Write(hdr[:])
 	if err := zlibDeflateInto(rec, nbt); err != nil {
 		return err
 	}
@@ -331,13 +412,13 @@ func (r *RegionFile) releaseLocationLocked(loc uint32) {
 // writeTablesLocked writes the offset + timestamp tables back to the header.
 // Caller holds r.mu.
 func (r *RegionFile) writeTablesLocked() error {
-	hdr := make([]byte, headerSectors*sectorSize)
+	var hdr [headerSectors * sectorSize]byte
 	for i, loc := range r.offsets {
 		binary.BigEndian.PutUint32(hdr[i*4:], loc)
 	}
 	// Timestamps: leave as zero (we don't track per-chunk save time precisely;
 	// the field is informational and vanilla tolerates 0).
-	if _, err := r.f.WriteAt(hdr, 0); err != nil {
+	if _, err := r.f.WriteAt(hdr[:], 0); err != nil {
 		return err
 	}
 	return nil

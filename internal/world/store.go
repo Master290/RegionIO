@@ -1,12 +1,15 @@
 package world
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/nbt"
 	"regionio/internal/registry"
@@ -108,17 +111,27 @@ const minYSection = -4
 // layer reads as a self-contained unit.
 func mkdirAll(path string) error { return os.MkdirAll(path, 0o755) }
 
-// biomeNameByID resolves a numeric biome ID back to its registry name. Returns
-// "minecraft:plains" as a safe fallback for unknown IDs.
-func biomeNameByID(id uint16) string {
+// initBiomeNames initializes biomeNames and biomeIDByNameMap once from the
+// immutable synced biome registry.
+func initBiomeNames() {
 	biomeNamesOnce.Do(func() {
 		for _, reg := range registry.Synced() {
 			if reg.Name == "minecraft:worldgen/biome" {
 				biomeNames = reg.Entries
+				biomeIDByNameMap = make(map[string]uint16, len(reg.Entries))
+				for i, name := range reg.Entries {
+					biomeIDByNameMap[name] = uint16(i)
+				}
 				break
 			}
 		}
 	})
+}
+
+// biomeNameByID resolves a numeric biome ID back to its registry name. Returns
+// "minecraft:plains" as a safe fallback for unknown IDs.
+func biomeNameByID(id uint16) string {
+	initBiomeNames()
 	if int(id) < len(biomeNames) {
 		return biomeNames[id]
 	}
@@ -131,12 +144,16 @@ var (
 	// registry is immutable after init, and this runs per palette entry on every
 	// chunk save and per biome probe throughout worldgen.
 	biomeNames []string
+	// biomeIDByNameMap is the direct reverse index of biomeNames for O(1)
+	// zero-alloc byte-slice lookups during chunk decoding.
+	biomeIDByNameMap map[string]uint16
 )
 
 // biomeIDByName is the reverse of biomeNameByID for decoding on-disk chunk NBT.
 func biomeIDByName(name string) uint16 {
-	if id := registry.Index("minecraft:worldgen/biome", name); id >= 0 {
-		return uint16(id)
+	initBiomeNames()
+	if id, ok := biomeIDByNameMap[name]; ok {
+		return id
 	}
 	return BiomePlains
 }
@@ -144,7 +161,7 @@ func biomeIDByName(name string) uint16 {
 // Store reads and writes chunks under a world directory's region/ folder.
 type Store struct {
 	dir           string
-	mu            sync.Mutex
+	mu            sync.RWMutex
 	regions       map[[2]int]*RegionFile
 	entityRegions map[[2]int]*RegionFile
 
@@ -288,9 +305,9 @@ func writeWorldMetadata(dir string, meta worldMetadata) error {
 func (s *Store) regionFor(cx, cz int32) (*RegionFile, error) {
 	rx, rz, _, _ := regionIndex(cx, cz)
 	key := [2]int{rx, rz}
-	s.mu.Lock()
+	s.mu.RLock()
 	rf, ok := s.regions[key]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if ok {
 		return rf, nil
 	}
@@ -312,24 +329,32 @@ func (s *Store) regionFor(cx, cz int32) (*RegionFile, error) {
 
 // entityRegionFor returns the cached Anvil entity RegionFile (`entities/r.<rx>.<rz>.mca`)
 // for chunk (cx, cz). When create is false and the entity region file does not exist on
-// disk, (nil, nil) is returned without creating an empty `entities/` directory.
+// disk, (nil, nil) is returned without creating an empty `entities/` directory, and the
+// absence is cached so repeated loads/saves in the same region skip os.Stat.
 func (s *Store) entityRegionFor(cx, cz int32, create bool) (*RegionFile, error) {
 	rx, rz, _, _ := regionIndex(cx, cz)
 	key := [2]int{rx, rz}
-	s.mu.Lock()
-	if s.entityRegions == nil {
-		s.entityRegions = make(map[[2]int]*RegionFile)
-	}
+	s.mu.RLock()
 	rf, ok := s.entityRegions[key]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if ok {
-		return rf, nil
+		if rf != nil || !create {
+			return rf, nil
+		}
 	}
 	entitiesDir := filepath.Join(s.dir, "entities")
 	if !create {
 		entPath := filepath.Join(entitiesDir, fmt.Sprintf("r.%d.%d.mca", rx, rz))
 		if _, err := os.Stat(entPath); err != nil {
 			if os.IsNotExist(err) {
+				s.mu.Lock()
+				if s.entityRegions == nil {
+					s.entityRegions = make(map[[2]int]*RegionFile)
+				}
+				if _, exists := s.entityRegions[key]; !exists {
+					s.entityRegions[key] = nil
+				}
+				s.mu.Unlock()
 				return nil, nil
 			}
 			return nil, err
@@ -340,7 +365,10 @@ func (s *Store) entityRegionFor(cx, cz int32, create bool) (*RegionFile, error) 
 		return nil, err
 	}
 	s.mu.Lock()
-	if existing, dup := s.entityRegions[key]; dup {
+	if s.entityRegions == nil {
+		s.entityRegions = make(map[[2]int]*RegionFile)
+	}
+	if existing, dup := s.entityRegions[key]; dup && existing != nil {
 		rf.Close()
 		rf = existing
 	} else {
@@ -373,11 +401,12 @@ func (s *Store) LoadVanillaHeightmaps(cx, cz int32) ([3][256]int16, error) {
 	if err != nil {
 		return out, err
 	}
-	raw, err := rf.ReadChunk(lx, lz)
-	if err != nil {
+	rawBuf := acquireCodecBuf()
+	defer releaseCodecBuf(rawBuf)
+	if err := rf.readChunkInto(lx, lz, rawBuf); err != nil {
 		return out, err
 	}
-	_, tag, err := nbt.UnmarshalNamed(raw)
+	_, tag, err := nbt.UnmarshalNamed(rawBuf.Bytes())
 	if err != nil {
 		return out, err
 	}
@@ -425,13 +454,16 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 	if err != nil {
 		return nil, err
 	}
-	raw, err := rf.ReadChunk(lx, lz)
+	rawBuf := acquireCodecBuf()
+	defer releaseCodecBuf(rawBuf)
+	err = rf.readChunkInto(lx, lz, rawBuf)
 	if errors.Is(err, ErrChunkNotFound) && s.fallbackDir != "" {
 		fbDir := filepath.Join(s.fallbackDir, "region")
 		fbPath := filepath.Join(fbDir, fmt.Sprintf("r.%d.%d.mca", rx, rz))
 		if _, statErr := os.Stat(fbPath); statErr == nil {
 			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
-				raw, err = fbRF.ReadChunk(lx, lz)
+				rawBuf.Reset()
+				err = fbRF.readChunkInto(lx, lz, rawBuf)
 				fbRF.Close()
 			}
 		}
@@ -439,15 +471,19 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 	if err != nil {
 		return nil, err
 	}
-	_, tag, err := nbt.UnmarshalNamed(raw)
-	if err != nil {
-		return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", cx, cz, err)
+	raw := rawBuf.Bytes()
+	ch, err := decodeChunkNBTBytes(raw, rx, rz, lx, lz, requireGeneratorVersion)
+	if errors.Is(err, errFallbackToTree) {
+		_, tag, decErr := nbt.UnmarshalNamed(raw)
+		if decErr != nil {
+			return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", cx, cz, decErr)
+		}
+		root, ok := tag.(*nbt.Compound)
+		if !ok {
+			return nil, fmt.Errorf("world: chunk (%d,%d) root is not a compound", cx, cz)
+		}
+		ch, err = nbtToChunkVersioned(root, rx, rz, lx, lz, requireGeneratorVersion)
 	}
-	root, ok := tag.(*nbt.Compound)
-	if !ok {
-		return nil, fmt.Errorf("world: chunk (%d,%d) root is not a compound", cx, cz)
-	}
-	ch, err := nbtToChunkVersioned(root, rx, rz, lx, lz, requireGeneratorVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -460,8 +496,9 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 		ch.noSkylight = !s.dimType.HasSkylight
 	}
 	if entRF, entErr := s.entityRegionFor(cx, cz, false); entErr == nil && entRF != nil {
-		if entRaw, readErr := entRF.ReadChunk(lx, lz); readErr == nil {
-			if _, entTag, decErr := nbt.UnmarshalNamed(entRaw); decErr == nil {
+		entBuf := acquireCodecBuf()
+		if readErr := entRF.readChunkInto(lx, lz, entBuf); readErr == nil {
+			if _, entTag, decErr := nbt.UnmarshalNamed(entBuf.Bytes()); decErr == nil {
 				if entRoot, ok := entTag.(*nbt.Compound); ok && entRoot != nil {
 					if listTag, hasList := entRoot.Get("Entities"); hasList {
 						if list, ok := listTag.(nbt.List); ok {
@@ -471,44 +508,67 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 				}
 			}
 		}
+		releaseCodecBuf(entBuf)
 	}
 	return ch, nil
 }
 
 // SaveChunk encodes the chunk and writes it to its region file.
 func (s *Store) SaveChunk(c *Chunk) error {
-	snapshot, _ := c.snapshot()
-	return s.saveSnapshot(snapshot)
+	bp := acquireChunkEncodeBuf()
+	defer releaseChunkEncodeBuf(bp)
+
+	c.mu.RLock()
+	cx, cz := c.X, c.Z
+	raw := appendChunkNBT((*bp)[:0], c)
+	var falling []FallingBlockEntitySnapshot
+	if len(c.persistedFallingBlocks) > 0 {
+		falling = make([]FallingBlockEntitySnapshot, len(c.persistedFallingBlocks))
+		for i, fb := range c.persistedFallingBlocks {
+			falling[i] = fb.clone()
+		}
+	}
+	c.mu.RUnlock()
+
+	*bp = raw
+	return s.writeEncodedChunk(cx, cz, raw, falling)
 }
 
 // saveSnapshot writes a detached chunk snapshot without copying it again.
 func (s *Store) saveSnapshot(c *Chunk) error {
-	rf, err := s.regionFor(c.X, c.Z)
+	bp := acquireChunkEncodeBuf()
+	defer releaseChunkEncodeBuf(bp)
+
+	raw := appendChunkNBT((*bp)[:0], c)
+	*bp = raw
+	return s.writeEncodedChunk(c.X, c.Z, raw, c.persistedFallingBlocks)
+}
+
+func (s *Store) writeEncodedChunk(cx, cz int32, raw []byte, falling []FallingBlockEntitySnapshot) error {
+	rf, err := s.regionFor(cx, cz)
 	if err != nil {
 		return err
 	}
-	// c is a detached snapshot marshaled immediately, so its light arrays can
-	// be referenced instead of copied.
-	raw := nbt.MarshalNamed("", chunkToNBTAliased(c))
-	_, _, lx, lz := regionIndex(c.X, c.Z)
+	_, _, lx, lz := regionIndex(cx, cz)
 	if err := rf.WriteChunk(lx, lz, raw); err != nil {
 		return err
 	}
-	return s.saveChunkEntitiesSnapshot(c, lx, lz)
+	return s.saveChunkEntities(cx, cz, lx, lz, falling)
 }
 
-func (s *Store) saveChunkEntitiesSnapshot(c *Chunk, lx, lz int) error {
-	hasFalling := len(c.persistedFallingBlocks) > 0
-	entRF, err := s.entityRegionFor(c.X, c.Z, hasFalling)
+func (s *Store) saveChunkEntities(cx, cz int32, lx, lz int, falling []FallingBlockEntitySnapshot) error {
+	hasFalling := len(falling) > 0
+	entRF, err := s.entityRegionFor(cx, cz, hasFalling)
 	if err != nil || entRF == nil {
 		return err
 	}
 
 	var preserved []nbt.Tag
 	hadStoredChunk := false
-	if existingRaw, readErr := entRF.ReadChunk(lx, lz); readErr == nil {
+	entBuf := acquireCodecBuf()
+	if readErr := entRF.readChunkInto(lx, lz, entBuf); readErr == nil {
 		hadStoredChunk = true
-		if _, entTag, decErr := nbt.UnmarshalNamed(existingRaw); decErr == nil {
+		if _, entTag, decErr := nbt.UnmarshalNamed(entBuf.Bytes()); decErr == nil {
 			if entRoot, ok := entTag.(*nbt.Compound); ok && entRoot != nil {
 				if listTag, hasList := entRoot.Get("Entities"); hasList {
 					if list, ok := listTag.(nbt.List); ok {
@@ -526,13 +586,14 @@ func (s *Store) saveChunkEntitiesSnapshot(c *Chunk, lx, lz int) error {
 			}
 		}
 	}
+	releaseCodecBuf(entBuf)
 	if !hasFalling && !hadStoredChunk {
 		return nil
 	}
 
-	allElems := make([]nbt.Tag, 0, len(preserved)+len(c.persistedFallingBlocks))
+	allElems := make([]nbt.Tag, 0, len(preserved)+len(falling))
 	allElems = append(allElems, preserved...)
-	for _, fb := range c.persistedFallingBlocks {
+	for _, fb := range falling {
 		allElems = append(allElems, EncodeFallingBlockEntityNBT(fb))
 	}
 	elemID := byte(nbt.TagEnd)
@@ -541,7 +602,7 @@ func (s *Store) saveChunkEntitiesSnapshot(c *Chunk, lx, lz int) error {
 	}
 	entRoot := nbt.NewCompound().
 		Set("DataVersion", nbt.Int(dataVersion26)).
-		Set("Position", nbt.IntArray{c.X, c.Z}).
+		Set("Position", nbt.IntArray{cx, cz}).
 		Set("Entities", nbt.List{ElemID: elemID, Elems: allElems})
 	return entRF.WriteChunk(lx, lz, nbt.MarshalNamed("", entRoot))
 }
@@ -555,12 +616,18 @@ func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, rf := range s.regions {
+		if rf == nil {
+			continue
+		}
 		if err := rf.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	s.regions = nil
 	for _, rf := range s.entityRegions {
+		if rf == nil {
+			continue
+		}
 		if err := rf.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -636,9 +703,7 @@ func buildChunkNBT(c *Chunk, aliasLight bool) *nbt.Compound {
 }
 
 // sectionEncoder holds the reusable working state for turning sections into
-// NBT: palette discovery tables (so no per-section map or slice is allocated)
-// and a per-chunk cache of palette entry compounds, since neighbouring
-// sections overwhelmingly share their block states.
+// NBT: palette discovery tables (so no per-section map or slice is allocated).
 //
 // blockIdx maps any uint16 block-state ID to (paletteIndex + 1), 0 meaning not
 // yet seen in the current section. Only the entries recorded in
@@ -649,34 +714,78 @@ type sectionEncoder struct {
 	palette  [sectionVol]uint16
 	mapped   [sectionVol]uint16
 
-	// entries caches blockPaletteEntry compounds for the chunk being encoded.
-	// The compounds are shared between sections of one tree and are read-only
-	// once built; the tree is only ever marshaled.
-	entries    map[uint16]*nbt.Compound
 	aliasLight bool
 }
 
-var sectionEncoderPool = sync.Pool{New: func() any {
-	return &sectionEncoder{entries: make(map[uint16]*nbt.Compound, 64)}
-}}
+var (
+	sectionEncoderPool = sync.Pool{New: func() any {
+		return &sectionEncoder{}
+	}}
+
+	// chunkEncodeBufPool holds reusable []byte buffers for direct binary NBT
+	// chunk encoding in Store.SaveChunk / saveSnapshot. Buffers exceeding
+	// maxPooledCodecBufCap are dropped on release so huge dense chunks do not
+	// pin memory.
+	chunkEncodeBufPool = sync.Pool{New: func() any {
+		b := make([]byte, 0, 64*1024)
+		return &b
+	}}
+
+	// paletteEntryCompoundCache caches immutable blockPaletteEntry compounds by
+	// block-state ID across chunkToNBT / sectionToNBT calls.
+	paletteEntryCompoundCache [totalBlockStates]atomic.Pointer[nbt.Compound]
+
+	// paletteEntryBytesCache caches pre-encoded binary NBT compound payloads
+	// (without leading TagCompound byte) for each block-state ID, used by the
+	// direct binary chunk encoder.
+	paletteEntryBytesCache [totalBlockStates]atomic.Pointer[[]byte]
+)
 
 func acquireSectionEncoder() *sectionEncoder { return sectionEncoderPool.Get().(*sectionEncoder) }
 
 // release clears per-chunk state and returns the encoder to the pool.
 func (e *sectionEncoder) release() {
-	clear(e.entries)
 	e.aliasLight = false
 	sectionEncoderPool.Put(e)
 }
 
-// paletteEntry returns the (cached) block palette compound for id.
-func (e *sectionEncoder) paletteEntry(id uint16) *nbt.Compound {
-	if entry, ok := e.entries[id]; ok {
-		return entry
+func acquireChunkEncodeBuf() *[]byte { return chunkEncodeBufPool.Get().(*[]byte) }
+
+func releaseChunkEncodeBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledCodecBufCap {
+		return
 	}
-	entry := blockPaletteEntry(id)
-	e.entries[id] = entry
-	return entry
+	*bp = (*bp)[:0]
+	chunkEncodeBufPool.Put(bp)
+}
+
+// paletteEntry returns the cached read-only block palette compound for id.
+func (e *sectionEncoder) paletteEntry(id uint16) *nbt.Compound {
+	if int(id) < len(paletteEntryCompoundCache) {
+		if cached := paletteEntryCompoundCache[id].Load(); cached != nil {
+			return cached
+		}
+		entry := blockPaletteEntry(id)
+		paletteEntryCompoundCache[id].CompareAndSwap(nil, entry)
+		return paletteEntryCompoundCache[id].Load()
+	}
+	return blockPaletteEntry(id)
+}
+
+// blockPaletteEntryBytes returns the cached binary NBT compound payload
+// (entries + TagEnd, without the leading TagCompound byte) for block-state id,
+// matching nbt.Marshal(blockPaletteEntry(id))[1:] bit-for-bit.
+func blockPaletteEntryBytes(id uint16) []byte {
+	if int(id) < len(paletteEntryBytesCache) {
+		if cached := paletteEntryBytesCache[id].Load(); cached != nil {
+			return *cached
+		}
+		raw := nbt.Marshal(blockPaletteEntry(id))
+		payload := raw[1:]
+		paletteEntryBytesCache[id].CompareAndSwap(nil, &payload)
+		return *paletteEntryBytesCache[id].Load()
+	}
+	return nbt.Marshal(blockPaletteEntry(id))[1:]
 }
 
 // sectionToNBT builds one section compound: Y + block_states + biomes. Palettes
@@ -892,18 +1001,473 @@ func packMapped(indices []uint16, bits int) nbt.LongArray {
 		return nil
 	}
 	perLong := 64 / bits
-	longs := make(nbt.LongArray, (len(indices)+perLong-1)/perLong)
+	numLongs := (len(indices) + perLong - 1) / perLong
+	longs := make(nbt.LongArray, numLongs)
+	switch bits {
+	case 4:
+		full := len(indices) / 16
+		for l := 0; l < full; l++ {
+			m := indices[l*16 : l*16+16 : l*16+16]
+			longs[l] = int64(uint64(m[0]) | uint64(m[1])<<4 | uint64(m[2])<<8 | uint64(m[3])<<12 |
+				uint64(m[4])<<16 | uint64(m[5])<<20 | uint64(m[6])<<24 | uint64(m[7])<<28 |
+				uint64(m[8])<<32 | uint64(m[9])<<36 | uint64(m[10])<<40 | uint64(m[11])<<44 |
+				uint64(m[12])<<48 | uint64(m[13])<<52 | uint64(m[14])<<56 | uint64(m[15])<<60)
+		}
+		if i := full * 16; i < len(indices) {
+			var word uint64
+			for shift := uint(0); i < len(indices); i, shift = i+1, shift+4 {
+				word |= uint64(indices[i]) << shift
+			}
+			longs[full] = int64(word)
+		}
+		return longs
+	case 5:
+		full := len(indices) / 12
+		for l := 0; l < full; l++ {
+			m := indices[l*12 : l*12+12 : l*12+12]
+			longs[l] = int64(uint64(m[0]) | uint64(m[1])<<5 | uint64(m[2])<<10 | uint64(m[3])<<15 |
+				uint64(m[4])<<20 | uint64(m[5])<<25 | uint64(m[6])<<30 | uint64(m[7])<<35 |
+				uint64(m[8])<<40 | uint64(m[9])<<45 | uint64(m[10])<<50 | uint64(m[11])<<55)
+		}
+		if i := full * 12; i < len(indices) {
+			var word uint64
+			for shift := uint(0); i < len(indices); i, shift = i+1, shift+5 {
+				word |= uint64(indices[i]) << shift
+			}
+			longs[full] = int64(word)
+		}
+		return longs
+	case 6:
+		full := len(indices) / 10
+		for l := 0; l < full; l++ {
+			m := indices[l*10 : l*10+10 : l*10+10]
+			longs[l] = int64(uint64(m[0]) | uint64(m[1])<<6 | uint64(m[2])<<12 | uint64(m[3])<<18 |
+				uint64(m[4])<<24 | uint64(m[5])<<30 | uint64(m[6])<<36 | uint64(m[7])<<42 |
+				uint64(m[8])<<48 | uint64(m[9])<<54)
+		}
+		if i := full * 10; i < len(indices) {
+			var word uint64
+			for shift := uint(0); i < len(indices); i, shift = i+1, shift+6 {
+				word |= uint64(indices[i]) << shift
+			}
+			longs[full] = int64(word)
+		}
+		return longs
+	}
 	i := 0
+	uBits := uint(bits)
 	for l := range longs {
 		var word uint64
 		shift := uint(0)
 		for end := min(i+perLong, len(indices)); i < end; i++ {
 			word |= uint64(indices[i]) << shift
-			shift += uint(bits)
+			shift += uBits
 		}
 		longs[l] = int64(word)
 	}
 	return longs
+}
+
+// ---------------------------------------------------------------------------
+// Direct binary NBT chunk encoder
+//
+// appendChunkNBT emits the exact same named-NBT byte sequence as
+// nbt.MarshalNamed("", buildChunkNBT(c, true)) without allocating intermediate
+// *nbt.Compound, nbt.List, or nbt.LongArray trees.
+// ---------------------------------------------------------------------------
+
+// Pre-encoded static NBT fragments for fixed keys and empty optional containers.
+var (
+	nbtRootPrefix = func() []byte {
+		// TagCompound + root name ""
+		// TagInt "DataVersion" = dataVersion26
+		// TagInt "RegionIOGeneratorVersion" = generatorVersion
+		var b []byte
+		b = append(b, nbt.TagCompound, 0, 0)
+		b = appendNBTIntTag(b, "DataVersion", dataVersion26)
+		b = appendNBTIntTag(b, generatorVersionTag, generatorVersion)
+		return b
+	}()
+	nbtStatusAndTimes = func() []byte {
+		var b []byte
+		b = appendNBTStringTag(b, "Status", "minecraft:full")
+		b = appendNBTLongTag(b, "LastUpdate", 0)
+		b = appendNBTLongTag(b, "InhabitedTime", 0)
+		return b
+	}()
+	nbtIsLightOnTag       = appendNBTByteTag(nil, "isLightOn", 1)
+	nbtEmptyBlockEntities = appendNBTEmptyListTag(nil, "block_entities")
+	nbtEmptyStructures    = func() []byte {
+		var b []byte
+		b = appendNBTTagHeader(b, nbt.TagCompound, "structures")
+		b = appendNBTTagHeader(b, nbt.TagCompound, "starts")
+		b = append(b, nbt.TagEnd)
+		b = appendNBTTagHeader(b, nbt.TagCompound, "References")
+		b = append(b, nbt.TagEnd)
+		b = append(b, nbt.TagEnd)
+		return b
+	}()
+	nbtEmptyBlockAndFluidTicks = func() []byte {
+		var b []byte
+		b = appendNBTEmptyListTag(b, "block_ticks")
+		b = appendNBTEmptyListTag(b, "fluid_ticks")
+		return b
+	}()
+	nbtKeyXPos           = appendNBTTagHeader(nil, nbt.TagInt, "xPos")
+	nbtKeyZPos           = appendNBTTagHeader(nil, nbt.TagInt, "zPos")
+	nbtKeyYPos           = appendNBTTagHeader(nil, nbt.TagInt, "yPos")
+	nbtKeySections       = appendNBTTagHeader(nil, nbt.TagList, "sections")
+	nbtKeySectionY       = appendNBTTagHeader(nil, nbt.TagByte, "Y")
+	nbtKeyBlockStates    = appendNBTTagHeader(nil, nbt.TagCompound, "block_states")
+	nbtKeyPalette        = appendNBTTagHeader(nil, nbt.TagList, "palette")
+	nbtKeyData           = appendNBTTagHeader(nil, nbt.TagLongArray, "data")
+	nbtKeyBiomes         = appendNBTTagHeader(nil, nbt.TagCompound, "biomes")
+	nbtKeySkyLight       = appendNBTTagHeader(nil, nbt.TagByteArray, "SkyLight")
+	nbtKeyBlockLight     = appendNBTTagHeader(nil, nbt.TagByteArray, "BlockLight")
+	nbtKeyHeightmaps     = appendNBTTagHeader(nil, nbt.TagCompound, "Heightmaps")
+	nbtKeyWorldSurface   = appendNBTTagHeader(nil, nbt.TagLongArray, "WORLD_SURFACE")
+	nbtKeyMotionBlocking = appendNBTTagHeader(nil, nbt.TagLongArray, "MOTION_BLOCKING")
+	nbtKeyMotionNoLeaves = appendNBTTagHeader(nil, nbt.TagLongArray, "MOTION_BLOCKING_NO_LEAVES")
+	nbtKeyBlockEntities  = appendNBTTagHeader(nil, nbt.TagList, "block_entities")
+	nbtKeyStructures     = appendNBTTagHeader(nil, nbt.TagCompound, "structures")
+	nbtKeyBlockTicks     = appendNBTTagHeader(nil, nbt.TagList, "block_ticks")
+	nbtKeyFluidTicks     = appendNBTTagHeader(nil, nbt.TagList, "fluid_ticks")
+)
+
+func appendNBTTagHeader(dst []byte, tagID byte, key string) []byte {
+	dst = append(dst, tagID)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(key)))
+	return append(dst, key...)
+}
+
+func appendNBTByteTag(dst []byte, key string, v int8) []byte {
+	dst = appendNBTTagHeader(dst, nbt.TagByte, key)
+	return append(dst, byte(v))
+}
+
+func appendNBTIntTag(dst []byte, key string, v int32) []byte {
+	dst = appendNBTTagHeader(dst, nbt.TagInt, key)
+	return binary.BigEndian.AppendUint32(dst, uint32(v))
+}
+
+func appendNBTLongTag(dst []byte, key string, v int64) []byte {
+	dst = appendNBTTagHeader(dst, nbt.TagLong, key)
+	return binary.BigEndian.AppendUint64(dst, uint64(v))
+}
+
+func appendNBTStringTag(dst []byte, key, val string) []byte {
+	dst = appendNBTTagHeader(dst, nbt.TagString, key)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(val)))
+	return append(dst, val...)
+}
+
+func appendNBTEmptyListTag(dst []byte, key string) []byte {
+	dst = appendNBTTagHeader(dst, nbt.TagList, key)
+	return append(dst, nbt.TagEnd, 0, 0, 0, 0)
+}
+
+func appendChunkNBT(dst []byte, c *Chunk) []byte {
+	startSec, endSec := c.sectionBounds()
+	yPos := int32(startSec + minYSection)
+	numSecs := max(endSec-startSec, 0)
+
+	dst = append(dst, nbtRootPrefix...)
+	dst = append(dst, nbtKeyXPos...)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(c.X))
+	dst = append(dst, nbtKeyZPos...)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(c.Z))
+	dst = append(dst, nbtKeyYPos...)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(yPos))
+	dst = append(dst, nbtStatusAndTimes...)
+	if c.lightReady {
+		dst = append(dst, nbtIsLightOnTag...)
+	}
+
+	// sections list
+	dst = append(dst, nbtKeySections...)
+	if numSecs == 0 {
+		dst = append(dst, nbt.TagEnd, 0, 0, 0, 0)
+	} else {
+		dst = append(dst, nbt.TagCompound)
+		dst = binary.BigEndian.AppendUint32(dst, uint32(numSecs))
+		enc := acquireSectionEncoder()
+		for si := startSec; si < endSec; si++ {
+			dst = enc.appendSectionNBT(dst, c, si)
+		}
+		enc.release()
+	}
+
+	// Heightmaps
+	surface, motion, motionNoLeaves := c.heightmaps()
+	dst = append(dst, nbtKeyHeightmaps...)
+	dst = append(dst, nbtKeyWorldSurface...)
+	dst = appendHeightmapLongsBE(dst, &surface)
+	dst = append(dst, nbtKeyMotionBlocking...)
+	dst = appendHeightmapLongsBE(dst, &motion)
+	dst = append(dst, nbtKeyMotionNoLeaves...)
+	dst = appendHeightmapLongsBE(dst, &motionNoLeaves)
+	dst = append(dst, nbt.TagEnd)
+
+	// block_entities
+	if len(c.blockEntities) == 0 && len(c.rawBlockEntities) == 0 {
+		dst = append(dst, nbtEmptyBlockEntities...)
+	} else {
+		dst = append(dst, nbtKeyBlockEntities...)
+		dst = append(dst, nbt.Marshal(structureBlockEntitiesToNBT(c))[1:]...)
+	}
+
+	// structures
+	if len(c.structureStarts) == 0 && len(c.structureRefs) == 0 {
+		dst = append(dst, nbtEmptyStructures...)
+	} else {
+		dst = append(dst, nbtKeyStructures...)
+		dst = append(dst, nbt.Marshal(structuresToNBT(c))[1:]...)
+	}
+
+	// block_ticks & fluid_ticks
+	if len(c.persistedTicks) == 0 {
+		dst = append(dst, nbtEmptyBlockAndFluidTicks...)
+	} else {
+		var blockTickEntries, fluidTickEntries []ScheduledBlockTickEntry
+		for _, e := range c.persistedTicks {
+			if e.Kind == UpdateFluid {
+				fluidTickEntries = append(fluidTickEntries, e)
+			} else {
+				blockTickEntries = append(blockTickEntries, e)
+			}
+		}
+		dst = append(dst, nbtKeyBlockTicks...)
+		dst = append(dst, nbt.Marshal(EncodeScheduledBlockTicksNBT(blockTickEntries))[1:]...)
+		dst = append(dst, nbtKeyFluidTicks...)
+		dst = append(dst, nbt.Marshal(EncodeScheduledBlockTicksNBT(fluidTickEntries))[1:]...)
+	}
+
+	return append(dst, nbt.TagEnd)
+}
+
+func (e *sectionEncoder) appendSectionNBT(dst []byte, c *Chunk, si int) []byte {
+	yIdx := int32(si + minYSection)
+	dst = append(dst, nbtKeySectionY...)
+	dst = append(dst, byte(int8(yIdx)))
+
+	// block_states
+	dst = append(dst, nbtKeyBlockStates...)
+	dst = e.appendBlockStatesNBT(dst, c.sections[si])
+	dst = append(dst, nbt.TagEnd)
+
+	// biomes
+	dst = append(dst, nbtKeyBiomes...)
+	dst = e.appendBiomesNBT(dst, c, si)
+	dst = append(dst, nbt.TagEnd)
+
+	if c.lightReady {
+		if sky := c.skyLight[si]; sky != nil {
+			dst = append(dst, nbtKeySkyLight...)
+			dst = binary.BigEndian.AppendUint32(dst, 2048)
+			dst = append(dst, sky[:]...)
+		}
+		if block := c.blockLight[si]; block != nil {
+			dst = append(dst, nbtKeyBlockLight...)
+			dst = binary.BigEndian.AppendUint32(dst, 2048)
+			dst = append(dst, block[:]...)
+		}
+	}
+	return append(dst, nbt.TagEnd)
+}
+
+func (e *sectionEncoder) appendBlockStatesNBT(dst []byte, s *[sectionVol]uint16) []byte {
+	dst = append(dst, nbtKeyPalette...)
+	dst = append(dst, nbt.TagCompound)
+	if s == nil {
+		dst = binary.BigEndian.AppendUint32(dst, 1)
+		return append(dst, blockPaletteEntryBytes(StateAir)...)
+	}
+
+	first := s[0]
+	e.palette[0] = first
+	e.blockIdx[first] = 1
+	paletteLen := 1
+	lastV := first
+	var lastIdx uint16
+	for i := range s {
+		v := s[i]
+		if v != lastV {
+			lastV = v
+			slot := e.blockIdx[v]
+			if slot == 0 {
+				e.palette[paletteLen] = v
+				paletteLen++
+				slot = uint16(paletteLen)
+				e.blockIdx[v] = slot
+			}
+			lastIdx = slot - 1
+		}
+		e.mapped[i] = lastIdx
+	}
+	for i := 0; i < paletteLen; i++ {
+		e.blockIdx[e.palette[i]] = 0
+	}
+
+	dst = binary.BigEndian.AppendUint32(dst, uint32(paletteLen))
+	for i := 0; i < paletteLen; i++ {
+		dst = append(dst, blockPaletteEntryBytes(e.palette[i])...)
+	}
+	if bits := blockStorageBits(paletteLen); bits > 0 {
+		dst = append(dst, nbtKeyData...)
+		dst = appendPackedLongsBE(dst, e.mapped[:], bits)
+	}
+	return dst
+}
+
+func (e *sectionEncoder) appendBiomesNBT(dst []byte, c *Chunk, si int) []byte {
+	dst = append(dst, nbtKeyPalette...)
+	dst = append(dst, nbt.TagString)
+	cells := c.biomes[si]
+	if cells == nil {
+		name := biomeNameByID(c.biome)
+		dst = binary.BigEndian.AppendUint32(dst, 1)
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(name)))
+		return append(dst, name...)
+	}
+
+	var palette, mapped [biomeCellsPerSection]uint16
+	lastID, lastIdx := cells[0], uint16(0)
+	palette[0] = lastID
+	paletteLen := 1
+	for i, id := range cells {
+		if id != lastID {
+			lastID = id
+			idx := -1
+			for j := 0; j < paletteLen; j++ {
+				if palette[j] == id {
+					idx = j
+					break
+				}
+			}
+			if idx < 0 {
+				idx = paletteLen
+				palette[paletteLen] = id
+				paletteLen++
+			}
+			lastIdx = uint16(idx)
+		}
+		mapped[i] = lastIdx
+	}
+
+	dst = binary.BigEndian.AppendUint32(dst, uint32(paletteLen))
+	for i := 0; i < paletteLen; i++ {
+		name := biomeNameByID(palette[i])
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(name)))
+		dst = append(dst, name...)
+	}
+	if bits := biomeStorageBits(paletteLen); bits > 0 {
+		dst = append(dst, nbtKeyData...)
+		dst = appendPackedLongsBE(dst, mapped[:], bits)
+	}
+	return dst
+}
+
+func appendHeightmapLongsBE(dst []byte, h *[256]uint16) []byte {
+	dst = slices.Grow(dst, 4+37*8)
+	dst = binary.BigEndian.AppendUint32(dst, 37)
+	off := len(dst)
+	dst = dst[:off+37*8]
+	out := dst[off:]
+	for l := 0; l < 36; l++ {
+		base := l * 7
+		w := uint64(h[base]&0x1FF) |
+			uint64(h[base+1]&0x1FF)<<9 |
+			uint64(h[base+2]&0x1FF)<<18 |
+			uint64(h[base+3]&0x1FF)<<27 |
+			uint64(h[base+4]&0x1FF)<<36 |
+			uint64(h[base+5]&0x1FF)<<45 |
+			uint64(h[base+6]&0x1FF)<<54
+		binary.BigEndian.PutUint64(out[l*8:], w)
+	}
+	w36 := uint64(h[252]&0x1FF) |
+		uint64(h[253]&0x1FF)<<9 |
+		uint64(h[254]&0x1FF)<<18 |
+		uint64(h[255]&0x1FF)<<27
+	binary.BigEndian.PutUint64(out[36*8:], w36)
+	return dst
+}
+
+func appendPackedLongsBE(dst []byte, indices []uint16, bits int) []byte {
+	perLong := 64 / bits
+	numLongs := (len(indices) + perLong - 1) / perLong
+	dst = slices.Grow(dst, 4+numLongs*8)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(numLongs))
+	off := len(dst)
+	dst = dst[:off+numLongs*8]
+	out := dst[off:]
+
+	switch bits {
+	case 4:
+		full := len(indices) / 16
+		for l := 0; l < full; l++ {
+			m := indices[l*16 : l*16+16 : l*16+16]
+			w := uint64(m[0]) | uint64(m[1])<<4 | uint64(m[2])<<8 | uint64(m[3])<<12 |
+				uint64(m[4])<<16 | uint64(m[5])<<20 | uint64(m[6])<<24 | uint64(m[7])<<28 |
+				uint64(m[8])<<32 | uint64(m[9])<<36 | uint64(m[10])<<40 | uint64(m[11])<<44 |
+				uint64(m[12])<<48 | uint64(m[13])<<52 | uint64(m[14])<<56 | uint64(m[15])<<60
+			binary.BigEndian.PutUint64(out[l*8:], w)
+		}
+		if i := full * 16; i < len(indices) {
+			var word uint64
+			for shift := uint(0); i < len(indices); i, shift = i+1, shift+4 {
+				word |= uint64(indices[i]) << shift
+			}
+			binary.BigEndian.PutUint64(out[full*8:], word)
+		}
+		return dst
+	case 5:
+		full := len(indices) / 12
+		for l := 0; l < full; l++ {
+			m := indices[l*12 : l*12+12 : l*12+12]
+			w := uint64(m[0]) | uint64(m[1])<<5 | uint64(m[2])<<10 | uint64(m[3])<<15 |
+				uint64(m[4])<<20 | uint64(m[5])<<25 | uint64(m[6])<<30 | uint64(m[7])<<35 |
+				uint64(m[8])<<40 | uint64(m[9])<<45 | uint64(m[10])<<50 | uint64(m[11])<<55
+			binary.BigEndian.PutUint64(out[l*8:], w)
+		}
+		if i := full * 12; i < len(indices) {
+			var word uint64
+			for shift := uint(0); i < len(indices); i, shift = i+1, shift+5 {
+				word |= uint64(indices[i]) << shift
+			}
+			binary.BigEndian.PutUint64(out[full*8:], word)
+		}
+		return dst
+	case 6:
+		full := len(indices) / 10
+		for l := 0; l < full; l++ {
+			m := indices[l*10 : l*10+10 : l*10+10]
+			w := uint64(m[0]) | uint64(m[1])<<6 | uint64(m[2])<<12 | uint64(m[3])<<18 |
+				uint64(m[4])<<24 | uint64(m[5])<<30 | uint64(m[6])<<36 | uint64(m[7])<<42 |
+				uint64(m[8])<<48 | uint64(m[9])<<54
+			binary.BigEndian.PutUint64(out[l*8:], w)
+		}
+		if i := full * 10; i < len(indices) {
+			var word uint64
+			for shift := uint(0); i < len(indices); i, shift = i+1, shift+6 {
+				word |= uint64(indices[i]) << shift
+			}
+			binary.BigEndian.PutUint64(out[full*8:], word)
+		}
+		return dst
+	}
+
+	i := 0
+	uBits := uint(bits)
+	for l := 0; l < numLongs; l++ {
+		var word uint64
+		shift := uint(0)
+		for end := min(i+perLong, len(indices)); i < end; i++ {
+			word |= uint64(indices[i]) << shift
+			shift += uBits
+		}
+		binary.BigEndian.PutUint64(out[l*8:], word)
+	}
+	return dst
 }
 
 // nbtToChunk decodes the Level-nested chunk NBT back into a Chunk. The chunk's
@@ -955,6 +1519,7 @@ func nbtToChunkVersioned(root *nbt.Compound, regionX, regionZ, localX, localZ in
 		}
 	}
 	var seenSections [SectionCount]bool
+	biomeSet := false
 	for index, st := range secList.Elems {
 		sc, ok := st.(*nbt.Compound)
 		if !ok {
@@ -975,10 +1540,13 @@ func nbtToChunkVersioned(root *nbt.Compound, regionX, regionZ, localX, localZ in
 		if err := readBlockStates(c, si, sc); err != nil {
 			return nil, fmt.Errorf("world: section Y %d block states: %w", yIdx, err)
 		}
-		if err := readBiomes(c, si, sc); err != nil {
+		if err := readBiomesWithDefault(c, si, sc, &biomeSet); err != nil {
 			return nil, fmt.Errorf("world: section Y %d biomes: %w", yIdx, err)
 		}
 		readLightSection(c, si, sc)
+	}
+	if biomeSet && c.biome != BiomePlains {
+		fillMissingBiomeSections(c, &seenSections)
 	}
 	structureBlockEntitiesFromNBT(c, root)
 	structuresFromNBT(c, root)
@@ -1064,14 +1632,16 @@ func readBlockStates(c *Chunk, si int, sc *nbt.Compound) error {
 		}
 		ids = append(ids, id)
 	}
-	s := c.section(si) // ensure allocated
 	if len(ids) == 1 {
-		// c.section hands back a zeroed section; only a non-zero state needs a fill.
-		if id := ids[0]; id != 0 {
-			s[0] = id
-			for n := 1; n < len(s); n *= 2 {
-				copy(s[n:], s[:n])
-			}
+		id := ids[0]
+		if id == StateAir {
+			c.sections[si] = nil
+			return nil
+		}
+		s := c.section(si)
+		s[0] = id
+		for n := 1; n < len(s); n *= 2 {
+			copy(s[n:], s[:n])
 		}
 		return nil
 	}
@@ -1084,14 +1654,33 @@ func readBlockStates(c *Chunk, si int, sc *nbt.Compound) error {
 		return errors.New("data is not a long array")
 	}
 	bits := blockStorageBits(len(ids))
-	if err := validatePackedData(len(s), bits, data); err != nil {
+	if err := validatePackedData(sectionVol, bits, data); err != nil {
 		return err
 	}
+	s := c.section(si)
 	return unpackIndices(s[:], ids, data, bits)
 }
 
 // readBiomes decodes a section's biomes {palette, data?} into the per-cell array.
 func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
+	biomeSet := true
+	return readBiomesWithDefault(c, si, sc, &biomeSet)
+}
+
+func fillMissingBiomeSections(c *Chunk, seenSections *[SectionCount]bool) {
+	startSec, endSec := c.sectionBounds()
+	for si := startSec; si < endSec; si++ {
+		if !seenSections[si] && c.biomes[si] == nil {
+			cells := new([biomeCellsPerSection]uint16)
+			for i := range cells {
+				cells[i] = BiomePlains
+			}
+			c.biomes[si] = cells
+		}
+	}
+}
+
+func readBiomesWithDefault(c *Chunk, si int, sc *nbt.Compound, biomeSet *bool) error {
 	bTag, ok := sc.Get("biomes")
 	if !ok {
 		return errors.New("missing biomes")
@@ -1111,6 +1700,7 @@ func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
 	if len(pal.Elems) == 0 || len(pal.Elems) > totalBiomes {
 		return fmt.Errorf("palette size %d out of range", len(pal.Elems))
 	}
+	initBiomeNames()
 	var idsBuf [totalBiomes]uint16 // palette length is bounded by totalBiomes above
 	ids := idsBuf[:len(pal.Elems)]
 	for i, e := range pal.Elems {
@@ -1118,13 +1708,23 @@ func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
 		if !ok {
 			return fmt.Errorf("palette entry %d is not a string", i)
 		}
-		id := registry.Index("minecraft:worldgen/biome", string(name))
-		if id < 0 {
+		id, found := biomeIDByNameMap[string(name)]
+		if !found {
 			return fmt.Errorf("unknown biome %q", name)
 		}
-		ids[i] = uint16(id)
+		ids[i] = id
 	}
 	if len(ids) == 1 {
+		if !*biomeSet {
+			c.biome = ids[0]
+			*biomeSet = true
+			c.biomes[si] = nil
+			return nil
+		}
+		if ids[0] == c.biome {
+			c.biomes[si] = nil
+			return nil
+		}
 		cells := new([biomeCellsPerSection]uint16)
 		for i := range cells {
 			cells[i] = ids[0]
@@ -1141,10 +1741,10 @@ func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
 		return errors.New("data is not a long array")
 	}
 	bits := biomeStorageBits(len(ids))
-	cells := new([biomeCellsPerSection]uint16)
-	if err := validatePackedData(len(cells), bits, data); err != nil {
+	if err := validatePackedData(biomeCellsPerSection, bits, data); err != nil {
 		return err
 	}
+	cells := new([biomeCellsPerSection]uint16)
 	if err := unpackIndices(cells[:], ids, data, bits); err != nil {
 		return err
 	}
@@ -1154,37 +1754,34 @@ func readBiomes(c *Chunk, si int, sc *nbt.Compound) error {
 
 // paletteStateID resolves a block palette entry ({Name, Properties?}) to a
 // state ID. It returns exactly nameToStateID(name, readProps(entry)) but reads
-// the properties in place instead of copying them into a map per palette entry,
-// which is the dominant allocation when loading a chunk. Keep it in step with
-// nameToStateID; TestPaletteStateIDMatchesNameToStateID checks every block
-// state and a set of malformed property lists.
+// the properties in place instead of copying them into a map per palette entry.
+// Keep it in step with nameToStateID; TestPaletteStateIDMatchesNameToStateID
+// checks every block state and a set of malformed property lists.
 func paletteStateID(name string, entry *nbt.Compound) (uint16, bool) {
+	stateByIDOnce.Do(buildStateTable)
 	pTag, ok := entry.Get("Properties")
 	if !ok {
-		return nameToStateID(name, nil)
+		id, found := defaultByName[name]
+		if !found {
+			return StateAir, false
+		}
+		return id, true
 	}
 	pc, ok := pTag.(*nbt.Compound)
-	if !ok {
-		return nameToStateID(name, nil)
-	}
-	// readProps keeps only string values; with none of those the entry has no
-	// properties as far as the lookup is concerned.
-	hasString := false
-	for _, k := range pc.Keys() {
-		if v, _ := pc.Get(k); v != nil {
-			if _, isString := v.(nbt.String); isString {
-				hasString = true
-				break
-			}
+	if !ok || pc.Len() == 0 {
+		id, found := defaultByName[name]
+		if !found {
+			return StateAir, false
 		}
+		return id, true
 	}
-	if !hasString {
-		return nameToStateID(name, nil)
-	}
-	stateByIDOnce.Do(buildStateTable)
 	lookup := blockLookupByName[name]
 	if lookup == nil {
-		return nameToStateID(name, nil)
+		id, found := defaultByName[name]
+		if !found {
+			return StateAir, false
+		}
+		return id, true
 	}
 	idx := 0
 	for i := range lookup.axes {
@@ -1294,28 +1891,1925 @@ func validatePackedData(entries, bits int, data nbt.LongArray) error {
 	return nil
 }
 
+func findInvalidPaletteIndex(w uint64, perLong, count int, uBits uint, mask uint64, palLen int) error {
+	for k := 0; k < perLong && k < count; k++ {
+		idx := int(w & mask)
+		w >>= uBits
+		if idx >= palLen {
+			return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+		}
+	}
+	return nil
+}
+
 func unpackIndices(dst []uint16, ids []uint16, data nbt.LongArray, bits int) error {
 	if bits < 1 {
 		return errors.New("invalid zero-bit packed data")
 	}
 	perLong := 64 / bits
+	needLongs := (len(dst) + perLong - 1) / perLong
+	if len(data) < needLongs {
+		return unpackIndicesGeneric(dst, ids, data, bits)
+	}
+	palLen := len(ids)
+
+	switch bits {
+	case 4:
+		var lut [16]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 16; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 16
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := uint64(data[l])
+			d := dst[l*16 : l*16+16 : l*16+16]
+			v := lut[w&0xF]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>4)&0xF]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>8)&0xF]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>12)&0xF]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>16)&0xF]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>20)&0xF]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>24)&0xF]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>28)&0xF]
+			bad |= v
+			d[7] = uint16(v)
+			v = lut[(w>>32)&0xF]
+			bad |= v
+			d[8] = uint16(v)
+			v = lut[(w>>36)&0xF]
+			bad |= v
+			d[9] = uint16(v)
+			v = lut[(w>>40)&0xF]
+			bad |= v
+			d[10] = uint16(v)
+			v = lut[(w>>44)&0xF]
+			bad |= v
+			d[11] = uint16(v)
+			v = lut[(w>>48)&0xF]
+			bad |= v
+			d[12] = uint16(v)
+			v = lut[(w>>52)&0xF]
+			bad |= v
+			d[13] = uint16(v)
+			v = lut[(w>>56)&0xF]
+			bad |= v
+			d[14] = uint16(v)
+			v = lut[(w>>60)&0xF]
+			bad |= v
+			d[15] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(uint64(data[l]), 16, 16, 4, 0xF, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 16; i < len(dst) {
+			w := uint64(data[full])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0xF)
+				w >>= 4
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+
+	case 5:
+		var lut [32]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 32; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 12
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := uint64(data[l])
+			d := dst[l*12 : l*12+12 : l*12+12]
+			v := lut[w&0x1F]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>5)&0x1F]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>10)&0x1F]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>15)&0x1F]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>20)&0x1F]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>25)&0x1F]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>30)&0x1F]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>35)&0x1F]
+			bad |= v
+			d[7] = uint16(v)
+			v = lut[(w>>40)&0x1F]
+			bad |= v
+			d[8] = uint16(v)
+			v = lut[(w>>45)&0x1F]
+			bad |= v
+			d[9] = uint16(v)
+			v = lut[(w>>50)&0x1F]
+			bad |= v
+			d[10] = uint16(v)
+			v = lut[(w>>55)&0x1F]
+			bad |= v
+			d[11] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(uint64(data[l]), 12, 12, 5, 0x1F, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 12; i < len(dst) {
+			w := uint64(data[full])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0x1F)
+				w >>= 5
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+
+	case 6:
+		var lut [64]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 64; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 10
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := uint64(data[l])
+			d := dst[l*10 : l*10+10 : l*10+10]
+			v := lut[w&0x3F]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>6)&0x3F]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>12)&0x3F]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>18)&0x3F]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>24)&0x3F]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>30)&0x3F]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>36)&0x3F]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>42)&0x3F]
+			bad |= v
+			d[7] = uint16(v)
+			v = lut[(w>>48)&0x3F]
+			bad |= v
+			d[8] = uint16(v)
+			v = lut[(w>>54)&0x3F]
+			bad |= v
+			d[9] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(uint64(data[l]), 10, 10, 6, 0x3F, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 10; i < len(dst) {
+			w := uint64(data[full])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0x3F)
+				w >>= 6
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+
+	case 8:
+		var lut [256]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 256; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 8
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := uint64(data[l])
+			d := dst[l*8 : l*8+8 : l*8+8]
+			v := lut[w&0xFF]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>8)&0xFF]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>16)&0xFF]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>24)&0xFF]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>32)&0xFF]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>40)&0xFF]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>48)&0xFF]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>56)&0xFF]
+			bad |= v
+			d[7] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(uint64(data[l]), 8, 8, 8, 0xFF, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 8; i < len(dst) {
+			w := uint64(data[full])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0xFF)
+				w >>= 8
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+	}
+	return unpackIndicesGeneric(dst, ids, data, bits)
+}
+
+func unpackIndicesGeneric(dst []uint16, ids []uint16, data nbt.LongArray, bits int) error {
+	perLong := 64 / bits
 	mask := uint64(1)<<uint(bits) - 1
 	uBits := uint(bits)
+	palLen := uint(len(ids))
 	i := 0
 	for _, word := range data {
 		w := uint64(word)
-		for k := 0; k < perLong && i < len(dst); k++ {
-			idx := int(w & mask)
+		end := i + perLong
+		if end > len(dst) {
+			end = len(dst)
+		}
+		for ; i < end; i++ {
+			idx := uint(w & mask)
 			w >>= uBits
-			if idx >= len(ids) {
+			if idx >= palLen {
 				return fmt.Errorf("palette index %d out of range %d", idx, len(ids))
 			}
 			dst[i] = ids[idx]
-			i++
 		}
 		if i == len(dst) {
 			return nil
 		}
 	}
 	return fmt.Errorf("packed data holds %d entries, want %d", i, len(dst))
+}
+
+// unpackIndicesBytes unpacks palette indices directly from big-endian packed
+// int64 bytes (as stored in an NBT TagLongArray) into dst without allocating an
+// intermediate nbt.LongArray.
+func unpackIndicesBytes(dst []uint16, ids []uint16, raw []byte, bits int) error {
+	if bits < 1 {
+		return errors.New("invalid zero-bit packed data")
+	}
+	perLong := 64 / bits
+	wantLongs := (len(dst) + perLong - 1) / perLong
+	numLongs := len(raw) / 8
+	if numLongs != wantLongs {
+		return fmt.Errorf("packed data has %d longs, want %d", numLongs, wantLongs)
+	}
+	palLen := len(ids)
+
+	switch bits {
+	case 4:
+		var lut [16]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 16; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 16
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := binary.BigEndian.Uint64(raw[l*8:])
+			d := dst[l*16 : l*16+16 : l*16+16]
+			v := lut[w&0xF]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>4)&0xF]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>8)&0xF]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>12)&0xF]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>16)&0xF]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>20)&0xF]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>24)&0xF]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>28)&0xF]
+			bad |= v
+			d[7] = uint16(v)
+			v = lut[(w>>32)&0xF]
+			bad |= v
+			d[8] = uint16(v)
+			v = lut[(w>>36)&0xF]
+			bad |= v
+			d[9] = uint16(v)
+			v = lut[(w>>40)&0xF]
+			bad |= v
+			d[10] = uint16(v)
+			v = lut[(w>>44)&0xF]
+			bad |= v
+			d[11] = uint16(v)
+			v = lut[(w>>48)&0xF]
+			bad |= v
+			d[12] = uint16(v)
+			v = lut[(w>>52)&0xF]
+			bad |= v
+			d[13] = uint16(v)
+			v = lut[(w>>56)&0xF]
+			bad |= v
+			d[14] = uint16(v)
+			v = lut[(w>>60)&0xF]
+			bad |= v
+			d[15] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(binary.BigEndian.Uint64(raw[l*8:]), 16, 16, 4, 0xF, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 16; i < len(dst) {
+			w := binary.BigEndian.Uint64(raw[full*8:])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0xF)
+				w >>= 4
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+
+	case 5:
+		var lut [32]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 32; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 12
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := binary.BigEndian.Uint64(raw[l*8:])
+			d := dst[l*12 : l*12+12 : l*12+12]
+			v := lut[w&0x1F]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>5)&0x1F]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>10)&0x1F]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>15)&0x1F]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>20)&0x1F]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>25)&0x1F]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>30)&0x1F]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>35)&0x1F]
+			bad |= v
+			d[7] = uint16(v)
+			v = lut[(w>>40)&0x1F]
+			bad |= v
+			d[8] = uint16(v)
+			v = lut[(w>>45)&0x1F]
+			bad |= v
+			d[9] = uint16(v)
+			v = lut[(w>>50)&0x1F]
+			bad |= v
+			d[10] = uint16(v)
+			v = lut[(w>>55)&0x1F]
+			bad |= v
+			d[11] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(binary.BigEndian.Uint64(raw[l*8:]), 12, 12, 5, 0x1F, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 12; i < len(dst) {
+			w := binary.BigEndian.Uint64(raw[full*8:])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0x1F)
+				w >>= 5
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+
+	case 6:
+		var lut [64]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 64; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 10
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := binary.BigEndian.Uint64(raw[l*8:])
+			d := dst[l*10 : l*10+10 : l*10+10]
+			v := lut[w&0x3F]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>6)&0x3F]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>12)&0x3F]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>18)&0x3F]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>24)&0x3F]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>30)&0x3F]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>36)&0x3F]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>42)&0x3F]
+			bad |= v
+			d[7] = uint16(v)
+			v = lut[(w>>48)&0x3F]
+			bad |= v
+			d[8] = uint16(v)
+			v = lut[(w>>54)&0x3F]
+			bad |= v
+			d[9] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(binary.BigEndian.Uint64(raw[l*8:]), 10, 10, 6, 0x3F, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 10; i < len(dst) {
+			w := binary.BigEndian.Uint64(raw[full*8:])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0x3F)
+				w >>= 6
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+
+	case 8:
+		var lut [256]uint32
+		for j := range lut {
+			lut[j] = 0x10000
+		}
+		for j := 0; j < palLen && j < 256; j++ {
+			lut[j] = uint32(ids[j])
+		}
+		full := len(dst) / 8
+		var bad uint32
+		for l := 0; l < full; l++ {
+			w := binary.BigEndian.Uint64(raw[l*8:])
+			d := dst[l*8 : l*8+8 : l*8+8]
+			v := lut[w&0xFF]
+			bad |= v
+			d[0] = uint16(v)
+			v = lut[(w>>8)&0xFF]
+			bad |= v
+			d[1] = uint16(v)
+			v = lut[(w>>16)&0xFF]
+			bad |= v
+			d[2] = uint16(v)
+			v = lut[(w>>24)&0xFF]
+			bad |= v
+			d[3] = uint16(v)
+			v = lut[(w>>32)&0xFF]
+			bad |= v
+			d[4] = uint16(v)
+			v = lut[(w>>40)&0xFF]
+			bad |= v
+			d[5] = uint16(v)
+			v = lut[(w>>48)&0xFF]
+			bad |= v
+			d[6] = uint16(v)
+			v = lut[(w>>56)&0xFF]
+			bad |= v
+			d[7] = uint16(v)
+		}
+		if bad&0x10000 != 0 {
+			for l := 0; l < full; l++ {
+				if err := findInvalidPaletteIndex(binary.BigEndian.Uint64(raw[l*8:]), 8, 8, 8, 0xFF, palLen); err != nil {
+					return err
+				}
+			}
+		}
+		if i := full * 8; i < len(dst) {
+			w := binary.BigEndian.Uint64(raw[full*8:])
+			for ; i < len(dst); i++ {
+				idx := int(w & 0xFF)
+				w >>= 8
+				if idx >= palLen {
+					return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+				}
+				dst[i] = ids[idx]
+			}
+		}
+		return nil
+	}
+
+	mask := uint64(1)<<uint(bits) - 1
+	uBits := uint(bits)
+	uPalLen := uint(palLen)
+	i := 0
+	for l := 0; l < numLongs; l++ {
+		w := binary.BigEndian.Uint64(raw[l*8:])
+		end := i + perLong
+		if end > len(dst) {
+			end = len(dst)
+		}
+		for ; i < end; i++ {
+			idx := uint(w & mask)
+			w >>= uBits
+			if idx >= uPalLen {
+				return fmt.Errorf("palette index %d out of range %d", idx, palLen)
+			}
+			dst[i] = ids[idx]
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Fast streaming binary NBT chunk decoder
+//
+// decodeChunkNBTBytes decodes a named-NBT Anvil chunk payload directly into a
+// *Chunk without constructing an intermediate *nbt.Compound DOM tree or
+// allocating transient LongArrays, ByteArrays, or palette strings. Any exotic
+// non-ASCII modified-UTF-8 key/identifier falls back cleanly via
+// errFallbackToTree to nbt.UnmarshalNamed + nbtToChunkVersioned.
+// ---------------------------------------------------------------------------
+
+var (
+	errFallbackToTree = errors.New("world: fallback to tree NBT decoder")
+	errChunkNBTTrunc  = errors.New("nbt: truncated input")
+	errChunkNBTBadTag = errors.New("nbt: unknown tag id")
+	errChunkNBTNegLen = errors.New("nbt: negative length")
+	errChunkNBTDeep   = errors.New("nbt: nesting exceeds limit")
+)
+
+const chunkNBTMaxDepth = 512
+
+type chunkNBTReader struct {
+	b     []byte
+	pos   int
+	depth int
+}
+
+func isPureASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if byte(c-1) >= 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *chunkNBTReader) u8() (byte, error) {
+	if r.pos >= len(r.b) {
+		return 0, errChunkNBTTrunc
+	}
+	v := r.b[r.pos]
+	r.pos++
+	return v, nil
+}
+
+func (r *chunkNBTReader) u16() (uint16, error) {
+	if len(r.b)-r.pos < 2 {
+		return 0, errChunkNBTTrunc
+	}
+	v := binary.BigEndian.Uint16(r.b[r.pos:])
+	r.pos += 2
+	return v, nil
+}
+
+func (r *chunkNBTReader) u32() (uint32, error) {
+	if len(r.b)-r.pos < 4 {
+		return 0, errChunkNBTTrunc
+	}
+	v := binary.BigEndian.Uint32(r.b[r.pos:])
+	r.pos += 4
+	return v, nil
+}
+
+func (r *chunkNBTReader) readRawString() ([]byte, error) {
+	ln, err := r.u16()
+	if err != nil {
+		return nil, err
+	}
+	n := int(ln)
+	if n > len(r.b)-r.pos {
+		return nil, errChunkNBTTrunc
+	}
+	s := r.b[r.pos : r.pos+n]
+	r.pos += n
+	if !isPureASCIIBytes(s) {
+		return nil, errFallbackToTree
+	}
+	return s, nil
+}
+
+func (r *chunkNBTReader) skipRawString() error {
+	ln, err := r.u16()
+	if err != nil {
+		return err
+	}
+	n := int(ln)
+	if n > len(r.b)-r.pos {
+		return errChunkNBTTrunc
+	}
+	r.pos += n
+	return nil
+}
+
+func (r *chunkNBTReader) readCount(width int) (int, error) {
+	u, err := r.u32()
+	if err != nil {
+		return 0, err
+	}
+	cnt := int64(int32(u))
+	if cnt < 0 {
+		return 0, errChunkNBTNegLen
+	}
+	if cnt*int64(width) > int64(len(r.b)-r.pos) {
+		return 0, errChunkNBTTrunc
+	}
+	return int(cnt), nil
+}
+
+func (r *chunkNBTReader) skipPayload(tagID byte) error {
+	switch tagID {
+	case nbt.TagByte:
+		if len(r.b)-r.pos < 1 {
+			return errChunkNBTTrunc
+		}
+		r.pos++
+		return nil
+	case nbt.TagShort:
+		if len(r.b)-r.pos < 2 {
+			return errChunkNBTTrunc
+		}
+		r.pos += 2
+		return nil
+	case nbt.TagInt, nbt.TagFloat:
+		if len(r.b)-r.pos < 4 {
+			return errChunkNBTTrunc
+		}
+		r.pos += 4
+		return nil
+	case nbt.TagLong, nbt.TagDouble:
+		if len(r.b)-r.pos < 8 {
+			return errChunkNBTTrunc
+		}
+		r.pos += 8
+		return nil
+	case nbt.TagByteArray:
+		cnt, err := r.readCount(1)
+		if err != nil {
+			return err
+		}
+		r.pos += cnt
+		return nil
+	case nbt.TagString:
+		return r.skipRawString()
+	case nbt.TagIntArray:
+		cnt, err := r.readCount(4)
+		if err != nil {
+			return err
+		}
+		r.pos += cnt * 4
+		return nil
+	case nbt.TagLongArray:
+		cnt, err := r.readCount(8)
+		if err != nil {
+			return err
+		}
+		r.pos += cnt * 8
+		return nil
+	case nbt.TagList:
+		if r.depth >= chunkNBTMaxDepth {
+			return errChunkNBTDeep
+		}
+		r.depth++
+		err := r.skipList()
+		r.depth--
+		return err
+	case nbt.TagCompound:
+		if r.depth >= chunkNBTMaxDepth {
+			return errChunkNBTDeep
+		}
+		r.depth++
+		err := r.skipCompound()
+		r.depth--
+		return err
+	default:
+		return errChunkNBTBadTag
+	}
+}
+
+func (r *chunkNBTReader) skipList() error {
+	elemID, err := r.u8()
+	if err != nil {
+		return err
+	}
+	u, err := r.u32()
+	if err != nil {
+		return err
+	}
+	cnt := int64(int32(u))
+	if cnt < 0 {
+		return errChunkNBTNegLen
+	}
+	if cnt == 0 {
+		return nil
+	}
+	var fixed int
+	switch elemID {
+	case nbt.TagByte:
+		fixed = 1
+	case nbt.TagShort:
+		fixed = 2
+	case nbt.TagInt, nbt.TagFloat:
+		fixed = 4
+	case nbt.TagLong, nbt.TagDouble:
+		fixed = 8
+	}
+	if fixed > 0 {
+		if cnt*int64(fixed) > int64(len(r.b)-r.pos) {
+			return errChunkNBTTrunc
+		}
+		r.pos += int(cnt) * fixed
+		return nil
+	}
+	if elemID < nbt.TagByte || elemID > nbt.TagLongArray {
+		return errChunkNBTBadTag
+	}
+	for i := int64(0); i < cnt; i++ {
+		if err := r.skipPayload(elemID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *chunkNBTReader) skipCompound() error {
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return err
+		}
+		if tagID == nbt.TagEnd {
+			return nil
+		}
+		if err := r.skipRawString(); err != nil {
+			return err
+		}
+		if err := r.skipPayload(tagID); err != nil {
+			return err
+		}
+	}
+}
+
+// decodeSubTag unmarshals the payload starting at r.pos for tagID using
+// nbt.UnmarshalPrefix and advances r.pos past it. Used only for non-empty
+// optional metadata (block_entities, structures, block_ticks, fluid_ticks).
+func (r *chunkNBTReader) decodeSubTag(tagID byte) (nbt.Tag, error) {
+	start := r.pos
+	if err := r.skipPayload(tagID); err != nil {
+		return nil, err
+	}
+	end := r.pos
+	tmp := make([]byte, 1+(end-start))
+	tmp[0] = tagID
+	copy(tmp[1:], r.b[start:end])
+	tag, consumed, err := nbt.UnmarshalPrefix(tmp)
+	if err != nil {
+		return nil, err
+	}
+	if consumed != len(tmp) {
+		return nil, errChunkNBTTrunc
+	}
+	return tag, nil
+}
+
+func decodeChunkNBTBytes(raw []byte, regionX, regionZ, localX, localZ int, requireGeneratorVersion bool) (*Chunk, error) {
+	r := chunkNBTReader{b: raw}
+	rootID, err := r.u8()
+	if err != nil {
+		return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", int32(regionX*32+localX), int32(regionZ*32+localZ), err)
+	}
+	if rootID != nbt.TagCompound {
+		return nil, fmt.Errorf("world: chunk (%d,%d) root is not a compound", int32(regionX*32+localX), int32(regionZ*32+localZ))
+	}
+	if err := r.skipRawString(); err != nil {
+		return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", int32(regionX*32+localX), int32(regionZ*32+localZ), err)
+	}
+
+	stateByIDOnce.Do(buildStateTable)
+	initBiomeNames()
+
+	wantX := int32(regionX*32 + localX)
+	wantZ := int32(regionZ*32 + localZ)
+	c := &Chunk{X: wantX, Z: wantZ, biome: BiomePlains}
+
+	var (
+		genVersion    int32
+		cx, cz        int32
+		hasYPos       bool
+		yPosVal       int32
+		hasLightOn    bool
+		badLight      bool
+		hasSections   bool
+		sectionsCount int
+		seenSections  [SectionCount]bool
+		biomeSet      bool
+
+		blockEntitiesTag nbt.Tag
+		structuresTag    nbt.Tag
+		blockTicksTag    nbt.Tag
+		fluidTicksTag    nbt.Tag
+	)
+
+	r.depth = 1
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+		}
+		if tagID == nbt.TagEnd {
+			break
+		}
+		key, err := r.readRawString()
+		if err != nil {
+			return nil, err
+		}
+
+		switch string(key) {
+		case generatorVersionTag:
+			if tagID == nbt.TagInt {
+				u, err := r.u32()
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				genVersion = int32(u)
+			} else {
+				genVersion = 0
+				if err := r.skipPayload(tagID); err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+			}
+		case "xPos":
+			if tagID == nbt.TagInt {
+				u, err := r.u32()
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				cx = int32(u)
+			} else {
+				cx = 0
+				if err := r.skipPayload(tagID); err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+			}
+		case "zPos":
+			if tagID == nbt.TagInt {
+				u, err := r.u32()
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				cz = int32(u)
+			} else {
+				cz = 0
+				if err := r.skipPayload(tagID); err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+			}
+		case "yPos":
+			if tagID == nbt.TagInt {
+				u, err := r.u32()
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				hasYPos = true
+				yPosVal = int32(u)
+			} else {
+				hasYPos = false
+				if err := r.skipPayload(tagID); err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+			}
+		case "isLightOn":
+			if tagID == nbt.TagByte {
+				v, err := r.u8()
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				hasLightOn = v != 0
+			} else {
+				hasLightOn = false
+				if err := r.skipPayload(tagID); err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+			}
+		case "sections":
+			if hasSections {
+				return nil, errFallbackToTree
+			}
+			hasSections = true
+			if tagID != nbt.TagList {
+				return nil, errors.New("world: chunk sections is not a compound list")
+			}
+			nSecs, secBadLight, err := r.readSections(c, &seenSections, &biomeSet)
+			if err != nil {
+				return nil, err
+			}
+			sectionsCount = nSecs
+			if secBadLight {
+				badLight = true
+			}
+		case "block_entities":
+			if tagID == nbt.TagList && len(r.b)-r.pos >= 5 && binary.BigEndian.Uint32(r.b[r.pos+1:]) == 0 {
+				r.pos += 5
+				blockEntitiesTag = nil
+			} else {
+				tag, err := r.decodeSubTag(tagID)
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				blockEntitiesTag = tag
+			}
+		case "structures":
+			if tagID == nbt.TagCompound {
+				empty, err := r.trySkipEmptyStructures()
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				if empty {
+					structuresTag = nil
+					continue
+				}
+			}
+			tag, err := r.decodeSubTag(tagID)
+			if err != nil {
+				return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+			}
+			structuresTag = tag
+		case "block_ticks":
+			if tagID == nbt.TagList && len(r.b)-r.pos >= 5 && binary.BigEndian.Uint32(r.b[r.pos+1:]) == 0 {
+				r.pos += 5
+				blockTicksTag = nil
+			} else {
+				tag, err := r.decodeSubTag(tagID)
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				blockTicksTag = tag
+			}
+		case "fluid_ticks":
+			if tagID == nbt.TagList && len(r.b)-r.pos >= 5 && binary.BigEndian.Uint32(r.b[r.pos+1:]) == 0 {
+				r.pos += 5
+				fluidTicksTag = nil
+			} else {
+				tag, err := r.decodeSubTag(tagID)
+				if err != nil {
+					return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+				}
+				fluidTicksTag = tag
+			}
+		default:
+			if err := r.skipPayload(tagID); err != nil {
+				return nil, fmt.Errorf("world: decode chunk (%d,%d) NBT: %w", wantX, wantZ, err)
+			}
+		}
+	}
+
+	if requireGeneratorVersion && genVersion != generatorVersion {
+		return nil, ErrChunkNotFound
+	}
+	if cx != wantX || cz != wantZ {
+		return nil, fmt.Errorf("world: chunk coordinates (%d,%d) do not match region slot (%d,%d)", cx, cz, wantX, wantZ)
+	}
+	if !hasSections {
+		return nil, errors.New("world: chunk NBT missing sections")
+	}
+
+	c.X = cx
+	c.Z = cz
+	c.lightReady = hasLightOn && !badLight
+	if hasYPos && int(yPosVal) > minYSection && sectionsCount > 0 && sectionsCount < SectionCount {
+		c.customBounds = true
+		c.dimMinY = int(yPosVal) * 16
+		c.dimHeight = sectionsCount * 16
+	}
+	if biomeSet && c.biome != BiomePlains {
+		fillMissingBiomeSections(c, &seenSections)
+	}
+
+	if blockEntitiesTag != nil {
+		structureBlockEntitiesFromNBT(c, nbt.NewCompound().Set("block_entities", blockEntitiesTag))
+	}
+	if structuresTag != nil {
+		structuresFromNBT(c, nbt.NewCompound().Set("structures", structuresTag))
+	}
+	if blockTicksTag != nil {
+		if list, ok := blockTicksTag.(nbt.List); ok {
+			c.persistedTicks = append(c.persistedTicks, DecodeScheduledBlockTicksNBT(list, false)...)
+		}
+	}
+	if fluidTicksTag != nil {
+		if list, ok := fluidTicksTag.(nbt.List); ok {
+			c.persistedTicks = append(c.persistedTicks, DecodeScheduledBlockTicksNBT(list, true)...)
+		}
+	}
+	return c, nil
+}
+
+// trySkipEmptyStructures skips a "structures" compound with zero allocations if
+// it contains only empty "starts" and/or "References" sub-compounds. If any
+// non-empty structure data is present, it rewinds r.pos and returns (false, nil).
+func (r *chunkNBTReader) trySkipEmptyStructures() (bool, error) {
+	saved := r.pos
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return false, err
+		}
+		if tagID == nbt.TagEnd {
+			return true, nil
+		}
+		if err := r.skipRawString(); err != nil {
+			return false, err
+		}
+		if tagID != nbt.TagCompound {
+			r.pos = saved
+			return false, nil
+		}
+		next, err := r.u8()
+		if err != nil {
+			return false, err
+		}
+		if next != nbt.TagEnd {
+			r.pos = saved
+			return false, nil
+		}
+	}
+}
+
+func (r *chunkNBTReader) readSections(c *Chunk, seenSections *[SectionCount]bool, biomeSet *bool) (int, bool, error) {
+	elemID, err := r.u8()
+	if err != nil {
+		return 0, false, err
+	}
+	u, err := r.u32()
+	if err != nil {
+		return 0, false, err
+	}
+	cnt := int64(int32(u))
+	if cnt < 0 {
+		return 0, false, errChunkNBTNegLen
+	}
+	if elemID != nbt.TagCompound {
+		return 0, false, errors.New("world: chunk sections is not a compound list")
+	}
+	if cnt > int64(len(r.b)-r.pos) {
+		return 0, false, errChunkNBTTrunc
+	}
+	badLight := false
+	nSecs := int(cnt)
+	for idx := 0; idx < nSecs; idx++ {
+		secBadLight, err := r.readSection(c, idx, seenSections, biomeSet)
+		if err != nil {
+			return 0, false, err
+		}
+		if secBadLight {
+			badLight = true
+		}
+	}
+	return nSecs, badLight, nil
+}
+
+func (r *chunkNBTReader) readSection(c *Chunk, index int, seenSections *[SectionCount]bool, biomeSet *bool) (bool, error) {
+	var (
+		hasY      bool
+		yIdx      int
+		si        int
+		inBounds  bool
+		deferred  bool
+		bsPos     int = -1
+		bsTagID   byte
+		bioPos    int = -1
+		bioTagID  byte
+		skyPos    int = -1
+		skyTagID  byte
+		blkPos    int = -1
+		blkTagID  byte
+		hasBS     bool
+		hasBiomes bool
+		badLight  bool
+	)
+
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return false, err
+		}
+		if tagID == nbt.TagEnd {
+			break
+		}
+		key, err := r.readRawString()
+		if err != nil {
+			return false, err
+		}
+
+		// If Y was already read and is out of chunk vertical bounds (e.g.
+		// vanilla light-only sections at Y=-5 or Y=20), skip remaining fields.
+		if hasY && !inBounds {
+			if err := r.skipPayload(tagID); err != nil {
+				return false, err
+			}
+			continue
+		}
+
+		switch string(key) {
+		case "Y":
+			if hasY {
+				// Duplicate Y key in same section: fall back to tree decoder.
+				return false, errFallbackToTree
+			}
+			switch tagID {
+			case nbt.TagByte:
+				v, err := r.u8()
+				if err != nil {
+					return false, err
+				}
+				yIdx = int(int8(v))
+				hasY = true
+			case nbt.TagShort:
+				v, err := r.u16()
+				if err != nil {
+					return false, err
+				}
+				yIdx = int(int16(v))
+				hasY = true
+			case nbt.TagInt:
+				v, err := r.u32()
+				if err != nil {
+					return false, err
+				}
+				yIdx = int(int32(v))
+				hasY = true
+			default:
+				if err := r.skipPayload(tagID); err != nil {
+					return false, err
+				}
+			}
+			if hasY {
+				si = yIdx - minYSection
+				inBounds = si >= 0 && si < SectionCount
+				if inBounds {
+					if seenSections[si] {
+						return false, fmt.Errorf("world: duplicate section Y %d", yIdx)
+					}
+					seenSections[si] = true
+				}
+			}
+
+		case "block_states":
+			if hasY && inBounds && !hasBS {
+				hasBS = true
+				if tagID != nbt.TagCompound {
+					return false, fmt.Errorf("world: section Y %d block states: block_states is not a compound", yIdx)
+				}
+				if err := r.readBlockStatesStream(c, si); err != nil {
+					if errors.Is(err, errFallbackToTree) {
+						return false, err
+					}
+					return false, fmt.Errorf("world: section Y %d block states: %w", yIdx, err)
+				}
+			} else {
+				// Either Y not seen yet or duplicate key: defer and decode after loop.
+				bsPos = r.pos
+				bsTagID = tagID
+				deferred = true
+				if err := r.skipPayload(tagID); err != nil {
+					return false, err
+				}
+			}
+
+		case "biomes":
+			if hasY && inBounds && !hasBiomes {
+				hasBiomes = true
+				if tagID != nbt.TagCompound {
+					return false, fmt.Errorf("world: section Y %d biomes: biomes is not a compound", yIdx)
+				}
+				if err := r.readBiomesStream(c, si, biomeSet); err != nil {
+					if errors.Is(err, errFallbackToTree) {
+						return false, err
+					}
+					return false, fmt.Errorf("world: section Y %d biomes: %w", yIdx, err)
+				}
+			} else {
+				bioPos = r.pos
+				bioTagID = tagID
+				deferred = true
+				if err := r.skipPayload(tagID); err != nil {
+					return false, err
+				}
+			}
+
+		case "SkyLight":
+			if hasY && inBounds {
+				if tagID == nbt.TagByteArray {
+					cnt, err := r.readCount(1)
+					if err != nil {
+						return false, err
+					}
+					if cnt == 2048 {
+						out := new([2048]byte)
+						copy(out[:], r.b[r.pos:r.pos+2048])
+						c.skyLight[si] = out
+					} else {
+						c.skyLight[si] = nil
+						badLight = true
+					}
+					r.pos += cnt
+				} else {
+					c.skyLight[si] = nil
+					badLight = true
+					if err := r.skipPayload(tagID); err != nil {
+						return false, err
+					}
+				}
+			} else {
+				skyPos = r.pos
+				skyTagID = tagID
+				deferred = true
+				if err := r.skipPayload(tagID); err != nil {
+					return false, err
+				}
+			}
+
+		case "BlockLight":
+			if hasY && inBounds {
+				if tagID == nbt.TagByteArray {
+					cnt, err := r.readCount(1)
+					if err != nil {
+						return false, err
+					}
+					if cnt == 2048 {
+						out := new([2048]byte)
+						copy(out[:], r.b[r.pos:r.pos+2048])
+						c.blockLight[si] = out
+					} else {
+						c.blockLight[si] = nil
+						badLight = true
+					}
+					r.pos += cnt
+				} else {
+					c.blockLight[si] = nil
+					badLight = true
+					if err := r.skipPayload(tagID); err != nil {
+						return false, err
+					}
+				}
+			} else {
+				blkPos = r.pos
+				blkTagID = tagID
+				deferred = true
+				if err := r.skipPayload(tagID); err != nil {
+					return false, err
+				}
+			}
+
+		default:
+			if err := r.skipPayload(tagID); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if !hasY {
+		return false, fmt.Errorf("world: section %d has no valid Y", index)
+	}
+	if !inBounds {
+		return false, nil
+	}
+
+	if deferred {
+		endPos := r.pos
+		if bsPos >= 0 {
+			hasBS = true
+			if bsTagID != nbt.TagCompound {
+				return false, fmt.Errorf("world: section Y %d block states: block_states is not a compound", yIdx)
+			}
+			r.pos = bsPos
+			if err := r.readBlockStatesStream(c, si); err != nil {
+				if errors.Is(err, errFallbackToTree) {
+					return false, err
+				}
+				return false, fmt.Errorf("world: section Y %d block states: %w", yIdx, err)
+			}
+		}
+		if bioPos >= 0 {
+			hasBiomes = true
+			if bioTagID != nbt.TagCompound {
+				return false, fmt.Errorf("world: section Y %d biomes: biomes is not a compound", yIdx)
+			}
+			r.pos = bioPos
+			if err := r.readBiomesStream(c, si, biomeSet); err != nil {
+				if errors.Is(err, errFallbackToTree) {
+					return false, err
+				}
+				return false, fmt.Errorf("world: section Y %d biomes: %w", yIdx, err)
+			}
+		}
+		if skyPos >= 0 {
+			if skyTagID == nbt.TagByteArray {
+				r.pos = skyPos
+				cnt, err := r.readCount(1)
+				if err != nil {
+					return false, err
+				}
+				if cnt == 2048 {
+					out := new([2048]byte)
+					copy(out[:], r.b[r.pos:r.pos+2048])
+					c.skyLight[si] = out
+				} else {
+					c.skyLight[si] = nil
+					badLight = true
+				}
+			} else {
+				c.skyLight[si] = nil
+				badLight = true
+			}
+		}
+		if blkPos >= 0 {
+			if blkTagID == nbt.TagByteArray {
+				r.pos = blkPos
+				cnt, err := r.readCount(1)
+				if err != nil {
+					return false, err
+				}
+				if cnt == 2048 {
+					out := new([2048]byte)
+					copy(out[:], r.b[r.pos:r.pos+2048])
+					c.blockLight[si] = out
+				} else {
+					c.blockLight[si] = nil
+					badLight = true
+				}
+			} else {
+				c.blockLight[si] = nil
+				badLight = true
+			}
+		}
+		r.pos = endPos
+	}
+
+	if !hasBS {
+		return false, fmt.Errorf("world: section Y %d block states: missing block_states", yIdx)
+	}
+	if !hasBiomes {
+		return false, fmt.Errorf("world: section Y %d biomes: missing biomes", yIdx)
+	}
+	return badLight, nil
+}
+
+func (r *chunkNBTReader) readBlockStatesStream(c *Chunk, si int) error {
+	var (
+		hasPal    bool
+		idsBuf    [64]uint16
+		ids       []uint16
+		hasData   bool
+		dataIsArr bool
+		dataRaw   []byte
+	)
+
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return err
+		}
+		if tagID == nbt.TagEnd {
+			break
+		}
+		key, err := r.readRawString()
+		if err != nil {
+			return err
+		}
+		switch string(key) {
+		case "palette":
+			hasPal = true
+			if tagID != nbt.TagList {
+				return errors.New("palette is not a compound list")
+			}
+			elemID, err := r.u8()
+			if err != nil {
+				return err
+			}
+			u, err := r.u32()
+			if err != nil {
+				return err
+			}
+			cnt := int64(int32(u))
+			if cnt < 0 {
+				return errChunkNBTNegLen
+			}
+			if elemID != nbt.TagCompound {
+				return errors.New("palette is not a compound list")
+			}
+			if cnt == 0 || cnt > totalBlockStates {
+				return fmt.Errorf("palette size %d out of range", cnt)
+			}
+			if cnt > int64(len(r.b)-r.pos) {
+				return errChunkNBTTrunc
+			}
+			n := int(cnt)
+			if n <= len(idsBuf) {
+				ids = idsBuf[:0]
+			} else {
+				ids = make([]uint16, 0, n)
+			}
+			for i := 0; i < n; i++ {
+				id, err := r.readBlockPaletteEntry(i)
+				if err != nil {
+					return err
+				}
+				ids = append(ids, id)
+			}
+		case "data":
+			hasData = true
+			if tagID == nbt.TagLongArray {
+				cnt, err := r.readCount(8)
+				if err != nil {
+					return err
+				}
+				dataIsArr = true
+				dataRaw = r.b[r.pos : r.pos+cnt*8]
+				r.pos += cnt * 8
+			} else {
+				dataIsArr = false
+				if err := r.skipPayload(tagID); err != nil {
+					return err
+				}
+			}
+		default:
+			if err := r.skipPayload(tagID); err != nil {
+				return err
+			}
+		}
+	}
+
+	if !hasPal {
+		return errors.New("missing palette")
+	}
+	if len(ids) == 1 {
+		id := ids[0]
+		if id == StateAir {
+			c.sections[si] = nil
+			return nil
+		}
+		s := c.section(si)
+		s[0] = id
+		for n := 1; n < len(s); n *= 2 {
+			copy(s[n:], s[:n])
+		}
+		return nil
+	}
+	if !hasData {
+		return errors.New("multi-entry palette has no data")
+	}
+	if !dataIsArr {
+		return errors.New("data is not a long array")
+	}
+	bits := blockStorageBits(len(ids))
+	perLong := 64 / bits
+	wantLongs := (sectionVol + perLong - 1) / perLong
+	if len(dataRaw)/8 != wantLongs {
+		return fmt.Errorf("packed data has %d longs, want %d", len(dataRaw)/8, wantLongs)
+	}
+	s := c.section(si)
+	return unpackIndicesBytes(s[:], ids, dataRaw, bits)
+}
+
+func (r *chunkNBTReader) readBlockPaletteEntry(entryIndex int) (uint16, error) {
+	var (
+		hasName    bool
+		validName  bool
+		nameBytes  []byte
+		hasProps   bool
+		propsPos   int = -1
+		propsTagID byte
+		resolvedID uint16
+		resolved   bool
+	)
+
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return 0, err
+		}
+		if tagID == nbt.TagEnd {
+			break
+		}
+		key, err := r.readRawString()
+		if err != nil {
+			return 0, err
+		}
+		switch string(key) {
+		case "Name":
+			hasName = true
+			if tagID == nbt.TagString {
+				s, err := r.readRawString()
+				if err != nil {
+					return 0, err
+				}
+				nameBytes = s
+				validName = len(s) > 0
+			} else {
+				validName = false
+				if err := r.skipPayload(tagID); err != nil {
+					return 0, err
+				}
+			}
+		case "Properties":
+			if hasName && validName && !hasProps && tagID == nbt.TagCompound {
+				hasProps = true
+				id, ok, err := r.resolvePropertiesCompound(nameBytes)
+				if err != nil {
+					return 0, err
+				}
+				resolvedID, resolved = id, ok
+			} else {
+				hasProps = true
+				resolved = false
+				propsPos = r.pos
+				propsTagID = tagID
+				if err := r.skipPayload(tagID); err != nil {
+					return 0, err
+				}
+			}
+		default:
+			if err := r.skipPayload(tagID); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	if !hasName {
+		return 0, fmt.Errorf("palette entry %d has no Name", entryIndex)
+	}
+	if !validName {
+		return 0, fmt.Errorf("palette entry %d has invalid Name", entryIndex)
+	}
+	if hasProps && !resolved && propsPos >= 0 && propsTagID == nbt.TagCompound {
+		endPos := r.pos
+		r.pos = propsPos
+		id, ok, err := r.resolvePropertiesCompound(nameBytes)
+		r.pos = endPos
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("unknown block state %q", string(nameBytes))
+		}
+		return id, nil
+	}
+	if resolved {
+		return resolvedID, nil
+	}
+	id, ok := defaultByName[string(nameBytes)]
+	if !ok {
+		return 0, fmt.Errorf("unknown block state %q", string(nameBytes))
+	}
+	return id, nil
+}
+
+func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bool, error) {
+	lookup := blockLookupByName[string(nameBytes)]
+	if lookup == nil {
+		if err := r.skipCompound(); err != nil {
+			return 0, false, err
+		}
+		id, ok := defaultByName[string(nameBytes)]
+		return id, ok, nil
+	}
+
+	nAxes := len(lookup.axes)
+	if nAxes > 16 {
+		return 0, false, errFallbackToTree
+	}
+	var axisVal [16]int
+	var axisInvalid [16]bool
+	for i := 0; i < nAxes; i++ {
+		axisVal[i] = lookup.axes[i].defaultIdx
+	}
+
+	hasString := false
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return 0, false, err
+		}
+		if tagID == nbt.TagEnd {
+			break
+		}
+		key, err := r.readRawString()
+		if err != nil {
+			return 0, false, err
+		}
+		ai := -1
+		for i := 0; i < nAxes; i++ {
+			if lookup.axes[i].key == string(key) {
+				ai = i
+				break
+			}
+		}
+		if tagID != nbt.TagString {
+			if err := r.skipPayload(tagID); err != nil {
+				return 0, false, err
+			}
+			if ai >= 0 {
+				axisVal[ai] = lookup.axes[ai].defaultIdx
+				axisInvalid[ai] = false
+			}
+			continue
+		}
+		val, err := r.readRawString()
+		if err != nil {
+			return 0, false, err
+		}
+		hasString = true
+		if ai < 0 {
+			continue
+		}
+		ax := &lookup.axes[ai]
+		if ax.valueMap != nil {
+			vi, ok := ax.valueMap[string(val)]
+			if ok {
+				axisVal[ai] = vi
+				axisInvalid[ai] = false
+			} else {
+				axisInvalid[ai] = true
+			}
+		} else {
+			found := -1
+			for j, v := range ax.values {
+				if v == string(val) {
+					found = j
+					break
+				}
+			}
+			if found >= 0 {
+				axisVal[ai] = found
+				axisInvalid[ai] = false
+			} else {
+				axisInvalid[ai] = true
+			}
+		}
+	}
+
+	if !hasString {
+		return lookup.defaultID, true, nil
+	}
+	idx := 0
+	for i := 0; i < nAxes; i++ {
+		if axisInvalid[i] {
+			return lookup.defaultID, true, nil
+		}
+		idx += axisVal[i] * lookup.axes[i].stride
+	}
+	if idx < len(lookup.table) {
+		if encoded := lookup.table[idx]; encoded != 0 {
+			return encoded - 1, true, nil
+		}
+	}
+	return lookup.defaultID, true, nil
+}
+
+func (r *chunkNBTReader) readBiomesStream(c *Chunk, si int, biomeSet *bool) error {
+	var (
+		hasPal    bool
+		idsBuf    [totalBiomes]uint16
+		idsLen    int
+		hasData   bool
+		dataIsArr bool
+		dataRaw   []byte
+	)
+
+	for {
+		tagID, err := r.u8()
+		if err != nil {
+			return err
+		}
+		if tagID == nbt.TagEnd {
+			break
+		}
+		key, err := r.readRawString()
+		if err != nil {
+			return err
+		}
+		switch string(key) {
+		case "palette":
+			hasPal = true
+			if tagID != nbt.TagList {
+				return errors.New("palette is not a string list")
+			}
+			elemID, err := r.u8()
+			if err != nil {
+				return err
+			}
+			u, err := r.u32()
+			if err != nil {
+				return err
+			}
+			cnt := int64(int32(u))
+			if cnt < 0 {
+				return errChunkNBTNegLen
+			}
+			if elemID != nbt.TagString {
+				return errors.New("palette is not a string list")
+			}
+			if cnt == 0 || cnt > totalBiomes {
+				return fmt.Errorf("palette size %d out of range", cnt)
+			}
+			if cnt*2 > int64(len(r.b)-r.pos) {
+				return errChunkNBTTrunc
+			}
+			idsLen = int(cnt)
+			for i := 0; i < idsLen; i++ {
+				name, err := r.readRawString()
+				if err != nil {
+					return err
+				}
+				id, found := biomeIDByNameMap[string(name)]
+				if !found {
+					return fmt.Errorf("unknown biome %q", string(name))
+				}
+				idsBuf[i] = id
+			}
+		case "data":
+			hasData = true
+			if tagID == nbt.TagLongArray {
+				cnt, err := r.readCount(8)
+				if err != nil {
+					return err
+				}
+				dataIsArr = true
+				dataRaw = r.b[r.pos : r.pos+cnt*8]
+				r.pos += cnt * 8
+			} else {
+				dataIsArr = false
+				if err := r.skipPayload(tagID); err != nil {
+					return err
+				}
+			}
+		default:
+			if err := r.skipPayload(tagID); err != nil {
+				return err
+			}
+		}
+	}
+
+	if !hasPal {
+		return errors.New("missing palette")
+	}
+	ids := idsBuf[:idsLen]
+	if len(ids) == 1 {
+		if !*biomeSet {
+			c.biome = ids[0]
+			*biomeSet = true
+			c.biomes[si] = nil
+			return nil
+		}
+		if ids[0] == c.biome {
+			c.biomes[si] = nil
+			return nil
+		}
+		cells := new([biomeCellsPerSection]uint16)
+		for i := range cells {
+			cells[i] = ids[0]
+		}
+		c.biomes[si] = cells
+		return nil
+	}
+	if !hasData {
+		return errors.New("multi-entry palette has no data")
+	}
+	if !dataIsArr {
+		return errors.New("data is not a long array")
+	}
+	bits := biomeStorageBits(len(ids))
+	perLong := 64 / bits
+	wantLongs := (biomeCellsPerSection + perLong - 1) / perLong
+	if len(dataRaw)/8 != wantLongs {
+		return fmt.Errorf("packed data has %d longs, want %d", len(dataRaw)/8, wantLongs)
+	}
+	cells := new([biomeCellsPerSection]uint16)
+	if err := unpackIndicesBytes(cells[:], ids, dataRaw, bits); err != nil {
+		return err
+	}
+	c.biomes[si] = cells
+	return nil
 }
