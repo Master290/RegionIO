@@ -55,6 +55,7 @@ type Cache struct {
 	hasBatchGen   atomic.Bool
 	hasCanonical  atomic.Bool
 	accessEpoch   atomic.Uint64
+	onChunkEvict  atomic.Pointer[func(cx, cz int32, chunk *Chunk)]
 
 	mu               sync.RWMutex
 	lightMu          sync.RWMutex
@@ -193,6 +194,49 @@ func (c *Cache) HasBatchGenerator() bool {
 	return c.hasBatchGen.Load()
 }
 
+// SetOnChunkEvict registers an optional callback invoked cleanly outside c.mu
+// whenever clean chunks are evicted from the LRU cache. Passing nil clears the
+// callback. When unset, eviction incurs zero allocation or callback overhead.
+func (c *Cache) SetOnChunkEvict(fn func(cx, cz int32, chunk *Chunk)) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.onChunkEvict.Store(nil)
+		return
+	}
+	c.onChunkEvict.Store(&fn)
+}
+
+// HasOnChunkEvict reports whether an LRU chunk-eviction callback is currently
+// registered on this cache.
+func (c *Cache) HasOnChunkEvict() bool {
+	if c == nil {
+		return false
+	}
+	p := c.onChunkEvict.Load()
+	return p != nil && *p != nil
+}
+
+type evictedChunk struct {
+	cx, cz int32
+	chunk  *Chunk
+}
+
+func (c *Cache) notifyEvicted(evicted []evictedChunk) {
+	if len(evicted) == 0 {
+		return
+	}
+	fnPtr := c.onChunkEvict.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return
+	}
+	fn := *fnPtr
+	for _, ev := range evicted {
+		fn(ev.cx, ev.cz, ev.chunk)
+	}
+}
+
 // chunkLoad coordinates concurrent misses for the same coordinate. The first
 // caller performs disk I/O or generation; all others wait for that exact result.
 type chunkLoad struct {
@@ -302,15 +346,27 @@ func (c *Cache) markReadLocked(key [2]int32) {
 // evictIfNeeded drops least-recently-used chunks until len(chunks) <= maxChunks.
 // Dirty chunks are skipped (moved back to MRU and the eviction halts) so the
 // autosave can persist them first. Must be called under c.mu.Lock().
+// Callers in cache.go prefer evictIfNeededCollect + notifyEvicted after unlock
+// for synchronous delivery outside c.mu; external callers in package world that
+// invoke evictIfNeeded under c.mu.Lock() still dispatch outside c.mu cleanly.
 func (c *Cache) evictIfNeeded() {
-	if c.maxChunks <= 0 || len(c.chunks) <= c.maxChunks {
-		return
+	evicted := c.evictIfNeededCollect()
+	if len(evicted) > 0 {
+		go c.notifyEvicted(evicted)
 	}
+}
+
+func (c *Cache) evictIfNeededCollect() []evictedChunk {
+	if c.maxChunks <= 0 || len(c.chunks) <= c.maxChunks {
+		return nil
+	}
+	hasHook := c.onChunkEvict.Load() != nil
+	var evicted []evictedChunk
 	remaining := c.order.Len()
 	for len(c.chunks) > c.maxChunks && remaining > 0 {
 		back := c.order.Back()
 		if back == nil {
-			return
+			return evicted
 		}
 		entry := back.Value.(*lruEntry)
 		if ep := entry.epoch.Load(); ep > entry.listEpoch {
@@ -343,12 +399,20 @@ func (c *Cache) evictIfNeeded() {
 			c.order.MoveToFront(back)
 			continue
 		}
+		if hasHook {
+			evicted = append(evicted, evictedChunk{
+				cx:    key[0],
+				cz:    key[1],
+				chunk: c.chunks[key],
+			})
+		}
 		delete(c.chunks, key)
 		delete(c.frames, key)
 		delete(c.unsavedGen, key)
 		c.order.Remove(back)
 		delete(c.index, key)
 	}
+	return evicted
 }
 
 func (c *Cache) adjacentBatchLoadLocked(cx, cz int32) *chunkLoad {
@@ -485,6 +549,7 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 		c.mu.Unlock()
 		return ch, loadErr
 	}
+	var evicted []evictedChunk
 	if loadErr == nil {
 		for batchKey, batchChunk := range generatedBatch {
 			if batchKey == key || batchChunk == nil || batchChunk.X != batchKey[0] || batchChunk.Z != batchKey[1] {
@@ -511,12 +576,13 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 			c.unsavedGen[key] = true
 		}
 		c.touch(key)
-		c.evictIfNeeded()
+		evicted = c.evictIfNeededCollect()
 	}
 	pending.ch, pending.err = ch, loadErr
 	delete(c.loads, key)
 	close(pending.done)
 	c.mu.Unlock()
+	c.notifyEvicted(evicted)
 	if fromStore && loadErr == nil && ch != nil {
 		c.importLoadedChunkRuntime(cx, cz, ch)
 	}
@@ -588,8 +654,9 @@ func (c *Cache) chunkAtCanonicalErr(cx, cz int32) (*Chunk, error) {
 				c.touch(key)
 				inserted = true
 			}
-			c.evictIfNeeded()
+			evicted := c.evictIfNeededCollect()
 			c.mu.Unlock()
+			c.notifyEvicted(evicted)
 			if inserted && loaded != nil {
 				c.importLoadedChunkRuntime(cx, cz, loaded)
 			}
@@ -635,6 +702,7 @@ func (c *Cache) chunkAtCanonicalErr(cx, cz int32) (*Chunk, error) {
 	if err == nil {
 		err = validateCanonicalBatch(anchor, batch)
 	}
+	var batchEvicted []evictedChunk
 	c.mu.Lock()
 	if err != nil {
 		pending.err = err
@@ -658,7 +726,7 @@ func (c *Cache) chunkAtCanonicalErr(cx, cz int32) (*Chunk, error) {
 				c.touch(batchKey)
 			}
 			pending.chunks = batch
-			c.evictIfNeeded()
+			batchEvicted = c.evictIfNeededCollect()
 		} else {
 			pending.err = err
 		}
@@ -666,6 +734,7 @@ func (c *Cache) chunkAtCanonicalErr(cx, cz int32) (*Chunk, error) {
 	delete(c.batchLoads, anchor)
 	close(pending.done)
 	c.mu.Unlock()
+	c.notifyEvicted(batchEvicted)
 	if err != nil {
 		return nil, err
 	}
@@ -1130,11 +1199,12 @@ func (c *Cache) frameErr(cx, cz int32) ([]byte, error) {
 		}
 		c.frames[key] = frame
 		c.touch(key)
-		c.evictIfNeeded()
+		evicted := c.evictIfNeededCollect()
 		fl.frame = frame
 		delete(c.frameLoads, key)
 		close(fl.done)
 		c.mu.Unlock()
+		c.notifyEvicted(evicted)
 		return frame, nil
 	}
 }
@@ -1503,8 +1573,9 @@ func (c *Cache) flushDirty() error {
 		if dirtyRevision, ok := c.dirty[k]; ok && dirtyRevision <= savedRevision {
 			delete(c.dirty, k)
 		}
-		c.evictIfNeeded()
+		evicted := c.evictIfNeededCollect()
 		c.mu.Unlock()
+		c.notifyEvicted(evicted)
 	}
 	return firstErr
 }
@@ -1541,6 +1612,7 @@ func (c *Cache) Close() {
 	if c == nil {
 		return
 	}
+	c.onChunkEvict.Store(nil)
 	cacheCleanupMu.RLock()
 	hooks := make([]func(*Cache), len(cacheCleanupHooks))
 	copy(hooks, cacheCleanupHooks)

@@ -88,6 +88,25 @@ func (s *Server) IsChunkHydrated(dim string, cx, cz int32) bool {
 	return done
 }
 
+// ClearChunkHydrated clears the hydration flag for chunk (dim, cx, cz) so that
+// reloading the chunk from disk after LRU eviction re-runs HydrateLoadedChunk
+// (including RehydrateEvictedChunkEntities).
+func (s *Server) ClearChunkHydrated(dim string, cx, cz int32) {
+	if s == nil {
+		return
+	}
+	normDim := world.NormalizeDimension(dim)
+	hydratedChunkRegistry.mu.Lock()
+	st := hydratedChunkRegistry.byServer[s]
+	hydratedChunkRegistry.mu.Unlock()
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	delete(st.hydrated, hydratedChunkKey{dim: normDim, cx: cx, cz: cz})
+	st.mu.Unlock()
+}
+
 // HydrateLoadedChunk performs idempotent first-load hydration for chunk (cx, cz)
 // in dim:
 //  1. Recovers persisted chunk block ticks and persisted block entities via OnChunkLoaded.
@@ -105,6 +124,9 @@ func (s *Server) HydrateLoadedChunk(dim string, cx, cz int32, chunk *world.Chunk
 	}
 	normDim := world.NormalizeDimension(dim)
 	cache := s.DimensionChunks(normDim)
+	if s.store != nil && cache != nil && !cache.HasOnChunkEvict() {
+		s.BindChunkEntityEvictionHook(normDim, cache)
+	}
 	if chunk == nil && cache != nil {
 		chunk = cache.LoadedChunk(cx, cz)
 	}
@@ -201,7 +223,12 @@ func (s *Server) HydrateLoadedChunk(dim string, cx, cz int32, chunk *world.Chunk
 		}
 	}
 
-	// 3. Spawn chunk StructureEntities() once per chunk.
+	// 3. Rehydrate persisted chunk entities from Anvil (e.g. after LRU eviction
+	//    and reload). Runs before structure entity spawning so persisted entities
+	//    keep their exact UUID/state without duplicating structure mobs.
+	s.RehydrateEvictedChunkEntities(normDim, cx, cz)
+
+	// 4. Spawn chunk StructureEntities() once per chunk.
 	var structEnts []world.StructureEntity
 	if chunk != nil {
 		structEnts = chunk.StructureEntities()

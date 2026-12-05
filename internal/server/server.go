@@ -119,6 +119,10 @@ type Config struct {
 	GenerateStructures bool
 	// LevelType sets the world preset type (e.g. "minecraft:normal", "minecraft:flat").
 	LevelType string
+	// GeneratorSettings configures preset-specific world generation options
+	// (e.g. Vanilla JSON or classic layer strings for "minecraft:flat", or biome
+	// selection for "minecraft:single_biome_surface").
+	GeneratorSettings string
 	// OpPermissionLevel sets the default permission level granted by /op (1..4, default 4).
 	OpPermissionLevel int
 	// FunctionPermissionLevel sets the permission level granted to datapack functions (1..4, default 2).
@@ -188,6 +192,8 @@ type Server struct {
 	startupLoaded  atomic.Bool
 	closed         atomic.Bool
 
+	entityLifecycleMu sync.Mutex
+
 	clock worldClock
 	pois  serverPOIState
 }
@@ -210,11 +216,21 @@ func New(cfg Config) (*Server, error) {
 	if cfg.GenWorkers > 0 {
 		world.SetGeneratorWorkers(cfg.GenWorkers)
 	}
-	gen, batchGen := world.NewVanillaRegionGenerators(cfg.WorldSeed)
+	var (
+		gen      world.Generator
+		batchGen world.BatchGenerator
+	)
+	if world.IsNormalOverworldPreset(cfg.LevelType) {
+		gen, batchGen = world.NewVanillaRegionGenerators(cfg.WorldSeed)
+	} else {
+		gen = world.NewOverworldGeneratorForPreset(cfg.WorldSeed, cfg.LevelType, cfg.GeneratorSettings)
+	}
 	em := world.NewEntityManager()
 	if cfg.WorldDir == "" {
 		chunks := world.NewCacheWithLimit(int32(cfg.CompressionThreshold), gen, nil, cfg.MaxCachedChunks)
-		chunks.SetBatchGenerator(batchGen)
+		if batchGen != nil {
+			chunks.SetBatchGenerator(batchGen)
+		}
 		return newServerState(cfg, chunks, nil, em), nil
 	}
 	store, err := world.NewStoreForSeed(cfg.WorldDir, cfg.WorldSeed)
@@ -222,7 +238,9 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	chunks := world.NewCacheWithLimit(int32(cfg.CompressionThreshold), gen, store, cfg.MaxCachedChunks)
-	chunks.SetBatchGenerator(batchGen)
+	if batchGen != nil {
+		chunks.SetBatchGenerator(batchGen)
+	}
 	chunks.SetPersistGenerated(true)
 	return newServerState(cfg, chunks, store, em), nil
 }
@@ -286,12 +304,18 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		chunks.SetPressurePlateEntityCounter(func(x, y, z int) int {
 			return s.CountEntitiesAtBlock(world.DimensionOverworld, x, y, z)
 		})
+		if store != nil {
+			s.BindChunkEntityEvictionHook(world.DimensionOverworld, chunks)
+		}
 		s.BindPistonAndRedstoneHooks(world.DimensionOverworld)
 		s.BindBellRedstone(world.DimensionOverworld)
 		s.BindBrushableCallbacks(world.DimensionOverworld)
 	}
 	if entities != nil {
 		entities.SetStepCallback(func(dim string, x, y, z int) {
+			if s.store != nil && dim != world.DimensionOverworld {
+				s.ensureExistingDimensionEvictionHook(dim)
+			}
 			s.StepPressurePlateAt(dim, x, y, z)
 		})
 	}
