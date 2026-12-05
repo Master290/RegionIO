@@ -16,7 +16,9 @@ type InteractPacket struct {
 	TargetX              float32
 	TargetY              float32
 	TargetZ              float32
+	HasTarget            bool
 	UsingSecondaryAction bool
+	unified2612          bool
 }
 
 // DecodeInteractPacket decodes either a 26.1.2 ServerboundAttackPacket (0x01:
@@ -82,11 +84,13 @@ func DecodeInteractPacket(r *protocol.Reader) (InteractPacket, error) {
 			TargetX:              tx,
 			TargetY:              ty,
 			TargetZ:              tz,
+			HasTarget:            true,
 			UsingSecondaryAction: sneaking,
 		}, nil
 	}
 
 	// Classic interact (action == 0): VarInt(hand) + Bool(sneaking).
+	// Also matches 26.1.2 interact with hand == 0 and zero LPVec3 (0x00) + Bool(sneaking).
 	if actionOrHand == InteractActionInteract && r.Remaining() <= 2 {
 		var hand int32
 		if r.Remaining() > 1 {
@@ -104,18 +108,42 @@ func DecodeInteractPacket(r *protocol.Reader) (InteractPacket, error) {
 		}, nil
 	}
 
-	// Drain any remaining bytes from 26.1.2 LPVec3 interact location + bool.
+	// Protocol 775 (MC 26.1.2) ServerboundInteractPacket (0x1a):
+	// VarInt(entityID), VarInt(hand), LPVec3(location), Bool(usingSecondaryAction).
+	tx, ty, tz, err := r.LPVec3()
+	if err != nil {
+		return InteractPacket{}, err
+	}
 	var sneaking bool
-	for r.Remaining() > 0 {
-		b, _ := r.ReadByte()
-		sneaking = b != 0
+	if r.Remaining() > 0 {
+		sneaking, err = r.Bool()
+		if err != nil {
+			return InteractPacket{}, err
+		}
 	}
 	return InteractPacket{
 		EntityID:             entityID,
-		Action:               InteractActionInteract,
+		Action:               InteractActionInteractAt,
 		Hand:                 actionOrHand,
+		TargetX:              float32(tx),
+		TargetY:              float32(ty),
+		TargetZ:              float32(tz),
+		HasTarget:            true,
 		UsingSecondaryAction: sneaking,
+		unified2612:          true,
 	}, nil
+}
+
+// EncodeInteractPacket2612 encodes a protocol 775 (MC 26.1.2) serverbound
+// interact (0x1a) packet body: VarInt(entityID), VarInt(hand), LPVec3(tx,ty,tz),
+// Bool(sneaking).
+func EncodeInteractPacket2612(entityID, hand int32, tx, ty, tz float64, sneaking bool) []byte {
+	w := protocol.NewWriter(16)
+	w.VarInt(entityID)
+	w.VarInt(hand)
+	w.LPVec3(tx, ty, tz)
+	w.Bool(sneaking)
+	return w.Bytes()
 }
 
 // EncodeInteractAttackPacket encodes a serverbound interact (attack) packet body:
@@ -149,11 +177,11 @@ func (s *Server) HandleInteractPacket(session *PlayerSession, r *protocol.Reader
 		if pkt.Action == InteractActionAttack {
 			s.AttackEntity(session, pkt.EntityID)
 		} else {
-			if pkt.Action == InteractActionInteractAt {
+			if pkt.HasTarget || pkt.Action == InteractActionInteractAt {
 				s.recordInteractAtY(session, pkt.EntityID, float64(pkt.TargetY))
 			}
-			if pkt.Hand == 0 {
-				_, _, _ = s.InteractWithEntity(session, pkt.EntityID)
+			if pkt.Hand == HandMain || pkt.Hand == HandOffHand {
+				_, _, _ = s.InteractWithEntityHand(session, pkt.EntityID, pkt.Hand)
 			}
 		}
 	}

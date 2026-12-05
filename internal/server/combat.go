@@ -62,13 +62,18 @@ const (
 	ArmorSlotFeet  int = 8
 
 	// Vanilla 26.1.2 combat parameters.
-	BasePlayerAttackDamage   float32 = 1.0
-	BasePlayerAttackSpeed    float32 = 4.0
-	MaxMeleeAttackReach      float64 = 6.0
-	BaseKnockbackStrength    float64 = 0.4
-	SprintKnockbackBonus     float64 = 0.4
-	KnockbackVerticalImpulse float64 = 0.36
-	CriticalHitMultiplier    float32 = 1.5
+	BasePlayerAttackDamage        float32 = 1.0
+	BasePlayerAttackSpeed         float32 = 4.0
+	MaxMeleeAttackReach           float64 = 6.0
+	BaseKnockbackStrength         float64 = 0.4
+	SprintKnockbackBonus          float64 = 0.4
+	KnockbackEnchantBonusPerLevel float64 = 0.5
+	KnockbackVerticalImpulse      float64 = 0.36
+	CriticalHitMultiplier         float32 = 1.5
+	MaceSmashMinFallDistance      float64 = 1.5
+	MaceSmashHeavyFallDistance    float64 = 5.0
+	MaceSmashKnockbackRadius      float64 = 3.5
+	BreachArmorReductionPerLevel  float32 = 0.15
 
 	// Default Mob Max Health values (vanilla 26.1.2).
 	DefaultZombieMaxHealth float32 = 20.0
@@ -211,6 +216,46 @@ func IsSwordItem(itemName string) bool {
 	}
 }
 
+// IsMaceItem reports whether itemName is minecraft:mace.
+func IsMaceItem(itemName string) bool {
+	return normalizeFoodItemID(itemName) == "minecraft:mace"
+}
+
+// MaceSmashBonusDamage returns the vanilla 26.1.2 Mace smash attack bonus
+// damage for a falling hit (fallDistance > 1.5 blocks):
+//
+//	4 * min(d, 3) + 2 * min(max(d-3, 0), 5) + max(d-8, 0) + 0.5 * densityLevel * d
+func MaceSmashBonusDamage(fallDistance float64, densityLevel int) float32 {
+	if fallDistance <= MaceSmashMinFallDistance {
+		return 0
+	}
+	d := fallDistance
+	first3 := math.Min(d, 3.0)
+	next5 := math.Min(math.Max(d-3.0, 0.0), 5.0)
+	beyond8 := math.Max(d-8.0, 0.0)
+	bonus := 4.0*first3 + 2.0*next5 + beyond8
+	if densityLevel > 0 {
+		bonus += 0.5 * float64(densityLevel) * d
+	}
+	return float32(bonus)
+}
+
+// WindBurstKnockupVelocity returns the upward velocity impulse applied to the
+// attacker when landing a Mace smash hit enchanted with Wind Burst (levels 1..3).
+func WindBurstKnockupVelocity(windBurstLevel int) float64 {
+	if windBurstLevel <= 0 {
+		return 0
+	}
+	switch windBurstLevel {
+	case 1:
+		return 0.95
+	case 2:
+		return 1.35
+	default:
+		return 1.35 + 0.4*float64(windBurstLevel-2)
+	}
+}
+
 // SweepingDamageRatio returns the vanilla Sweeping Edge damage ratio:
 // level / (level + 1) for level > 0, or 0 for level <= 0.
 func SweepingDamageRatio(level int32) float32 {
@@ -283,6 +328,13 @@ func (session *PlayerSession) ArmorDefense() (defense, toughness float32) {
 //	g = clamp(armorDefense - damage / f, armorDefense * 0.2, 20.0)
 //	return damage * (1.0 - g / 25.0)
 func DamageAfterArmor(damage, armorDefense, armorToughness float32) float32 {
+	return DamageAfterArmorWithBreach(damage, armorDefense, armorToughness, 0)
+}
+
+// DamageAfterArmorWithBreach implements CombatRules.getDamageAfterAbsorb with
+// vanilla 26.1.2 Breach enchantment armor penetration (-15% effective armor
+// reduction per Breach level, clamped to >= 0).
+func DamageAfterArmorWithBreach(damage, armorDefense, armorToughness float32, breachLevel int) float32 {
 	if damage <= 0 {
 		return 0
 	}
@@ -304,7 +356,14 @@ func DamageAfterArmor(damage, armorDefense, armorToughness float32) float32 {
 	if g > 20.0 {
 		g = 20.0
 	}
-	return damage * (1.0 - g/25.0)
+	armorFrac := g / 25.0
+	if breachLevel > 0 {
+		armorFrac -= BreachArmorReductionPerLevel * float32(breachLevel)
+		if armorFrac < 0 {
+			armorFrac = 0
+		}
+	}
+	return damage * (1.0 - armorFrac)
 }
 
 // ScaleDamageByDifficulty scales incoming mob/environment damage according to
@@ -463,7 +522,7 @@ func (s *Server) DeflectProjectileWithShield(session *PlayerSession) bool {
 	cz := int32(int64(math.Floor(snap.Z)) >> 4)
 	s.BroadcastDimensionChunk(snap.Dimension, cx, cz, protocol.PlayEntityEvent,
 		EncodeEntityEventPacket(snap.EntityID, EntityEventShieldBlock))
-	s.BroadcastChunk(cx, cz, PlaySoundPacketID,
+	s.BroadcastDimensionChunk(snap.Dimension, cx, cz, PlaySoundPacketID,
 		EncodeSoundPacket("minecraft:item.shield.block", SoundSourcePlayers, snap.X, snap.Y, snap.Z, 1.0, 1.0, 0))
 	s.TriggerDeflectedProjectile(session)
 	return true
@@ -784,4 +843,157 @@ func ComputeKnockback(attackerX, attackerZ float64, attackerYaw float32, targetX
 	nx := dx / dist
 	nz := dz / dist
 	return nx * strength, KnockbackVerticalImpulse, nz * strength
+}
+
+type mobHurtEntry struct {
+	hasHurt        bool
+	lastHurtTick   int64
+	lastHurtDamage float32
+	explicitTicks  int
+}
+
+type serverMobHurtTracker struct {
+	mu      sync.Mutex
+	entries map[int32]*mobHurtEntry
+}
+
+type mobHurtRegistry struct {
+	mu       sync.Mutex
+	trackers map[*Server]*serverMobHurtTracker
+}
+
+var serverMobHurtRegistry mobHurtRegistry
+
+func init() {
+	registerServerCleanup(func(s *Server) {
+		serverMobHurtRegistry.mu.Lock()
+		delete(serverMobHurtRegistry.trackers, s)
+		serverMobHurtRegistry.mu.Unlock()
+	})
+}
+
+func (s *Server) mobHurtTracker() *serverMobHurtTracker {
+	if s == nil {
+		return nil
+	}
+	serverMobHurtRegistry.mu.Lock()
+	defer serverMobHurtRegistry.mu.Unlock()
+	if serverMobHurtRegistry.trackers == nil {
+		serverMobHurtRegistry.trackers = make(map[*Server]*serverMobHurtTracker)
+	}
+	tr := serverMobHurtRegistry.trackers[s]
+	if tr == nil {
+		tr = &serverMobHurtTracker{
+			entries: make(map[int32]*mobHurtEntry),
+		}
+		serverMobHurtRegistry.trackers[s] = tr
+	}
+	return tr
+}
+
+// MobInvulnerableTicks returns the remaining hurt invulnerability ticks
+// (0..InvulnerableHalfPeriodTicks) for entityID based on the server's world clock.
+func (s *Server) MobInvulnerableTicks(entityID int32) int {
+	if s == nil || entityID <= 0 {
+		return 0
+	}
+	tr := s.mobHurtTracker()
+	gameTime, _ := s.WorldTime()
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	entry := tr.entries[entityID]
+	if entry == nil {
+		return 0
+	}
+	if entry.explicitTicks > 0 {
+		return entry.explicitTicks
+	}
+	if !entry.hasHurt || gameTime <= 0 {
+		return 0
+	}
+	elapsed := gameTime - entry.lastHurtTick
+	if elapsed < 0 || elapsed >= InvulnerableHalfPeriodTicks {
+		return 0
+	}
+	return int(InvulnerableHalfPeriodTicks - elapsed)
+}
+
+// SetMobInvulnerableTicks sets an explicit hurt invulnerability window on entityID.
+func (s *Server) SetMobInvulnerableTicks(entityID int32, ticks int, lastDamage float32) {
+	if s == nil || entityID <= 0 {
+		return
+	}
+	tr := s.mobHurtTracker()
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if ticks <= 0 {
+		delete(tr.entries, entityID)
+		return
+	}
+	if lastDamage < 0 {
+		lastDamage = 0
+	}
+	gameTime, _ := s.WorldTime()
+	tr.entries[entityID] = &mobHurtEntry{
+		hasHurt:        true,
+		lastHurtTick:   gameTime,
+		lastHurtDamage: lastDamage,
+		explicitTicks:  ticks,
+	}
+}
+
+func (s *Server) clearMobHurtInvulnerability(entityID int32) {
+	if s == nil || entityID <= 0 {
+		return
+	}
+	tr := s.mobHurtTracker()
+	tr.mu.Lock()
+	delete(tr.entries, entityID)
+	tr.mu.Unlock()
+}
+
+// evaluateMobHurtInvulnerability enforces vanilla 10-tick mob hurt i-frames
+// (with higher-damage delta upgrade) whenever the world clock is active
+// (gameTime > 0) or explicit mob i-frames were configured.
+func (s *Server) evaluateMobHurtInvulnerability(entityID int32, rawDamage float32) (effectiveDamage float32, allowed bool) {
+	if s == nil || entityID <= 0 || rawDamage <= 0 {
+		return 0, false
+	}
+	gameTime, _ := s.WorldTime()
+	tr := s.mobHurtTracker()
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	entry := tr.entries[entityID]
+	if entry != nil && entry.explicitTicks > 0 {
+		if rawDamage <= entry.lastHurtDamage {
+			return 0, false
+		}
+		delta := rawDamage - entry.lastHurtDamage
+		entry.lastHurtDamage = rawDamage
+		return delta, true
+	}
+	if gameTime <= 0 {
+		return rawDamage, true
+	}
+	if entry != nil && entry.hasHurt {
+		elapsed := gameTime - entry.lastHurtTick
+		if elapsed >= 0 && elapsed < InvulnerableHalfPeriodTicks {
+			if rawDamage <= entry.lastHurtDamage {
+				return 0, false
+			}
+			delta := rawDamage - entry.lastHurtDamage
+			entry.lastHurtDamage = rawDamage
+			return delta, true
+		}
+	}
+	if entry == nil {
+		entry = &mobHurtEntry{}
+		tr.entries[entityID] = entry
+	}
+	entry.hasHurt = true
+	entry.lastHurtTick = gameTime
+	entry.lastHurtDamage = rawDamage
+	entry.explicitTicks = 0
+	return rawDamage, true
 }

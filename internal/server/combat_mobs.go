@@ -11,58 +11,173 @@ func MobMaxHealth(typeName string) float32 {
 	return ResolveMobMaxHealth(typeName)
 }
 
+// CookLootItemID maps eligible raw meat/fish item IDs to their cooked variants
+// when a mob dies while burning (including Fire Aspect hits).
+func CookLootItemID(itemID string) string {
+	switch normalizeFoodItemID(itemID) {
+	case "minecraft:beef":
+		return "minecraft:cooked_beef"
+	case "minecraft:porkchop":
+		return "minecraft:cooked_porkchop"
+	case "minecraft:mutton":
+		return "minecraft:cooked_mutton"
+	case "minecraft:chicken":
+		return "minecraft:cooked_chicken"
+	case "minecraft:rabbit":
+		return "minecraft:cooked_rabbit"
+	case "minecraft:cod":
+		return "minecraft:cooked_cod"
+	case "minecraft:salmon":
+		return "minecraft:cooked_salmon"
+	default:
+		return itemID
+	}
+}
+
+// CookLootDropsOnFire converts any cookable raw meat/fish stacks in drops to
+// their cooked item variants while preserving stack counts.
+func CookLootDropsOnFire(drops []world.ItemStack) []world.ItemStack {
+	if len(drops) == 0 {
+		return drops
+	}
+	out := make([]world.ItemStack, 0, len(drops))
+	for _, st := range drops {
+		if st.IsEmpty() {
+			continue
+		}
+		origID := st.ResolvedID()
+		cookedID := CookLootItemID(origID)
+		if cookedID != origID {
+			if cooked := world.NewNamedItemStack(cookedID, st.Count); !cooked.IsEmpty() {
+				out = append(out, cooked)
+				continue
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func lootingBonusCount(lootingLevel int, rng *rand.Rand) int32 {
+	if lootingLevel <= 0 {
+		return 0
+	}
+	if rng == nil {
+		return int32(lootingLevel)
+	}
+	return int32(rng.Intn(lootingLevel + 1))
+}
+
 // MobLootDrops returns the item stack(s) dropped when a mob of typeName dies.
 // Zombies drop minecraft:rotten_flesh (1..2) and pigs drop minecraft:porkchop (1..3).
 func MobLootDrops(typeName string, rng *rand.Rand) []world.ItemStack {
+	return MobLootDropsWithOptions(typeName, rng, 0, false)
+}
+
+// MobLootDropsWithOptions returns the item stack(s) dropped when a mob of
+// typeName dies, applying vanilla Looting (0..lootingLevel bonus rolls on
+// common drops and boosted rare drop chances) and Fire Aspect / on-fire cooking.
+func MobLootDropsWithOptions(typeName string, rng *rand.Rand, lootingLevel int, onFire bool) []world.ItemStack {
+	if lootingLevel < 0 {
+		lootingLevel = 0
+	}
+	var drops []world.ItemStack
 	switch normalizeFoodItemID(typeName) {
 	case MobTypeZombie:
 		count := int32(1)
 		if rng != nil {
 			count = int32(1 + rng.Intn(2)) // 1..2 rotten flesh
 		}
+		count += lootingBonusCount(lootingLevel, rng)
 		if stack := world.NewNamedItemStack("minecraft:rotten_flesh", count); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
+		}
+		if rng != nil && rng.Float64() < 0.025+0.01*float64(lootingLevel) {
+			rareItems := [3]string{"minecraft:iron_ingot", "minecraft:carrot", "minecraft:potato"}
+			if rare := world.NewNamedItemStack(rareItems[rng.Intn(len(rareItems))], 1); !rare.IsEmpty() {
+				drops = append(drops, rare)
+			}
 		}
 	case MobTypePig:
 		count := int32(1)
 		if rng != nil {
 			count = int32(1 + rng.Intn(3)) // 1..3 raw porkchop
 		}
-		if stack := world.NewNamedItemStack("minecraft:porkchop", count); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count += lootingBonusCount(lootingLevel, rng)
+		meatID := "minecraft:porkchop"
+		if onFire {
+			meatID = "minecraft:cooked_porkchop"
+		}
+		if stack := world.NewNamedItemStack(meatID, count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case "minecraft:cow":
-		if stack := world.NewNamedItemStack("minecraft:beef", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
-		}
+		drops = RollCowDeathLoot(rng, lootingLevel, onFire)
 	case "minecraft:chicken":
-		if stack := world.NewNamedItemStack("minecraft:chicken", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
-		}
+		drops = RollChickenDeathLoot(rng, lootingLevel, onFire)
 	case "minecraft:sheep":
-		if stack := world.NewNamedItemStack("minecraft:mutton", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1)
+		if rng != nil {
+			count = int32(1 + rng.Intn(2)) // 1..2 mutton
+		}
+		count += lootingBonusCount(lootingLevel, rng)
+		meatID := "minecraft:mutton"
+		if onFire {
+			meatID = "minecraft:cooked_mutton"
+		}
+		if stack := world.NewNamedItemStack(meatID, count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case "minecraft:spider", MobTypeCaveSpider:
-		if stack := world.NewNamedItemStack("minecraft:string", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1)
+		if rng != nil {
+			count = int32(1 + rng.Intn(2))
+		}
+		count += lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:string", count); !stack.IsEmpty() {
+			drops = append(drops, stack)
+		}
+		if rng != nil {
+			eyeCount := int32(rng.Intn(3)-1) + lootingBonusCount(lootingLevel, rng)
+			if eyeCount > 0 {
+				if eye := world.NewNamedItemStack("minecraft:spider_eye", eyeCount); !eye.IsEmpty() {
+					drops = append(drops, eye)
+				}
+			}
 		}
 	case "minecraft:skeleton":
-		if stack := world.NewNamedItemStack("minecraft:bone", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		bones := int32(1)
+		if rng != nil {
+			bones = int32(1 + rng.Intn(2))
+		}
+		bones += lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:bone", bones); !stack.IsEmpty() {
+			drops = append(drops, stack)
+		}
+		if rng != nil {
+			arrows := int32(rng.Intn(3)) + lootingBonusCount(lootingLevel, rng)
+			if arrows > 0 {
+				if a := world.NewNamedItemStack("minecraft:arrow", arrows); !a.IsEmpty() {
+					drops = append(drops, a)
+				}
+			}
 		}
 	case "minecraft:creeper":
-		if stack := world.NewNamedItemStack("minecraft:gunpowder", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1)
+		if rng != nil {
+			count = int32(1 + rng.Intn(2))
+		}
+		count += lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:gunpowder", count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case MobTypeIronGolem:
 		ingots := int32(3)
 		if rng != nil {
 			ingots += int32(rng.Intn(3)) // 3..5 iron_ingot
 		}
-		var out []world.ItemStack
 		if s1 := world.NewNamedItemStack("minecraft:iron_ingot", ingots); !s1.IsEmpty() {
-			out = append(out, s1)
+			drops = append(drops, s1)
 		}
 		poppies := int32(1)
 		if rng != nil {
@@ -70,133 +185,155 @@ func MobLootDrops(typeName string, rng *rand.Rand) []world.ItemStack {
 		}
 		if poppies > 0 {
 			if s2 := world.NewNamedItemStack("minecraft:poppy", poppies); !s2.IsEmpty() {
-				out = append(out, s2)
+				drops = append(drops, s2)
 			}
 		}
-		return out
 	case MobTypePhantom:
-		if stack := world.NewNamedItemStack("minecraft:phantom_membrane", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1) + lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:phantom_membrane", count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case MobTypeEnderman:
-		return RollEndermanDeathLoot(rng, 0, world.StateAir)
+		drops = RollEndermanDeathLoot(rng, lootingLevel, world.StateAir)
 	case MobTypeBlaze:
-		return RollBlazeDeathLoot(rng, 0, true)
+		drops = RollBlazeDeathLoot(rng, lootingLevel, true)
 	case MobTypeGhast:
-		return RollGhastDeathLoot(rng, 0)
+		drops = RollGhastDeathLoot(rng, lootingLevel)
 	case MobTypeHoglin:
-		return RollHoglinDeathLoot(rng, 0, false)
+		drops = RollHoglinDeathLoot(rng, lootingLevel, onFire)
 	case MobTypeZoglin:
-		return RollZoglinDeathLoot(rng, 0)
+		drops = RollZoglinDeathLoot(rng, lootingLevel)
 	case MobTypeStrider:
-		return RollStriderDeathLoot(rng, 0, false)
+		drops = RollStriderDeathLoot(rng, lootingLevel, false)
 	case MobTypeZombifiedPiglin:
-		return RollZombifiedPiglinDeathLoot(rng, 0)
+		drops = RollZombifiedPiglinDeathLoot(rng, lootingLevel)
 	case MobTypeParrot:
 		feathers := int32(1)
 		if rng != nil {
 			feathers = int32(1 + rng.Intn(2))
 		}
+		feathers += lootingBonusCount(lootingLevel, rng)
 		if stack := world.NewNamedItemStack("minecraft:feather", feathers); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeHorse, MobTypeDonkey, MobTypeMule, MobTypeLlama, MobTypeTraderLlama:
-		if stack := world.NewNamedItemStack("minecraft:leather", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1) + lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:leather", count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case MobTypeSkeletonHorse:
-		if stack := world.NewNamedItemStack("minecraft:bone", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1) + lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:bone", count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case MobTypeZombieHorse:
-		if stack := world.NewNamedItemStack("minecraft:rotten_flesh", 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		count := int32(1) + lootingBonusCount(lootingLevel, rng)
+		if stack := world.NewNamedItemStack("minecraft:rotten_flesh", count); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case MobTypeCat:
-		return RollCatDeathLoot(rng, 0)
+		drops = RollCatDeathLoot(rng, lootingLevel)
 	case MobTypeWither:
 		if stack := world.NewNamedItemStack(NetherStarItemID, 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeWitherSkeleton:
-		return RollWitherSkeletonDeathLoot(rng, 0, false)
+		drops = RollWitherSkeletonDeathLoot(rng, lootingLevel, false)
 	case MobTypeHusk:
 		count := int32(1)
 		if rng != nil {
 			count = int32(1 + rng.Intn(2))
 		}
+		count += lootingBonusCount(lootingLevel, rng)
 		if stack := world.NewNamedItemStack("minecraft:rotten_flesh", count); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeDrowned:
-		return RollDrownedDeathLoot(rng, 0, true, UndeadGearState{})
+		drops = RollDrownedDeathLoot(rng, lootingLevel, true, UndeadGearState{})
 	case MobTypeStray:
-		return RollStrayDeathLoot(rng, true)
+		drops = RollStrayDeathLoot(rng, true)
+		if lootingLevel > 0 {
+			for i := range drops {
+				drops[i].Count += lootingBonusCount(lootingLevel, rng)
+			}
+		}
 	case MobTypeWarden:
 		if stack := world.NewNamedItemStack(SculkCatalystItemID, 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeBreeze:
-		if stack := RollBreezeRodDrops(rng, 0); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+		if stack := RollBreezeRodDrops(rng, int32(lootingLevel)); !stack.IsEmpty() {
+			drops = append(drops, stack)
 		}
 	case MobTypeBogged:
-		return RollBoggedDeathLoot(rng, true)
+		drops = RollBoggedDeathLootWithLooting(rng, true, int32(lootingLevel))
 	case MobTypeSquid:
 		count := int32(1)
 		if rng != nil {
 			count = int32(1 + rng.Intn(3)) // 1..3 ink_sac
 		}
+		count += lootingBonusCount(lootingLevel, rng)
 		if stack := world.NewNamedItemStack(InkSacItemID, count); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeGlowSquid:
 		count := int32(1)
 		if rng != nil {
 			count = int32(1 + rng.Intn(3)) // 1..3 glow_ink_sac
 		}
+		count += lootingBonusCount(lootingLevel, rng)
 		if stack := world.NewNamedItemStack(GlowInkSacItemID, count); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeCod, MobTypeSalmon, MobTypeTropicalFish, MobTypePufferfish:
 		normFish := canonicalResourceName(typeName)
+		if onFire {
+			normFish = CookLootItemID(normFish)
+		}
 		if stack := world.NewNamedItemStack(normFish, 1); !stack.IsEmpty() {
-			return []world.ItemStack{stack}
+			drops = append(drops, stack)
 		}
 	case MobTypeGuardian:
-		return RollGuardianDeathLoot(rng, 0, false, true)
+		drops = RollGuardianDeathLoot(rng, lootingLevel, onFire, true)
 	case MobTypeElderGuardian:
-		return RollElderGuardianDeathLoot(rng, 0, false, true)
+		drops = RollElderGuardianDeathLoot(rng, lootingLevel, onFire, true)
 	case MobTypeShulker:
-		return RollShulkerDeathLoot(rng, 0)
+		drops = RollShulkerDeathLoot(rng, lootingLevel)
 	case MobTypeRabbit:
-		return RollRabbitDeathLoot(rng, 0, false)
+		drops = RollRabbitDeathLoot(rng, lootingLevel, onFire)
 	case MobTypePanda:
-		return RollPandaDeathLoot(rng)
+		drops = RollPandaDeathLoot(rng)
 	case MobTypeMooshroom:
-		return RollMooshroomDeathLoot(rng, 0, false)
+		drops = RollMooshroomDeathLoot(rng, lootingLevel, onFire)
 	case MobTypeGoat:
-		return RollGoatDeathLoot(rng, 0, false)
+		drops = RollGoatDeathLoot(rng, lootingLevel, onFire)
 	case MobTypeEvoker:
-		return RollEvokerDeathLoot2612(true, rng, 0)
+		drops = RollEvokerDeathLoot2612(true, rng, lootingLevel)
 	case MobTypeVindicator:
-		return RollVindicatorDeathLoot2612(true, rng, 0)
+		drops = RollVindicatorDeathLoot2612(true, rng, lootingLevel)
 	case MobTypePillager:
-		return RollPillagerDeathLoot2612(rng, 0)
+		drops = RollPillagerDeathLoot2612(rng, lootingLevel)
 	case MobTypeRavager:
-		return RollRavagerDeathLoot2612()
+		drops = RollRavagerDeathLoot2612()
 	case MobTypeWitch:
-		return RollWitchDeathLoot2612(rng, 0)
+		drops = RollWitchDeathLoot2612(rng, lootingLevel)
 	case MobTypeBat:
-		return RollBatDeathLoot2612()
+		drops = RollBatDeathLoot2612()
 	case MobTypeSnowGolem:
-		return RollSnowGolemDeathLoot2612(rng)
+		drops = RollSnowGolemDeathLoot2612(rng)
 	case MobTypeNautilus:
-		return RollNautilusDeathLoot2612(true, 0, rng)
+		drops = RollNautilusDeathLoot2612(true, lootingLevel, rng)
 	case MobTypeZombieNautilus:
-		return RollZombieNautilusDeathLoot2612(true, 0, rng)
+		drops = RollZombieNautilusDeathLoot2612(true, lootingLevel, rng)
+	case MobTypePolarBear:
+		drops = RollPolarBearDeathLoot2612(onFire, lootingLevel, rng)
+	case MobTypeDolphin:
+		drops = RollDolphinDeathLoot2612(onFire, rng, lootingLevel)
 	}
-	return nil
+	if onFire && len(drops) > 0 {
+		return CookLootDropsOnFire(drops)
+	}
+	return drops
 }
 
 func mobHurtSound(typeName string) (sound string, source int32) {

@@ -388,10 +388,12 @@ func (s *Server) AttackEntityWithEnchantments(session *PlayerSession, targetEnti
 		destroyed := s.DamageVehicle(target.ID, baseDmg, session)
 		return baseDmg, destroyed
 	}
-	scale := session.CurrentAttackStrengthScale(0.5)
-	bonus := s.PlayerWeaponAttackBonus(session, target.TypeName) * scale
 	frameSt, hadFrame := s.ItemFrameState(targetEntityID)
 
+	// AttackEntity already applies weapon enchantments (Sharpness/Smite/BoA/Impaling,
+	// Knockback, Fire Aspect, Looting, Mace Smash/Density/Breach/Wind Burst) and
+	// runs the unified mob death pipeline (exact 1x XP, Sculk Catalyst, Slime split,
+	// Trial Spawner, TriggerEntityKilled, and all mob-specific death hooks).
 	dealt, killed := s.AttackEntity(session, targetEntityID)
 	if hadFrame {
 		if _, stillThere := s.ItemFrameState(targetEntityID); stillThere {
@@ -405,46 +407,9 @@ func (s *Server) AttackEntityWithEnchantments(session *PlayerSession, targetEnti
 	}
 	s.SetEntityAttacker(targetEntityID, session.EntityID)
 	s.DamageHeldItem(session, 1)
-
-	if bonus > 0 {
-		dealt += bonus
-		chunkPos := target.ChunkPos()
-		s.BroadcastDimensionChunk(target.EffectiveDimension(), chunkPos.X, chunkPos.Z, PlayAnimateCB,
-			EncodeAnimatePacket(target.ID, AnimateMagicCriticalHit))
-		if !killed {
-			rem := s.MobHealth(targetEntityID) - bonus
-			if rem > 0 {
-				s.SetMobHealth(targetEntityID, rem)
-			} else {
-				killed = true
-				s.SetMobHealth(targetEntityID, 0)
-				s.OnEntityDiedWithEffects(target.ID)
-				deathSnd, deathSrc := mobDeathSound(target.TypeName)
-				s.BroadcastDimensionChunk(target.EffectiveDimension(), chunkPos.X, chunkPos.Z, PlaySoundPacketID,
-					EncodeSoundPacket(deathSnd, deathSrc, target.X, target.Y, target.Z, 1.0, 1.0, 0))
-				s.BroadcastDimensionChunk(target.EffectiveDimension(), chunkPos.X, chunkPos.Z, protocol.PlayEntityEvent,
-					EncodeEntityEventPacket(target.ID, EntityEventDeath))
-				raiderHandled := s.OnRaiderKilled(target.ID, session)
-				s.entities.Remove(target.ID)
-				s.BroadcastDimensionChunk(target.EffectiveDimension(), chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
-					encodeRemoveEntitiesPacket(nil, []int32{target.ID}))
-				if !raiderHandled && s.DoMobLoot() {
-					for _, drop := range MobLootDrops(target.TypeName, nil) {
-						s.SpawnItemEntityInDimension(target.EffectiveDimension(), target.X, target.Y+0.25, target.Z, drop)
-					}
-				}
-			}
-		}
-	}
 	s.RecordPlayerDamageDealt(session, dealt)
 	if killed {
 		s.RecordEntityKilled(session, target.TypeName)
-		s.TriggerEntityKilled(session, target.TypeName)
-		if s.DoMobLoot() {
-			if xp := mobKillXPPoints(target.TypeName); xp > 0 {
-				s.SpawnExperienceOrbsInDimension(target.EffectiveDimension(), target.X, target.Y+0.25, target.Z, xp)
-			}
-		}
 	}
 	return dealt, killed
 }
@@ -518,9 +483,14 @@ func (s *Server) HandlePlayerInteractPacket(session *PlayerSession, r *protocol.
 			if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
 				return err
 			}
-			if handled, err := s.interactWithEquineEntityHand(session, pkt.EntityID, pkt.UsingSecondaryAction || session.IsSneaking(), pkt.Hand); handled || err != nil {
+			sneaking := pkt.UsingSecondaryAction || session.IsSneaking()
+			if handled, err := s.interactWithEquineEntityHand(session, pkt.EntityID, sneaking, pkt.Hand); handled || err != nil {
 				return err
 			}
+			if !pkt.unified2612 {
+				return nil
+			}
+			fallthrough
 		default:
 			if isSpectator {
 				return nil
@@ -528,18 +498,20 @@ func (s *Server) HandlePlayerInteractPacket(session *PlayerSession, r *protocol.
 			if s.InteractWithZombieVillager(session, pkt.EntityID, nil) {
 				return nil
 			}
-			if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
-				return err
-			}
 			sneaking := pkt.UsingSecondaryAction || session.IsSneaking()
-			if handled, err := s.interactWithEquineEntityHand(session, pkt.EntityID, sneaking, pkt.Hand); handled || err != nil {
-				return err
-			}
-			if s.entities != nil {
-				if ent := s.entities.Get(pkt.EntityID); ent != nil && IsDecorationEntity(ent.TypeName) {
-					if s.InteractWithDecoration(session, pkt.EntityID, pkt.Hand) {
-						s.RefreshItemFrameComparators(pkt.EntityID)
-						return nil
+			if !pkt.unified2612 {
+				if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
+					return err
+				}
+				if handled, err := s.interactWithEquineEntityHand(session, pkt.EntityID, sneaking, pkt.Hand); handled || err != nil {
+					return err
+				}
+				if s.entities != nil {
+					if ent := s.entities.Get(pkt.EntityID); ent != nil && IsDecorationEntity(ent.TypeName) {
+						if s.InteractWithDecoration(session, pkt.EntityID, pkt.Hand) {
+							s.RefreshItemFrameComparators(pkt.EntityID)
+							return nil
+						}
 					}
 				}
 			}
@@ -547,12 +519,12 @@ func (s *Server) HandlePlayerInteractPacket(session *PlayerSession, r *protocol.
 			if sneaking && isVil && s.tryFeedVillagerWithHand(session, pkt.EntityID, pkt.Hand) {
 				return nil
 			}
-			opened, _, _ := s.InteractWithEntity(session, pkt.EntityID)
-			if opened {
+			opened, _, _ := s.InteractWithEntityHand(session, pkt.EntityID, pkt.Hand)
+			if opened && isVil {
 				snap := session.Snapshot()
 				s.FaceVillagerTowardPlayer(pkt.EntityID, snap.X, snap.Z)
 				s.RecordTalkedToVillager(session)
-			} else if isVil {
+			} else if !opened && isVil {
 				s.tryFeedVillagerWithHand(session, pkt.EntityID, pkt.Hand)
 			}
 			s.RefreshItemFrameComparators(pkt.EntityID)

@@ -296,6 +296,11 @@ func EnchantmentKnockbackBonus(meta ItemMeta) int {
 	return meta.EnchantmentLevel("minecraft:knockback")
 }
 
+// EnchantmentKnockbackLevel returns the Knockback level on meta.
+func EnchantmentKnockbackLevel(meta ItemMeta) int {
+	return EnchantmentKnockbackBonus(meta)
+}
+
 // EnchantmentFireAspectSeconds returns the burn duration in seconds inflicted
 // by Fire Aspect on meta (4 seconds per level).
 func EnchantmentFireAspectSeconds(meta ItemMeta) int {
@@ -306,9 +311,35 @@ func EnchantmentFireAspectSeconds(meta ItemMeta) int {
 	return lvl * 4
 }
 
+// EnchantmentFireAspectTicks returns the burn duration in ticks inflicted by
+// Fire Aspect on meta (80 ticks / 4 seconds per level).
+func EnchantmentFireAspectTicks(meta ItemMeta) int {
+	return EnchantmentFireAspectSeconds(meta) * 20
+}
+
 // EnchantmentLootingLevel returns the Looting level on meta.
 func EnchantmentLootingLevel(meta ItemMeta) int {
 	return meta.EnchantmentLevel("minecraft:looting")
+}
+
+// EnchantmentBaneOfArthropodsLevel returns the Bane of Arthropods level on meta.
+func EnchantmentBaneOfArthropodsLevel(meta ItemMeta) int {
+	return meta.EnchantmentLevel("minecraft:bane_of_arthropods")
+}
+
+// EnchantmentDensityLevel returns the Density level on meta.
+func EnchantmentDensityLevel(meta ItemMeta) int {
+	return meta.EnchantmentLevel("minecraft:density")
+}
+
+// EnchantmentBreachLevel returns the Breach level on meta.
+func EnchantmentBreachLevel(meta ItemMeta) int {
+	return meta.EnchantmentLevel("minecraft:breach")
+}
+
+// EnchantmentWindBurstLevel returns the Wind Burst level on meta.
+func EnchantmentWindBurstLevel(meta ItemMeta) int {
+	return meta.EnchantmentLevel("minecraft:wind_burst")
 }
 
 // EnchantmentArmorProtection computes the fractional damage reduction in [0, 0.80]

@@ -13,6 +13,12 @@ import (
 // records damage exhaustion (0.1), and applies the resulting damage via
 // DamagePlayerWithEffects. Returns the post-armor, post-resistance damage.
 func (s *Server) DamagePlayerWithArmor(session *PlayerSession, rawDamage float32, cause string) float32 {
+	return s.DamagePlayerWithArmorBreach(session, rawDamage, cause, 0)
+}
+
+// DamagePlayerWithArmorBreach behaves like DamagePlayerWithArmor while applying
+// Breach armor penetration (-15% effective armor reduction per level).
+func (s *Server) DamagePlayerWithArmorBreach(session *PlayerSession, rawDamage float32, cause string, breachLevel int) float32 {
 	if s == nil || session == nil || rawDamage <= 0 || session.IsDead() {
 		return 0
 	}
@@ -31,7 +37,7 @@ func (s *Server) DamagePlayerWithArmor(session *PlayerSession, rawDamage float32
 		}
 	}
 	def, tough := session.ArmorDefense()
-	afterArmor := DamageAfterArmor(rawDamage, def, tough)
+	afterArmor := DamageAfterArmorWithBreach(rawDamage, def, tough, breachLevel)
 	if afterArmor <= 0 {
 		return 0
 	}
@@ -64,6 +70,18 @@ func (s *Server) DamagePlayerWithArmor(session *PlayerSession, rawDamage float32
 		})
 	}
 	return effective
+}
+
+func (s *Server) damagePlayerWithArmorBreachBypassShield(session *PlayerSession, rawDamage float32, cause string, breachLevel int) float32 {
+	if s == nil || session == nil || rawDamage <= 0 || session.IsDead() {
+		return 0
+	}
+	wasBlocking := session.IsBlockingWithShield()
+	if wasBlocking {
+		session.SetBlockingWithShield(false)
+		defer session.SetBlockingWithShield(true)
+	}
+	return s.DamagePlayerWithArmorBreach(session, rawDamage, cause, breachLevel)
 }
 
 func (s *Server) playerByEntityID(entityID int32) *PlayerSession {
@@ -123,7 +141,7 @@ func (s *Server) AttackPlayerFromMob(mobID int32, mobType string, mobX, mobZ flo
 	}
 	cx := int32(int64(math.Floor(snap.X)) >> 4)
 	cz := int32(int64(math.Floor(snap.Z)) >> 4)
-	s.BroadcastChunk(cx, cz, PlaySoundPacketID, EncodeSoundPacket("minecraft:entity.player.hurt", SoundSourcePlayers, snap.X, snap.Y, snap.Z, 1.0, 1.0, 0))
+	s.BroadcastDimensionChunk(snap.Dimension, cx, cz, PlaySoundPacketID, EncodeSoundPacket("minecraft:entity.player.hurt", SoundSourcePlayers, snap.X, snap.Y, snap.Z, 1.0, 1.0, 0))
 	return dealt
 }
 
@@ -145,6 +163,10 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 			return 0, false
 		}
 		vSnap := victim.Snapshot()
+		vDim := world.NormalizeDimension(vSnap.Dimension)
+		if vDim != world.NormalizeDimension(snap.Dimension) {
+			return 0, false
+		}
 		dx := vSnap.X - snap.X
 		dy := vSnap.Y - snap.Y
 		dz := vSnap.Z - snap.Z
@@ -152,23 +174,40 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 			return 0, false
 		}
 		heldSlot, heldStack := session.handSlotAndStack(HandMain)
+		var heldMeta ItemMeta
+		if heldSlot >= 0 {
+			heldMeta = GetSlotItemMeta(session, heldSlot)
+		}
 		baseDamage, _ := StackAttackStats(heldStack)
 		baseDamage += session.MeleeDamageBonus()
-		if heldSlot >= 0 {
-			meta := GetSlotItemMeta(session, heldSlot)
-			if imp := meta.EnchantmentLevel("minecraft:impaling"); imp > 0 {
-				baseDamage += ImpalingDamageBonus(imp, "minecraft:player", s.CanUseRiptide(victim))
-			}
+		enchantBonus := EnchantmentAttackBonus(heldMeta, "minecraft:player")
+		if imp := heldMeta.EnchantmentLevel("minecraft:impaling"); imp > 0 {
+			enchantBonus += ImpalingDamageBonus(imp, "minecraft:player", s.CanUseRiptide(victim))
 		}
+		fallDist := session.FallDistance()
+		isMaceSmash := IsMaceItem(heldStack.ResolvedID()) && fallDist > MaceSmashMinFallDistance && !session.IsFallFlying()
+		var maceBonus float32
+		if isMaceSmash {
+			maceBonus = MaceSmashBonusDamage(fallDist, EnchantmentDensityLevel(heldMeta))
+		}
+		breachLevel := EnchantmentBreachLevel(heldMeta)
+		windBurstLevel := EnchantmentWindBurstLevel(heldMeta)
+		kbLevel := EnchantmentKnockbackLevel(heldMeta)
+		fireAspectTicks := EnchantmentFireAspectTicks(heldMeta)
+
 		scale := session.CurrentAttackStrengthScale(0.5)
 		session.ResetAttackCooldown()
-		if baseDamage <= 0 {
+		if baseDamage <= 0 && enchantBonus <= 0 && maceBonus <= 0 {
 			return 0, false
 		}
 		damage := baseDamage * AttackDamageMultiplier(scale)
-		if scale > 0.9 && !snap.OnGround && session.FallDistance() > 0 && !session.IsSprinting() {
+		isStrong := scale > 0.9
+		isSprinting := session.IsSprinting()
+		if isStrong && !snap.OnGround && fallDist > 0 && !isSprinting {
 			damage *= CriticalHitMultiplier
 		}
+		damage += enchantBonus*scale + maceBonus
+
 		s.RecordAttackExhaustion(session)
 		if victim.IsBlockingWithShield() {
 			if blocked, _ := s.TryBlockDamageWithShield(victim, damage, snap.X, snap.Z, true, heldStack.ResolvedID(), false, 0); blocked {
@@ -176,9 +215,43 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 			}
 		}
 		deathsBefore := s.GetPlayerStat(victim, StatTypeCustom, StatDeaths)
-		dealt := s.DamagePlayerWithArmorBypassShield(victim, damage, "player")
+		var dealt float32
+		if breachLevel > 0 {
+			dealt = s.damagePlayerWithArmorBreachBypassShield(victim, damage, "player", breachLevel)
+		} else {
+			dealt = s.DamagePlayerWithArmorBypassShield(victim, damage, "player")
+		}
 		if dealt <= 0 {
 			return 0, false
+		}
+		vcx := int32(int64(math.Floor(vSnap.X)) >> 4)
+		vcz := int32(int64(math.Floor(vSnap.Z)) >> 4)
+		if enchantBonus > 0 {
+			s.BroadcastDimensionChunk(vDim, vcx, vcz, PlayAnimateCB,
+				EncodeAnimatePacket(victim.EntityID, AnimateMagicCriticalHit))
+		}
+		kbStrength := BaseKnockbackStrength
+		if isStrong && isSprinting {
+			kbStrength += SprintKnockbackBonus
+			session.SetSprinting(false)
+		}
+		if kbLevel > 0 {
+			kbStrength += KnockbackEnchantBonusPerLevel * float64(kbLevel)
+		}
+		kbStrength *= 1.0 - s.PlayerKnockbackResistance(victim)
+		if kbStrength > 0 && victim.send != nil {
+			vx, vy, vz := ComputeKnockback(snap.X, snap.Z, snap.Yaw, vSnap.X, vSnap.Z, kbStrength)
+			_ = victim.send(protocol.PlaySetEntityMotion, EncodeSetEntityMotionPacket(victim.EntityID, vx, vy, vz))
+		}
+		if fireAspectTicks > 0 && !victim.HasFireResistance() {
+			if fireAspectTicks > s.EntityFireTicks(victim.EntityID) {
+				s.SetEntityFireTicks(victim.EntityID, fireAspectTicks)
+			}
+		}
+		if isMaceSmash {
+			session.ResetFallDistance()
+			s.applyMaceSmashEffects(session, vDim, vSnap.X, vSnap.Y, vSnap.Z, vSnap.OnGround, fallDist, windBurstLevel, victim.EntityID)
+			s.TriggerMaceOverOverkill(session, dealt)
 		}
 		s.ApplyThornsRetaliation(victim, 0, session, nil)
 		if victim.IsDead() || s.GetPlayerStat(victim, StatTypeCustom, StatDeaths) > deathsBefore {
@@ -192,6 +265,10 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 
 	target := s.entities.Get(targetEntityID)
 	if target == nil || target.IsItem() {
+		return 0, false
+	}
+	targetDim := target.EffectiveDimension()
+	if targetDim != world.NormalizeDimension(snap.Dimension) {
 		return 0, false
 	}
 	if IsDecorationEntity(target.TypeName) {
@@ -242,18 +319,33 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 	}
 
 	heldSlot, heldStack := session.handSlotAndStack(HandMain)
+	var heldMeta ItemMeta
+	if heldSlot >= 0 {
+		heldMeta = GetSlotItemMeta(session, heldSlot)
+	}
 	baseDamage, _ := StackAttackStats(heldStack)
 	baseDamage += session.MeleeDamageBonus()
-	if heldSlot >= 0 {
-		meta := GetSlotItemMeta(session, heldSlot)
-		if imp := meta.EnchantmentLevel("minecraft:impaling"); imp > 0 {
-			inWaterOrRain := s.IsEntityInWaterOrRainAt(target.EffectiveDimension(), target.X, target.Y, target.Z)
-			baseDamage += ImpalingDamageBonus(imp, target.TypeName, inWaterOrRain)
-		}
+	enchantBonus := EnchantmentAttackBonus(heldMeta, target.TypeName)
+	if imp := heldMeta.EnchantmentLevel("minecraft:impaling"); imp > 0 {
+		inWaterOrRain := s.IsEntityInWaterOrRainAt(targetDim, target.X, target.Y, target.Z)
+		enchantBonus += ImpalingDamageBonus(imp, target.TypeName, inWaterOrRain)
 	}
+	fallDist := session.FallDistance()
+	isMaceSmash := IsMaceItem(heldStack.ResolvedID()) && fallDist > MaceSmashMinFallDistance && !session.IsFallFlying()
+	var maceBonus float32
+	if isMaceSmash {
+		maceBonus = MaceSmashBonusDamage(fallDist, EnchantmentDensityLevel(heldMeta))
+	}
+	breachLevel := EnchantmentBreachLevel(heldMeta)
+	windBurstLevel := EnchantmentWindBurstLevel(heldMeta)
+	kbLevel := EnchantmentKnockbackLevel(heldMeta)
+	fireAspectTicks := EnchantmentFireAspectTicks(heldMeta)
+	lootingLevel := EnchantmentLootingLevel(heldMeta)
+	boaLevel := EnchantmentBaneOfArthropodsLevel(heldMeta)
+
 	scale := session.CurrentAttackStrengthScale(0.5)
 	session.ResetAttackCooldown()
-	if baseDamage <= 0 {
+	if baseDamage <= 0 && enchantBonus <= 0 && maceBonus <= 0 {
 		return 0, false
 	}
 
@@ -261,28 +353,53 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 
 	isStrong := scale > 0.9
 	isSprinting := session.IsSprinting()
-	isCrit := isStrong && !snap.OnGround && session.FallDistance() > 0 && !isSprinting
+	isCrit := isStrong && !snap.OnGround && fallDist > 0 && !isSprinting
 
 	if isCrit {
 		damage *= CriticalHitMultiplier
 	}
+	damage += enchantBonus*scale + maceBonus
 
 	kbStrength := BaseKnockbackStrength
 	if isStrong && isSprinting {
 		kbStrength += SprintKnockbackBonus
 		session.SetSprinting(false)
 	}
+	if kbLevel > 0 {
+		kbStrength += KnockbackEnchantBonusPerLevel * float64(kbLevel)
+	}
 
 	s.RecordAttackExhaustion(session)
 
-	if target.TypeName == MobTypeWither {
-		return s.DamageWither(target.ID, damage, session, false)
-	}
-	if target.TypeName == MobTypeEnderDragon {
-		return s.DamageEnderDragon(target.ID, damage, session, false)
-	}
-	if target.TypeName == MobTypeWarden {
-		return s.DamageWarden(target.ID, damage, session)
+	if target.TypeName == MobTypeWither || target.TypeName == MobTypeEnderDragon || target.TypeName == MobTypeWarden {
+		var bossDealt float32
+		var bossKilled bool
+		switch target.TypeName {
+		case MobTypeWither:
+			bossDealt, bossKilled = s.DamageWither(target.ID, damage, session, false)
+		case MobTypeEnderDragon:
+			bossDealt, bossKilled = s.DamageEnderDragon(target.ID, damage, session, false)
+		case MobTypeWarden:
+			bossDealt, bossKilled = s.DamageWarden(target.ID, damage, session)
+		}
+		if bossDealt > 0 {
+			if enchantBonus > 0 {
+				cp := target.ChunkPos()
+				s.BroadcastDimensionChunk(targetDim, cp.X, cp.Z, PlayAnimateCB,
+					EncodeAnimatePacket(target.ID, AnimateMagicCriticalHit))
+			}
+			if fireAspectTicks > 0 && !IsFireImmuneMob(target.TypeName) && !s.HasEntityEffect(target.ID, EffectFireResistance) {
+				if fireAspectTicks > s.EntityFireTicks(target.ID) {
+					s.SetEntityFireTicks(target.ID, fireAspectTicks)
+				}
+			}
+			if isMaceSmash {
+				session.ResetFallDistance()
+				s.applyMaceSmashEffects(session, targetDim, target.X, target.Y, target.Z, target.OnGround, fallDist, windBurstLevel, target.ID)
+				s.TriggerMaceOverOverkill(session, bossDealt)
+			}
+		}
+		return bossDealt, bossKilled
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeAllay && s.IsAllayImmuneToAttacker(target.ID, session) {
 		return 0, false
@@ -309,7 +426,6 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 	isSweep := isStrong && !isCrit && !isSprinting && snap.OnGround && IsSwordItem(heldStack.ResolvedID())
 	var sweepCandidateIDs []int32
 	if isSweep {
-		targetDim := target.EffectiveDimension()
 		for _, ent := range s.entities.All() {
 			if ent.ID == target.ID || ent.ID == snap.EntityID || ent.IsItem() || ent.IsExperienceOrb() {
 				continue
@@ -336,7 +452,22 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 		}
 	}
 
-	killed = s.applyDamageToMobInternal(target, damage, session, kbStrength, isCrit, isStrong, true, false, false)
+	opts := mobDamageOptions{
+		enchantBonus:    enchantBonus,
+		breachLevel:     breachLevel,
+		fireAspectTicks: fireAspectTicks,
+		lootingLevel:    lootingLevel,
+		boaLevel:        boaLevel,
+	}
+	dealtDamage, killed = s.applyDamageToMobWithOptions(target, damage, session, kbStrength, isCrit, isStrong, true, false, false, opts)
+	if dealtDamage <= 0 {
+		return 0, false
+	}
+	if isMaceSmash {
+		session.ResetFallDistance()
+		s.applyMaceSmashEffects(session, targetDim, target.X, target.Y, target.Z, target.OnGround, fallDist, windBurstLevel, target.ID)
+		s.TriggerMaceOverOverkill(session, dealtDamage)
+	}
 	if !killed {
 		normHit := canonicalResourceName(target.TypeName)
 		if normHit == MobTypeGuardian || normHit == MobTypeElderGuardian {
@@ -348,7 +479,7 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 	if isSweep {
 		var sweepLevel int32
 		if heldSlot >= 0 {
-			sweepLevel = int32(GetSlotItemMeta(session, heldSlot).EnchantmentLevel(EnchantSweepingEdge))
+			sweepLevel = int32(heldMeta.EnchantmentLevel(EnchantSweepingEdge))
 		}
 		sweepDamage := float32(1.0) + SweepingDamageRatio(sweepLevel)*baseDamage
 		yawRad := float64(snap.Yaw) * (math.Pi / 180.0)
@@ -356,30 +487,124 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 		py := snap.Y + 0.9
 		pz := snap.Z + math.Cos(yawRad)
 		chunkPos := target.ChunkPos()
-		s.BroadcastDimensionChunk(target.EffectiveDimension(), chunkPos.X, chunkPos.Z, PlaySoundPacketID,
+		s.BroadcastDimensionChunk(targetDim, chunkPos.X, chunkPos.Z, PlaySoundPacketID,
 			EncodeSoundPacket("minecraft:entity.player.attack.sweep", SoundSourcePlayers, snap.X, snap.Y, snap.Z, 1.0, 1.0, 0))
-		s.BroadcastDimensionChunk(target.EffectiveDimension(), chunkPos.X, chunkPos.Z, PlayLevelParticlesCB,
+		s.BroadcastDimensionChunk(targetDim, chunkPos.X, chunkPos.Z, PlayLevelParticlesCB,
 			EncodeGenericParticlePacket("minecraft:sweep_attack", px, py, pz, 0, 0, 0, 0, 0, false))
+		sweepOpts := mobDamageOptions{
+			lootingLevel: lootingLevel,
+		}
 		for _, sweepID := range sweepCandidateIDs {
 			sweepEnt := s.entities.Get(sweepID)
 			if sweepEnt == nil {
 				continue
 			}
-			sweepKilled := s.applyDamageToMob(sweepEnt, sweepDamage, session, BaseKnockbackStrength, false, false)
-			s.RecordPlayerDamageDealt(session, sweepDamage)
+			sweepDealt, sweepKilled := s.applyDamageToMobWithOptions(sweepEnt, sweepDamage, session, BaseKnockbackStrength, false, false, false, false, false, sweepOpts)
+			if sweepDealt > 0 {
+				s.RecordPlayerDamageDealt(session, sweepDealt)
+			}
 			if sweepKilled {
 				s.RecordEntityKilled(session, sweepEnt.TypeName)
-				s.TriggerEntityKilled(session, sweepEnt.TypeName)
-				if s.DoMobLoot() {
-					if xp := mobKillXPPoints(sweepEnt.TypeName); xp > 0 {
-						s.SpawnExperienceOrbsInDimension(sweepEnt.EffectiveDimension(), sweepEnt.X, sweepEnt.Y+0.25, sweepEnt.Z, xp)
-					}
-				}
 			}
 		}
 	}
 
-	return damage, killed
+	return dealtDamage, killed
+}
+
+type mobDamageOptions struct {
+	enchantBonus    float32
+	breachLevel     int
+	fireAspectTicks int
+	lootingLevel    int
+	boaLevel        int
+}
+
+func (s *Server) applyMaceSmashEffects(
+	attacker *PlayerSession,
+	dim string,
+	hitX, hitY, hitZ float64,
+	targetOnGround bool,
+	fallDistance float64,
+	windBurstLevel int,
+	primaryTargetID int32,
+) {
+	if s == nil || attacker == nil {
+		return
+	}
+	normDim := world.NormalizeDimension(dim)
+	cx := int32(int64(math.Floor(hitX)) >> 4)
+	cz := int32(int64(math.Floor(hitZ)) >> 4)
+
+	smashSound := "minecraft:item.mace.smash_ground"
+	if !targetOnGround {
+		smashSound = "minecraft:item.mace.smash_air"
+	} else if fallDistance > MaceSmashHeavyFallDistance {
+		smashSound = "minecraft:item.mace.smash_ground_heavy"
+	}
+	s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
+		EncodeSoundPacket(smashSound, SoundSourcePlayers, hitX, hitY, hitZ, 1.0, 1.0, 0))
+	s.BroadcastDimensionChunk(normDim, cx, cz, PlayLevelParticlesCB,
+		EncodeGenericParticlePacket("minecraft:gust_emitter_small", hitX, hitY+0.5, hitZ, 0.3, 0.2, 0.3, 0.1, 4, false))
+
+	radSq := MaceSmashKnockbackRadius * MaceSmashKnockbackRadius
+	knMult := 1.0
+	if windBurstLevel > 0 {
+		knMult += 0.35 * float64(windBurstLevel)
+	}
+	attackerSnap := attacker.Snapshot()
+	if s.entities != nil {
+		for _, ent := range s.entities.All() {
+			if ent.ID == primaryTargetID || ent.ID == attackerSnap.EntityID || ent.IsItem() || ent.IsExperienceOrb() ||
+				IsDecorationEntity(ent.TypeName) || IsVehicleEntity(ent.TypeName) {
+				continue
+			}
+			if ent.EffectiveDimension() != normDim {
+				continue
+			}
+			dx := ent.X - hitX
+			dy := ent.Y - hitY
+			dz := ent.Z - hitZ
+			distSq := dx*dx + dy*dy + dz*dz
+			if distSq > radSq {
+				continue
+			}
+			dist := math.Sqrt(distSq)
+			strength := (MaceSmashKnockbackRadius - dist) / MaceSmashKnockbackRadius * 0.7 * knMult
+			if kbRes := ResolveMobKnockbackResistance2612(s, &ent); kbRes > 0 {
+				strength *= 1.0 - kbRes
+			}
+			if strength <= 0 {
+				continue
+			}
+			vx, vy, vz := ComputeKnockback(hitX, hitZ, attackerSnap.Yaw, ent.X, ent.Z, strength)
+			if minVy := 0.4 * knMult; vy < minVy {
+				vy = minVy
+			}
+			velX := clampVelocityShort(vx)
+			velY := clampVelocityShort(vy)
+			velZ := clampVelocityShort(vz)
+			s.entities.Update(ent.ID, func(e *world.Entity) {
+				e.VelocityX = velX
+				e.VelocityY = velY
+				e.VelocityZ = velZ
+			})
+			ep := ent.ChunkPos()
+			s.BroadcastDimensionChunk(normDim, ep.X, ep.Z, protocol.PlaySetEntityMotion,
+				EncodeSetEntityMotionPacket(ent.ID, vx, vy, vz))
+		}
+	}
+
+	if windBurstLevel > 0 {
+		upVy := WindBurstKnockupVelocity(windBurstLevel)
+		if attacker.send != nil {
+			_ = attacker.send(protocol.PlaySetEntityMotion, EncodeSetEntityMotionPacket(attackerSnap.EntityID, 0, upVy, 0))
+		}
+		s.BroadcastDimensionChunk(normDim, cx, cz, PlaySoundPacketID,
+			EncodeSoundPacket(SoundWindChargeWindBurst, SoundSourcePlayers, hitX, hitY, hitZ, 1.2, 1.0, 0))
+		s.BroadcastDimensionChunk(normDim, cx, cz, PlayLevelParticlesCB,
+			EncodeGenericParticlePacket("minecraft:gust_emitter_large", hitX, hitY+0.5, hitZ, 0, 0, 0, 0, 1, false))
+	}
 }
 
 func (s *Server) applyDamageToMob(
@@ -412,16 +637,37 @@ func (s *Server) applyDamageToMobInternal(
 	isEnvironmentalPanic bool,
 	bypassWolfArmor bool,
 ) (killed bool) {
+	_, killed = s.applyDamageToMobWithOptions(target, damage, attacker, kbStrength, isCrit, isStrong, alreadyReducedArmadillo, isEnvironmentalPanic, bypassWolfArmor, mobDamageOptions{})
+	return killed
+}
+
+func (s *Server) applyDamageToMobWithOptions(
+	target *world.Entity,
+	damage float32,
+	attacker *PlayerSession,
+	kbStrength float64,
+	isCrit bool,
+	isStrong bool,
+	alreadyReducedArmadillo bool,
+	isEnvironmentalPanic bool,
+	bypassWolfArmor bool,
+	opts mobDamageOptions,
+) (dealtDamage float32, killed bool) {
 	if target == nil || damage <= 0 {
-		return false
+		return 0, false
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeWarden {
-		_, killed = s.DamageWarden(target.ID, damage, attacker)
-		return killed
+		return s.DamageWarden(target.ID, damage, attacker)
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeAllay && s.IsAllayImmuneToAttacker(target.ID, attacker) {
-		return false
+		return 0, false
 	}
+	effDamage, allowed := s.evaluateMobHurtInvulnerability(target.ID, damage)
+	if !allowed || effDamage <= 0 {
+		return 0, false
+	}
+	damage = effDamage
+
 	wasArmadilloScared := canonicalResourceName(target.TypeName) == MobTypeArmadillo && s.IsArmadilloRolledUp(target.ID)
 	if !alreadyReducedArmadillo && wasArmadilloScared {
 		damage = ReduceArmadilloRolledDamage(damage)
@@ -430,7 +676,7 @@ func (s *Server) applyDamageToMobInternal(
 			if isEnvironmentalPanic {
 				s.OnArmadilloEnvironmentalPanicDamage(target.ID)
 			}
-			return false
+			return 0, false
 		}
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeBat {
@@ -440,26 +686,34 @@ func (s *Server) applyDamageToMobInternal(
 		s.OnBreezeDamaged(target.ID)
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeHorse {
-		damage = s.ReduceHorseDamageByArmor(target.ID, damage)
+		if opts.breachLevel > 0 {
+			if st, ok := s.GetEquineState(target.ID); ok && !st.ArmorItem.IsEmpty() {
+				if def, valid := HorseArmorDefense(st.ArmorItem.ResolvedID()); valid && def > 0 {
+					damage = DamageAfterArmorWithBreach(damage, def, 0, opts.breachLevel)
+				}
+			}
+		} else {
+			damage = s.ReduceHorseDamageByArmor(target.ID, damage)
+		}
 		if damage <= 0 {
-			return false
+			return 0, false
 		}
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeMagmaCube {
 		armor := MagmaCubeArmorPoints(s.SlimeSize(target.ID))
 		if armor > 0 {
-			damage = DamageAfterArmor(damage, float32(armor), 0)
+			damage = DamageAfterArmorWithBreach(damage, float32(armor), 0, opts.breachLevel)
 			if damage <= 0 {
-				return false
+				return 0, false
 			}
 		}
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeShulker {
 		// Vanilla 26.1.2 Shulker: COVERED_ARMOR_MODIFIER (+20.0 ADD_VALUE on Attributes.ARMOR) when Peek == 0!
 		if armor := s.ShulkerArmorValue(target.ID); armor > 0 {
-			damage = DamageAfterArmor(damage, armor, 0)
+			damage = DamageAfterArmorWithBreach(damage, armor, 0, opts.breachLevel)
 			if damage <= 0 {
-				return false
+				return 0, false
 			}
 		}
 		kbStrength = 0
@@ -476,10 +730,20 @@ func (s *Server) applyDamageToMobInternal(
 					s.ProvokeWildWolf(target.ID, attacker)
 					s.NotifyOwnerAttackedTarget(attacker, target.ID)
 				}
-				return false
+				return 0, false
 			}
 		}
 	}
+
+	wasOnFire := s.IsEntityOnFire(target.ID)
+	ignitedByHit := false
+	if opts.fireAspectTicks > 0 && !IsFireImmuneMob(target.TypeName) && !s.HasEntityEffect(target.ID, EffectFireResistance) {
+		if opts.fireAspectTicks > s.EntityFireTicks(target.ID) {
+			s.SetEntityFireTicks(target.ID, opts.fireAspectTicks)
+		}
+		ignitedByHit = true
+	}
+	onFireForLoot := wasOnFire || ignitedByHit
 
 	var (
 		attackerID  int32
@@ -544,7 +808,7 @@ func (s *Server) applyDamageToMobInternal(
 	chunkPos := target.ChunkPos()
 	hurtYaw := yawToward(attackerX-target.X, attackerZ-target.Z)
 
-	// Broadcast player attack sound + hurt animation + damage event.
+	// Broadcast player attack sound + hurt animation + damage event in target's dimension.
 	attackSound := "minecraft:entity.player.attack.weak"
 	if isCrit {
 		attackSound = "minecraft:entity.player.attack.crit"
@@ -553,18 +817,28 @@ func (s *Server) applyDamageToMobInternal(
 	} else if isStrong {
 		attackSound = "minecraft:entity.player.attack.strong"
 	}
-	s.BroadcastChunk(chunkPos.X, chunkPos.Z, PlaySoundPacketID,
+	s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, PlaySoundPacketID,
 		EncodeSoundPacket(attackSound, SoundSourcePlayers, attackerX, attackerY, attackerZ, 1.0, 1.0, 0))
-	s.BroadcastChunk(chunkPos.X, chunkPos.Z, protocol.PlayHurtAnimation,
+	s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlayHurtAnimation,
 		EncodeHurtAnimation(target.ID, hurtYaw))
-	s.BroadcastChunk(chunkPos.X, chunkPos.Z, protocol.PlayDamageEvent,
+	s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlayDamageEvent,
 		EncodeDamageEventPacket(target.ID, attackerID))
 	if isCrit {
-		s.BroadcastChunk(chunkPos.X, chunkPos.Z, PlayAnimateCB,
+		s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, PlayAnimateCB,
 			EncodeAnimatePacket(target.ID, AnimateCriticalHit))
+	}
+	if opts.enchantBonus > 0 {
+		s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, PlayAnimateCB,
+			EncodeAnimatePacket(target.ID, AnimateMagicCriticalHit))
 	}
 
 	if !killed {
+		if opts.boaLevel > 0 && isArthropodEntityType(target.TypeName) {
+			gameTime, _ := s.WorldTime()
+			boaRng := rand.New(rand.NewSource(int64(target.ID)*2654435761 + gameTime + int64(opts.boaLevel)*97))
+			dur := int32(20 + boaRng.Intn(10*opts.boaLevel+1))
+			s.ApplyEntityEffectScaled(target.ID, NewStatusEffectInstance(EffectSlowness, dur, 3), 1.0)
+		}
 		s.OnEntityDamagedWithEffects(target.ID, false)
 		normTarget := canonicalResourceName(target.TypeName)
 		if normTarget == MobTypeArmadillo {
@@ -643,7 +917,7 @@ func (s *Server) applyDamageToMobInternal(
 			}
 			s.NotifyOwnerAttackedTarget(attacker, target.ID)
 		}
-		// Apply horizontal knockback step if walkable, and set velocity on entity.
+		// Apply horizontal knockback step if walkable in target's dimension, and set velocity on entity.
 		// Shulker.setDeltaMovement is a no-op in vanilla 26.1.2 (and OnShulkerDamaged may have teleported it!).
 		nextX := target.X
 		nextY := target.Y
@@ -656,8 +930,8 @@ func (s *Server) applyDamageToMobInternal(
 			curFeetY := int(math.Floor(target.Y + 0.01))
 			nextX = target.X + vx
 			nextZ = target.Z + vz
-			if s.chunks != nil {
-				if nx, ny, nz, ok := tryApplyHorizontalStep(s.chunks, target.X, curFeetY, target.Z, nextX, nextZ); ok {
+			if dimChunks := s.DimensionChunks(dim); dimChunks != nil {
+				if nx, ny, nz, ok := tryApplyHorizontalStep(dimChunks, target.X, curFeetY, target.Z, nextX, nextZ); ok {
 					nextX, nextY, nextZ = nx, float64(ny), nz
 				} else {
 					nextX, nextZ = target.X, target.Z
@@ -671,27 +945,30 @@ func (s *Server) applyDamageToMobInternal(
 				e.VelocityY = velY
 				e.VelocityZ = velZ
 			})
-			s.BroadcastChunk(chunkPos.X, chunkPos.Z, protocol.PlaySetEntityMotion,
+			s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlaySetEntityMotion,
 				EncodeSetEntityMotionPacket(target.ID, vx, vy, vz))
 		}
 		hurtSnd, hurtSrc := mobHurtSound(target.TypeName)
 		if wasArmadilloScared {
 			hurtSnd = SoundArmadilloHurtReduced
 		}
-		s.BroadcastChunk(chunkPos.X, chunkPos.Z, PlaySoundPacketID,
+		s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, PlaySoundPacketID,
 			EncodeSoundPacket(hurtSnd, hurtSrc, nextX, nextY, nextZ, 1.0, 1.0, 0))
-		return false
+		return damage, false
 	}
 
 	if canonicalResourceName(target.TypeName) == MobTypeFox && s.TryFoxUseTotemOfUndying(target.ID) {
-		return false
+		return damage, false
 	}
-	// Mob died: broadcast death event + sound, trigger death status effects, notify raid manager, remove entity, and spawn loot drops (adults only).
+	s.clearMobHurtInvulnerability(target.ID)
+	s.SetEntityFireTicks(target.ID, 0)
+
+	// Mob died: broadcast death event + sound in target's dimension, trigger death hooks, remove entity, and spawn loot/XP (adults only).
 	deathX, deathY, deathZ := target.X, target.Y, target.Z
 	deathSnd, deathSrc := mobDeathSound(target.TypeName)
-	s.BroadcastChunk(chunkPos.X, chunkPos.Z, PlaySoundPacketID,
+	s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, PlaySoundPacketID,
 		EncodeSoundPacket(deathSnd, deathSrc, target.X, target.Y, target.Z, 1.0, 1.0, 0))
-	s.BroadcastChunk(chunkPos.X, chunkPos.Z, protocol.PlayEntityEvent,
+	s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlayEntityEvent,
 		EncodeEntityEventPacket(target.ID, EntityEventDeath))
 	s.OnEntityDiedWithEffects(target.ID)
 	if attacker != nil {
@@ -700,7 +977,6 @@ func (s *Server) applyDamageToMobInternal(
 	if canonicalResourceName(target.TypeName) == MobTypeAllay {
 		s.DropAllayInventoryOnDeath(target.ID)
 	}
-	s.OnRaiderKilled(target.ID, attacker)
 	_ = s.DismountEntityFromVehicle(target.ID)
 	if canonicalResourceName(target.TypeName) == MobTypeBee {
 		s.RemoveBeeState(target.ID)
@@ -721,6 +997,11 @@ func (s *Server) applyDamageToMobInternal(
 	eqDrops := s.OnEquineOrLlamaKilled(target.ID)
 	for _, eqDrop := range eqDrops {
 		s.SpawnItemEntityInDimension(dim, deathX, deathY+0.25, deathZ, eqDrop)
+	}
+	if canonicalResourceName(target.TypeName) == MobTypeCamel {
+		for _, cDrop := range s.OnCamelKilled(target.ID) {
+			s.SpawnItemEntityInDimension(dim, deathX, deathY+0.25, deathZ, cDrop)
+		}
 	}
 	if canonicalResourceName(target.TypeName) == MobTypeFox {
 		if fst, ok := s.GetFoxState(target.ID); ok && !fst.HeldItem.IsEmpty() {
@@ -787,6 +1068,7 @@ func (s *Server) applyDamageToMobInternal(
 		}
 	}
 	slimeSz := 0
+	raiderHandled := false
 	isSlimeOrMagma := canonicalResourceName(target.TypeName) == MobTypeMagmaCube || canonicalResourceName(target.TypeName) == MobTypeSlime
 	if isSlimeOrMagma {
 		slimeSz = s.SlimeSize(target.ID)
@@ -794,9 +1076,21 @@ func (s *Server) applyDamageToMobInternal(
 		splitRng := rand.New(rand.NewSource(int64(target.ID)*1103515245 + gameTime + 12345))
 		_, _ = s.SplitSlimeOrMagmaCubeOnDeath(target.ID, splitRng)
 	} else {
-		s.entities.Remove(target.ID)
-		s.BroadcastChunk(chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
-			encodeRemoveEntitiesPacket(nil, []int32{target.ID}))
+		isRaider := IsRaiderMobType(target.TypeName) || s.IsIllagerCaptain(target.ID)
+		if !isRaider {
+			rm := s.raidManager()
+			rm.mu.Lock()
+			_, isRaider = rm.raiderIndex[target.ID]
+			rm.mu.Unlock()
+		}
+		if isRaider {
+			raiderHandled = s.OnRaiderKilled(target.ID, attacker)
+		}
+		if !raiderHandled {
+			s.entities.Remove(target.ID)
+			s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
+				encodeRemoveEntitiesPacket(nil, []int32{target.ID}))
+		}
 	}
 
 	xpReward := MobXPReward(target.TypeName, wasBaby)
@@ -819,7 +1113,7 @@ func (s *Server) applyDamageToMobInternal(
 	if xpReward > 0 {
 		consumed = s.TriggerSculkCatalystOnMobDeath(dim, target.X, target.Y, target.Z, xpReward, attacker)
 	}
-	if !consumed && xpReward > 0 && attacker != nil {
+	if !consumed && xpReward > 0 && attacker != nil && s.DoMobLoot() {
 		s.SpawnExperienceOrbsInDimension(dim, target.X, target.Y+0.25, target.Z, int32(xpReward))
 	}
 	s.EmitVibration(VibrationEvent{
@@ -832,28 +1126,30 @@ func (s *Server) applyDamageToMobInternal(
 		SourceEntityID: target.ID,
 	})
 
-	if !wasBaby && s.DoMobLoot() {
+	if !wasBaby && !raiderHandled && s.DoMobLoot() {
+		lootingLvl := opts.lootingLevel
+		if lootingLvl == 0 && attacker != nil {
+			lootingLvl = EnchantmentLootingLevel(attacker.HeldItemMeta())
+		}
+		gameTime, _ := s.WorldTime()
+		lootRng := rand.New(rand.NewSource(int64(target.ID)*1103515245 + gameTime + rand.Int63n(1<<20)))
 		var drops []world.ItemStack
 		if canonicalResourceName(target.TypeName) == MobTypeWitherSkeleton {
-			lootingLvl := 0
-			if attacker != nil {
-				lootingLvl = EnchantmentLootingLevel(attacker.HeldItemMeta())
-			}
-			gameTime, _ := s.WorldTime()
-			lootRng := rand.New(rand.NewSource(int64(target.ID)*1103515245 + gameTime + rand.Int63n(1<<20)))
 			drops = RollWitherSkeletonDeathLootWithPlayer(lootRng, lootingLvl, attacker != nil, false)
 		} else {
-			drops = MobLootDrops(target.TypeName, nil)
+			drops = MobLootDropsWithOptions(target.TypeName, lootRng, lootingLvl, onFireForLoot)
 		}
 		for _, drop := range drops {
 			s.SpawnItemEntityInDimension(dim, deathX, deathY+0.25, deathZ, drop)
 		}
 	}
 	if attacker != nil {
-		s.TriggerEntityKilled(attacker, target.TypeName)
+		if !raiderHandled {
+			s.TriggerEntityKilled(attacker, target.TypeName)
+		}
 		s.IncrementCriteriaObjectives(attacker.Profile.Name, "totalKillCount", 1)
 	}
-	return true
+	return damage, true
 }
 
 func clampVelocityShort(v float64) int16 {

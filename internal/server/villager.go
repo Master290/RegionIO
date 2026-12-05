@@ -689,11 +689,18 @@ func (s *Server) InteractWithVillager(session *PlayerSession, entityID int32) (o
 	return true, cid, nil
 }
 
-// InteractWithEntity handles right-click entity interactions (opening the
-// merchant window for a villager or wandering trader, curing a zombie villager,
-// interacting with item frames/armor stands, taming/feeding/sitting pets,
-// repairing iron golems, or breeding farm animals).
+// InteractWithEntity handles right-click entity interactions with the main hand
+// (opening the merchant window for a villager or wandering trader, curing a
+// zombie villager, interacting with item frames/armor stands, applying name
+// tags, igniting creepers, feeding rabbits, tying/unleashing leash knots,
+// taming/feeding/sitting pets, repairing iron golems, or breeding farm animals).
 func (s *Server) InteractWithEntity(session *PlayerSession, targetEntityID int32) (opened bool, containerID int32, err error) {
+	return s.InteractWithEntityHand(session, targetEntityID, HandMain)
+}
+
+// InteractWithEntityHand handles right-click entity interactions using the
+// specified hand (HandMain = 0, HandOffHand = 1).
+func (s *Server) InteractWithEntityHand(session *PlayerSession, targetEntityID int32, hand int32) (opened bool, containerID int32, err error) {
 	if s == nil || s.entities == nil || session == nil {
 		return false, 0, nil
 	}
@@ -701,33 +708,156 @@ func (s *Server) InteractWithEntity(session *PlayerSession, targetEntityID int32
 	if ent == nil {
 		return false, 0, nil
 	}
+	normType := canonicalResourceName(ent.TypeName)
+
+	// 1. Leash Knot (works with either hand).
+	if normType == EntityTypeLeashKnot {
+		_, _, handled := s.InteractWithLeashKnot(session, targetEntityID)
+		return handled, 0, nil
+	}
+
+	// 2. Renamed minecraft:name_tag in active hand (NameTagItem.interactLivingEntity).
+	slotIdx, held := session.handSlotAndStack(hand)
+	if slotIdx >= 0 && !held.IsEmpty() && canonicalResourceName(held.ResolvedID()) == NameTagItemID {
+		meta := GetSlotItemMeta(session, slotIdx)
+		if strings.TrimSpace(meta.CustomName) != "" {
+			var applied bool
+			if hand == HandMain {
+				applied = s.ApplyNameTagToMob(session, targetEntityID, meta.CustomName)
+				if applied && session.InventorySlot(slotIdx).IsEmpty() {
+					SetSlotItemMeta(session, slotIdx, ItemMeta{})
+				}
+			} else {
+				applied = s.ApplyNameTagToMob(nil, targetEntityID, meta.CustomName)
+				if applied && session.Snapshot().GameMode != GameModeCreative {
+					if held.Count <= 1 {
+						session.SetInventorySlot(slotIdx, world.ItemStack{})
+						SetSlotItemMeta(session, slotIdx, ItemMeta{})
+					} else {
+						held.Count--
+						session.SetInventorySlot(slotIdx, held)
+					}
+				}
+			}
+			if applied {
+				if normType == MobTypeRabbit {
+					s.ApplyRabbitCustomName(targetEntityID, meta.CustomName)
+				}
+				if session.send != nil {
+					sendPlayerSlotUpdate(session, slotIdx)
+				}
+				return true, 0, nil
+			}
+		}
+	}
+
+	// 3. Creeper ignition with flint_and_steel or fire_charge (main hand or off-hand).
+	if normType == MobTypeCreeper {
+		if hand == HandMain {
+			return s.InteractWithCreeper2612(session, targetEntityID), 0, nil
+		}
+		if slotIdx >= 0 && !held.IsEmpty() {
+			itemID := canonicalResourceName(held.ResolvedID())
+			if itemID == "minecraft:fire_charge" || itemID == "minecraft:flint_and_steel" {
+				if s.IgniteCreeper(targetEntityID, session) {
+					snap := session.Snapshot()
+					if snap.GameMode != GameModeCreative && snap.GameMode != GameModeSpectator {
+						if itemID == "minecraft:fire_charge" {
+							if held.Count <= 1 {
+								session.SetInventorySlot(slotIdx, world.ItemStack{})
+								SetSlotItemMeta(session, slotIdx, ItemMeta{})
+							} else {
+								held.Count--
+								session.SetInventorySlot(slotIdx, held)
+							}
+							if session.send != nil {
+								sendPlayerSlotUpdate(session, slotIdx)
+							}
+						} else {
+							s.DamagePlayerItem(session, slotIdx, 1)
+						}
+					}
+					return true, 0, nil
+				}
+			}
+		}
+		return false, 0, nil
+	}
+
+	// 4. Rabbit feeding/breeding with carrot, golden_carrot, or dandelion (main hand or off-hand).
+	if normType == MobTypeRabbit {
+		if hand == HandMain {
+			handled, _ := s.InteractWithRabbit(session, targetEntityID, nil)
+			return handled, 0, nil
+		}
+		if slotIdx >= 0 && !held.IsEmpty() {
+			heldID := canonicalResourceName(held.ResolvedID())
+			if IsRabbitFoodItem(heldID) {
+				if s.IsMobBaby(targetEntityID) {
+					fed, _ := s.FeedBabyMob(nil, targetEntityID, heldID)
+					if fed && session.Snapshot().GameMode != GameModeCreative {
+						if held.Count <= 1 {
+							session.SetInventorySlot(slotIdx, world.ItemStack{})
+							SetSlotItemMeta(session, slotIdx, ItemMeta{})
+						} else {
+							held.Count--
+							session.SetInventorySlot(slotIdx, held)
+						}
+						if session.send != nil {
+							sendPlayerSlotUpdate(session, slotIdx)
+						}
+					}
+					return fed, 0, nil
+				}
+				if s.MobBreedCooldown(targetEntityID) <= 0 && s.MobInLoveTicks(targetEntityID) <= 0 {
+					if session.Snapshot().GameMode != GameModeCreative {
+						if held.Count <= 1 {
+							session.SetInventorySlot(slotIdx, world.ItemStack{})
+							SetSlotItemMeta(session, slotIdx, ItemMeta{})
+						} else {
+							held.Count--
+							session.SetInventorySlot(slotIdx, held)
+						}
+						if session.send != nil {
+							sendPlayerSlotUpdate(session, slotIdx)
+						}
+					}
+					s.SetMobInLove(targetEntityID, AnimalLoveDurationTicks, session)
+					_, _ = s.TryBreedMobWithNearbyMate(targetEntityID, AnimalBreedRange, nil)
+					return true, 0, nil
+				}
+			}
+		}
+		return false, 0, nil
+	}
+
 	if ent.TypeName == MobTypeVillager {
 		return s.InteractWithVillager(session, targetEntityID)
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeWanderingTrader {
+	if normType == MobTypeWanderingTrader {
 		return s.InteractWithWanderingTrader(session, targetEntityID)
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeZombieVillager {
+	if normType == MobTypeZombieVillager {
 		handled := s.InteractWithZombieVillager(session, targetEntityID, nil)
 		return handled, 0, nil
 	}
 	if IsDecorationEntity(ent.TypeName) {
-		handled := s.InteractWithDecoration(session, targetEntityID, 0)
+		handled := s.InteractWithDecoration(session, targetEntityID, hand)
 		return handled, 0, nil
 	}
 	if IsTameableMob(ent.TypeName) {
 		handled, _ := s.InteractWithTameableMob(session, targetEntityID, nil)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeIronGolem {
+	if normType == MobTypeIronGolem {
 		handled := s.InteractWithIronGolem(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeSnowGolem {
+	if normType == MobTypeSnowGolem {
 		sheared, _ := s.InteractWithSnowGolem(session, targetEntityID)
 		return sheared, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeCopperGolem {
+	if normType == MobTypeCopperGolem {
 		_, handled := s.InteractWithCopperGolem2612(session, targetEntityID)
 		return handled, 0, nil
 	}
@@ -735,55 +865,55 @@ func (s *Server) InteractWithEntity(session *PlayerSession, targetEntityID int32
 		handled, _, _ := s.InteractWithNautilus(session, targetEntityID, nil)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeSniffer {
+	if normType == MobTypeSniffer {
 		handled, _ := s.InteractWithSniffer(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeArmadillo {
+	if normType == MobTypeArmadillo {
 		handled, _ := s.InteractWithArmadillo(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeCamel {
+	if normType == MobTypeCamel {
 		handled, _ := s.InteractWithCamel(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeCamelHusk {
+	if normType == MobTypeCamelHusk {
 		handled, _ := s.InteractWithCamelHusk(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeHappyGhast {
+	if normType == MobTypeHappyGhast {
 		handled, _ := s.InteractWithHappyGhast(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeBogged {
+	if normType == MobTypeBogged {
 		handled := s.InteractWithBogged(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeAllay {
+	if normType == MobTypeAllay {
 		handled, _ := s.InteractWithAllay(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeFrog {
+	if normType == MobTypeFrog {
 		handled, _ := s.InteractWithFrog(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeTadpole {
+	if normType == MobTypeTadpole {
 		handled, _ := s.InteractWithTadpole(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeAxolotl {
+	if normType == MobTypeAxolotl {
 		handled, _ := s.InteractWithAxolotl(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeGoat {
+	if normType == MobTypeGoat {
 		handled, _ := s.InteractWithGoat(session, targetEntityID)
 		return handled, 0, nil
 	}
-	if canonicalResourceName(ent.TypeName) == MobTypeBee {
+	if normType == MobTypeBee {
 		handled, _ := s.InteractWithBee(session, targetEntityID)
 		return handled, 0, nil
 	}
-	switch canonicalResourceName(ent.TypeName) {
+	switch normType {
 	case MobTypeFox, MobTypePanda, MobTypeOcelot:
 		handled, _ := s.InteractWithFoxPandaOrOcelot(session, targetEntityID, nil)
 		return handled, 0, nil
