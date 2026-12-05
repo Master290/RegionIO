@@ -28,10 +28,71 @@ var cauldronEntitiesPool = sync.Pool{
 	},
 }
 
+func (s *Server) hasManagedAquaticState(entityID int32) bool {
+	v, ok := aquaticManagers.Load(s)
+	if !ok {
+		return false
+	}
+	mgr := v.(*serverAquaticManager)
+	mgr.mu.RLock()
+	_, isFish := mgr.fish[entityID]
+	_, isSquid := mgr.squids[entityID]
+	_, isDolphin := mgr.dolphins[entityID]
+	mgr.mu.RUnlock()
+	return isFish || isSquid || isDolphin
+}
+
+func isCommonSafeMobFloor(st uint16) bool {
+	return st == world.StateGrass || st == world.StateDirt || st == world.StateStone ||
+		st == world.StateSand || st == world.StateBedrock
+}
+
 func (s *Server) tickMobsInCauldronsFast() {
 	if s == nil || s.entities == nil {
 		return
 	}
+
+	// Drain any pending fall damage and A* companion pet path overrides under a single lock.
+	type pendingFall struct {
+		id  int32
+		dmg float32
+	}
+	type petOverride struct {
+		id      int32
+		x, y, z float64
+		yaw     float32
+	}
+	var fallBuf [8]pendingFall
+	var petBuf [8]petOverride
+	falls := fallBuf[:0]
+	pets := petBuf[:0]
+	tr := s.entityTracker()
+	tr.mu.Lock()
+	for id, m := range tr.mobStates {
+		if m == nil {
+			continue
+		}
+		if m.pendingFallDamage > 0 {
+			falls = append(falls, pendingFall{id: id, dmg: m.pendingFallDamage})
+			m.pendingFallDamage = 0
+		}
+		if m.petPathOverride {
+			pets = append(pets, petOverride{id: id, x: m.petOverrideX, y: m.petOverrideY, z: m.petOverrideZ, yaw: m.petOverrideYaw})
+			m.petPathOverride = false
+		}
+	}
+	tr.mu.Unlock()
+	for _, po := range pets {
+		s.entities.Update(po.id, func(e *world.Entity) {
+			e.X, e.Y, e.Z = po.x, po.y, po.z
+			e.Yaw, e.HeadYaw = po.yaw, po.yaw
+			e.OnGround = true
+		})
+	}
+	for _, pf := range falls {
+		s.DamageMobWithSource(pf.id, pf.dmg, "fall", 0)
+	}
+
 	bufPtr := cauldronEntitiesPool.Get().(*[]world.Entity)
 	allEnts := s.entities.AppendAll((*bufPtr)[:0])
 	defer func() {
@@ -57,10 +118,18 @@ func (s *Server) tickMobsInCauldronsFast() {
 		if cache == nil {
 			continue
 		}
+		dimMinY := cache.MinY()
+		if mob.Y < float64(dimMinY-64) {
+			_, _, _ = s.stepMobHazardsAndDrowning(mob.ID, false)
+			continue
+		}
 		bx := int(math.Floor(mob.X))
 		by := int(math.Floor(mob.Y))
 		bz := int(math.Floor(mob.Z))
 		if by < world.MinY || by >= world.MinY+world.WorldHeight {
+			continue
+		}
+		if !cache.IsChunkLoaded(int32(bx>>4), int32(bz>>4)) {
 			continue
 		}
 		blk := cache.GetBlock(bx, by, bz)
@@ -72,13 +141,51 @@ func (s *Server) tickMobsInCauldronsFast() {
 				s.OnEntityStepTripwire(dim, bx, by, bz)
 			}
 		}
+		var fireDamaged bool
 		if !IsFireImmuneMob(mob.TypeName) && !s.HasEntityEffect(mob.ID, EffectFireResistance) {
 			if dmg, ok := s.CampfireContactDamageAt(dim, bx, by, bz); ok && dmg > 0 {
 				s.applyEnvironmentalPanicDamageToMob(mob, dmg)
+				fireDamaged = true
 			} else if fDmg, fOK := s.FireDamageAtPosition(dim, mob.X, mob.Y, mob.Z, 0.6, 1.8); fOK && fDmg > 0 {
 				s.applyEnvironmentalPanicDamageToMob(mob, fDmg)
+				fireDamaged = true
 			}
 		}
+		if fireDamaged {
+			tr.mu.Lock()
+			if mm := tr.mobStateFor(mob.ID, tr.aiTickID); mm != nil {
+				mm.hazardHurtCooldown = MobHazardHurtCooldownTicks
+			}
+			tr.mu.Unlock()
+		}
+
+		// Zero-alloc fast-path skip for mobs standing safely in open air on normal solid ground.
+		if blk == world.StateAir && mob.OnGround && !s.IsEntityOnFire(mob.ID) && !SuffocatesOutOfWaterMob(mob.TypeName) {
+			eyeY := by + 1
+			belowY := by - 1
+			if eyeY < world.MinY+world.WorldHeight && belowY >= world.MinY &&
+				cache.GetBlock(bx, eyeY, bz) == world.StateAir &&
+				isCommonSafeMobFloor(cache.GetBlock(bx, belowY, bz)) {
+				// Only enter full hazard pass if an adjacent horizontal block overlapping AABB+0.05 is non-air (e.g. cactus).
+				fx := mob.X - float64(bx)
+				fz := mob.Z - float64(bz)
+				nearNonAir := false
+				if fx < 0.45 && cache.IsChunkLoaded(int32((bx-1)>>4), int32(bz>>4)) && cache.GetBlock(bx-1, by, bz) != world.StateAir {
+					nearNonAir = true
+				} else if fx > 0.55 && cache.IsChunkLoaded(int32((bx+1)>>4), int32(bz>>4)) && cache.GetBlock(bx+1, by, bz) != world.StateAir {
+					nearNonAir = true
+				} else if fz < 0.45 && cache.IsChunkLoaded(int32(bx>>4), int32((bz-1)>>4)) && cache.GetBlock(bx, by, bz-1) != world.StateAir {
+					nearNonAir = true
+				} else if fz > 0.55 && cache.IsChunkLoaded(int32(bx>>4), int32((bz+1)>>4)) && cache.GetBlock(bx, by, bz+1) != world.StateAir {
+					nearNonAir = true
+				}
+				if !nearNonAir {
+					continue
+				}
+			}
+		}
+		checkOutOfWater := SuffocatesOutOfWaterMob(mob.TypeName) && !s.hasManagedAquaticState(mob.ID)
+		_, _, _ = s.stepMobHazardsAndDrowning(mob.ID, checkOutOfWater)
 	}
 }
 
@@ -490,12 +597,60 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 					mem.health = ResolveMobMaxHealth(snapshot.TypeName)
 				}
 				mem.lastHealth = mem.health
+			} else if mem.health < mem.lastHealth {
+				mem.lastHealth = mem.health
+				if snapshot.TypeName == MobTypeRabbit || snapshot.TypeName == MobTypeStrider {
+					dur := AnimalPanicDurationTicks
+					if rng != nil {
+						dur += rng.Intn(AnimalPanicMaxDurationTicks - AnimalPanicDurationTicks + 1)
+					}
+					mem.panicTicks = dur
+				}
 			}
 			if mem.breedCooldown > 0 {
 				mem.breedCooldown--
 			}
 			if mem.inLoveTicks > 0 {
 				mem.inLoveTicks--
+			}
+			// Run PanicGoal / TemptGoal / FollowParentGoal for rabbit, bee, and strider without overriding idle dedicated AI.
+			if snapshot.TypeName == MobTypeRabbit || snapshot.TypeName == MobTypeBee || snapshot.TypeName == MobTypeStrider {
+				dim := snapshot.EffectiveDimension()
+				chunks := s.chunksForDim(dim)
+				feetY := int(math.Floor(snapshot.Y + 0.01))
+				baseSpeed := animalWanderSpeed(snapshot.TypeName)
+				mem.cachedPath.TickCooldown()
+				if mem.panicTicks > 0 {
+					mem.panicTicks--
+					nx, ny, nz, nyaw := s.stepPanicGoal(dim, snapshot.TypeName, snapshot.ID, chunks, rng, mem, snapshot.X, feetY, snapshot.Z, snapshot.Yaw, baseSpeed)
+					if nx != snapshot.X || ny != snapshot.Y || nz != snapshot.Z || nyaw != snapshot.Yaw {
+						s.entities.Update(snapshot.ID, func(e *world.Entity) {
+							e.X, e.Y, e.Z, e.Yaw, e.HeadYaw = nx, ny, nz, nyaw, nyaw
+						})
+					}
+				} else if len(t.playerTargets) > 0 {
+					if temptTarget, ok := findTemptingPlayerInDim(t.playerTargets, dim, snapshot.TypeName, snapshot.X, float64(feetY), snapshot.Z); ok {
+						targetFeetY := int(math.Floor(temptTarget.y + 0.01))
+						nx, ny, nz, nyaw, moved := s.moveMobToward3D(dim, snapshot.TypeName, chunks, mem, snapshot.X, feetY, snapshot.Z, temptTarget.x, targetFeetY, temptTarget.z, baseSpeed*1.1, AnimalTemptStopDist)
+						if moved || nyaw != snapshot.Yaw {
+							s.entities.Update(snapshot.ID, func(e *world.Entity) {
+								e.X, e.Y, e.Z, e.Yaw, e.HeadYaw = nx, ny, nz, nyaw, nyaw
+							})
+						}
+					} else if mem.ageTicks < 0 {
+						if nx, ny, nz, nyaw, active := s.stepFollowParentGoal(dim, snapshot.TypeName, snapshot.ID, chunks, mem, t.allEntitiesBuf, t.mobStates, snapshot.X, feetY, snapshot.Z, snapshot.Yaw, baseSpeed); active {
+							s.entities.Update(snapshot.ID, func(e *world.Entity) {
+								e.X, e.Y, e.Z, e.Yaw, e.HeadYaw = nx, ny, nz, nyaw, nyaw
+							})
+						}
+					}
+				} else if mem.ageTicks < 0 {
+					if nx, ny, nz, nyaw, active := s.stepFollowParentGoal(dim, snapshot.TypeName, snapshot.ID, chunks, mem, t.allEntitiesBuf, t.mobStates, snapshot.X, feetY, snapshot.Z, snapshot.Yaw, baseSpeed); active {
+						s.entities.Update(snapshot.ID, func(e *world.Entity) {
+							e.X, e.Y, e.Z, e.Yaw, e.HeadYaw = nx, ny, nz, nyaw, nyaw
+						})
+					}
+				}
 			}
 			continue
 		}
@@ -513,18 +668,32 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 			mem.lastHealth = mem.health
 			if IsSpiderFamilyMob(snapshot.TypeName) {
 				mem.provoked = true
-			} else if IsPassiveAnimal(snapshot.TypeName) || snapshot.TypeName == MobTypeArmadillo || IsEquineOrLlamaMob(snapshot.TypeName) {
-				mem.panicTicks = AnimalPanicDurationTicks
+			} else if IsPassiveAnimal(snapshot.TypeName) || snapshot.TypeName == MobTypeArmadillo || IsEquineOrLlamaMob(snapshot.TypeName) ||
+				snapshot.TypeName == MobTypeGoat || snapshot.TypeName == MobTypeCamel || snapshot.TypeName == MobTypeSniffer ||
+				snapshot.TypeName == MobTypeTurtle || snapshot.TypeName == MobTypeFrog || snapshot.TypeName == MobTypeAxolotl {
+				dur := AnimalPanicDurationTicks
+				if rng != nil {
+					dur += rng.Intn(AnimalPanicMaxDurationTicks - AnimalPanicDurationTicks + 1)
+				}
+				mem.panicTicks = dur
 			}
 		}
 		if s.EntityMountedVehicle(snapshot.ID) > 0 {
 			continue
 		}
+		dim := snapshot.EffectiveDimension()
+		chunks := s.chunksForDim(dim)
+		if chunks == nil {
+			chunks = s.chunks
+		}
+		bx := int(math.Floor(snapshot.X))
+		bz := int(math.Floor(snapshot.Z))
 		yBelow := int(math.Floor(snapshot.Y - 0.1))
-		blockBelow := s.chunks.GetBlock(int(math.Floor(snapshot.X)), yBelow, int(math.Floor(snapshot.Z)))
+		blockBelow := chunks.GetBlock(bx, yBelow, bz)
 		if isPassableBlock(blockBelow) || blockBelow == world.StateWater {
 			if snapshot.TypeName == MobTypeStrider && world.BlockName(blockBelow) == "minecraft:lava" {
 				// Striders walk on top of lava without sinking!
+				mem.fallDistance = 0
 				s.entities.Update(snapshot.ID, func(e *world.Entity) {
 					e.OnGround = true
 					e.VelocityY = 0
@@ -534,37 +703,79 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 				if mem.attackCooldown > 0 {
 					mem.attackCooldown--
 				}
-				dim := snapshot.EffectiveDimension()
-				if cache := s.chunksForDim(dim); cache != nil {
-					bx, by, bz := int(math.Floor(snapshot.X)), int(math.Floor(snapshot.Y)), int(math.Floor(snapshot.Z))
-					curVX := float64(snapshot.VelocityX) / 8000.0
-					curVY := float64(snapshot.VelocityY) / 8000.0
-					curVZ := float64(snapshot.VelocityZ) / 8000.0
-					if nvx, nvy, nvz, inBC := cache.BubbleColumnVelocityAt(bx, by, bz, curVX, curVY, curVZ); inBC {
-						s.entities.Update(snapshot.ID, func(e *world.Entity) {
-							e.OnGround = false
-							e.VelocityX = clampVelocityShort(nvx)
-							e.VelocityY = clampVelocityShort(nvy)
-							e.VelocityZ = clampVelocityShort(nvz)
-							e.Y += nvy
-						})
-						continue
-					}
+				by := int(math.Floor(snapshot.Y))
+				curVX := float64(snapshot.VelocityX) / 8000.0
+				curVY := float64(snapshot.VelocityY) / 8000.0
+				curVZ := float64(snapshot.VelocityZ) / 8000.0
+				if nvx, nvy, nvz, inBC := chunks.BubbleColumnVelocityAt(bx, by, bz, curVX, curVY, curVZ); inBC {
+					mem.fallDistance = 0
+					s.entities.Update(snapshot.ID, func(e *world.Entity) {
+						e.OnGround = false
+						e.VelocityX = clampVelocityShort(nvx)
+						e.VelocityY = clampVelocityShort(nvy)
+						e.VelocityZ = clampVelocityShort(nvz)
+						e.Y += nvy
+					})
+					continue
 				}
-				minFallVel := int16(-3000)
-				if snapshot.TypeName == MobTypeChicken {
-					minFallVel = ChickenMaxFallVelocity
+				feetSt := world.StateAir
+				if by >= world.MinY && by < world.MinY+world.WorldHeight {
+					feetSt = chunks.GetBlock(bx, by, bz)
+				}
+				if isFallResetBlockState(feetSt) || isWaterOrBubbleOrWaterloggedState(blockBelow) {
+					mem.fallDistance = 0
+				}
+				if isWaterOrBubbleOrWaterloggedState(feetSt) || isWaterOrBubbleOrWaterloggedState(blockBelow) {
+					// Water buoyancy & swimming drag.
+					opts := MobPathOptionsForMob(snapshot.TypeName, s.Difficulty())
+					nextVY := curVY
+					if opts.Aquatic {
+						nextVY *= MobWaterDrag
+					} else if opts.CanSwim {
+						nextVY = (curVY + MobWaterBuoyancyPerTick) * MobWaterDrag
+						if nextVY > 0.12 {
+							nextVY = 0.12
+						}
+					} else {
+						nextVY = (curVY - 0.02) * MobWaterDrag
+					}
+					s.entities.Update(snapshot.ID, func(e *world.Entity) {
+						e.OnGround = false
+						e.VelocityY = clampVelocityShort(nextVY)
+						e.Y += nextVY
+					})
+					continue
+				}
+				// Vanilla gravity (-0.08/tick with 0.98 drag), slow falling for gliding/flapping mobs.
+				nextVY := (curVY - MobGravityPerTick) * MobVerticalDrag
+				if IsSlowFallingMob(snapshot.TypeName) && nextVY < MobSlowFallTerminalVY {
+					nextVY = MobSlowFallTerminalVY
+					mem.fallDistance = 0
+				}
+				nextY := snapshot.Y + nextVY
+				if nextVY < 0 && !IsSlowFallingMob(snapshot.TypeName) && !isFallResetBlockState(feetSt) {
+					mem.fallDistance += snapshot.Y - nextY
 				}
 				s.entities.Update(snapshot.ID, func(e *world.Entity) {
 					e.OnGround = false
-					e.VelocityY -= 80
-					if e.VelocityY < minFallVel {
-						e.VelocityY = minFallVel
-					}
-					e.Y += float64(e.VelocityY) / 8000.0
+					e.VelocityY = clampVelocityShort(nextVY)
+					e.Y = nextY
 				})
 				continue
 			}
+		} else if mem.fallDistance > 0 {
+			// Mob just landed on a solid block: queue vanilla fall damage!
+			landingSt := blockBelow
+			by := int(math.Floor(snapshot.Y))
+			if by >= world.MinY && by < world.MinY+world.WorldHeight {
+				if feetSt := chunks.GetBlock(bx, by, bz); isFallResetBlockState(feetSt) {
+					landingSt = feetSt
+				}
+			}
+			if fd := ComputeMobFallDamage(snapshot.TypeName, mem.fallDistance, landingSt); fd > 0 && s.FallDamage() {
+				mem.pendingFallDamage += fd
+			}
+			mem.fallDistance = 0
 		}
 
 		feetY := yBelow + 1
@@ -583,21 +794,21 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 		)
 		switch snapshot.TypeName {
 		case MobTypeZombie:
-			nextX, nextY, nextZ, nextYaw, attackTarget = stepHostileZombieAI(
-				s.chunks, rng, mem, t.playerTargets,
+			nextX, nextY, nextZ, nextYaw, attackTarget = s.stepHostileZombieAI3D(
+				dim, MobTypeZombie, chunks, rng, mem, t.playerTargets,
 				snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 			)
 			attackDmg = ZombieAttackDamage
 		case MobTypeSkeleton:
 			if !s.IsSkeletonHoldingBow(snapshot.ID) {
-				nextX, nextY, nextZ, nextYaw, attackTarget = stepHostileZombieAI(
-					s.chunks, rng, mem, t.playerTargets,
+				nextX, nextY, nextZ, nextYaw, attackTarget = s.stepHostileZombieAI3D(
+					dim, MobTypeSkeleton, chunks, rng, mem, t.playerTargets,
 					snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 				)
 				attackDmg = ZombieAttackDamage
 			} else {
-				nextX, nextY, nextZ, nextYaw, shootTarget = stepHostileSkeletonAI(
-					s.chunks, rng, mem, t.playerTargets,
+				nextX, nextY, nextZ, nextYaw, shootTarget = s.stepHostileSkeletonAI3D(
+					dim, chunks, rng, mem, t.playerTargets,
 					snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 				)
 				if shootTarget != nil && s.Difficulty() == DifficultyHard {
@@ -606,19 +817,19 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 			}
 		case MobTypeBogged:
 			if !s.IsSkeletonHoldingBow(snapshot.ID) {
-				nextX, nextY, nextZ, nextYaw, attackTarget = stepHostileZombieAI(
-					s.chunks, rng, mem, t.playerTargets,
+				nextX, nextY, nextZ, nextYaw, attackTarget = s.stepHostileZombieAI3D(
+					dim, MobTypeBogged, chunks, rng, mem, t.playerTargets,
 					snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 				)
 				attackDmg = ZombieAttackDamage
 			} else {
 				nextX, nextY, nextZ, nextYaw, shootTarget = s.stepHostileBoggedAI(
-					s.chunks, rng, mem, t.playerTargets,
+					chunks, rng, mem, t.playerTargets,
 					snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 				)
 			}
 		case MobTypeCreeper:
-			if fx, fz, ok := t.findNearestFelineLocked(snapshot.EffectiveDimension(), snapshot.X, float64(feetY), snapshot.Z, CatCreeperRepelRange); ok {
+			if fx, fz, ok := t.findNearestFelineLocked(dim, snapshot.X, float64(feetY), snapshot.Z, CatCreeperRepelRange); ok {
 				if mem.creeperFuseTicks > 0 {
 					if mem.creeperSwellDir != -1 {
 						mem.creeperSwellDir = -1
@@ -650,24 +861,23 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 				tx := snapshot.X + (awayX/dist)*(CreeperChaseSpeed*speedMod)
 				tz := snapshot.Z + (awayZ/dist)*(CreeperChaseSpeed*speedMod)
 				nextYaw = yawToward(awayX, awayZ)
-				if s.chunks != nil {
-					if nx, ny, nz, stepOK := tryApplyHorizontalStep(s.chunks, snapshot.X, feetY, snapshot.Z, tx, tz); stepOK {
+				if chunks != nil {
+					if nx, ny, nz, stepOK := tryApplyHorizontalStep(chunks, snapshot.X, feetY, snapshot.Z, tx, tz); stepOK {
 						nextX, nextY, nextZ = nx, float64(ny), nz
 					}
 				} else {
 					nextX, nextZ = tx, tz
 				}
 			} else {
-				nextX, nextY, nextZ, nextYaw, swellChanged, exploded = stepHostileCreeperAI(
-					s.chunks, rng, mem, t.playerTargets,
+				nextX, nextY, nextZ, nextYaw, swellChanged, exploded = s.stepHostileCreeperAI3D(
+					dim, chunks, rng, mem, t.playerTargets,
 					snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 				)
 				swellDir = mem.creeperSwellDir
 			}
 		case MobTypeSpider, MobTypeCaveSpider:
-			dim := snapshot.EffectiveDimension()
 			nextX, nextY, nextZ, nextYaw, attackTarget, leaped = t.stepHostileSpiderFamilyLocked(
-				s, dim, snapshot.TypeName, s.chunksForDim(dim), rng, mem, t.playerTargets,
+				s, dim, snapshot.TypeName, chunks, rng, mem, t.playerTargets,
 				snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 			)
 			attackDmg = SpiderAttackDamage
@@ -695,8 +905,8 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 						mem.inLoveTicks--
 					}
 				} else {
-					nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAI(
-						snapshot.ID, snapshot.TypeName, s.chunks, rng, mem, t.playerTargets,
+					nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAIWithPeers(
+						dim, snapshot.ID, snapshot.TypeName, chunks, rng, mem, t.playerTargets, t.allEntitiesBuf, t.mobStates,
 						snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 					)
 				}
@@ -706,6 +916,11 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 				}
 				if mem.inLoveTicks > 0 {
 					mem.inLoveTicks--
+				}
+				if !s.IsMobSitting(snapshot.ID) {
+					if px, py, pz, pyaw, handled := s.stepCompanionPetAILocked(snapshot, chunks, mem, t.playerTargets, feetY); handled {
+						nextX, nextY, nextZ, nextYaw = px, py, pz, pyaw
+					}
 				}
 			} else if snapshot.TypeName == MobTypeFox && s.IsFoxSleeping(snapshot.ID) {
 				if mem.breedCooldown > 0 {
@@ -723,8 +938,8 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 						mem.inLoveTicks--
 					}
 				} else {
-					nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAI(
-						snapshot.ID, snapshot.TypeName, s.chunks, rng, mem, t.playerTargets,
+					nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAIWithPeers(
+						dim, snapshot.ID, snapshot.TypeName, chunks, rng, mem, t.playerTargets, t.allEntitiesBuf, t.mobStates,
 						snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 					)
 				}
@@ -735,16 +950,25 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 				if mem.inLoveTicks > 0 {
 					mem.inLoveTicks--
 				}
+				if snapshot.TypeName == MobTypeHoglin && len(t.playerTargets) > 0 {
+					if temptTarget, ok := findTemptingPlayerInDim(t.playerTargets, dim, MobTypeHoglin, snapshot.X, float64(feetY), snapshot.Z); ok {
+						targetFeetY := int(math.Floor(temptTarget.y + 0.01))
+						nx, ny, nz, nyaw, moved := s.moveMobToward3D(dim, MobTypeHoglin, chunks, mem, snapshot.X, feetY, snapshot.Z, temptTarget.x, targetFeetY, temptTarget.z, HoglinWanderSpeed*1.1, AnimalTemptStopDist)
+						if moved || nyaw != snapshot.Yaw {
+							nextX, nextY, nextZ, nextYaw = nx, ny, nz, nyaw
+						}
+					}
+				}
 			} else if snapshot.TypeName == MobTypeIronGolem {
 				if gst, ok := s.GetIronGolemState(snapshot.ID); !ok || gst.TargetMobID == 0 {
-					nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAI(
-						snapshot.ID, snapshot.TypeName, s.chunks, rng, mem, t.playerTargets,
+					nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAIWithPeers(
+						dim, snapshot.ID, snapshot.TypeName, chunks, rng, mem, t.playerTargets, t.allEntitiesBuf, t.mobStates,
 						snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 					)
 				}
 			} else {
-				nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAI(
-					snapshot.ID, snapshot.TypeName, s.chunks, rng, mem, t.playerTargets,
+				nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAIWithPeers(
+					dim, snapshot.ID, snapshot.TypeName, chunks, rng, mem, t.playerTargets, t.allEntitiesBuf, t.mobStates,
 					snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 				)
 			}

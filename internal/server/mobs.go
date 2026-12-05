@@ -77,20 +77,40 @@ const (
 	SpiderLeapCooldownTicks   = 25
 
 	// Passive Animal parameters (Cow, Sheep, Chicken, Pig).
-	CowWanderSpeed           = 0.08
-	SheepWanderSpeed         = 0.08
-	ChickenWanderSpeed       = 0.09
-	AnimalPanicSpeedMult     = 1.5
-	AnimalPanicDurationTicks = 60
-	AnimalTemptRange         = 10.0
-	AnimalTemptStopDist      = 1.75
-	AnimalBreedRange         = 8.0
-	AnimalLoveDurationTicks  = 600  // 30s in love
-	AnimalBreedCooldownTicks = 6000 // 5m breeding cooldown
-	ChickenEggMinTicks       = 6000 // 5m..10m egg timer
-	ChickenEggMaxTicks       = 12000
-	ChickenMaxFallVelocity   = int16(-400) // slow flapping fall
-	SheepWoolRegrowTicks     = 1200
+	CowWanderSpeed              = 0.08
+	SheepWanderSpeed            = 0.08
+	ChickenWanderSpeed          = 0.09
+	AnimalPanicSpeedMult        = 1.5
+	AnimalPanicDurationTicks    = 80
+	AnimalPanicMaxDurationTicks = 100
+	AnimalTemptRange            = 10.0
+	AnimalTemptStopDist         = 1.75
+	FollowParentRange           = 8.0
+	FollowParentStopDist        = 2.5
+	AnimalBreedRange            = 8.0
+	AnimalLoveDurationTicks     = 600  // 30s in love
+	AnimalBreedCooldownTicks    = 6000 // 5m breeding cooldown
+	ChickenEggMinTicks          = 6000 // 5m..10m egg timer
+	ChickenEggMaxTicks          = 12000
+	ChickenMaxFallVelocity      = int16(-400) // slow flapping fall
+	SheepWoolRegrowTicks        = 1200
+
+	// Mob physics, drowning, and environmental hazard constants (vanilla 26.1.2).
+	MobGravityPerTick          = 0.08
+	MobVerticalDrag            = 0.98
+	MobAirHorizontalDrag       = 0.91
+	MobWaterDrag               = 0.80
+	MobWaterBuoyancyPerTick    = 0.04
+	MobSlowFallTerminalVY      = -0.05
+	MobAirSupplyMax            = 300
+	MobDrownIntervalTicks      = 20
+	MobDrownDamage             = float32(2.0)
+	MobLavaDamage              = float32(4.0)
+	MobLavaFireTicks           = 300 // 15 seconds at 20 TPS
+	MobFireContactTicks        = 160 // 8 seconds at 20 TPS
+	MobHazardHurtCooldownTicks = 10
+	MobVoidDamageIntervalTicks = 10
+	MobVoidDamage              = float32(4.0)
 
 	// SynchedEntityData constants for Creeper and Sheep in Minecraft 26.1.2 (protocol 775).
 	EntityDataCreeperSwellDirID byte  = 17 // Creeper.DATA_SWELL_DIR (INT serializer = 1)
@@ -783,4 +803,90 @@ func (s *Server) SpawnMobInDimension(dimension string, x, y, z float64, typeName
 		s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, protocol.PlayAddEntity, encodeAddEntityPacket(nil, ent))
 	}
 	return id, nil
+}
+
+// MobBoundingBox returns the vanilla 26.1.2 AABB (width, height) in blocks for
+// typeName, scaled by 0.5 when isBaby is true.
+func MobBoundingBox(typeName string, isBaby bool) (width, height float64) {
+	switch canonicalNameFast(typeName) {
+	case MobTypeChicken:
+		width, height = 0.4, 0.7
+	case MobTypeRabbit:
+		width, height = 0.4, 0.5
+	case MobTypePig:
+		width, height = 0.9, 0.9
+	case MobTypeCow, MobTypeMooshroom:
+		width, height = 0.9, 1.4
+	case MobTypeSheep:
+		width, height = 0.9, 1.3
+	case MobTypeWolf:
+		width, height = 0.6, 0.85
+	case MobTypeCat, MobTypeOcelot:
+		width, height = 0.6, 0.7
+	case MobTypeParrot, MobTypeBat, MobTypeAllay, MobTypeVex:
+		width, height = 0.5, 0.9
+	case MobTypeBee:
+		width, height = 0.7, 0.6
+	case MobTypeFox:
+		width, height = 0.6, 0.7
+	case MobTypePanda:
+		width, height = 1.3, 1.25
+	case MobTypeHorse, MobTypeDonkey, MobTypeMule, MobTypeSkeletonHorse, MobTypeZombieHorse:
+		width, height = 1.3965, 1.6
+	case MobTypeLlama, MobTypeTraderLlama:
+		width, height = 0.9, 1.87
+	case MobTypeCamel, MobTypeCamelHusk:
+		width, height = 1.7, 2.375
+	case MobTypeGoat:
+		width, height = 0.9, 1.3
+	case MobTypeFrog:
+		width, height = 0.5, 0.5
+	case MobTypeTadpole:
+		width, height = 0.4, 0.3
+	case MobTypeAxolotl:
+		width, height = 0.75, 0.42
+	case MobTypeTurtle:
+		width, height = 1.2, 0.4
+	case MobTypeSniffer:
+		width, height = 1.9, 1.75
+	case MobTypeArmadillo:
+		width, height = 0.7, 0.65
+	case MobTypeSpider:
+		width, height = 1.4, 0.9
+	case MobTypeCaveSpider:
+		width, height = 0.7, 0.5
+	case MobTypeCreeper:
+		width, height = 0.6, 1.7
+	case MobTypeEnderman:
+		width, height = 0.6, 2.9
+	case MobTypeIronGolem:
+		width, height = 1.4, 2.7
+	case MobTypeSnowGolem:
+		width, height = 0.7, 1.9
+	case MobTypeGhast, MobTypeHappyGhast:
+		width, height = 4.0, 4.0
+	case MobTypeRavager:
+		width, height = 1.95, 2.2
+	case MobTypeWarden:
+		width, height = 0.9, 2.9
+	case MobTypeHoglin, MobTypeZoglin:
+		width, height = 1.3965, 1.4
+	case MobTypeStrider:
+		width, height = 0.9, 1.7
+	case MobTypeCod, MobTypeSalmon, MobTypeTropicalFish, MobTypePufferfish:
+		width, height = 0.5, 0.4
+	case MobTypeSquid, MobTypeGlowSquid:
+		width, height = 0.8, 0.8
+	case MobTypeDolphin:
+		width, height = 0.9, 0.6
+	case MobTypeSilverfish, MobTypeEndermite:
+		width, height = 0.4, 0.3
+	default:
+		width, height = 0.6, 1.95
+	}
+	if isBaby {
+		width *= 0.5
+		height *= 0.5
+	}
+	return width, height
 }

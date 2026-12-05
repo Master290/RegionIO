@@ -716,3 +716,202 @@ func mobAttackCauseName(mobType string) string {
 	}
 	return short
 }
+
+// stepHostileSkeletonAI3D advances a skeleton using bounded 3D A* pathfinding
+// around walls and hazards while maintaining ranged bow distance.
+func (s *Server) stepHostileSkeletonAI3D(
+	dim string,
+	chunks *world.Cache,
+	rng *rand.Rand,
+	mem *mobMemory,
+	targets []playerTarget,
+	x float64,
+	feetY int,
+	z float64,
+	yaw float32,
+) (nextX, nextY, nextZ float64, nextYaw float32, shootTarget *PlayerSession) {
+	if mem.attackCooldown > 0 {
+		mem.attackCooldown--
+	}
+	if mem.repathCooldown > 0 {
+		mem.repathCooldown--
+	}
+	mem.cachedPath.TickCooldown()
+
+	target, found := selectTargetWithinRangeInDim(targets, dim, x, float64(feetY), z, SkeletonAggroRange)
+	if !found {
+		if mem.state == mobStateChase {
+			mem.state = mobStateIdle
+			mem.stateTicks = 20
+			mem.cachedPath.Clear()
+			mem.waypoints = mem.waypoints[:0]
+			mem.waypointIdx = 0
+		}
+		nextX, nextY, nextZ, nextYaw = s.stepWanderAI3D(dim, MobTypeSkeleton, chunks, rng, mem, x, feetY, z, yaw, SkeletonWanderSpeed)
+		return nextX, nextY, nextZ, nextYaw, nil
+	}
+
+	mem.state = mobStateChase
+	targetFeetY := int(math.Floor(target.y + 0.01))
+	nextX, nextY, nextZ, nextYaw, _ = s.moveMobToward3D(
+		dim, MobTypeSkeleton, chunks, mem,
+		x, feetY, z,
+		target.x, targetFeetY, target.z,
+		SkeletonChaseSpeed, SkeletonIdealStopDist,
+	)
+
+	dist3D := math.Sqrt((target.x-nextX)*(target.x-nextX) + (target.y-nextY)*(target.y-nextY) + (target.z-nextZ)*(target.z-nextZ))
+	if dist3D <= SkeletonBowRange && mem.attackCooldown <= 0 {
+		shootTarget = target.session
+		mem.attackCooldown = SkeletonShootCooldownTicks
+	}
+	return nextX, nextY, nextZ, nextYaw, shootTarget
+}
+
+// stepHostileCreeperAI3D advances a creeper using bounded 3D A* pathfinding
+// around walls and hazards while managing fuse swell/defuse and detonation.
+func (s *Server) stepHostileCreeperAI3D(
+	dim string,
+	chunks *world.Cache,
+	rng *rand.Rand,
+	mem *mobMemory,
+	targets []playerTarget,
+	x float64,
+	feetY int,
+	z float64,
+	yaw float32,
+) (nextX, nextY, nextZ float64, nextYaw float32, swellChanged bool, exploded bool) {
+	if mem.repathCooldown > 0 {
+		mem.repathCooldown--
+	}
+	mem.cachedPath.TickCooldown()
+
+	maxSwell := CreeperFuseDurationTicks
+	if mem.creeperMaxSwell > 0 {
+		maxSwell = mem.creeperMaxSwell
+	}
+
+	if mem.creeperIgnited {
+		if mem.creeperSwellDir != 1 {
+			mem.creeperSwellDir = 1
+			swellChanged = true
+		}
+		mem.creeperFuseTicks++
+		if mem.creeperFuseTicks >= maxSwell {
+			return x, float64(feetY), z, yaw, swellChanged, true
+		}
+		return x, float64(feetY), z, yaw, swellChanged, false
+	}
+
+	target, found := selectTargetWithinRangeInDim(targets, dim, x, float64(feetY), z, CreeperAggroRange)
+	if !found {
+		if mem.creeperFuseTicks > 0 {
+			if mem.creeperSwellDir != -1 {
+				mem.creeperSwellDir = -1
+				swellChanged = true
+			}
+			mem.creeperFuseTicks--
+			if mem.creeperFuseTicks <= 0 {
+				mem.creeperFuseTicks = 0
+				mem.creeperSwellDir = 0
+				swellChanged = true
+			}
+		}
+		if mem.state == mobStateChase {
+			mem.state = mobStateIdle
+			mem.stateTicks = 20
+			mem.cachedPath.Clear()
+			mem.waypoints = mem.waypoints[:0]
+			mem.waypointIdx = 0
+		}
+		nextX, nextY, nextZ, nextYaw = s.stepWanderAI3D(dim, MobTypeCreeper, chunks, rng, mem, x, feetY, z, yaw, CreeperWanderSpeed)
+		return nextX, nextY, nextZ, nextYaw, swellChanged, false
+	}
+
+	mem.state = mobStateChase
+	dx := target.x - x
+	dy := target.y - float64(feetY)
+	dz := target.z - z
+	dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+
+	nextYaw = yawToward(dx, dz)
+	if math.IsNaN(float64(nextYaw)) {
+		nextYaw = yaw
+	}
+
+	hasLOS := hasCreeperLineOfSight(chunks, x, float64(feetY), z, target.x, target.y, target.z)
+	if hasLOS && (dist <= CreeperIgniteRange || (mem.creeperSwellDir > 0 && dist <= CreeperCancelRange)) {
+		if mem.creeperSwellDir != 1 {
+			mem.creeperSwellDir = 1
+			swellChanged = true
+		}
+		mem.creeperFuseTicks++
+		if mem.creeperFuseTicks >= maxSwell {
+			return x, float64(feetY), z, nextYaw, swellChanged, true
+		}
+		return x, float64(feetY), z, nextYaw, swellChanged, false
+	}
+
+	if mem.creeperFuseTicks > 0 {
+		if mem.creeperSwellDir != -1 {
+			mem.creeperSwellDir = -1
+			swellChanged = true
+		}
+		mem.creeperFuseTicks--
+		if mem.creeperFuseTicks <= 0 {
+			mem.creeperFuseTicks = 0
+			mem.creeperSwellDir = 0
+			swellChanged = true
+		}
+	}
+
+	targetFeetY := int(math.Floor(target.y + 0.01))
+	nextX, nextY, nextZ, nextYaw, _ = s.moveMobToward3D(
+		dim, MobTypeCreeper, chunks, mem,
+		x, feetY, z,
+		target.x, targetFeetY, target.z,
+		CreeperChaseSpeed, 1.5,
+	)
+	return nextX, nextY, nextZ, nextYaw, swellChanged, false
+}
+
+func selectTargetWithinRangeInDim(targets []playerTarget, dim string, x, y, z, aggroRange float64) (playerTarget, bool) {
+	maxDistSq := aggroRange * aggroRange
+	bestSurvivalIdx := -1
+	bestSurvivalDistSq := maxDistSq
+	bestFallbackIdx := -1
+	bestFallbackDistSq := maxDistSq
+
+	for i := range targets {
+		pt := &targets[i]
+		if pt.session == nil || pt.health <= 0 || pt.gameMode == GameModeSpectator || pt.session.IsDead() {
+			continue
+		}
+		if dim != "" && pt.dim != "" && pt.dim != dim {
+			continue
+		}
+		dx := pt.x - x
+		dy := pt.y - y
+		dz := pt.z - z
+		distSq := dx*dx + dy*dy + dz*dz
+		if distSq > maxDistSq {
+			continue
+		}
+		if pt.gameMode == GameModeSurvival || pt.gameMode == GameModeAdventure {
+			if bestSurvivalIdx < 0 || distSq < bestSurvivalDistSq {
+				bestSurvivalIdx = i
+				bestSurvivalDistSq = distSq
+			}
+		} else if bestFallbackIdx < 0 || distSq < bestFallbackDistSq {
+			bestFallbackIdx = i
+			bestFallbackDistSq = distSq
+		}
+	}
+	if bestSurvivalIdx >= 0 {
+		return targets[bestSurvivalIdx], true
+	}
+	if bestFallbackIdx >= 0 {
+		return targets[bestFallbackIdx], true
+	}
+	return playerTarget{}, false
+}

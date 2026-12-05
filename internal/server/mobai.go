@@ -64,6 +64,7 @@ type mobMemory struct {
 	goalZ                  float64
 	waypoints              []PathNode
 	waypointIdx            int
+	cachedPath             MobPath
 	repathCooldown         int
 	attackCooldown         int
 	leapCooldown           int
@@ -75,6 +76,9 @@ type mobMemory struct {
 	creeperCustomRadiusSet bool
 	provoked               bool
 	panicTicks             int
+	panicSourceX           float64
+	panicSourceZ           float64
+	hasPanicSource         bool
 	inLoveTicks            int
 	breedCooldown          int
 	ageTicks               int
@@ -86,14 +90,35 @@ type mobMemory struct {
 	healthInit             bool
 	health                 float32
 	lastHealth             float32
+	// Physics, drowning, and environmental hazard state.
+	fallDistance       float64
+	pendingFallDamage  float32
+	airInit            bool
+	airSupply          int
+	drownTickTimer     int
+	hazardHurtCooldown int
+	fireBurnTimer      int
+	voidTickTimer      int
+	lastEnvX           float64
+	lastEnvY           float64
+	lastEnvZ           float64
+	hasLastEnvPos      bool
+	petPathOverride    bool
+	petOverrideX       float64
+	petOverrideY       float64
+	petOverrideZ       float64
+	petOverrideYaw     float32
 }
 
 type playerTarget struct {
-	session  *PlayerSession
-	uuid     [16]byte
-	x, y, z  float64
-	gameMode uint8
-	health   float32
+	session       *PlayerSession
+	uuid          [16]byte
+	dim           string
+	x, y, z       float64
+	gameMode      uint8
+	health        float32
+	heldItemID    string
+	offhandItemID string
 }
 
 // IsHostileMob reports whether typeName is a hostile mob that chases and
@@ -133,18 +158,38 @@ func (s *Server) appendPlayerTargets(dst []playerTarget) []playerTarget {
 		gm := session.gameMode
 		hp := session.health
 		uuid := session.Profile.UUID
+		sel := int(session.selectedSlot)
+		if sel < 0 || sel >= world.HotbarSlotCount {
+			sel = 0
+		}
+		held := session.inventory[world.HotbarContainerOffset+sel]
+		if held.IsEmpty() {
+			held = session.inventory[sel]
+		}
+		offhand := session.inventory[world.PlayerInventorySlots-1]
 		session.mu.RUnlock()
+		dim := world.NormalizeDimension(session.Dimension())
 		if hp <= 0 || gm == GameModeSpectator {
 			continue
 		}
+		var heldID, offhandID string
+		if !held.IsEmpty() {
+			heldID = held.ResolvedID()
+		}
+		if !offhand.IsEmpty() {
+			offhandID = offhand.ResolvedID()
+		}
 		dst = append(dst, playerTarget{
-			session:  session,
-			uuid:     uuid,
-			x:        pos[0],
-			y:        pos[1],
-			z:        pos[2],
-			gameMode: gm,
-			health:   hp,
+			session:       session,
+			uuid:          uuid,
+			dim:           dim,
+			x:             pos[0],
+			y:             pos[1],
+			z:             pos[2],
+			gameMode:      gm,
+			health:        hp,
+			heldItemID:    heldID,
+			offhandItemID: offhandID,
 		})
 	}
 	s.playersMu.RUnlock()
@@ -1041,4 +1086,198 @@ func stepHostileZombieAI(
 		attackTarget = target.session
 	}
 	return nextX, nextY, nextZ, nextYaw, attackTarget
+}
+
+func (s *Server) stepWanderAI3D(
+	dim string,
+	mobType string,
+	chunks *world.Cache,
+	rng *rand.Rand,
+	mem *mobMemory,
+	curX float64,
+	curY int,
+	curZ float64,
+	curYaw float32,
+	speed float64,
+) (nextX, nextY, nextZ float64, nextYaw float32) {
+	nextX = curX
+	nextY = float64(curY)
+	nextZ = curZ
+	nextYaw = curYaw
+
+	if rng == nil {
+		return nextX, nextY, nextZ, nextYaw
+	}
+
+	if mem.state == mobStateChase {
+		mem.state = mobStateIdle
+		mem.stateTicks = 0
+		mem.cachedPath.Clear()
+		mem.waypoints = mem.waypoints[:0]
+		mem.waypointIdx = 0
+	}
+
+	if mem.state == mobStateIdle {
+		if mem.stateTicks > 0 {
+			mem.stateTicks--
+			return nextX, nextY, nextZ, nextYaw
+		}
+		gx, gy, gz, ok := pickWanderGoalLoaded(chunks, rng, curX, curY, curZ)
+		if !ok {
+			mem.stateTicks = WanderMinIdleTicks
+			return nextX, nextY, nextZ, nextYaw
+		}
+		mem.state = mobStateWander
+		mem.stateTicks = WanderMinMoveTicks + rng.Intn(WanderMaxMoveTicks-WanderMinMoveTicks+1)
+		mem.goalX = gx
+		mem.goalY = float64(gy)
+		mem.goalZ = gz
+		mem.cachedPath.Clear()
+		mem.cachedPath.ReplanCooldown = 0
+		mem.waypoints = mem.waypoints[:0]
+		mem.waypointIdx = 0
+		mem.repathCooldown = 0
+	}
+
+	mem.stateTicks--
+	nx, ny, nz, yaw, moved := s.moveMobToward3D(
+		dim, mobType, chunks, mem,
+		curX, curY, curZ,
+		mem.goalX, int(mem.goalY), mem.goalZ,
+		speed, 0.1,
+	)
+	if moved {
+		nextX, nextY, nextZ, nextYaw = nx, ny, nz, yaw
+	}
+	if !moved || mem.stateTicks <= 0 || math.Hypot(mem.goalX-nextX, mem.goalZ-nextZ) <= WanderGoalReachDist {
+		mem.state = mobStateIdle
+		mem.stateTicks = WanderMinIdleTicks + rng.Intn(WanderMaxIdleTicks-WanderMinIdleTicks+1)
+		mem.cachedPath.Clear()
+		mem.waypoints = mem.waypoints[:0]
+		mem.waypointIdx = 0
+	}
+	return nextX, nextY, nextZ, nextYaw
+}
+
+func pickWanderGoalLoaded(chunks *world.Cache, rng *rand.Rand, curX float64, curY int, curZ float64) (goalX float64, goalY int, goalZ float64, ok bool) {
+	if rng == nil {
+		return 0, 0, 0, false
+	}
+	curBX := int(math.Floor(curX))
+	curBZ := int(math.Floor(curZ))
+	requireLoaded := chunks != nil && chunks.IsChunkLoaded(int32(curBX>>4), int32(curBZ>>4))
+
+	for attempt := 0; attempt < 8; attempt++ {
+		dx := rng.Intn(2*WanderRadius+1) - WanderRadius
+		dz := rng.Intn(2*WanderRadius+1) - WanderRadius
+		if dx == 0 && dz == 0 {
+			dx = 1
+		}
+		tx := curBX + dx
+		tz := curBZ + dz
+		if chunks == nil {
+			return float64(tx) + 0.5, curY, float64(tz) + 0.5, true
+		}
+		if requireLoaded && !chunks.IsChunkLoaded(int32(tx>>4), int32(tz>>4)) {
+			continue
+		}
+		if ny, valid := findWalkableColumnNearY(chunks, tx, curY, tz); valid {
+			return float64(tx) + 0.5, ny, float64(tz) + 0.5, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// stepHostileZombieAI3D advances a melee hostile mob (zombie, bowless skeleton/bogged)
+// using bounded 3D A* pathfinding, hazard avoidance, and Hard-difficulty door opening.
+func (s *Server) stepHostileZombieAI3D(
+	dim string,
+	mobType string,
+	chunks *world.Cache,
+	rng *rand.Rand,
+	mem *mobMemory,
+	targets []playerTarget,
+	curX float64,
+	curY int,
+	curZ float64,
+	curYaw float32,
+) (nextX, nextY, nextZ float64, nextYaw float32, attackTarget *PlayerSession) {
+	if mem.attackCooldown > 0 {
+		mem.attackCooldown--
+	}
+	if mem.repathCooldown > 0 {
+		mem.repathCooldown--
+	}
+	mem.cachedPath.TickCooldown()
+
+	target, hasTarget := selectZombieTargetInDim(targets, dim, curX, float64(curY), curZ)
+	if !hasTarget {
+		nx, ny, nz, yaw := s.stepWanderAI3D(dim, mobType, chunks, rng, mem, curX, curY, curZ, curYaw, ZombieWanderSpeed)
+		return nx, ny, nz, yaw, nil
+	}
+
+	mem.state = mobStateChase
+	targetFeetY := int(math.Floor(target.y + 0.01))
+	nextX, nextY, nextZ, nextYaw, _ = s.moveMobToward3D(
+		dim, mobType, chunks, mem,
+		curX, curY, curZ,
+		target.x, targetFeetY, target.z,
+		ZombieChaseSpeed, ZombieAttackStopDist,
+	)
+
+	dx := target.x - nextX
+	dz := target.z - nextZ
+	horizDist := math.Hypot(dx, dz)
+	if horizDist > 1e-4 && horizDist <= ZombieAttackReach*1.5 {
+		nextYaw = yawToward(dx, dz)
+	}
+
+	vertDist := math.Abs(target.y - nextY)
+	if horizDist <= ZombieAttackReach && vertDist <= ZombieAttackVerticalReach && mem.attackCooldown <= 0 &&
+		hasCreeperLineOfSight(chunks, nextX, nextY, nextZ, target.x, target.y, target.z) {
+		mem.attackCooldown = ZombieAttackCooldownTicks
+		attackTarget = target.session
+	}
+	return nextX, nextY, nextZ, nextYaw, attackTarget
+}
+
+func selectZombieTargetInDim(targets []playerTarget, dim string, x, y, z float64) (playerTarget, bool) {
+	maxDistSq := ZombieAggroRange * ZombieAggroRange
+	bestSurvivalIdx := -1
+	bestSurvivalDistSq := maxDistSq
+	bestFallbackIdx := -1
+	bestFallbackDistSq := maxDistSq
+
+	for i := range targets {
+		pt := &targets[i]
+		if pt.session == nil || pt.health <= 0 || pt.gameMode == GameModeSpectator || pt.session.IsDead() {
+			continue
+		}
+		if dim != "" && pt.dim != "" && pt.dim != dim {
+			continue
+		}
+		dx := pt.x - x
+		dy := pt.y - y
+		dz := pt.z - z
+		distSq := dx*dx + dy*dy + dz*dz
+		if distSq > maxDistSq {
+			continue
+		}
+		if pt.gameMode == GameModeSurvival || pt.gameMode == GameModeAdventure {
+			if bestSurvivalIdx < 0 || distSq < bestSurvivalDistSq {
+				bestSurvivalIdx = i
+				bestSurvivalDistSq = distSq
+			}
+		} else if bestFallbackIdx < 0 || distSq < bestFallbackDistSq {
+			bestFallbackIdx = i
+			bestFallbackDistSq = distSq
+		}
+	}
+	if bestSurvivalIdx >= 0 {
+		return targets[bestSurvivalIdx], true
+	}
+	if bestFallbackIdx >= 0 {
+		return targets[bestFallbackIdx], true
+	}
+	return playerTarget{}, false
 }
