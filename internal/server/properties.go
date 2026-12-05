@@ -315,6 +315,20 @@ func ParseProperties(r io.Reader, base Config) (Config, error) {
 			if trimmed := strings.TrimSpace(val); trimmed != "" {
 				cfg.LevelType = trimmed
 			}
+		case "generator-settings":
+			cfg.GeneratorSettings = strings.TrimSpace(val)
+		case "allow-nether":
+			if _, err := strconv.ParseBool(strings.TrimSpace(val)); err != nil {
+				return base, fmt.Errorf("server.properties:%d: invalid allow-nether %q", lineNo, val)
+			}
+		case "spawn-animals":
+			if _, err := strconv.ParseBool(strings.TrimSpace(val)); err != nil {
+				return base, fmt.Errorf("server.properties:%d: invalid spawn-animals %q", lineNo, val)
+			}
+		case "spawn-monsters":
+			if _, err := strconv.ParseBool(strings.TrimSpace(val)); err != nil {
+				return base, fmt.Errorf("server.properties:%d: invalid spawn-monsters %q", lineNo, val)
+			}
 		case "op-permission-level":
 			lvl, err := strconv.Atoi(strings.TrimSpace(val))
 			if err != nil || lvl < 1 || lvl > 4 {
@@ -467,6 +481,7 @@ func WriteProperties(w io.Writer, cfg Config) error {
 			"level-name=%s\n"+
 			"level-seed=%d\n"+
 			"level-type=%s\n"+
+			"generator-settings=%s\n"+
 			"generate-structures=%t\n"+
 			"view-distance=%d\n"+
 			"simulation-distance=%d\n"+
@@ -502,6 +517,7 @@ func WriteProperties(w io.Writer, cfg Config) error {
 		cfg.WorldDir,
 		cfg.WorldSeed,
 		lvlType,
+		cfg.GeneratorSettings,
 		cfg.GenerateStructures,
 		cfg.MaxViewDistance,
 		simDist,
@@ -543,6 +559,35 @@ func SavePropertiesFile(path string, cfg Config) error {
 		return err
 	}
 	return writeFileAtomic(path, buf.Bytes(), 0o644)
+}
+
+// WriteDefaultPropertiesFile writes a vanilla-style default server.properties
+// file to path using DefaultConfig().
+func WriteDefaultPropertiesFile(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("server: properties path must not be empty")
+	}
+	return SavePropertiesFile(path, DefaultConfig())
+}
+
+// EnsureDefaultPropertiesFile creates a default server.properties file at path
+// if it does not already exist. It returns created=true when a new file was
+// written, or (false, nil) when path already exists or is empty.
+func EnsureDefaultPropertiesFile(path string) (created bool, err error) {
+	if strings.TrimSpace(path) == "" {
+		return false, nil
+	}
+	_, statErr := os.Stat(path)
+	if statErr == nil {
+		return false, nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return false, statErr
+	}
+	if err := WriteDefaultPropertiesFile(path); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ParseOpsJSON decodes ops.json content. Both vanilla object arrays and plain

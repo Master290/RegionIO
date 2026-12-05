@@ -13,6 +13,10 @@ import (
 	"regionio/internal/world"
 )
 
+// ErrFlyingNotEnabled is returned when a Survival/Adventure player exceeds the
+// server's floating-tick limit while allow-flight=false.
+var ErrFlyingNotEnabled = errors.New("multiplayer.disconnect.flying")
+
 // onPlayerMove recenters the streamer when the player crosses into a new chunk.
 // It is a non-blocking push; the read loop never waits on generation.
 func (h *handler) onPlayerMove(x, y, z float64, yaw, pitch float32, onGround bool) error {
@@ -31,14 +35,9 @@ func (h *handler) onPlayerMove(x, y, z float64, yaw, pitch float32, onGround boo
 	var prev server.PlayerSnapshot
 	if h.session != nil {
 		prev = h.session.Snapshot()
-		if (prev.GameMode == server.GameModeSurvival || prev.GameMode == server.GameModeAdventure) &&
-			(prev.X != 0 || prev.Y != 0 || prev.Z != 0) && !h.session.IsFallFlying() {
-			dx := x - prev.X
-			dz := z - prev.Z
-			if dx*dx+dz*dz > 100.0*100.0 {
-				_ = h.sendPlayerPosition(0)
-				return nil
-			}
+		if !h.srv.ValidatePlayerMoveStep(h.session, prev.X, prev.Y, prev.Z, x, y, z) {
+			_ = h.sendPlayerPosition(0)
+			return nil
 		}
 	}
 	h.srv.SetPlayerTransform(h.session, x, y, z, yaw, pitch, onGround)
@@ -105,7 +104,14 @@ func (h *handler) onPlayerMove(x, y, z float64, yaw, pitch float32, onGround boo
 			return err
 		}
 		if res.Travelled {
+			h.srv.ResetPlayerFloatingTicks(h.session)
 			return nil
+		}
+		if af := h.srv.StepPlayerAntiFlight(h.session, prev.Y, y, onGround); af.ShouldKickForFlying {
+			if h.conn != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.flying")))
+			}
+			return ErrFlyingNotEnabled
 		}
 	}
 	cx := int32(int64(math.Floor(x)) >> 4)

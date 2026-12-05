@@ -159,7 +159,7 @@ func (s *Server) AttackEntity(session *PlayerSession, targetEntityID int32) (dea
 	}
 
 	if victim := s.playerByEntityID(targetEntityID); victim != nil {
-		if victim == session || !s.CanAttackPlayer(session, victim) {
+		if victim == session || !s.PVP() || !s.CanAttackPlayer(session, victim) {
 			return 0, false
 		}
 		vSnap := victim.Snapshot()

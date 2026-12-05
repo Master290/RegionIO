@@ -240,6 +240,9 @@ func (s *Server) TravelThroughNetherPortal(session *PlayerSession) (PortalTravel
 	if s == nil || session == nil {
 		return PortalTravelResult{}, errors.New("server: nil player session")
 	}
+	if !s.AllowNether() {
+		return PortalTravelResult{}, nil
+	}
 	fromDim := session.Dimension()
 	var toDim string
 	switch fromDim {

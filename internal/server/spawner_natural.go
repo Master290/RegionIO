@@ -769,6 +769,7 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 
 	diff := s.Difficulty()
 	allowMonsters := diff != DifficultyPeaceful && s.SpawnMonsters()
+	allowAnimals := s.SpawnAnimals()
 	gameTime, dayTime := s.WorldTime()
 	worldSeed := s.cfg.WorldSeed
 	moonBright := MoonBrightness2612(dayTime)
@@ -880,6 +881,9 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 		// Pass 2: category-capped, biome-aware pack spawning around players.
 		for _, cat := range naturalSpawnCategoriesOrder {
 			if cat == MobCategoryMonster && !allowMonsters {
+				continue
+			}
+			if cat.IsFriendly() && !allowAnimals {
 				continue
 			}
 			// Nether biomes only have Monster + Creature (Strider) spawn tables;

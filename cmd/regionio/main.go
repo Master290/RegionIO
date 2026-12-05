@@ -4,10 +4,14 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,7 +25,14 @@ func main() {
 		Level: slog.LevelDebug,
 	}))
 
-	cfg, err := loadServerConfig("server.properties")
+	propsPath := "server.properties"
+	if created, err := server.EnsureDefaultPropertiesFile(propsPath); err != nil {
+		log.Warn("failed to create default server.properties", "path", propsPath, "err", err)
+	} else if created {
+		log.Info("created default server.properties", "path", propsPath)
+	}
+
+	cfg, err := loadServerConfig(propsPath)
 	if err != nil {
 		log.Error("failed to load server.properties", "err", err)
 		os.Exit(1)
@@ -38,6 +49,9 @@ func main() {
 	if err != nil {
 		log.Error("failed to create server", "err", err)
 		os.Exit(1)
+	}
+	if err := srv.ApplyPropertiesFile(propsPath); err != nil {
+		log.Warn("failed to apply runtime server.properties flags", "path", propsPath, "err", err)
 	}
 
 	// Start the chunk autosave loop. It flushes dirty chunks every 30s and does
@@ -61,6 +75,7 @@ func main() {
 
 	srv.StartSpawning(saveCtx, log)
 	go network.RunConsole(saveCtx, os.Stdin, srv, log)
+	waitAdminServices := startAdminServices(saveCtx, srv, cfg, log)
 
 	ln := network.NewListener(srv, log)
 
@@ -72,6 +87,7 @@ func main() {
 		log.Error("server stopped", "err", err)
 	}
 	saveStop()
+	waitAdminServices()
 	srv.StopSpawning()
 	<-autosaveDone
 	if err := srv.SaveAll(); err != nil {
@@ -81,6 +97,86 @@ func main() {
 	if srv.Store() != nil {
 		srv.Store().Close()
 	}
+}
+
+// startAdminServices starts optional Source RCON (TCP) and GS4 Query (UDP)
+// servers configured via server.properties and returns a wait closure that
+// blocks until both listeners have shut down cleanly after ctx cancellation.
+func startAdminServices(ctx context.Context, srv *server.Server, cfg server.Config, log *slog.Logger) func() {
+	var wg sync.WaitGroup
+	host := cfg.Host
+	if host == "" {
+		host = "0.0.0.0"
+	}
+
+	if cfg.EnableRCON {
+		if strings.TrimSpace(cfg.RCONPassword) == "" {
+			if log != nil {
+				log.Warn("enable-rcon is true but rcon.password is empty; RCON disabled")
+			}
+		} else {
+			rconSrv, err := network.NewRCONServer(srv, cfg.RCONPassword, log)
+			if err != nil {
+				if log != nil {
+					log.Error("failed to initialize RCON server", "err", err)
+				}
+			} else {
+				rconPort := cfg.RCONPort
+				if rconPort <= 0 {
+					rconPort = 25575
+				}
+				var lc net.ListenConfig
+				rconLn, err := lc.Listen(ctx, "tcp", fmt.Sprintf("%s:%d", host, rconPort))
+				if err != nil {
+					if log != nil {
+						log.Error("failed to bind RCON listener", "host", host, "port", rconPort, "err", err)
+					}
+				} else {
+					if log != nil {
+						log.Info("RCON listening", "addr", rconLn.Addr().String())
+					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						if err := rconSrv.ServeListener(ctx, rconLn); err != nil && log != nil {
+							log.Error("RCON server stopped", "err", err)
+						}
+					}()
+				}
+			}
+		}
+	}
+
+	if cfg.EnableQuery {
+		queryPort := cfg.QueryPort
+		if queryPort <= 0 {
+			queryPort = cfg.Port
+		}
+		if queryPort <= 0 {
+			queryPort = 25565
+		}
+		var lc net.ListenConfig
+		pc, err := lc.ListenPacket(ctx, "udp", fmt.Sprintf("%s:%d", host, queryPort))
+		if err != nil {
+			if log != nil {
+				log.Error("failed to bind Query UDP listener", "host", host, "port", queryPort, "err", err)
+			}
+		} else {
+			if log != nil {
+				log.Info("Query UDP listening", "addr", pc.LocalAddr().String())
+			}
+			querySrv := network.NewQueryServer(srv, log)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := querySrv.ServePacketConn(ctx, pc); err != nil && log != nil {
+					log.Error("Query UDP server stopped", "err", err)
+				}
+			}()
+		}
+	}
+
+	return wg.Wait
 }
 
 // loadServerConfig constructs the default server configuration and overlays

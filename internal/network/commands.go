@@ -528,6 +528,14 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	testVerifyLit := literal("verify", false, testVerifyArg)
 	testNode := literal("test", false, testRunLit, testRunAllLit, testPosLit, testClearAllLit, testResetClosestLit, testVerifyLit)
 
+	// /debug (start | stop)
+	debugStartLit := literal("start", true)
+	debugStopLit := literal("stop", true)
+	debugNode := literal("debug", false, debugStartLit, debugStopLit)
+
+	// /mspt
+	msptNode := literal("mspt", true)
+
 	randomNode := greedyCmd("random")
 	rotateNode := greedyCmd("rotate")
 	triggerNode := greedyCmd("trigger")
@@ -558,9 +566,11 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 		versionNode,
 		reloadNode,
 		datapackNode,
+		debugNode,
 		stopwatchNode,
 		swingNode,
 		listNode,
+		msptNode,
 		spawnpointNode,
 		setworldspawnNode,
 		spectateNode,
@@ -1463,6 +1473,16 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 			return "You do not have permission to use this command"
 		}
 		return execTick(srv, ctx, parsed.Args)
+	case "debug":
+		if !hasOpLevel(srv, permSender, 3) {
+			return "You do not have permission to use this command"
+		}
+		return execDebug(srv, parsed.Args)
+	case "mspt":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execMSPT(srv)
 	case "kick":
 		if !srv.HasAdminPermission(permSender) {
 			return "You do not have permission to use this command"
@@ -1763,13 +1783,62 @@ func testCommandLabel(testID string, x, y, z int) string {
 	return fmt.Sprintf("(%d,%d,%d)", x, y, z)
 }
 
+func execDebug(srv *server.Server, args []string) string {
+	if srv == nil {
+		return "No server available"
+	}
+	if len(args) != 1 {
+		return "Usage: /debug (start | stop)"
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "start":
+		if !srv.StartDebugProfiler() {
+			return "Debug profiling is already running"
+		}
+		return "Started debug profiling"
+	case "stop":
+		report, ok := srv.StopDebugProfiler()
+		if !ok {
+			return "No debug profiling session is running"
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Stopped debug profiling after %.2f seconds and %d ticks (%.2f ticks per second)",
+			report.Elapsed.Seconds(), report.Ticks, report.EffectiveTPS)
+		if len(report.Subsystems) > 0 {
+			b.WriteString(" | Subsystems:")
+			for _, sub := range report.Subsystems {
+				fmt.Fprintf(&b, " %s=%.2fms(%.1f%%)", sub.Name, sub.MeanMSPT, sub.Percent)
+			}
+		}
+		return b.String()
+	default:
+		return "Usage: /debug (start | stop)"
+	}
+}
+
+func execMSPT(srv *server.Server) string {
+	if srv == nil {
+		return "No server available"
+	}
+	stats := srv.MSPTStats()
+	players := srv.PlayerCount()
+	entities := 0
+	if em := srv.Entities(); em != nil {
+		entities = em.Count()
+	}
+	chunks := srv.LoadedChunkCount()
+	return fmt.Sprintf("TPS: %.2f | MSPT (%dt): min=%.2fms mean=%.2fms p95=%.2fms max=%.2fms | Players: %d Entities: %d Chunks: %d",
+		stats.EstimatedTPS, stats.Samples, stats.MinMSPT, stats.MeanMSPT, stats.P95MSPT, stats.MaxMSPT,
+		players, entities, chunks)
+}
+
 var allVanillaCommandNames = []string{
 	"advancement", "attribute", "ban", "ban-ip", "banlist", "bossbar",
-	"clear", "clone", "damage", "data", "datapack", "defaultgamemode", "deop",
+	"clear", "clone", "damage", "data", "datapack", "debug", "defaultgamemode", "deop",
 	"dialog", "difficulty", "effect", "enchant", "execute", "experience",
 	"fill", "fillbiome", "forceload", "function", "gamemode", "gamerule", "give",
 	"help", "item", "kick", "kill", "list", "locate", "loot", "me",
-	"msg", "op", "pardon", "pardon-ip", "particle", "place", "playsound",
+	"msg", "mspt", "op", "pardon", "pardon-ip", "particle", "place", "playsound",
 	"random", "recipe", "reload", "return", "ride", "rotate", "save-all", "save-off", "save-on", "say", "schedule", "scoreboard",
 	"seed", "setblock", "setworldspawn", "spawnpoint", "spectate",
 	"spreadplayers", "stop", "stopsound", "stopwatch", "summon", "swing", "tag", "team",
