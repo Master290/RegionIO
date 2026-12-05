@@ -15,7 +15,8 @@ import (
 
 // IsChiseledBookshelfBlock reports whether state is a `minecraft:chiseled_bookshelf`.
 func IsChiseledBookshelfBlock(state uint16) bool {
-	return world.BlockName(state) == "minecraft:chiseled_bookshelf"
+	initHopperLookupTables()
+	return hopperContainerKindTable[state] == hopperKindChiseledBookshelf
 }
 
 // IsChiseledBookshelfBook reports whether stack is in the vanilla 26.1.2
@@ -222,7 +223,8 @@ func (s *Server) HopperExtractFromChiseledBookshelf(dim string, x, y, z int) (wo
 
 // IsCrafterBlock reports whether state is a `minecraft:crafter`.
 func IsCrafterBlock(state uint16) bool {
-	return world.BlockName(state) == "minecraft:crafter"
+	initHopperLookupTables()
+	return hopperContainerKindTable[state] == hopperKindCrafter
 }
 
 func isCrafterBlockEntityID(id string) bool {
@@ -613,24 +615,25 @@ func (s *Server) HopperInsertIntoComposter(dim string, x, y, z int, entryFace st
 	if s == nil || stack.IsEmpty() || stack.Count <= 0 {
 		return false
 	}
-	if strings.ToLower(entryFace) != "up" {
+	if entryFace != "up" && !strings.EqualFold(entryFace, "up") {
 		return false
 	}
 	chance := CompostChanceForItem(stack.ResolvedID())
 	if chance <= 0 {
 		return false
 	}
+	initHopperLookupTables()
 	normDim := normalizeHopperDim(dim)
-	cache := s.BindNoteBlockAndJukeboxRedstone(normDim)
+	hs := s.hopperState()
+	cache := s.hopperRedstoneCache(hs, normDim)
 	if cache == nil {
 		return false
 	}
 	state := cache.GetBlock(x, y, z)
-	if world.BlockName(state) != "minecraft:composter" {
+	if hopperContainerKindTable[state] != hopperKindComposter {
 		return false
 	}
-	props := world.BlockProperties(state)
-	lvl, _ := strconv.Atoi(props["level"])
+	lvl := int(hopperBlockMetaTable[state])
 	if lvl >= 7 {
 		return false
 	}
@@ -645,18 +648,19 @@ func (s *Server) HopperInsertIntoComposter(dim string, x, y, z int, entryFace st
 		nextLvl = lvl + 1
 	}
 	if nextLvl > lvl {
-		if nextSt, ok := world.WithBlockProperty(state, "level", strconv.Itoa(nextLvl)); ok {
+		if nextSt := composterStateByLevel[nextLvl]; nextSt != 0 {
 			s.setDispenserWorldBlock(normDim, cache, x, y, z, nextSt)
 		}
 		if nextLvl == 7 {
-			hs := s.hopperState()
 			hs.mu.Lock()
 			hs.composterPending[hopperBlockKey{dim: normDim, x: x, y: y, z: z}] = 1
 			hs.mu.Unlock()
 		}
 	}
-	s.BroadcastDimensionChunk(normDim, int32(x>>4), int32(z>>4), PlayLevelEventCB,
-		EncodeLevelEventPacket(LevelEventComposterFill, x, y, z, boolToInt32(nextLvl > lvl), false))
+	if s.hasConnectedPlayers() {
+		s.BroadcastDimensionChunk(normDim, int32(x>>4), int32(z>>4), PlayLevelEventCB,
+			EncodeLevelEventPacket(LevelEventComposterFill, x, y, z, boolToInt32(nextLvl > lvl), false))
+	}
 	return true
 }
 
@@ -674,19 +678,19 @@ func (s *Server) HopperExtractFromComposter(dim string, x, y, z int) (world.Item
 	if s == nil {
 		return world.ItemStack{}, false
 	}
+	initHopperLookupTables()
 	normDim := normalizeHopperDim(dim)
-	cache := s.BindNoteBlockAndJukeboxRedstone(normDim)
+	hs := s.hopperState()
+	cache := s.hopperRedstoneCache(hs, normDim)
 	if cache == nil {
 		return world.ItemStack{}, false
 	}
 	state := cache.GetBlock(x, y, z)
-	if world.BlockName(state) != "minecraft:composter" {
+	if hopperContainerKindTable[state] != hopperKindComposter {
 		return world.ItemStack{}, false
 	}
-	props := world.BlockProperties(state)
-	lvl, _ := strconv.Atoi(props["level"])
+	lvl := int(hopperBlockMetaTable[state])
 	if lvl == 7 {
-		hs := s.hopperState()
 		hs.mu.Lock()
 		key := hopperBlockKey{dim: normDim, x: x, y: y, z: z}
 		rem, exists := hs.composterPending[key]
@@ -699,8 +703,11 @@ func (s *Server) HopperExtractFromComposter(dim string, x, y, z int) (world.Item
 	if lvl != 8 {
 		return world.ItemStack{}, false
 	}
-	if nextSt, ok := world.WithBlockProperty(state, "level", "0"); ok {
+	if nextSt := composterStateByLevel[0]; nextSt != 0 {
 		s.setDispenserWorldBlock(normDim, cache, x, y, z, nextSt)
+	}
+	if hopperBoneMealItemID > 0 {
+		return world.ItemStack{ItemID: hopperBoneMealItemID, ID: "minecraft:bone_meal", Count: 1}, true
 	}
 	return world.NewNamedItemStack("minecraft:bone_meal", 1), true
 }
@@ -713,24 +720,9 @@ func IsHopperContainerBlock(state uint16) bool {
 	if state == world.StateAir {
 		return false
 	}
-	if world.IsCopperChestBlock(state) {
-		return true
-	}
-	name := world.BlockName(state)
-	switch name {
-	case "minecraft:hopper",
-		"minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel",
-		"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker",
-		"minecraft:brewing_stand",
-		"minecraft:dispenser", "minecraft:dropper",
-		"minecraft:jukebox",
-		"minecraft:composter",
-		"minecraft:chiseled_bookshelf",
-		"minecraft:crafter",
-		"minecraft:decorated_pot":
-		return true
-	}
-	return IsShulkerBoxItemOrBlock(name)
+	initHopperLookupTables()
+	kind := hopperContainerKindTable[state]
+	return kind != hopperKindNone && kind != hopperKindComparator
 }
 
 // doubleChestPartnerPos returns the coordinates of the paired second chest block
@@ -740,41 +732,41 @@ func doubleChestPartnerPos(cache *world.Cache, x, y, z int, state uint16) (px, p
 	if cache == nil {
 		return 0, 0, 0, false, false
 	}
-	name := world.BlockName(state)
-	isCopperChest := world.IsCopperChestBlock(state)
-	if name != "minecraft:chest" && name != "minecraft:trapped_chest" && !isCopperChest {
+	initHopperLookupTables()
+	if hopperContainerKindTable[state] != hopperKindChest {
 		return 0, 0, 0, false, false
 	}
-	props := world.BlockProperties(state)
-	chestType := props["type"]
-	if chestType != "left" && chestType != "right" {
+	meta := hopperBlockMetaTable[state]
+	chestType := meta & chestMetaTypeMask
+	if chestType == chestMetaTypeSingle {
 		return 0, 0, 0, false, false
 	}
-	facing := props["facing"]
+	face := (meta >> chestMetaFacingShift) & chestMetaFacingMask
+	family := (meta >> chestMetaFamilyShift) & chestMetaFamilyMask
 	var dx, dz int
 	// In vanilla ChestBlock.getConnectedDirection:
 	// "left" connects clockwise of facing; "right" connects counter-clockwise.
-	switch facing {
-	case "north":
-		if chestType == "left" {
+	switch face {
+	case 0: // north
+		if chestType == chestMetaTypeLeft {
 			dx = 1 // east
 		} else {
 			dx = -1 // west
 		}
-	case "south":
-		if chestType == "left" {
+	case 1: // south
+		if chestType == chestMetaTypeLeft {
 			dx = -1 // west
 		} else {
 			dx = 1 // east
 		}
-	case "west":
-		if chestType == "left" {
+	case 2: // west
+		if chestType == chestMetaTypeLeft {
 			dz = -1 // north
 		} else {
 			dz = 1 // south
 		}
-	case "east":
-		if chestType == "left" {
+	case 3: // east
+		if chestType == chestMetaTypeLeft {
 			dz = 1 // south
 		} else {
 			dz = -1 // north
@@ -784,19 +776,22 @@ func doubleChestPartnerPos(cache *world.Cache, x, y, z int, state uint16) (px, p
 	}
 	nx, ny, nz := x+dx, y, z+dz
 	nState := cache.GetBlock(nx, ny, nz)
-	if world.BlockName(nState) != name && !(isCopperChest && world.IsCopperChestBlock(nState)) {
+	if hopperContainerKindTable[nState] != hopperKindChest {
 		return 0, 0, 0, false, false
 	}
-	nProps := world.BlockProperties(nState)
-	if nProps["facing"] != facing || nProps["type"] == chestType || nProps["type"] == "single" {
+	nMeta := hopperBlockMetaTable[nState]
+	nType := nMeta & chestMetaTypeMask
+	nFace := (nMeta >> chestMetaFacingShift) & chestMetaFacingMask
+	nFamily := (nMeta >> chestMetaFamilyShift) & chestMetaFamilyMask
+	if nFamily != family || nFace != face || nType == chestType || nType == chestMetaTypeSingle {
 		return 0, 0, 0, false, false
 	}
 	// In vanilla ChestBlock.DOUBLE_COMBINER, "right" is the first (top 27 slots) container.
-	return nx, ny, nz, chestType == "right", true
+	return nx, ny, nz, chestType == chestMetaTypeRight, true
 }
 
 func (s *Server) hopperInsertIntoChestOrBarrel(dim string, cache *world.Cache, x, y, z int, state uint16, single world.ItemStack) bool {
-	return s.hopperInsertIntoChestOrBarrelWithMeta(dim, cache, x, y, z, state, single, ItemMeta{}, "", nil, nil)
+	return s.hopperInsertIntoChestOrBarrelWithMetaCtx(dim, cache, x, y, z, state, single, ItemMeta{}, "", nil, nil, nil)
 }
 
 func (s *Server) hopperInsertIntoChestOrBarrelWithMeta(
@@ -810,110 +805,277 @@ func (s *Server) hopperInsertIntoChestOrBarrelWithMeta(
 	shulker *[ChestSlotCount]world.ItemStack,
 	rawComp *nbt.Compound,
 ) bool {
+	return s.hopperInsertIntoChestOrBarrelWithMetaCtx(dim, cache, x, y, z, state, single, meta, potionType, shulker, rawComp, nil)
+}
+
+func (s *Server) hopperInsertIntoChestOrBarrelWithMetaCtx(
+	dim string,
+	cache *world.Cache,
+	x, y, z int,
+	state uint16,
+	single world.ItemStack,
+	meta ItemMeta,
+	potionType string,
+	shulker *[ChestSlotCount]world.ItemStack,
+	rawComp *nbt.Compound,
+	ctx *hopperTickContext,
+) bool {
 	normDim := normalizeHopperDim(dim)
 	type chestCoord struct{ x, y, z int }
-	var targets []chestCoord
+	var targets [2]chestCoord
+	targetCount := 1
 	if pX, pY, pZ, thisFirst, isDouble := doubleChestPartnerPos(cache, x, y, z, state); isDouble {
+		targetCount = 2
 		if thisFirst {
-			targets = []chestCoord{{x, y, z}, {pX, pY, pZ}}
+			targets[0] = chestCoord{x, y, z}
+			targets[1] = chestCoord{pX, pY, pZ}
 		} else {
-			targets = []chestCoord{{pX, pY, pZ}, {x, y, z}}
+			targets[0] = chestCoord{pX, pY, pZ}
+			targets[1] = chestCoord{x, y, z}
 		}
 	} else {
-		targets = []chestCoord{{x, y, z}}
+		targets[0] = chestCoord{x, y, z}
 	}
 
-	maxStack := DispenserItemMaxStackSize(single)
+	maxStack := hopperItemMaxStackSize(single)
 	itemID := single.ResolvedItemID()
+	hasPlayers := s.hasConnectedPlayers()
+	if ctx != nil {
+		hasPlayers = ctx.hasPlayers
+	}
+
+	ss := s.storageState()
+	ss.mu.Lock()
+	var bes [2]*StorageBlockEntity
+	for ti := 0; ti < targetCount; ti++ {
+		h := targets[ti]
+		s.ensureChunkStorageLoadedLocked(ss, normDim, int32(h.x>>4), int32(h.z>>4))
+		be := ss.blocks[storageBlockKey{dim: normDim, x: h.x, y: h.y, z: h.z}]
+		if be != nil {
+			_ = s.unpackStorageLootTableLocked(be)
+		}
+		bes[ti] = be
+	}
+
+	// Pass 1: merge into an existing matching slot.
 	if maxStack > 1 {
-		for _, h := range targets {
-			slots := s.ChestSlotsInDim(normDim, h.x, h.y, h.z)
+		for ti := 0; ti < targetCount; ti++ {
+			be := bes[ti]
+			if be == nil {
+				continue
+			}
+			h := targets[ti]
 			for i := 0; i < ChestSlotCount; i++ {
-				cur := slots[i]
+				cur := be.Slots[i]
 				if cur.IsEmpty() || cur.ResolvedItemID() != itemID || cur.Count >= maxStack {
 					continue
 				}
-				curMeta, curPot, curComp := s.GetChestSlotMeta(normDim, h.x, h.y, h.z, i)
-				if !dispenserItemMetaEqual(curMeta, meta) || curPot != potionType || (curComp != nil) != (rawComp != nil) {
+				if !dispenserItemMetaEqual(be.SlotMeta[i], meta) || be.SlotPotions[i] != potionType || (be.SlotComponents[i] != nil) != (rawComp != nil) {
 					continue
 				}
-				next := world.NewItemStack(itemID, cur.Count+1)
-				if next.IsEmpty() {
-					next = world.NewNamedItemStack(single.ResolvedID(), cur.Count+1)
+				be.Slots[i] = hopperStackWithCount(cur, cur.Count+1)
+				if !meta.IsEmpty() {
+					be.SlotMeta[i] = meta.Clone()
 				}
-				s.SetChestSlotWithMeta(normDim, h.x, h.y, h.z, i, next, meta, potionType, rawComp)
-				_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
-				s.updateHopperComparatorsAndBroadcast(normDim, h.x, h.y, h.z)
-				_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+				be.SlotPotions[i] = potionType
+				if rawComp != nil {
+					be.SlotComponents[i] = world.CloneNBTCompound(rawComp)
+				}
+				ss.mu.Unlock()
+				if ctx != nil {
+					ctx.markDirtyStorageChunk(normDim, int32(h.x>>4), int32(h.z>>4))
+				} else {
+					_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
+				}
+				for ci := 0; ci < targetCount; ci++ {
+					s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, targets[ci].x, targets[ci].y, targets[ci].z, ctx)
+				}
+				if hasPlayers {
+					_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+				}
 				return true
 			}
 		}
 	}
-	for _, h := range targets {
-		slots := s.ChestSlotsInDim(normDim, h.x, h.y, h.z)
+
+	// Pass 2: place into the first empty slot.
+	for ti := 0; ti < targetCount; ti++ {
+		h := targets[ti]
+		be := bes[ti]
+		if be == nil {
+			be = s.getOrCreateStorageLocked(ss, normDim, h.x, h.y, h.z, "")
+			_ = s.unpackStorageLootTableLocked(be)
+		}
 		for i := 0; i < ChestSlotCount; i++ {
-			if slots[i].IsEmpty() {
-				s.setStorageSlotMetaAndComponents(normDim, h.x, h.y, h.z, i, single, meta, ArmorTrim{}, potionType, shulker, rawComp)
-				_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
-				s.updateHopperComparatorsAndBroadcast(normDim, h.x, h.y, h.z)
-				_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+			if be.Slots[i].IsEmpty() {
+				if rawComp != nil {
+					ss.mu.Unlock()
+					s.setStorageSlotMetaAndComponents(normDim, h.x, h.y, h.z, i, single, meta, ArmorTrim{}, potionType, shulker, rawComp)
+				} else {
+					be.Slots[i] = hopperSingleStack(single)
+					be.SlotMeta[i] = meta.Clone()
+					be.SlotPotions[i] = potionType
+					if shulker != nil {
+						arr := *shulker
+						be.SlotShulker[i] = &arr
+					} else {
+						be.SlotShulker[i] = nil
+					}
+					be.SlotComponents[i] = nil
+					ss.mu.Unlock()
+				}
+				if ctx != nil {
+					ctx.markDirtyStorageChunk(normDim, int32(h.x>>4), int32(h.z>>4))
+				} else {
+					_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
+				}
+				for ci := 0; ci < targetCount; ci++ {
+					s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, targets[ci].x, targets[ci].y, targets[ci].z, ctx)
+				}
+				if hasPlayers {
+					_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+				}
 				return true
 			}
 		}
 	}
+	ss.mu.Unlock()
 	return false
 }
 
 func (s *Server) hopperExtractFromChestOrBarrel(dim string, cache *world.Cache, x, y, z int, state uint16, canAccept func(world.ItemStack, ItemMeta, string) bool) (world.ItemStack, bool) {
+	return s.hopperExtractFromChestOrBarrelCtx(dim, cache, x, y, z, state, canAccept, nil)
+}
+
+func (s *Server) hopperExtractFromChestOrBarrelCtx(
+	dim string,
+	cache *world.Cache,
+	x, y, z int,
+	state uint16,
+	canAccept func(world.ItemStack, ItemMeta, string) bool,
+	ctx *hopperTickContext,
+) (world.ItemStack, bool) {
 	normDim := normalizeHopperDim(dim)
+	type chestCoord struct{ x, y, z int }
+	var halves [2]chestCoord
+	halfCount := 1
 	if pX, pY, pZ, thisFirst, isDouble := doubleChestPartnerPos(cache, x, y, z, state); isDouble {
-		type chestCoord struct{ x, y, z int }
-		halves := [2]chestCoord{{x, y, z}, {pX, pY, pZ}}
-		if !thisFirst {
-			halves = [2]chestCoord{{pX, pY, pZ}, {x, y, z}}
+		halfCount = 2
+		if thisFirst {
+			halves[0] = chestCoord{x, y, z}
+			halves[1] = chestCoord{pX, pY, pZ}
+		} else {
+			halves[0] = chestCoord{pX, pY, pZ}
+			halves[1] = chestCoord{x, y, z}
 		}
-		for _, h := range halves {
-			slots := s.ChestSlotsInDim(normDim, h.x, h.y, h.z)
+	} else {
+		halves[0] = chestCoord{x, y, z}
+	}
+
+	hasPlayers := s.hasConnectedPlayers()
+	if ctx != nil {
+		hasPlayers = ctx.hasPlayers
+	}
+	ss := s.storageState()
+
+	for hi := 0; hi < halfCount; hi++ {
+		h := halves[hi]
+		key := storageBlockKey{dim: normDim, x: h.x, y: h.y, z: h.z}
+		ss.mu.Lock()
+		s.ensureChunkStorageLoadedLocked(ss, normDim, int32(h.x>>4), int32(h.z>>4))
+		be := ss.blocks[key]
+		if be == nil {
+			ss.mu.Unlock()
+			continue
+		}
+		unpacked := s.unpackStorageLootTableLocked(be)
+
+		if canAccept == nil {
 			for i := 0; i < ChestSlotCount; i++ {
-				cur := slots[i]
+				cur := be.Slots[i]
 				if cur.IsEmpty() || cur.Count <= 0 {
 					continue
 				}
-				single := world.NewItemStack(cur.ResolvedItemID(), 1)
-				if canAccept != nil && !canAccept(single, ItemMeta{}, "") {
-					continue
-				}
+				single := hopperSingleStack(cur)
 				if cur.Count <= 1 {
-					s.SetChestSlotInDim(normDim, h.x, h.y, h.z, i, world.ItemStack{})
+					be.Slots[i] = world.ItemStack{}
+					be.SlotMeta[i] = ItemMeta{}
+					be.SlotPotions[i] = ""
+					be.SlotShulker[i] = nil
+					be.SlotComponents[i] = nil
 				} else {
-					s.SetChestSlotInDim(normDim, h.x, h.y, h.z, i, world.NewItemStack(cur.ResolvedItemID(), cur.Count-1))
+					be.Slots[i] = hopperStackWithCount(cur, cur.Count-1)
 				}
-				s.updateHopperComparatorsAndBroadcast(normDim, h.x, h.y, h.z)
-				_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+				ss.mu.Unlock()
+				if unpacked {
+					if ctx != nil {
+						ctx.markDirtyStorageChunk(normDim, int32(h.x>>4), int32(h.z>>4))
+					} else {
+						_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
+					}
+				}
+				for ci := 0; ci < halfCount; ci++ {
+					s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, halves[ci].x, halves[ci].y, halves[ci].z, ctx)
+				}
+				if hasPlayers {
+					_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+				}
 				return single, true
 			}
+			ss.mu.Unlock()
+			if unpacked {
+				if ctx != nil {
+					ctx.markDirtyStorageChunk(normDim, int32(h.x>>4), int32(h.z>>4))
+				} else {
+					_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
+				}
+			}
+			continue
 		}
-		return world.ItemStack{}, false
-	}
 
-	slots := s.ChestSlotsInDim(normDim, x, y, z)
-	for i := 0; i < ChestSlotCount; i++ {
-		cur := slots[i]
-		if cur.IsEmpty() || cur.Count <= 0 {
-			continue
+		slotsSnap := be.Slots
+		ss.mu.Unlock()
+		if unpacked {
+			if ctx != nil {
+				ctx.markDirtyStorageChunk(normDim, int32(h.x>>4), int32(h.z>>4))
+			} else {
+				_ = s.SaveChunkStorageContainers(normDim, int32(h.x>>4), int32(h.z>>4))
+			}
 		}
-		single := world.NewItemStack(cur.ResolvedItemID(), 1)
-		if canAccept != nil && !canAccept(single, ItemMeta{}, "") {
-			continue
+
+		for i := 0; i < ChestSlotCount; i++ {
+			cur := slotsSnap[i]
+			if cur.IsEmpty() || cur.Count <= 0 {
+				continue
+			}
+			single := hopperSingleStack(cur)
+			if !canAccept(single, ItemMeta{}, "") {
+				continue
+			}
+			ss.mu.Lock()
+			live := ss.blocks[key]
+			if live == nil || live.Slots[i].IsEmpty() || live.Slots[i].Count <= 0 || live.Slots[i].ResolvedItemID() != single.ResolvedItemID() {
+				ss.mu.Unlock()
+				continue
+			}
+			if live.Slots[i].Count <= 1 {
+				live.Slots[i] = world.ItemStack{}
+				live.SlotMeta[i] = ItemMeta{}
+				live.SlotPotions[i] = ""
+				live.SlotShulker[i] = nil
+				live.SlotComponents[i] = nil
+			} else {
+				live.Slots[i] = hopperStackWithCount(live.Slots[i], live.Slots[i].Count-1)
+			}
+			ss.mu.Unlock()
+			for ci := 0; ci < halfCount; ci++ {
+				s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, halves[ci].x, halves[ci].y, halves[ci].z, ctx)
+			}
+			if hasPlayers {
+				_ = s.syncChestViewers(nil, h.x, h.y, h.z)
+			}
+			return single, true
 		}
-		if cur.Count <= 1 {
-			s.SetChestSlotInDim(normDim, x, y, z, i, world.ItemStack{})
-		} else {
-			s.SetChestSlotInDim(normDim, x, y, z, i, world.NewItemStack(cur.ResolvedItemID(), cur.Count-1))
-		}
-		s.updateHopperComparatorsAndBroadcast(normDim, x, y, z)
-		_ = s.syncChestViewers(nil, x, y, z)
-		return single, true
 	}
 	return world.ItemStack{}, false
 }
@@ -936,14 +1098,14 @@ func (s *Server) hopperExtractFromShulkerBox(dim string, x, y, z int, canAccept 
 		if cur.IsEmpty() || cur.Count <= 0 {
 			continue
 		}
-		single := world.NewItemStack(cur.ResolvedItemID(), 1)
+		single := hopperSingleStack(cur)
 		if canAccept != nil && !canAccept(single, ItemMeta{}, "") {
 			continue
 		}
 		if cur.Count <= 1 {
 			slots[i] = world.ItemStack{}
 		} else {
-			slots[i] = world.NewItemStack(cur.ResolvedItemID(), cur.Count-1)
+			slots[i] = hopperStackWithCount(cur, cur.Count-1)
 		}
 		s.SetShulkerBoxSlots(normDim, x, y, z, slots)
 		if normDim == world.DimensionOverworld {
@@ -960,13 +1122,29 @@ func (s *Server) hopperExtractFromShulkerBox(dim string, x, y, z int, canAccept 
 //   - Hopper facing horizontal (entering side of furnace) -> Slot 1 (fuel),
 //     only if CanPlaceInFurnaceFuelSlot(single) is true (fuel items, or 1 empty bucket).
 func (s *Server) hopperInsertIntoFurnace(dim string, x, y, z int, hopperFacing string, single world.ItemStack) bool {
+	if s == nil {
+		return false
+	}
+	normDim := normalizeHopperDim(dim)
+	hs := s.hopperState()
+	cache := s.hopperRedstoneCache(hs, normDim)
+	return s.hopperInsertIntoFurnaceWithCtx(normDim, cache, x, y, z, hopperFacing, single, nil)
+}
+
+func (s *Server) hopperInsertIntoFurnaceWithCtx(
+	normDim string,
+	cache *world.Cache,
+	x, y, z int,
+	hopperFacing string,
+	single world.ItemStack,
+	ctx *hopperTickContext,
+) bool {
 	if s == nil || single.IsEmpty() {
 		return false
 	}
-	slots := s.FurnaceSlots(x, y, z)
 	targetSlot := world.FurnaceSlotFuel
-	maxStack := DispenserItemMaxStackSize(single)
-	if strings.EqualFold(hopperFacing, "down") {
+	maxStack := hopperItemMaxStackSize(single)
+	if hopperFacing == "down" || strings.EqualFold(hopperFacing, "down") {
 		targetSlot = world.FurnaceSlotInput
 	} else {
 		if !CanPlaceInFurnaceFuelSlot(single) {
@@ -975,27 +1153,44 @@ func (s *Server) hopperInsertIntoFurnace(dim string, x, y, z int, hopperFacing s
 		// Vanilla AbstractFurnaceBlockEntity.canPlaceItem(1, stack):
 		// An empty bucket can only be placed into the fuel slot if the fuel slot
 		// does not already contain a bucket (max 1 empty bucket).
-		if canonicalResourceName(single.ResolvedID()) == "minecraft:bucket" {
+		if isBucketStack(single) {
 			maxStack = 1
 		}
 	}
-	cur := slots[targetSlot]
+
+	fs := s.furnaceState()
+	fs.mu.Lock()
+	f := s.getOrCreateFurnaceLocked(fs, x, y, z, "")
+	cur := f.Items[targetSlot]
 	if cur.IsEmpty() {
-		if s.SetFurnaceSlot(x, y, z, targetSlot, single) {
-			s.updateHopperComparatorsAndBroadcast(dim, x, y, z)
-			_ = s.syncFurnaceViewers(nil, x, y, z)
-			return true
+		normStack := hopperSingleStack(single)
+		f.Items[targetSlot] = normStack
+		if targetSlot == world.FurnaceSlotInput {
+			f.CookingTimer = 0
+			if rec, ok := MatchSmeltingRecipe(f.ID, normStack); ok {
+				f.CookingTotalTime = rec.CookingTime
+			} else {
+				f.CookingTotalTime = 0
+			}
 		}
+	} else if cur.ResolvedItemID() == single.ResolvedItemID() && cur.Count < maxStack {
+		f.Items[targetSlot] = hopperStackWithCount(cur, cur.Count+1)
+	} else {
+		fs.mu.Unlock()
 		return false
 	}
-	if cur.ResolvedItemID() == single.ResolvedItemID() && cur.Count < maxStack {
-		if s.SetFurnaceSlot(x, y, z, targetSlot, world.NewItemStack(cur.ResolvedItemID(), cur.Count+1)) {
-			s.updateHopperComparatorsAndBroadcast(dim, x, y, z)
-			_ = s.syncFurnaceViewers(nil, x, y, z)
-			return true
-		}
+	fs.mu.Unlock()
+
+	if ctx != nil {
+		ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+	} else {
+		s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
 	}
-	return false
+	s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
+	if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
+		_ = s.syncFurnaceViewers(nil, x, y, z)
+	}
+	return true
 }
 
 // hopperExtractFromFurnace extracts 1 item from the bottom (DOWN face) of a
@@ -1005,35 +1200,137 @@ func (s *Server) hopperInsertIntoFurnace(dim string, x, y, z int, hopperFacing s
 //   - Slot 1 (fuel): ONLY an empty bucket (`minecraft:bucket`, left over after
 //     burning a lava_bucket) can be extracted from the bottom!
 func (s *Server) hopperExtractFromFurnace(dim string, x, y, z int, canAccept func(world.ItemStack, ItemMeta, string) bool) (world.ItemStack, bool) {
-	slots := s.FurnaceSlots(x, y, z)
-	// 1. Check Slot 2 (FurnaceSlotOutput).
-	out := slots[world.FurnaceSlotOutput]
-	if !out.IsEmpty() && out.Count > 0 {
-		single := world.NewItemStack(out.ResolvedItemID(), 1)
-		if canAccept == nil || canAccept(single, ItemMeta{}, "") {
+	if s == nil {
+		return world.ItemStack{}, false
+	}
+	normDim := normalizeHopperDim(dim)
+	hs := s.hopperState()
+	cache := s.hopperRedstoneCache(hs, normDim)
+	return s.hopperExtractFromFurnaceWithCtx(normDim, cache, x, y, z, canAccept, nil)
+}
+
+func (s *Server) hopperExtractFromFurnaceWithCtx(
+	normDim string,
+	cache *world.Cache,
+	x, y, z int,
+	canAccept func(world.ItemStack, ItemMeta, string) bool,
+	ctx *hopperTickContext,
+) (world.ItemStack, bool) {
+	fs := s.furnaceState()
+	key := furnaceKey{x: x, y: y, z: z}
+	fs.mu.Lock()
+	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
+	f := fs.furnaces[key]
+	if f == nil {
+		fs.mu.Unlock()
+		return world.ItemStack{}, false
+	}
+
+	if canAccept == nil {
+		// 1. Check Slot 2 (FurnaceSlotOutput).
+		out := f.Items[world.FurnaceSlotOutput]
+		if !out.IsEmpty() && out.Count > 0 {
+			single := hopperSingleStack(out)
 			if out.Count <= 1 {
-				s.SetFurnaceSlot(x, y, z, world.FurnaceSlotOutput, world.ItemStack{})
+				f.Items[world.FurnaceSlotOutput] = world.ItemStack{}
 			} else {
-				s.SetFurnaceSlot(x, y, z, world.FurnaceSlotOutput, world.NewItemStack(out.ResolvedItemID(), out.Count-1))
+				f.Items[world.FurnaceSlotOutput] = hopperStackWithCount(out, out.Count-1)
 			}
-			s.updateHopperComparatorsAndBroadcast(dim, x, y, z)
-			_ = s.syncFurnaceViewers(nil, x, y, z)
+			fs.mu.Unlock()
+			if ctx != nil {
+				ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+			} else {
+				s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+			}
+			s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
+			if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
+				_ = s.syncFurnaceViewers(nil, x, y, z)
+			}
 			return single, true
+		}
+		// 2. Check Slot 1 (FurnaceSlotFuel) for an empty bucket ("minecraft:bucket").
+		fuel := f.Items[world.FurnaceSlotFuel]
+		if !fuel.IsEmpty() && fuel.Count > 0 && isBucketStack(fuel) {
+			single := hopperSingleStack(fuel)
+			if fuel.Count <= 1 {
+				f.Items[world.FurnaceSlotFuel] = world.ItemStack{}
+			} else {
+				f.Items[world.FurnaceSlotFuel] = hopperStackWithCount(fuel, fuel.Count-1)
+			}
+			fs.mu.Unlock()
+			if ctx != nil {
+				ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+			} else {
+				s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+			}
+			s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
+			if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
+				_ = s.syncFurnaceViewers(nil, x, y, z)
+			}
+			return single, true
+		}
+		fs.mu.Unlock()
+		return world.ItemStack{}, false
+	}
+
+	out := f.Items[world.FurnaceSlotOutput]
+	fuel := f.Items[world.FurnaceSlotFuel]
+	fs.mu.Unlock()
+
+	// 1. Check Slot 2 (FurnaceSlotOutput).
+	if !out.IsEmpty() && out.Count > 0 {
+		single := hopperSingleStack(out)
+		if canAccept(single, ItemMeta{}, "") {
+			fs.mu.Lock()
+			live := fs.furnaces[key]
+			if live != nil && !live.Items[world.FurnaceSlotOutput].IsEmpty() && live.Items[world.FurnaceSlotOutput].ResolvedItemID() == single.ResolvedItemID() {
+				cur := live.Items[world.FurnaceSlotOutput]
+				if cur.Count <= 1 {
+					live.Items[world.FurnaceSlotOutput] = world.ItemStack{}
+				} else {
+					live.Items[world.FurnaceSlotOutput] = hopperStackWithCount(cur, cur.Count-1)
+				}
+				fs.mu.Unlock()
+				if ctx != nil {
+					ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+				} else {
+					s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+				}
+				s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
+				if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
+					_ = s.syncFurnaceViewers(nil, x, y, z)
+				}
+				return single, true
+			}
+			fs.mu.Unlock()
 		}
 	}
 	// 2. Check Slot 1 (FurnaceSlotFuel) for an empty bucket ("minecraft:bucket").
-	fuel := slots[world.FurnaceSlotFuel]
-	if !fuel.IsEmpty() && fuel.Count > 0 && canonicalResourceName(fuel.ResolvedID()) == "minecraft:bucket" {
-		single := world.NewItemStack(fuel.ResolvedItemID(), 1)
-		if canAccept == nil || canAccept(single, ItemMeta{}, "") {
-			if fuel.Count <= 1 {
-				s.SetFurnaceSlot(x, y, z, world.FurnaceSlotFuel, world.ItemStack{})
-			} else {
-				s.SetFurnaceSlot(x, y, z, world.FurnaceSlotFuel, world.NewItemStack(fuel.ResolvedItemID(), fuel.Count-1))
+	if !fuel.IsEmpty() && fuel.Count > 0 && isBucketStack(fuel) {
+		single := hopperSingleStack(fuel)
+		if canAccept(single, ItemMeta{}, "") {
+			fs.mu.Lock()
+			live := fs.furnaces[key]
+			if live != nil && !live.Items[world.FurnaceSlotFuel].IsEmpty() && isBucketStack(live.Items[world.FurnaceSlotFuel]) {
+				cur := live.Items[world.FurnaceSlotFuel]
+				if cur.Count <= 1 {
+					live.Items[world.FurnaceSlotFuel] = world.ItemStack{}
+				} else {
+					live.Items[world.FurnaceSlotFuel] = hopperStackWithCount(cur, cur.Count-1)
+				}
+				fs.mu.Unlock()
+				if ctx != nil {
+					ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+				} else {
+					s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+				}
+				s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
+				if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
+					_ = s.syncFurnaceViewers(nil, x, y, z)
+				}
+				return single, true
 			}
-			s.updateHopperComparatorsAndBroadcast(dim, x, y, z)
-			_ = s.syncFurnaceViewers(nil, x, y, z)
-			return single, true
+			fs.mu.Unlock()
 		}
 	}
 	return world.ItemStack{}, false
