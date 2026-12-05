@@ -109,15 +109,31 @@ type worldClock struct {
 	daylightPaused atomic.Bool
 	weatherPaused  atomic.Bool
 
-	mu          sync.Mutex
-	weatherInit bool
-	raining     bool
-	thundering  bool
-	clearTime   int64
-	rainTime    int64
-	thunderTime int64
-	sleeping    map[[16]byte]bool
+	mu            sync.Mutex
+	weatherInit   bool
+	raining       bool
+	thundering    bool
+	clearTime     int64
+	rainTime      int64
+	thunderTime   int64
+	sleeping      map[[16]byte]bool
+	sleepingCount atomic.Int32
 }
+
+var (
+	pktWeatherBeginRain    = EncodeWeatherGameEvent(GameEventBeginRaining, 0)
+	pktWeatherRainOn       = EncodeWeatherGameEvent(GameEventRainLevelChange, 1.0)
+	pktWeatherEndRain      = EncodeWeatherGameEvent(GameEventEndRaining, 0)
+	pktWeatherRainOff      = EncodeWeatherGameEvent(GameEventRainLevelChange, 0.0)
+	pktWeatherThunderOn    = EncodeWeatherGameEvent(GameEventThunderLevelChange, 1.0)
+	pktWeatherThunderOff   = EncodeWeatherGameEvent(GameEventThunderLevelChange, 0.0)
+	clockPlayerSessionPool = sync.Pool{
+		New: func() any {
+			s := make([]*PlayerSession, 0, 16)
+			return &s
+		},
+	}
+)
 
 // WorldTime returns the current game time and time of day.
 func (s *Server) WorldTime() (gameTime, dayTime int64) {
@@ -416,18 +432,18 @@ func (s *Server) broadcastWeatherEvents(raining, thundering, sendRain, sendThund
 	}
 	if sendRain {
 		if raining {
-			s.Broadcast(protocol.PlayGameEvent, EncodeWeatherGameEvent(GameEventBeginRaining, 0))
-			s.Broadcast(protocol.PlayGameEvent, EncodeWeatherGameEvent(GameEventRainLevelChange, 1.0))
+			s.Broadcast(protocol.PlayGameEvent, pktWeatherBeginRain)
+			s.Broadcast(protocol.PlayGameEvent, pktWeatherRainOn)
 		} else {
-			s.Broadcast(protocol.PlayGameEvent, EncodeWeatherGameEvent(GameEventEndRaining, 0))
-			s.Broadcast(protocol.PlayGameEvent, EncodeWeatherGameEvent(GameEventRainLevelChange, 0.0))
+			s.Broadcast(protocol.PlayGameEvent, pktWeatherEndRain)
+			s.Broadcast(protocol.PlayGameEvent, pktWeatherRainOff)
 		}
 	}
 	if sendThunder {
 		if thundering {
-			s.Broadcast(protocol.PlayGameEvent, EncodeWeatherGameEvent(GameEventThunderLevelChange, 1.0))
+			s.Broadcast(protocol.PlayGameEvent, pktWeatherThunderOn)
 		} else {
-			s.Broadcast(protocol.PlayGameEvent, EncodeWeatherGameEvent(GameEventThunderLevelChange, 0.0))
+			s.Broadcast(protocol.PlayGameEvent, pktWeatherThunderOff)
 		}
 	}
 }
@@ -449,7 +465,7 @@ func (s *Server) CanSleep() bool {
 
 // IsSleeping reports whether session is currently lying in a bed.
 func (s *Server) IsPlayerSleeping(session *PlayerSession) bool {
-	if s == nil || session == nil {
+	if s == nil || session == nil || s.clock.sleepingCount.Load() == 0 {
 		return false
 	}
 	s.clock.mu.Lock()
@@ -477,6 +493,7 @@ func (s *Server) SetPlayerSleeping(session *PlayerSession, sleeping bool) (skipp
 	} else {
 		delete(s.clock.sleeping, session.Profile.UUID)
 	}
+	s.clock.sleepingCount.Store(int32(len(s.clock.sleeping)))
 	s.clock.mu.Unlock()
 
 	if sleeping {
@@ -488,11 +505,12 @@ func (s *Server) SetPlayerSleeping(session *PlayerSession, sleeping bool) (skipp
 
 // WakeAllPlayers clears the sleeping state of all players.
 func (s *Server) WakeAllPlayers() {
-	if s == nil {
+	if s == nil || s.clock.sleepingCount.Load() == 0 {
 		return
 	}
 	s.clock.mu.Lock()
 	clear(s.clock.sleeping)
+	s.clock.sleepingCount.Store(0)
 	s.clock.mu.Unlock()
 }
 
@@ -502,31 +520,43 @@ func (s *Server) SleepingPlayerCount() (sleeping, eligible int) {
 	if s == nil {
 		return 0, 0
 	}
+	bufPtr := clockPlayerSessionPool.Get().(*[]*PlayerSession)
+	sessions := (*bufPtr)[:0]
 	s.playersMu.RLock()
-	sessions := make([]*PlayerSession, 0, len(s.players))
 	for _, p := range s.players {
 		sessions = append(sessions, p)
 	}
 	s.playersMu.RUnlock()
 
-	s.clock.mu.Lock()
-	defer s.clock.mu.Unlock()
+	hasSleeping := s.clock.sleepingCount.Load() > 0
+	if hasSleeping {
+		s.clock.mu.Lock()
+	}
 	for _, p := range sessions {
 		if p == nil || p.IsDead() {
 			continue
 		}
-		snap := p.Snapshot()
-		if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+		p.mu.RLock()
+		gm := p.gameMode
+		hp := p.health
+		p.mu.RUnlock()
+		if gm == GameModeSpectator || hp <= 0 {
 			continue
 		}
-		if world.NormalizeDimension(snap.Dimension) != world.DimensionOverworld {
+		if p.Dimension() != world.DimensionOverworld {
 			continue
 		}
 		eligible++
-		if s.clock.sleeping[p.Profile.UUID] {
+		if hasSleeping && s.clock.sleeping[p.Profile.UUID] {
 			sleeping++
 		}
 	}
+	if hasSleeping {
+		s.clock.mu.Unlock()
+	}
+	clear(sessions)
+	*bufPtr = sessions[:0]
+	clockPlayerSessionPool.Put(bufPtr)
 	return sleeping, eligible
 }
 
@@ -536,9 +566,17 @@ func (s *Server) SleepingPlayerCount() (sleeping, eligible int) {
 // rain/thunder, resets time_since_rest for sleeping players, wakes all players, and
 // clears bed occupancy.
 func (s *Server) TrySkipNightBySleep() bool {
-	if s == nil || !s.CanSleep() {
-		s.WakeAllPlayers()
+	if s == nil {
+		return false
+	}
+	if !s.CanSleep() {
+		if s.clock.sleepingCount.Load() != 0 {
+			s.WakeAllPlayers()
+		}
 		s.ClearAllBedOccupancy()
+		return false
+	}
+	if s.clock.sleepingCount.Load() == 0 {
 		return false
 	}
 	sleeping, eligible := s.SleepingPlayerCount()

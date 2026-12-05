@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
@@ -59,11 +60,44 @@ type WindChargeProjectileState struct {
 type serverWindChargeManager struct {
 	mu              sync.RWMutex
 	charges         map[int32]*WindChargeProjectileState
+	chargeCount     atomic.Int32
 	playerCooldowns map[[16]byte]int64 // player UUID -> gameTime when cooldown expires
 	redstoneHook    WindChargeRedstoneHookFunc
 }
 
+type windChargePlayerSnap struct {
+	sess     *PlayerSession
+	entityID int32
+	dim      string
+	x, y, z  float64
+}
+
+type windChargeTickScratch struct {
+	ids      []int32
+	players  []windChargePlayerSnap
+	sessions []*PlayerSession
+	entities []world.Entity
+}
+
+var windChargeTickScratchPool = sync.Pool{
+	New: func() any {
+		return &windChargeTickScratch{
+			ids:      make([]int32, 0, 16),
+			players:  make([]windChargePlayerSnap, 0, 16),
+			sessions: make([]*PlayerSession, 0, 16),
+			entities: make([]world.Entity, 0, 64),
+		}
+	},
+}
+
 var windChargeManagers sync.Map // map[*Server]*serverWindChargeManager
+
+func (s *Server) peekWindChargeManager() *serverWindChargeManager {
+	if v, ok := windChargeManagers.Load(s); ok {
+		return v.(*serverWindChargeManager)
+	}
+	return nil
+}
 
 func (s *Server) windChargeManager() *serverWindChargeManager {
 	if v, ok := windChargeManagers.Load(s); ok {
@@ -91,7 +125,11 @@ func (s *Server) SetWindChargeRedstoneHook(hook WindChargeRedstoneHookFunc) {
 // IsWindChargeEntityType reports whether typeName is minecraft:wind_charge or
 // minecraft:breeze_wind_charge.
 func IsWindChargeEntityType(typeName string) bool {
-	switch canonicalResourceName(typeName) {
+	switch typeName {
+	case WindChargeEntityType, BreezeWindChargeEntityType:
+		return true
+	}
+	switch canonicalNameFast(typeName) {
 	case WindChargeEntityType, BreezeWindChargeEntityType:
 		return true
 	default:
@@ -152,6 +190,7 @@ func (s *Server) SpawnWindCharge(
 		VY:              vy,
 		VZ:              vz,
 	}
+	mgr.chargeCount.Store(int32(len(mgr.charges)))
 	mgr.mu.Unlock()
 
 	if ent := s.entities.Get(id); ent != nil {
@@ -316,6 +355,7 @@ func (s *Server) DetonateWindCharge(entityID int32, directHitEntityID int32) (kn
 	mgr.mu.Lock()
 	st := mgr.charges[entityID]
 	delete(mgr.charges, entityID)
+	mgr.chargeCount.Store(int32(len(mgr.charges)))
 	mgr.mu.Unlock()
 
 	isBreeze := ent.TypeName == BreezeWindChargeEntityType || (st != nil && st.IsBreezeCharge)
@@ -367,11 +407,30 @@ func (s *Server) DetonateWindCharge(entityID int32, directHitEntityID int32) (kn
 	if isBreeze {
 		burstRadius = BreezeWindChargeBurstRadius
 	}
-	cache := s.DimensionChunks(dim)
+	cache := s.chunksForDim(dim)
+
+	scratch := windChargeTickScratchPool.Get().(*windChargeTickScratch)
+	defer func() {
+		clear(scratch.sessions)
+		scratch.sessions = scratch.sessions[:0]
+		clear(scratch.entities)
+		scratch.entities = scratch.entities[:0]
+		windChargeTickScratchPool.Put(scratch)
+	}()
 
 	// 2. Apply `ServerExplosion.hurtEntities()` wind-burst knockback to nearby players (0 splash damage).
-	for _, sess := range s.onlinePlayersSnapshot() {
-		if sess == nil || sess.IsDead() {
+	sessions := scratch.sessions[:0]
+	s.playersMu.RLock()
+	for _, sess := range s.players {
+		if sess != nil && sess.IsJoined() {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.playersMu.RUnlock()
+	scratch.sessions = sessions
+
+	for _, sess := range sessions {
+		if sess.IsDead() {
 			continue
 		}
 		snap := sess.Snapshot()
@@ -402,12 +461,14 @@ func (s *Server) DetonateWindCharge(entityID int32, directHitEntityID int32) (kn
 	}
 
 	// 3. Apply `ServerExplosion.hurtEntities()` wind-burst knockback to nearby mobs/entities (0 splash damage).
-	allEnts := s.entities.AppendAll(nil)
-	for i := range allEnts {
-		other := &allEnts[i]
+	// Maximum impulse radius is 2 * burstRadius (<= 6.0 blocks), so chunk radius 1 covers 100% of affected entities.
+	nearbyEnts := s.entities.AppendInChunkRange(scratch.entities[:0], cp.X, cp.Z, 1)
+	scratch.entities = nearbyEnts
+	for i := range nearbyEnts {
+		other := &nearbyEnts[i]
 		if other.ID == entityID || other.EffectiveDimension() != dim || other.IsExperienceOrb() ||
 			IsDecorationEntity(other.TypeName) || IsWindChargeEntityType(other.TypeName) ||
-			canonicalResourceName(other.TypeName) == "minecraft:end_crystal" {
+			canonicalNameFast(other.TypeName) == "minecraft:end_crystal" {
 			continue
 		}
 		eyeH := 0.85
@@ -635,23 +696,76 @@ func (s *Server) TickWindCharges() {
 	if s == nil || s.entities == nil {
 		return
 	}
-	mgr := s.windChargeManager()
-	mgr.mu.RLock()
-	if len(mgr.charges) == 0 {
-		mgr.mu.RUnlock()
+	mgr := s.peekWindChargeManager()
+	if mgr == nil || mgr.chargeCount.Load() == 0 {
 		return
 	}
-	ids := make([]int32, 0, len(mgr.charges))
+	scratch := windChargeTickScratchPool.Get().(*windChargeTickScratch)
+	ids := scratch.ids[:0]
+	mgr.mu.RLock()
 	for id := range mgr.charges {
 		ids = append(ids, id)
 	}
 	mgr.mu.RUnlock()
+	scratch.ids = ids
 
+	defer func() {
+		scratch.ids = scratch.ids[:0]
+		clear(scratch.players)
+		scratch.players = scratch.players[:0]
+		clear(scratch.sessions)
+		scratch.sessions = scratch.sessions[:0]
+		clear(scratch.entities)
+		scratch.entities = scratch.entities[:0]
+		windChargeTickScratchPool.Put(scratch)
+	}()
+
+	if len(ids) == 0 {
+		return
+	}
+
+	// Snapshot joined players once per tick instead of once per wind charge.
+	sessions := scratch.sessions[:0]
+	s.playersMu.RLock()
+	for _, sess := range s.players {
+		if sess != nil && sess.IsJoined() {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.playersMu.RUnlock()
+	scratch.sessions = sessions
+
+	players := scratch.players[:0]
+	for _, sess := range sessions {
+		if sess.IsDead() {
+			continue
+		}
+		sess.mu.RLock()
+		gm := sess.gameMode
+		hp := sess.health
+		px, py, pz := sess.position[0], sess.position[1], sess.position[2]
+		sess.mu.RUnlock()
+		if gm == GameModeSpectator || hp <= 0 {
+			continue
+		}
+		players = append(players, windChargePlayerSnap{
+			sess:     sess,
+			entityID: sess.EntityID,
+			dim:      sess.Dimension(),
+			x:        px,
+			y:        py,
+			z:        pz,
+		})
+	}
+	scratch.players = players
+
+	anyDetonated := false
 	for _, id := range ids {
 		ent := s.entities.Get(id)
 		if ent == nil || !IsWindChargeEntityType(ent.TypeName) {
 			mgr.mu.Lock()
 			delete(mgr.charges, id)
+			mgr.chargeCount.Store(int32(len(mgr.charges)))
 			mgr.mu.Unlock()
 			continue
 		}
@@ -669,6 +783,7 @@ func (s *Server) TickWindCharges() {
 
 		if age > WindChargeMaxLifetimeTicks {
 			s.DetonateWindCharge(id, 0)
+			anyDetonated = true
 			continue
 		}
 
@@ -677,38 +792,86 @@ func (s *Server) TickWindCharges() {
 		nextY := ent.Y + vy
 		nextZ := ent.Z + vz
 
+		segMinY := ent.Y
+		segMaxY := nextY
+		if segMaxY < segMinY {
+			segMinY, segMaxY = segMaxY, segMinY
+		}
+
 		// Check collision with players (excluding shooter during the first 5 ticks).
 		var hitTargetID int32
-		for _, sess := range s.onlinePlayersSnapshot() {
-			if sess == nil || sess.IsDead() {
+		for pi := range players {
+			ps := &players[pi]
+			if ps.dim != dim {
 				continue
 			}
-			if sess.EntityID == shooterID && age <= 5 {
+			if ps.entityID == shooterID && age <= 5 {
 				continue
 			}
-			snap := sess.Snapshot()
-			if snap.GameMode == GameModeSpectator || snap.Health <= 0 || world.NormalizeDimension(snap.Dimension) != dim {
+			if segMaxY < ps.y-0.3 || segMinY > ps.y+2.1 {
 				continue
 			}
-			if segmentIntersectsVerticalCylinder(ent.X, ent.Y, ent.Z, nextX, nextY, nextZ, snap.X, snap.Y, snap.Z, WindChargeHitboxRadius, 1.8) {
-				hitTargetID = sess.EntityID
+			if anyDetonated {
+				if ps.sess.IsDead() {
+					continue
+				}
+				ps.sess.mu.RLock()
+				hp := ps.sess.health
+				ps.sess.mu.RUnlock()
+				if hp <= 0 {
+					continue
+				}
+			}
+			if segmentIntersectsVerticalCylinder(ent.X, ent.Y, ent.Z, nextX, nextY, nextZ, ps.x, ps.y, ps.z, WindChargeHitboxRadius, 1.8) {
+				hitTargetID = ps.entityID
 				break
 			}
 		}
 
-		// Check collision with mobs (excluding shooter during the first 5 ticks).
+		// Check collision with mobs (excluding shooter during the first 5 ticks)
+		// using exact chunk-range query covering the segment bounding box + hitbox radius.
 		if hitTargetID == 0 {
-			allEnts := s.entities.AppendAll(nil)
-			for i := range allEnts {
-				other := &allEnts[i]
+			const pad = WindChargeHitboxRadius + 0.2
+			minX, maxX := ent.X, nextX
+			if maxX < minX {
+				minX, maxX = maxX, minX
+			}
+			minZ, maxZ := ent.Z, nextZ
+			if maxZ < minZ {
+				minZ, maxZ = maxZ, minZ
+			}
+			minCX := int32(int64(math.Floor(minX-pad)) >> 4)
+			maxCX := int32(int64(math.Floor(maxX+pad)) >> 4)
+			minCZ := int32(int64(math.Floor(minZ-pad)) >> 4)
+			maxCZ := int32(int64(math.Floor(maxZ+pad)) >> 4)
+			midCX := (minCX + maxCX) >> 1
+			midCZ := (minCZ + maxCZ) >> 1
+			chunkRad := maxCX - midCX
+			if d := midCX - minCX; d > chunkRad {
+				chunkRad = d
+			}
+			if d := maxCZ - midCZ; d > chunkRad {
+				chunkRad = d
+			}
+			if d := midCZ - minCZ; d > chunkRad {
+				chunkRad = d
+			}
+
+			nearbyEnts := s.entities.AppendInChunkRange(scratch.entities[:0], midCX, midCZ, chunkRad)
+			scratch.entities = nearbyEnts
+			for i := range nearbyEnts {
+				other := &nearbyEnts[i]
 				if other.ID == id || other.EffectiveDimension() != dim || other.IsItem() || other.IsExperienceOrb() ||
-					IsWindChargeEntityType(other.TypeName) || canonicalResourceName(other.TypeName) == "minecraft:end_crystal" {
+					IsWindChargeEntityType(other.TypeName) || canonicalNameFast(other.TypeName) == "minecraft:end_crystal" {
 					continue
 				}
 				if other.ID == shooterID && age <= 5 {
 					continue
 				}
-				if segmentIntersectsVerticalCylinder(ent.X, ent.Y, ent.Z, nextX, nextY, nextZ, other.X, other.Y, other.Z, WindChargeHitboxRadius+0.2, 1.8) {
+				if segMaxY < other.Y-0.3 || segMinY > other.Y+2.1 {
+					continue
+				}
+				if segmentIntersectsVerticalCylinder(ent.X, ent.Y, ent.Z, nextX, nextY, nextZ, other.X, other.Y, other.Z, pad, 1.8) {
 					hitTargetID = other.ID
 					break
 				}
@@ -720,17 +883,19 @@ func (s *Server) TickWindCharges() {
 				e.X, e.Y, e.Z = nextX, nextY, nextZ
 			})
 			s.DetonateWindCharge(id, hitTargetID)
+			anyDetonated = true
 			continue
 		}
 
 		// Check collision with non-air blocks (`AbstractWindCharge.onHitBlock` offsets center by `hitNormal * 0.25`).
-		cache := s.DimensionChunks(dim)
+		cache := s.chunksForDim(dim)
 		if cache != nil {
 			bx := int(math.Floor(nextX))
 			by := int(math.Floor(nextY))
 			bz := int(math.Floor(nextZ))
 			if by < world.MinY || by >= world.MinY+world.WorldHeight {
 				s.DetonateWindCharge(id, 0)
+				anyDetonated = true
 				continue
 			}
 			blk := cache.GetBlock(bx, by, bz)
@@ -747,6 +912,7 @@ func (s *Server) TickWindCharges() {
 					e.X, e.Y, e.Z = detX, detY, detZ
 				})
 				s.DetonateWindCharge(id, 0)
+				anyDetonated = true
 				continue
 			}
 		}

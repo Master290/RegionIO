@@ -4,11 +4,148 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
+	"sync"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
 )
+
+type raidTickScratch struct {
+	raidIDs  []int32
+	raiders  []RaiderState
+	targets  []playerTarget
+	entities []world.Entity
+}
+
+var raidTickScratchPool = sync.Pool{
+	New: func() any {
+		return &raidTickScratch{
+			raidIDs:  make([]int32, 0, 8),
+			raiders:  make([]RaiderState, 0, 16),
+			targets:  make([]playerTarget, 0, 16),
+			entities: make([]world.Entity, 0, 64),
+		}
+	},
+}
+
+func (s *Server) peekRaidManager() *serverRaidManager {
+	if v, ok := serverRaids.Load(s); ok {
+		return v.(*serverRaidManager)
+	}
+	return nil
+}
+
+func (s *Server) raidsDisabledFast() bool {
+	if s == nil {
+		return false
+	}
+	v, ok := serverWorldSettingsMap.Load(s)
+	if !ok {
+		return false // vanilla default for disableRaids is false
+	}
+	ws := v.(*serverWorldSettings)
+	ws.mu.RLock()
+	disabled, exists := ws.boolRules["disableRaids"]
+	ws.mu.RUnlock()
+	if !exists {
+		return false
+	}
+	return disabled
+}
+
+func (s *Server) hasVillagePresenceAtFast(dim string, centerX, centerY, centerZ, radius float64, entBuf []world.Entity) (bool, []world.Entity) {
+	if s == nil {
+		return false, entBuf
+	}
+	if radius <= 0 {
+		radius = VillageDetectionRadius
+	}
+	normDim := world.NormalizeDimension(dim)
+	rSq := radius * radius
+
+	if s.entities != nil {
+		cx := int32(int64(math.Floor(centerX)) >> 4)
+		cz := int32(int64(math.Floor(centerZ)) >> 4)
+		chunkRadius := int32(math.Ceil(radius/16.0)) + 1
+		entBuf = s.entities.AppendInChunkRange(entBuf[:0], cx, cz, chunkRadius)
+		for i := range entBuf {
+			ent := &entBuf[i]
+			if ent.TypeName != MobTypeVillager || ent.EffectiveDimension() != normDim {
+				continue
+			}
+			dx := ent.X - centerX
+			dy := ent.Y - centerY
+			dz := ent.Z - centerZ
+			if dx*dx+dy*dy+dz*dz <= rSq {
+				return true, entBuf
+			}
+		}
+	}
+
+	hasJobSite := false
+	if v, ok := serverVillagerSocial.Load(s); ok {
+		sm := v.(*serverVillagerSocialManager)
+		sm.mu.Lock()
+		for _, site := range sm.bedByEntity {
+			if world.NormalizeDimension(site.Dimension) != normDim {
+				continue
+			}
+			dx := float64(site.Pos.X) + 0.5 - centerX
+			dy := float64(site.Pos.Y) - centerY
+			dz := float64(site.Pos.Z) + 0.5 - centerZ
+			if dx*dx+dy*dy+dz*dz <= rSq {
+				sm.mu.Unlock()
+				return true, entBuf
+			}
+		}
+		for _, site := range sm.jobSiteByEntity {
+			if world.NormalizeDimension(site.Dimension) != normDim {
+				continue
+			}
+			dx := float64(site.Pos.X) + 0.5 - centerX
+			dy := float64(site.Pos.Y) - centerY
+			dz := float64(site.Pos.Z) + 0.5 - centerZ
+			if dx*dx+dy*dy+dz*dz <= rSq {
+				hasJobSite = true
+				break
+			}
+		}
+		sm.mu.Unlock()
+	}
+
+	if hasJobSite {
+		// Matches FindVillageCenterNear: weight > 0 skips the block bed scan,
+		// and both villagerCount and bedCount are 0.
+		return false, entBuf
+	}
+
+	cache := s.chunksForDim(normDim)
+	if cache != nil {
+		bedScanH := int(math.Min(radius, 8))
+		const bedScanV = 4
+		bx0 := int(math.Floor(centerX))
+		by0 := int(math.Floor(centerY))
+		bz0 := int(math.Floor(centerZ))
+		for dy := -bedScanV; dy <= bedScanV; dy++ {
+			by := by0 + dy
+			if by < world.MinY || by >= world.MinY+world.WorldHeight {
+				continue
+			}
+			for dx := -bedScanH; dx <= bedScanH; dx++ {
+				for dz := -bedScanH; dz <= bedScanH; dz++ {
+					if float64(dx*dx+dy*dy+dz*dz) > rSq {
+						continue
+					}
+					if isBedBlockState(cache.GetBlock(bx0+dx, by, bz0+dz)) {
+						return true, entBuf
+					}
+				}
+			}
+		}
+	}
+	return false, entBuf
+}
 
 // --- Bad Omen -> Raid Omen -> Raid Start & Merging ---
 
@@ -236,48 +373,15 @@ func raidBossBarTitle(status RaidStatus, aliveRaiders int, preWaveTicks int32) C
 	}
 }
 
-func (s *Server) syncRaidBossBar(raidID int32) {
-	if s == nil {
-		return
-	}
-	rm := s.raidManager()
-	rm.mu.Lock()
-	r, ok := rm.raids[raidID]
-	if !ok || r == nil || !r.HasBossBar {
-		rm.mu.Unlock()
-		return
-	}
-
-	barUUID := r.BossBarUUID
-	dim := r.Dimension
-	cx, cy, cz := r.CenterX, r.CenterY, r.CenterZ
-	status := r.Status
-	preWave := r.PreWaveTicks
-	totalWaveHP := r.TotalWaveHealth
-
-	var aliveCount int
-	var sumHP float32
-	var staleIDs []int32
-	for entityID, rs := range r.Raiders {
-		if s.entities == nil || s.entities.Get(entityID) == nil {
-			staleIDs = append(staleIDs, entityID)
-			continue
-		}
-		hp := s.MobHealth(entityID)
-		if hp <= 0 {
-			staleIDs = append(staleIDs, entityID)
-			continue
-		}
-		aliveCount++
-		sumHP += hp
-		_ = rs
-	}
-	for _, id := range staleIDs {
-		delete(r.Raiders, id)
-		delete(rm.raiderIndex, id)
-	}
-	rm.mu.Unlock()
-
+func (s *Server) applyRaidBossBarUpdate(
+	barUUID [16]byte,
+	dim string,
+	cx, cy, cz float64,
+	status RaidStatus,
+	aliveCount int,
+	preWave int32,
+	sumHP, totalWaveHP float32,
+) {
 	var progress float32
 	switch status {
 	case RaidStatusVictory:
@@ -304,6 +408,51 @@ func (s *Server) syncRaidBossBar(raidID int32) {
 	s.UpdateRuntimeBossBarName(barUUID, title)
 	s.UpdateRuntimeBossBarProgress(barUUID, progress)
 	s.SyncRuntimeBossBarPlayersInRange(barUUID, dim, cx, cy, cz, DefaultRaidRadius)
+}
+
+func (s *Server) syncRaidBossBar(raidID int32) {
+	if s == nil {
+		return
+	}
+	rm := s.raidManager()
+	rm.mu.Lock()
+	r, ok := rm.raids[raidID]
+	if !ok || r == nil || !r.HasBossBar {
+		rm.mu.Unlock()
+		return
+	}
+
+	barUUID := r.BossBarUUID
+	dim := r.Dimension
+	cx, cy, cz := r.CenterX, r.CenterY, r.CenterZ
+	status := r.Status
+	preWave := r.PreWaveTicks
+	totalWaveHP := r.TotalWaveHealth
+
+	var aliveCount int
+	var sumHP float32
+	var staleArr [8]int32
+	staleIDs := staleArr[:0]
+	for entityID := range r.Raiders {
+		if s.entities == nil || s.entities.Get(entityID) == nil {
+			staleIDs = append(staleIDs, entityID)
+			continue
+		}
+		hp := s.MobHealth(entityID)
+		if hp <= 0 {
+			staleIDs = append(staleIDs, entityID)
+			continue
+		}
+		aliveCount++
+		sumHP += hp
+	}
+	for _, id := range staleIDs {
+		delete(r.Raiders, id)
+		delete(rm.raiderIndex, id)
+	}
+	rm.mu.Unlock()
+
+	s.applyRaidBossBarUpdate(barUUID, dim, cx, cy, cz, status, aliveCount, preWave, sumHP, totalWaveHP)
 }
 
 // --- Raider Death, Victory & Defeat Handling ---
@@ -423,20 +572,31 @@ func (s *Server) evaluateRaidStateAfterWaveChange(raidID int32) {
 		return
 	}
 
-	// Prune any raiders whose entities have died or been removed via AttackEntity.
+	// Prune any raiders whose entities have died or been removed via AttackEntity,
+	// while accumulating alive count and health for the boss bar update in one pass.
+	var alive int
+	var sumHP float32
 	for eid := range r.Raiders {
-		if s.entities == nil || s.entities.Get(eid) == nil || s.MobHealth(eid) <= 0 {
+		if s.entities == nil || s.entities.Get(eid) == nil {
 			delete(r.Raiders, eid)
 			delete(rm.raiderIndex, eid)
+			continue
 		}
+		hp := s.MobHealth(eid)
+		if hp <= 0 {
+			delete(r.Raiders, eid)
+			delete(rm.raiderIndex, eid)
+			continue
+		}
+		alive++
+		sumHP += hp
 	}
 
-	alive := len(r.Raiders)
 	var becameVictory bool
 	var heroes map[[16]byte]bool
 	var omenLevel int
-	var dim string
-	var cx, cy, cz float64
+	dim := r.Dimension
+	cx, cy, cz := r.CenterX, r.CenterY, r.CenterZ
 
 	if alive == 0 && r.PreWaveTicks <= 0 && r.GroupsSpawned > 0 {
 		if r.GroupsSpawned < r.TotalWaves {
@@ -446,17 +606,22 @@ func (s *Server) evaluateRaidStateAfterWaveChange(raidID int32) {
 			r.PostEndTicks = 0
 			becameVictory = true
 			omenLevel = r.BadOmenLevel
-			dim = r.Dimension
-			cx, cy, cz = r.CenterX, r.CenterY, r.CenterZ
 			heroes = make(map[[16]byte]bool, len(r.Heroes))
 			for u, v := range r.Heroes {
 				heroes[u] = v
 			}
 		}
 	}
+	hasBar := r.HasBossBar
+	barUUID := r.BossBarUUID
+	status := r.Status
+	preWave := r.PreWaveTicks
+	totalWaveHP := r.TotalWaveHealth
 	rm.mu.Unlock()
 
-	s.syncRaidBossBar(raidID)
+	if hasBar {
+		s.applyRaidBossBarUpdate(barUUID, dim, cx, cy, cz, status, alive, preWave, sumHP, totalWaveHP)
+	}
 
 	if becameVictory {
 		s.grantRaidVictoryRewards(dim, cx, cy, cz, omenLevel, heroes)
@@ -543,49 +708,115 @@ func (s *Server) TickRaids() {
 		return
 	}
 
-	if s.Difficulty() == DifficultyPeaceful || s.GameRuleBool("disableRaids") {
-		for _, r := range s.ActiveRaids() {
-			s.StopRaid(r.ID)
+	if s.Difficulty() == DifficultyPeaceful || s.raidsDisabledFast() {
+		rm := s.peekRaidManager()
+		if rm == nil {
+			return
+		}
+		rm.mu.Lock()
+		if len(rm.raids) == 0 {
+			rm.mu.Unlock()
+			return
+		}
+		var stopArr [8]int32
+		stopIDs := stopArr[:0]
+		for id := range rm.raids {
+			stopIDs = append(stopIDs, id)
+		}
+		rm.mu.Unlock()
+		slices.Sort(stopIDs)
+		for _, id := range stopIDs {
+			s.StopRaid(id)
 		}
 		return
 	}
 
-	s.StepIllagerPatrols()
-	s.stepHeroOfTheVillageGifts()
+	// Fast-skip StepIllagerPatrols when no patrols exist on this server.
+	if v, ok := illagerManagers.Load(s); ok {
+		im := v.(*serverIllagerManager)
+		im.mu.RLock()
+		hasPatrols := len(im.patrols) > 0
+		im.mu.RUnlock()
+		if hasPatrols {
+			s.StepIllagerPatrols()
+		}
+	}
 
-	// 1. Check online players for Bad Omen -> Raid Omen and expiring Raid Omen -> Raid start.
-	for _, p := range s.onlinePlayersSnapshot() {
-		if p == nil || p.IsDead() {
+	// 1. Single-pass scan over joined players that actually have >=1 active status effect.
+	// Players with 0 effects cannot have Hero of the Village, Bad Omen, or Raid Omen.
+	var effectBuf [16]*PlayerSession
+	effectPlayers := effectBuf[:0]
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p == nil || !p.IsJoined() {
 			continue
 		}
-		if p.HasPlayerEffect(EffectBadOmen) {
-			s.CheckPlayerBadOmenInVillage(p)
+		if tr := peekPlayerEffectTracker(p); tr != nil && tr.effectCount.Load() > 0 {
+			effectPlayers = append(effectPlayers, p)
 		}
-		if inst, ok := p.PlayerEffect(EffectRaidOmen); ok && !inst.IsInfinite() && inst.Duration <= 2 {
-			s.TriggerRaidFromBadOmen(p)
+	}
+	s.playersMu.RUnlock()
+
+	if len(effectPlayers) > 0 {
+		hasHero := false
+		for _, p := range effectPlayers {
+			if !p.IsDead() && p.HasPlayerEffect(EffectHeroOfTheVillage) {
+				hasHero = true
+				break
+			}
+		}
+		if hasHero {
+			s.stepHeroOfTheVillageGifts()
+		}
+		for _, p := range effectPlayers {
+			if p.IsDead() {
+				continue
+			}
+			if p.HasPlayerEffect(EffectBadOmen) {
+				s.CheckPlayerBadOmenInVillage(p)
+			}
+			if inst, ok := p.PlayerEffect(EffectRaidOmen); ok && !inst.IsInfinite() && inst.Duration <= 2 {
+				s.TriggerRaidFromBadOmen(p)
+			}
 		}
 	}
 
 	// 2. Snapshot raid IDs to tick.
-	rm := s.raidManager()
+	rm := s.peekRaidManager()
+	if rm == nil {
+		return
+	}
 	rm.mu.Lock()
 	if len(rm.raids) == 0 {
 		rm.mu.Unlock()
 		return
 	}
-	raidIDs := make([]int32, 0, len(rm.raids))
+	scratch := raidTickScratchPool.Get().(*raidTickScratch)
+	raidIDs := scratch.raidIDs[:0]
 	for id := range rm.raids {
 		raidIDs = append(raidIDs, id)
 	}
 	rm.mu.Unlock()
-	sort.Slice(raidIDs, func(i, j int) bool { return raidIDs[i] < raidIDs[j] })
+	scratch.raidIDs = raidIDs
+	if len(raidIDs) > 1 {
+		slices.Sort(raidIDs)
+	}
 
 	for _, id := range raidIDs {
-		s.tickSingleRaid(id)
+		s.tickSingleRaid(id, scratch)
 	}
+
+	scratch.raidIDs = scratch.raidIDs[:0]
+	clear(scratch.raiders)
+	scratch.raiders = scratch.raiders[:0]
+	clear(scratch.targets)
+	scratch.targets = scratch.targets[:0]
+	clear(scratch.entities)
+	scratch.entities = scratch.entities[:0]
+	raidTickScratchPool.Put(scratch)
 }
 
-func (s *Server) tickSingleRaid(raidID int32) {
+func (s *Server) tickSingleRaid(raidID int32, scratch *raidTickScratch) {
 	rm := s.raidManager()
 	rm.mu.Lock()
 	r, ok := rm.raids[raidID]
@@ -626,20 +857,24 @@ func (s *Server) tickSingleRaid(raidID int32) {
 	rm.mu.Unlock()
 
 	// Check if the village still has at least one living villager or bed.
-	if groupsSpawned > 0 && !s.HasVillagePresenceAt(dim, cx, cy, cz, DefaultRaidRadius) {
-		becameDefeat := false
-		rm.mu.Lock()
-		if live, exists := rm.raids[raidID]; exists && live != nil && live.Status == RaidStatusOngoing {
-			live.Status = RaidStatusDefeat
-			live.PostEndTicks = 0
-			becameDefeat = true
+	if groupsSpawned > 0 {
+		var hasPresence bool
+		hasPresence, scratch.entities = s.hasVillagePresenceAtFast(dim, cx, cy, cz, DefaultRaidRadius, scratch.entities)
+		if !hasPresence {
+			becameDefeat := false
+			rm.mu.Lock()
+			if live, exists := rm.raids[raidID]; exists && live != nil && live.Status == RaidStatusOngoing {
+				live.Status = RaidStatusDefeat
+				live.PostEndTicks = 0
+				becameDefeat = true
+			}
+			rm.mu.Unlock()
+			if becameDefeat {
+				s.celebrateRaidDefeatRaiders(raidID)
+			}
+			s.syncRaidBossBar(raidID)
+			return
 		}
-		rm.mu.Unlock()
-		if becameDefeat {
-			s.celebrateRaidDefeatRaiders(raidID)
-		}
-		s.syncRaidBossBar(raidID)
-		return
 	}
 
 	// Advance pre-wave warmup timer and spawn wave when it reaches 0.
@@ -664,44 +899,60 @@ func (s *Server) tickSingleRaid(raidID int32) {
 	}
 
 	// Step active raiders and reconcile any killed raiders.
-	s.stepRaidRaidersAI(raidID, dim, cx, cy, cz)
+	if s.stepRaidRaidersAIAndSync(raidID, dim, cx, cy, cz, scratch) {
+		return
+	}
 	s.evaluateRaidStateAfterWaveChange(raidID)
 }
 
-func (s *Server) stepRaidRaidersAI(raidID int32, dim string, centerX, centerY, centerZ float64) {
+func (s *Server) stepRaidRaidersAIAndSync(raidID int32, dim string, centerX, centerY, centerZ float64, scratch *raidTickScratch) bool {
 	if s == nil || s.entities == nil {
-		return
+		return false
 	}
 	rm := s.raidManager()
 	rm.mu.Lock()
 	r, ok := rm.raids[raidID]
 	if !ok || r == nil || len(r.Raiders) == 0 {
 		rm.mu.Unlock()
-		return
+		return false
 	}
 	hasAliveCaptain := false
-	raiderList := make([]*RaiderState, 0, len(r.Raiders))
+	raiderList := scratch.raiders[:0]
 	for _, rs := range r.Raiders {
 		if rs != nil {
 			if rs.IsCaptain {
 				hasAliveCaptain = true
 			}
-			cp := *rs
-			raiderList = append(raiderList, &cp)
+			raiderList = append(raiderList, *rs)
 		}
 	}
+	hasBar := r.HasBossBar
+	barUUID := r.BossBarUUID
+	status := r.Status
+	preWave := r.PreWaveTicks
+	totalWaveHP := r.TotalWaveHealth
+	raiderCountAtStart := len(r.Raiders)
 	rm.mu.Unlock()
+	scratch.raiders = raiderList
 
-	targets := s.appendPlayerTargets(nil)
+	targets := s.appendPlayerTargets(scratch.targets[:0])
+	scratch.targets = targets
 	tr := s.entityTracker()
 
-	for _, rs := range raiderList {
+	aliveCount := 0
+	var sumHP float32
+	anyDead := false
+
+	for i := range raiderList {
+		rs := &raiderList[i]
 		ent := s.entities.Get(rs.EntityID)
 		if ent == nil {
+			anyDead = true
 			continue
 		}
 		hp := s.MobHealth(rs.EntityID)
 		if hp <= 0 {
+			anyDead = true
 			continue
 		}
 
@@ -721,6 +972,8 @@ func (s *Server) stepRaidRaidersAI(raidID int32, dim string, centerX, centerY, c
 		}
 
 		if rs.TypeName == MobTypeRavager && s.IsRavagerEntityImmobile2612(rs.EntityID) {
+			aliveCount++
+			sumHP += hp
 			continue
 		}
 
@@ -781,6 +1034,26 @@ func (s *Server) stepRaidRaidersAI(raidID int32, dim string, centerX, centerY, c
 					EncodeSoundPacket(SoundRavagerAttack, SoundSourceHostile, nx, ny, nz, 1.0, 1.0, 0))
 			}
 			s.AttackPlayerFromMob(rs.EntityID, rs.TypeName, nx, nz, attackPlayer, RaiderBaseAttackDamage(rs.TypeName))
+			// Re-verify raider survival after attack (e.g. Thorns retaliation).
+			if s.entities.Get(rs.EntityID) == nil {
+				anyDead = true
+				continue
+			}
+			hp = s.MobHealth(rs.EntityID)
+			if hp <= 0 {
+				anyDead = true
+				continue
+			}
 		}
+		aliveCount++
+		sumHP += hp
 	}
+
+	if anyDead || aliveCount == 0 || aliveCount != raiderCountAtStart {
+		return false
+	}
+	if hasBar {
+		s.applyRaidBossBarUpdate(barUUID, dim, centerX, centerY, centerZ, status, aliveCount, preWave, sumHP, totalWaveHP)
+	}
+	return true
 }

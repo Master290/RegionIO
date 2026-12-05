@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
@@ -111,12 +112,36 @@ type PhantomState struct {
 type phantomManager struct {
 	mu                  sync.RWMutex
 	phantoms            map[int32]*PhantomState
+	phantomCount        atomic.Int32
 	lastSpawnTick       int64
 	ticksSinceLastCheck int64
 	spawnerInitialized  bool
 }
 
+type phantomTickScratch struct {
+	ids      []int32
+	players  []*PlayerSession
+	entities []world.Entity
+}
+
+var phantomTickScratchPool = sync.Pool{
+	New: func() any {
+		return &phantomTickScratch{
+			ids:      make([]int32, 0, 16),
+			players:  make([]*PlayerSession, 0, 16),
+			entities: make([]world.Entity, 0, 64),
+		}
+	},
+}
+
 var serverPhantomManagers sync.Map // map[*Server]*phantomManager
+
+func (s *Server) peekPhantomManager() *phantomManager {
+	if v, ok := serverPhantomManagers.Load(s); ok {
+		return v.(*phantomManager)
+	}
+	return nil
+}
 
 func (s *Server) phantomManager() *phantomManager {
 	if v, ok := serverPhantomManagers.Load(s); ok {
@@ -126,6 +151,33 @@ func (s *Server) phantomManager() *phantomManager {
 		phantoms: make(map[int32]*PhantomState),
 	})
 	return actual.(*phantomManager)
+}
+
+func (s *Server) phantomSpawnerRulesEnabled() bool {
+	if s == nil {
+		return false
+	}
+	v, ok := serverWorldSettingsMap.Load(s)
+	if !ok {
+		// Vanilla defaults for doInsomnia, doMobSpawning, and spawnMonsters are all true.
+		return true
+	}
+	ws := v.(*serverWorldSettings)
+	ws.mu.RLock()
+	insomnia, ok1 := ws.boolRules["doInsomnia"]
+	mobSpawn, ok2 := ws.boolRules["doMobSpawning"]
+	monsters, ok3 := ws.boolRules["spawnMonsters"]
+	ws.mu.RUnlock()
+	if ok1 && !insomnia {
+		return false
+	}
+	if ok2 && !mobSpawn {
+		return false
+	}
+	if ok3 && !monsters {
+		return false
+	}
+	return true
 }
 
 // DoInsomnia reports whether the `doInsomnia` game rule is enabled (default true).
@@ -361,6 +413,7 @@ func (s *Server) SpawnPhantom(dimension string, x, y, z float64, targetPlayer *P
 	mgr := s.phantomManager()
 	mgr.mu.Lock()
 	mgr.phantoms[id] = st
+	mgr.phantomCount.Store(int32(len(mgr.phantoms)))
 	mgr.mu.Unlock()
 
 	if ent := s.entities.Get(id); ent != nil {
@@ -438,9 +491,13 @@ func (s *Server) OnPhantomKilled(entityID int32) {
 	if s == nil {
 		return
 	}
-	mgr := s.phantomManager()
+	mgr := s.peekPhantomManager()
+	if mgr == nil {
+		return
+	}
 	mgr.mu.Lock()
 	delete(mgr.phantoms, entityID)
+	mgr.phantomCount.Store(int32(len(mgr.phantoms)))
 	mgr.mu.Unlock()
 }
 
@@ -493,7 +550,7 @@ func (s *Server) CanSpawnPhantomsForPlayer(session *PlayerSession) (timeSinceRes
 	if s == nil || session == nil || session.IsDead() || s.Difficulty() == DifficultyPeaceful {
 		return 0, false
 	}
-	if !s.DoInsomnia() || !s.DoMobSpawning() || !s.SpawnMonsters() {
+	if !s.phantomSpawnerRulesEnabled() {
 		return 0, false
 	}
 	snap := session.Snapshot()
@@ -577,10 +634,11 @@ func (s *Server) TrySpawnPhantomsForPlayer(session *PlayerSession, rng *rand.Ran
 // TickPhantomSpawner runs the periodic insomnia check across all online players
 // every PhantomSpawnerIntervalTicks (1200 ticks = 60s).
 func (s *Server) TickPhantomSpawner(rng *rand.Rand) int {
-	if s == nil || s.entities == nil || s.Difficulty() == DifficultyPeaceful {
+	if s == nil || s.entities == nil {
 		return 0
 	}
-	if !s.DoInsomnia() || !s.DoMobSpawning() || !s.SpawnMonsters() {
+	diff := s.Difficulty()
+	if diff == DifficultyPeaceful || !s.phantomSpawnerRulesEnabled() {
 		return 0
 	}
 	gameTime, _ := s.WorldTime()
@@ -599,11 +657,96 @@ func (s *Server) TickPhantomSpawner(rng *rand.Rand) int {
 	mgr.lastSpawnTick = gameTime
 	mgr.mu.Unlock()
 
-	totalSpawned := 0
-	for _, sess := range s.onlinePlayersSnapshot() {
-		ids := s.TrySpawnPhantomsForPlayer(sess, rng)
-		totalSpawned += len(ids)
+	if !s.IsNight() && !s.IsThundering() {
+		return 0
 	}
+
+	scratch := phantomTickScratchPool.Get().(*phantomTickScratch)
+	players := scratch.players[:0]
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p != nil && p.IsJoined() {
+			players = append(players, p)
+		}
+	}
+	s.playersMu.RUnlock()
+	scratch.players = players
+
+	maxPack := int(diff) + 1
+	if maxPack < 1 {
+		maxPack = 1
+	}
+	if maxPack > 4 {
+		maxPack = 4
+	}
+
+	totalSpawned := 0
+	for _, sess := range players {
+		if sess.IsDead() {
+			continue
+		}
+		timeSinceRest := s.GetPlayerStat(sess, StatTypeCustom, StatTimeSinceRest)
+		if timeSinceRest < PhantomInsomniaMinTicks {
+			continue
+		}
+		sess.mu.RLock()
+		gm := sess.gameMode
+		hp := sess.health
+		px, py, pz := sess.position[0], sess.position[1], sess.position[2]
+		sess.mu.RUnlock()
+		if gm == GameModeCreative || gm == GameModeSpectator || hp <= 0 {
+			continue
+		}
+		if sess.Dimension() != world.DimensionOverworld {
+			continue
+		}
+		by := int(math.Floor(py))
+		if by < PhantomMinPlayerY {
+			continue
+		}
+		bx := int(math.Floor(px))
+		bz := int(math.Floor(pz))
+		if !s.HasOpenSkyAbove(s.chunks, bx, by+1, bz) {
+			continue
+		}
+		if rng != nil && rng.Int31n(timeSinceRest) < PhantomInsomniaMinTicks {
+			continue
+		}
+		heightOffset := float64(PhantomSpawnMinHeightAbove)
+		if rng != nil {
+			heightOffset += float64(rng.Intn(PhantomSpawnMaxHeightAbove - PhantomSpawnMinHeightAbove + 1))
+		} else {
+			heightOffset = 24.0
+		}
+		spawnX := px
+		spawnY := py + heightOffset
+		spawnZ := pz
+
+		packCount := 1
+		if rng != nil && maxPack > 1 {
+			packCount = 1 + rng.Intn(maxPack)
+		}
+
+		spawnedNow := 0
+		for i := 0; i < packCount; i++ {
+			offX := float64(i) * 1.5
+			id, err := s.SpawnPhantom(world.DimensionOverworld, spawnX+offX, spawnY, spawnZ, sess)
+			if err == nil && id > 0 {
+				spawnedNow++
+			}
+		}
+		if spawnedNow > 0 {
+			cx := int32(int64(math.Floor(px)) >> 4)
+			cz := int32(int64(math.Floor(pz)) >> 4)
+			s.BroadcastDimensionChunk(world.DimensionOverworld, cx, cz, PlaySoundPacketID,
+				EncodeSoundPacket(SoundPhantomAmbient, SoundSourceHostile, px, py, pz, 1.0, 0.9, 0))
+			totalSpawned += spawnedNow
+		}
+	}
+
+	clear(scratch.players)
+	scratch.players = scratch.players[:0]
+	phantomTickScratchPool.Put(scratch)
 	return totalSpawned
 }
 
@@ -620,13 +763,55 @@ func (s *Server) IsPhantomInDaylight(dimension string, x, y, z float64) bool {
 	bx := int(math.Floor(x))
 	by := int(math.Floor(y))
 	bz := int(math.Floor(z))
-	cache := s.DimensionChunks(dimension)
+	cache := s.chunksForDim(dimension)
 	if cache != nil {
 		if cache.FluidHeightAt(bx, by, bz) > 0 || cache.GetBlock(bx, by, bz) == world.StateWater {
 			return false
 		}
 	}
 	return s.HasOpenSkyAbove(cache, bx, by, bz)
+}
+
+func (s *Server) hissCatsNearPhantomFast(dim string, px, py, pz float64, phantomSize int32, scratch *phantomTickScratch) bool {
+	if s == nil || s.entities == nil {
+		return false
+	}
+	normDim := world.NormalizeDimension(dim)
+	w, h, _, _ := PhantomDimensionsAndDamage2612(phantomSize)
+	halfW := float64(w) * 0.5
+	minX, maxX := px-halfW-PhantomCatScareRange, px+halfW+PhantomCatScareRange
+	minY, maxY := py-PhantomCatScareRange, py+float64(h)+PhantomCatScareRange
+	minZ, maxZ := pz-halfW-PhantomCatScareRange, pz+halfW+PhantomCatScareRange
+	const catHalfW = 0.3
+	const catHeight = 0.7
+
+	cx := int32(int64(math.Floor(px)) >> 4)
+	cz := int32(int64(math.Floor(pz)) >> 4)
+	chunkRadius := int32(math.Ceil((halfW+PhantomCatScareRange+catHalfW)/16.0)) + 1
+	nearby := s.entities.AppendInChunkRange(scratch.entities[:0], cx, cz, chunkRadius)
+	scratch.entities = nearby
+
+	foundCat := false
+	for i := range nearby {
+		ent := &nearby[i]
+		if ent.EffectiveDimension() != normDim || canonicalNameFast(ent.TypeName) != MobTypeCat {
+			continue
+		}
+		if ent.X+catHalfW < minX || ent.X-catHalfW > maxX ||
+			ent.Y+catHeight < minY || ent.Y > maxY ||
+			ent.Z+catHalfW < minZ || ent.Z-catHalfW > maxZ {
+			continue
+		}
+		if s.MobHealth(ent.ID) <= 0 {
+			continue
+		}
+		snd := s.CatHissSoundForEntity2612(ent.ID)
+		cp := ent.ChunkPos()
+		s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, PlaySoundPacketID,
+			EncodeSoundPacket(snd, SoundSourceNeutral, ent.X, ent.Y, ent.Z, 1.0, 1.0, 0))
+		foundCat = true
+	}
+	return foundCat
 }
 
 // TickPhantoms steps all active Phantom entities:
@@ -639,17 +824,29 @@ func (s *Server) TickPhantoms(rng *rand.Rand) {
 	if s == nil || s.entities == nil {
 		return
 	}
-	mgr := s.phantomManager()
-	mgr.mu.RLock()
-	if len(mgr.phantoms) == 0 {
-		mgr.mu.RUnlock()
+	mgr := s.peekPhantomManager()
+	if mgr == nil || mgr.phantomCount.Load() == 0 {
 		return
 	}
-	ids := make([]int32, 0, len(mgr.phantoms))
+	scratch := phantomTickScratchPool.Get().(*phantomTickScratch)
+	ids := scratch.ids[:0]
+	mgr.mu.RLock()
 	for id := range mgr.phantoms {
 		ids = append(ids, id)
 	}
 	mgr.mu.RUnlock()
+	scratch.ids = ids
+
+	defer func() {
+		scratch.ids = scratch.ids[:0]
+		clear(scratch.entities)
+		scratch.entities = scratch.entities[:0]
+		phantomTickScratchPool.Put(scratch)
+	}()
+
+	if len(ids) == 0 {
+		return
+	}
 
 	if s.Difficulty() == DifficultyPeaceful {
 		for _, id := range ids {
@@ -659,25 +856,30 @@ func (s *Server) TickPhantoms(rng *rand.Rand) {
 					encodeRemoveEntitiesPacket(nil, []int32{id}))
 			}
 			s.entities.Remove(id)
-			mgr.mu.Lock()
-			delete(mgr.phantoms, id)
-			mgr.mu.Unlock()
 		}
+		mgr.mu.Lock()
+		for _, id := range ids {
+			delete(mgr.phantoms, id)
+		}
+		mgr.phantomCount.Store(int32(len(mgr.phantoms)))
+		mgr.mu.Unlock()
 		return
 	}
 
+	isDayClear := !s.IsNight() && !s.IsRaining() && !s.IsThundering()
 	for _, id := range ids {
-		s.tickSinglePhantom(id, rng)
+		s.tickSinglePhantom(id, rng, isDayClear, scratch)
 	}
 }
 
-func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
+func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand, isDayClear bool, scratch *phantomTickScratch) {
 	ent := s.entities.Get(entityID)
 	mgr := s.phantomManager()
 	mgr.mu.Lock()
 	st, ok := mgr.phantoms[entityID]
 	if !ok || st == nil || ent == nil {
 		delete(mgr.phantoms, entityID)
+		mgr.phantomCount.Store(int32(len(mgr.phantoms)))
 		mgr.mu.Unlock()
 		return
 	}
@@ -687,18 +889,25 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 	mgr.mu.Unlock()
 
 	dim := ent.EffectiveDimension()
-	cache := s.DimensionChunks(dim)
+	cache := s.chunksForDim(dim)
 
 	// 1. Daylight burning (`Mob.burnUndead`): Phantoms are in `#minecraft:burn_in_daylight` and `#minecraft:undead`.
-	if s.IsPhantomInDaylight(dim, ent.X, ent.Y, ent.Z) {
-		s.SetEntityFireTicks(entityID, PhantomSunFireTicks)
-		if snap.TickCounter%PhantomSunBurnIntervalTicks == 0 {
-			killed := s.applyDamageToMob(ent, PhantomSunBurnDamage, nil, 0, false, false)
-			if killed {
-				mgr.mu.Lock()
-				delete(mgr.phantoms, entityID)
-				mgr.mu.Unlock()
-				return
+	if isDayClear && dim == world.DimensionOverworld {
+		bx := int(math.Floor(ent.X))
+		by := int(math.Floor(ent.Y))
+		bz := int(math.Floor(ent.Z))
+		submerged := cache != nil && (cache.FluidHeightAt(bx, by, bz) > 0 || cache.GetBlock(bx, by, bz) == world.StateWater)
+		if !submerged && s.HasOpenSkyAbove(cache, bx, by, bz) {
+			s.SetEntityFireTicks(entityID, PhantomSunFireTicks)
+			if snap.TickCounter%PhantomSunBurnIntervalTicks == 0 {
+				killed := s.applyDamageToMob(ent, PhantomSunBurnDamage, nil, 0, false, false)
+				if killed {
+					mgr.mu.Lock()
+					delete(mgr.phantoms, entityID)
+					mgr.phantomCount.Store(int32(len(mgr.phantoms)))
+					mgr.mu.Unlock()
+					return
+				}
 			}
 		}
 	}
@@ -712,12 +921,25 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 
 	// 2. `targetSelector`: `PhantomAttackPlayerTargetGoal` (runs BEFORE `goalSelector`!):
 	target := snap.TargetPlayer
+	var tSnap PlayerSnapshot
+	var hasTSnap bool
 	if target != nil {
-		tSnap := target.Snapshot()
-		if target.IsDead() || tSnap.Health <= 0 ||
-			world.NormalizeDimension(tSnap.Dimension) != dim ||
-			tSnap.GameMode == GameModeSpectator || tSnap.GameMode == GameModeCreative {
+		if target.IsDead() {
 			target = nil
+		} else {
+			target.mu.RLock()
+			tx, ty, tz := target.position[0], target.position[1], target.position[2]
+			thp := target.health
+			tgm := target.gameMode
+			target.mu.RUnlock()
+			if thp <= 0 ||
+				target.Dimension() != dim ||
+				tgm == GameModeSpectator || tgm == GameModeCreative {
+				target = nil
+			} else {
+				tSnap.X, tSnap.Y, tSnap.Z = tx, ty, tz
+				hasTSnap = true
+			}
 		}
 	}
 	nextScan := snap.NextScanTick
@@ -727,6 +949,12 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 		} else {
 			nextScan = PhantomTargetScanCooldownTicks2612
 			target = s.findPhantomNearestAttackablePlayer2612(dim, ent.X, ent.Y, ent.Z, snap.Size)
+			if target != nil {
+				target.mu.RLock()
+				tSnap.X, tSnap.Y, tSnap.Z = target.position[0], target.position[1], target.position[2]
+				target.mu.RUnlock()
+				hasTSnap = true
+			}
 		}
 	}
 
@@ -741,7 +969,12 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 	var bitTargetNow bool
 
 	if target != nil {
-		tSnap := target.Snapshot()
+		if !hasTSnap {
+			target.mu.RLock()
+			tSnap.X, tSnap.Y, tSnap.Z = target.position[0], target.position[1], target.position[2]
+			target.mu.RUnlock()
+			hasTSnap = true
+		}
 		if !local.StrategyStarted {
 			// `PhantomAttackStrategyGoal.start()`:
 			local.StrategyStarted = true
@@ -788,8 +1021,7 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 		// checks ONLY `Cat.class` (`minecraft:cat`, NOT `ocelot`) in `boundingBox.inflate(16.0D)` and calls `cat.hiss()`:
 		if local.TickCounter > local.CatSearchTick {
 			local.CatSearchTick = local.TickCounter + 20
-			_, _, _, _, foundCat := s.HissAllCatsNearPhantom2612(dim, ent.X, ent.Y, ent.Z, local.Size)
-			local.ScaredByCat = foundCat
+			local.ScaredByCat = s.hissCatsNearPhantomFast(dim, ent.X, ent.Y, ent.Z, local.Size, scratch)
 		}
 		if local.ScaredByCat {
 			// `PhantomSweepAttackGoal.stop()` (`Phantom.java:2439-2449`):
@@ -802,7 +1034,6 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 			local.NextScanTick = PhantomTargetScanCooldownTicks2612
 			stepPhantomCircleGoal2612(cache, ent, &local, rng)
 		} else {
-			tSnap := target.Snapshot()
 			local.MoveTargetX = tSnap.X
 			local.MoveTargetY = tSnap.Y + 0.9 // `target.getY(0.5D)`
 			local.MoveTargetZ = tSnap.Z
@@ -845,7 +1076,6 @@ func (s *Server) tickSinglePhantom(entityID int32, rng *rand.Rand) {
 	})
 
 	if !bitTargetNow && local.Phase == PhantomPhaseSwooping && target != nil && !target.IsDead() {
-		tSnap := target.Snapshot()
 		if phantomSwoopIntersectsPlayer2612(nextX, nextY, nextZ, local.Size, tSnap) {
 			bitTargetNow = true
 			local.Phase = PhantomPhaseCircling
@@ -880,10 +1110,16 @@ func (s *Server) FindCatOrOcelotNearPosition(dim string, x, y, z, radius float64
 	}
 	normDim := world.NormalizeDimension(dim)
 	bestDistSq := radius * radius
-	allEnts := s.entities.AppendAll(nil)
-	for i := range allEnts {
-		e := &allEnts[i]
-		normType := canonicalResourceName(e.TypeName)
+	cx := int32(int64(math.Floor(x)) >> 4)
+	cz := int32(int64(math.Floor(z)) >> 4)
+	chunkRadius := int32(math.Ceil(radius/16.0)) + 1
+
+	scratch := phantomTickScratchPool.Get().(*phantomTickScratch)
+	nearby := s.entities.AppendInChunkRange(scratch.entities[:0], cx, cz, chunkRadius)
+	scratch.entities = nearby
+	for i := range nearby {
+		e := &nearby[i]
+		normType := canonicalNameFast(e.TypeName)
 		if (normType != MobTypeCat && normType != MobTypeOcelot) || e.EffectiveDimension() != normDim {
 			continue
 		}
@@ -896,6 +1132,9 @@ func (s *Server) FindCatOrOcelotNearPosition(dim string, x, y, z, radius float64
 			found = true
 		}
 	}
+	clear(scratch.entities)
+	scratch.entities = scratch.entities[:0]
+	phantomTickScratchPool.Put(scratch)
 	return catEntityID, catX, catY, catZ, found
 }
 

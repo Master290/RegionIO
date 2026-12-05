@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1173,6 +1174,48 @@ type serverLingeringCloudState struct {
 
 var serverLingeringClouds sync.Map // map[*Server]*serverLingeringCloudState
 
+type dueLingeringCloud struct {
+	id            int32
+	dimension     string
+	x, y, z       float64
+	radiusSq      float64
+	effects       []StatusEffectInstance
+	cooldownStart int
+	cooldownEnd   int
+}
+
+type lingeringPlayerPos struct {
+	dim     string
+	x, y, z float64
+}
+
+type lingeringTickScratch struct {
+	due         []dueLingeringCloud
+	cooldownIDs []int32
+	players     []*PlayerSession
+	playerPos   []lingeringPlayerPos
+	entities    []world.Entity
+}
+
+var lingeringTickScratchPool = sync.Pool{
+	New: func() any {
+		return &lingeringTickScratch{
+			due:         make([]dueLingeringCloud, 0, 8),
+			cooldownIDs: make([]int32, 0, 16),
+			players:     make([]*PlayerSession, 0, 16),
+			playerPos:   make([]lingeringPlayerPos, 0, 16),
+			entities:    make([]world.Entity, 0, 64),
+		}
+	},
+}
+
+func (s *Server) peekLingeringCloudState() *serverLingeringCloudState {
+	if v, ok := serverLingeringClouds.Load(s); ok {
+		return v.(*serverLingeringCloudState)
+	}
+	return nil
+}
+
 func (s *Server) lingeringCloudState() *serverLingeringCloudState {
 	if v, ok := serverLingeringClouds.Load(s); ok {
 		return v.(*serverLingeringCloudState)
@@ -1272,88 +1315,155 @@ func (s *Server) TickLingeringClouds() int {
 	if s == nil {
 		return 0
 	}
-	st := s.lingeringCloudState()
+	st := s.peekLingeringCloudState()
+	if st == nil {
+		return 0
+	}
 	st.mu.Lock()
 	if len(st.clouds) == 0 {
 		st.mu.Unlock()
 		return 0
 	}
-	ids := make([]int32, 0, len(st.clouds))
-	for id := range st.clouds {
-		ids = append(ids, id)
-	}
-	st.mu.Unlock()
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
-	appliedCount := 0
-	for _, id := range ids {
-		st.mu.Lock()
-		c, ok := st.clouds[id]
-		if !ok {
-			st.mu.Unlock()
+	var scratch *lingeringTickScratch
+	for id, c := range st.clouds {
+		if c == nil {
+			delete(st.clouds, id)
 			continue
 		}
 		c.Age++
 		if c.Age >= c.WaitTime+c.Duration {
 			delete(st.clouds, id)
-			st.mu.Unlock()
 			continue
 		}
 		if c.RadiusPerTick != 0 {
 			c.Radius += c.RadiusPerTick
 			if c.Radius < LingeringCloudMinRadius {
 				delete(st.clouds, id)
-				st.mu.Unlock()
 				continue
 			}
 		}
 		if c.Age < c.WaitTime || len(c.Effects) == 0 {
-			st.mu.Unlock()
 			continue
 		}
 		// Clean up expired victim cooldowns.
-		for vid, due := range c.victimNextUse {
-			if c.Age >= due {
-				delete(c.victimNextUse, vid)
+		if len(c.victimNextUse) > 0 {
+			for vid, due := range c.victimNextUse {
+				if c.Age >= due {
+					delete(c.victimNextUse, vid)
+				}
 			}
 		}
-		snapCloud := c.Clone()
-		st.mu.Unlock()
-
 		// Check every 5 ticks matching AreaEffectCloud.serverTick.
-		if snapCloud.Age%5 != 0 {
+		if c.Age%5 != 0 {
 			continue
 		}
+		if scratch == nil {
+			scratch = lingeringTickScratchPool.Get().(*lingeringTickScratch)
+			scratch.due = scratch.due[:0]
+			scratch.cooldownIDs = scratch.cooldownIDs[:0]
+		}
+		cdStart := len(scratch.cooldownIDs)
+		for vid := range c.victimNextUse {
+			scratch.cooldownIDs = append(scratch.cooldownIDs, vid)
+		}
+		scratch.due = append(scratch.due, dueLingeringCloud{
+			id:            id,
+			dimension:     c.Dimension,
+			x:             c.X,
+			y:             c.Y,
+			z:             c.Z,
+			radiusSq:      float64(c.Radius * c.Radius),
+			effects:       c.Effects,
+			cooldownStart: cdStart,
+			cooldownEnd:   len(scratch.cooldownIDs),
+		})
+	}
+	st.mu.Unlock()
 
-		// Find players inside the horizontal radius and vertical bounds.
-		s.playersMu.RLock()
-		players := make([]*PlayerSession, 0, len(s.players))
-		for _, p := range s.players {
+	if scratch == nil {
+		return 0
+	}
+	defer func() {
+		clear(scratch.due)
+		scratch.due = scratch.due[:0]
+		scratch.cooldownIDs = scratch.cooldownIDs[:0]
+		clear(scratch.players)
+		scratch.players = scratch.players[:0]
+		clear(scratch.playerPos)
+		scratch.playerPos = scratch.playerPos[:0]
+		clear(scratch.entities)
+		scratch.entities = scratch.entities[:0]
+		lingeringTickScratchPool.Put(scratch)
+	}()
+
+	if len(scratch.due) > 1 {
+		slices.SortFunc(scratch.due, func(a, b dueLingeringCloud) int {
+			if a.id < b.id {
+				return -1
+			}
+			if a.id > b.id {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	// Snapshot players once across all due clouds for this tick without copying 46-slot inventories.
+	players := scratch.players[:0]
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p != nil {
 			players = append(players, p)
 		}
-		s.playersMu.RUnlock()
+	}
+	s.playersMu.RUnlock()
+	scratch.players = players
 
-		radiusSq := float64(snapCloud.Radius * snapCloud.Radius)
-		for _, p := range players {
-			if p == nil || p.IsDead() {
+	playerPos := scratch.playerPos[:0]
+	for _, p := range players {
+		if p.IsDead() {
+			playerPos = append(playerPos, lingeringPlayerPos{})
+			continue
+		}
+		p.mu.RLock()
+		px, py, pz := p.position[0], p.position[1], p.position[2]
+		p.mu.RUnlock()
+		playerPos = append(playerPos, lingeringPlayerPos{
+			dim: p.Dimension(),
+			x:   px,
+			y:   py,
+			z:   pz,
+		})
+	}
+	scratch.playerPos = playerPos
+
+	appliedCount := 0
+	for i := range scratch.due {
+		cloud := &scratch.due[i]
+		cooldowns := scratch.cooldownIDs[cloud.cooldownStart:cloud.cooldownEnd]
+
+		// Find players inside the horizontal radius and vertical bounds.
+		for pi, p := range players {
+			if p.IsDead() {
 				continue
 			}
-			ps := p.Snapshot()
-			if world.NormalizeDimension(ps.Dimension) != snapCloud.Dimension {
+			ps := &playerPos[pi]
+			if ps.dim != cloud.dimension {
 				continue
 			}
-			if _, onCooldown := snapCloud.victimNextUse[p.EntityID]; onCooldown {
+			dx := ps.x - cloud.x
+			dz := ps.z - cloud.z
+			dy := ps.y - cloud.y
+			if dx*dx+dz*dz > cloud.radiusSq || dy < -1.0 || dy > 2.0 {
 				continue
 			}
-			dx := ps.X - snapCloud.X
-			dz := ps.Z - snapCloud.Z
-			dy := ps.Y - snapCloud.Y
-			if dx*dx+dz*dz > radiusSq || dy < -1.0 || dy > 2.0 {
+			if len(cooldowns) > 0 && slices.Contains(cooldowns, p.EntityID) {
 				continue
 			}
 
 			victimHit := false
-			for _, eff := range snapCloud.Effects {
+			for _, eff := range cloud.effects {
 				def, valid := MobEffectByID(eff.ID)
 				if !valid {
 					continue
@@ -1376,12 +1486,12 @@ func (s *Server) TickLingeringClouds() int {
 			if victimHit {
 				appliedCount++
 				st.mu.Lock()
-				if live, exists := st.clouds[id]; exists {
+				if live, exists := st.clouds[cloud.id]; exists {
 					live.victimNextUse[p.EntityID] = live.Age + LingeringCloudReapplyDelayTicks
 					if live.RadiusOnUse != 0 {
 						live.Radius += live.RadiusOnUse
 						if live.Radius < LingeringCloudMinRadius {
-							delete(st.clouds, id)
+							delete(st.clouds, cloud.id)
 						}
 					}
 				}
@@ -1391,26 +1501,27 @@ func (s *Server) TickLingeringClouds() int {
 
 		// Also affect living non-player entities inside the lingering cloud.
 		if s.entities != nil {
-			cx := int32(int64(math.Floor(snapCloud.X)) >> 4)
-			cz := int32(int64(math.Floor(snapCloud.Z)) >> 4)
-			ents := s.entities.AppendInChunkRange(nil, cx, cz, 1)
-			for i := range ents {
-				ent := &ents[i]
-				if ent.EffectiveDimension() != snapCloud.Dimension || ent.IsItem() || ent.IsExperienceOrb() {
+			cx := int32(int64(math.Floor(cloud.x)) >> 4)
+			cz := int32(int64(math.Floor(cloud.z)) >> 4)
+			ents := s.entities.AppendInChunkRange(scratch.entities[:0], cx, cz, 1)
+			scratch.entities = ents
+			for ei := range ents {
+				ent := &ents[ei]
+				if ent.EffectiveDimension() != cloud.dimension || ent.IsItem() || ent.IsExperienceOrb() {
 					continue
 				}
-				if _, onCooldown := snapCloud.victimNextUse[ent.ID]; onCooldown {
+				dx := ent.X - cloud.x
+				dz := ent.Z - cloud.z
+				dy := ent.Y - cloud.y
+				if dx*dx+dz*dz > cloud.radiusSq || dy < -1.0 || dy > 2.0 {
 					continue
 				}
-				dx := ent.X - snapCloud.X
-				dz := ent.Z - snapCloud.Z
-				dy := ent.Y - snapCloud.Y
-				if dx*dx+dz*dz > radiusSq || dy < -1.0 || dy > 2.0 {
+				if len(cooldowns) > 0 && slices.Contains(cooldowns, ent.ID) {
 					continue
 				}
 
 				victimHit := false
-				for _, eff := range snapCloud.Effects {
+				for _, eff := range cloud.effects {
 					def, valid := MobEffectByID(eff.ID)
 					if !valid {
 						continue
@@ -1431,12 +1542,12 @@ func (s *Server) TickLingeringClouds() int {
 				if victimHit {
 					appliedCount++
 					st.mu.Lock()
-					if live, exists := st.clouds[id]; exists {
+					if live, exists := st.clouds[cloud.id]; exists {
 						live.victimNextUse[ent.ID] = live.Age + LingeringCloudReapplyDelayTicks
 						if live.RadiusOnUse != 0 {
 							live.Radius += live.RadiusOnUse
 							if live.Radius < LingeringCloudMinRadius {
-								delete(st.clouds, id)
+								delete(st.clouds, cloud.id)
 							}
 						}
 					}

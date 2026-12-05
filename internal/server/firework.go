@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -832,11 +833,47 @@ type FireworkRocketState struct {
 }
 
 type fireworkRocketManager struct {
-	mu      sync.Mutex
-	rockets map[int32]*FireworkRocketState
+	mu          sync.Mutex
+	rockets     map[int32]*FireworkRocketState
+	rocketCount atomic.Int32
+}
+
+type fireworkViewerSnap struct {
+	player   *PlayerSession
+	dim      string
+	cx, cz   int32
+	viewDist int32
+}
+
+type fireworkTickScratch struct {
+	ids      []int32
+	entities []world.Entity
+	players  []*PlayerSession
+	viewers  []fireworkViewerSnap
+}
+
+var fireworkTickScratchPool = sync.Pool{
+	New: func() any {
+		return &fireworkTickScratch{
+			ids:      make([]int32, 0, 16),
+			entities: make([]world.Entity, 0, 64),
+			players:  make([]*PlayerSession, 0, 16),
+			viewers:  make([]fireworkViewerSnap, 0, 16),
+		}
+	},
 }
 
 var serverFireworkManagers sync.Map // map[*Server]*fireworkRocketManager
+
+func (s *Server) peekFireworkManager() *fireworkRocketManager {
+	if s == nil {
+		return nil
+	}
+	if v, ok := serverFireworkManagers.Load(s); ok {
+		return v.(*fireworkRocketManager)
+	}
+	return nil
+}
 
 func (s *Server) fireworkManager() *fireworkRocketManager {
 	if s == nil {
@@ -1007,6 +1044,7 @@ func (s *Server) SpawnFireworkRocket(
 	mgr := s.fireworkManager()
 	mgr.mu.Lock()
 	mgr.rockets[entityID] = st
+	mgr.rocketCount.Store(int32(len(mgr.rockets)))
 	mgr.mu.Unlock()
 
 	cx := int32(int64(math.Floor(x)) >> 4)
@@ -1170,7 +1208,7 @@ func (s *Server) hasFireworkLineOfSight(dim string, x0, y0, z0, x1, y1, z1 float
 	if s == nil {
 		return true
 	}
-	cache := s.DimensionChunks(dim)
+	cache := s.chunksForDim(dim)
 	if cache == nil {
 		return true
 	}
@@ -1202,11 +1240,15 @@ func (s *Server) DetonateFireworkRocket(entityID int32) (playersHit, mobsHit int
 	if s == nil || entityID == 0 {
 		return 0, 0
 	}
-	mgr := s.fireworkManager()
+	mgr := s.peekFireworkManager()
+	if mgr == nil {
+		return 0, 0
+	}
 	mgr.mu.Lock()
 	st, ok := mgr.rockets[entityID]
 	if ok {
 		delete(mgr.rockets, entityID)
+		mgr.rocketCount.Store(int32(len(mgr.rockets)))
 	}
 	mgr.mu.Unlock()
 	if !ok || st == nil {
@@ -1258,8 +1300,19 @@ func (s *Server) DetonateFireworkRocket(entityID int32) (playersHit, mobsHit int
 			}
 		}
 
-		for _, p := range s.onlinePlayersSnapshot() {
-			if p == nil || p.IsDead() || p == st.AttachedPlayer {
+		scratch := fireworkTickScratchPool.Get().(*fireworkTickScratch)
+		players := scratch.players[:0]
+		s.playersMu.RLock()
+		for _, p := range s.players {
+			if p != nil && p.IsJoined() {
+				players = append(players, p)
+			}
+		}
+		s.playersMu.RUnlock()
+		scratch.players = players
+
+		for _, p := range players {
+			if p.IsDead() || p == st.AttachedPlayer {
 				continue
 			}
 			psnap := p.Snapshot()
@@ -1281,7 +1334,8 @@ func (s *Server) DetonateFireworkRocket(entityID int32) (playersHit, mobsHit int
 		}
 
 		if s.entities != nil {
-			nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
+			nearby := s.entities.AppendInChunkRange(scratch.entities[:0], cx, cz, 1)
+			scratch.entities = nearby
 			for i := range nearby {
 				ent := &nearby[i]
 				if ent.ID == entityID || ent.IsItem() || ent.IsExperienceOrb() ||
@@ -1318,6 +1372,11 @@ func (s *Server) DetonateFireworkRocket(entityID int32) (playersHit, mobsHit int
 				mobsHit++
 			}
 		}
+		clear(scratch.players)
+		scratch.players = scratch.players[:0]
+		clear(scratch.entities)
+		scratch.entities = scratch.entities[:0]
+		fireworkTickScratchPool.Put(scratch)
 	}
 
 	if s.entities != nil {
@@ -1345,24 +1404,67 @@ func (s *Server) TickFireworkRockets() {
 	if s == nil {
 		return
 	}
-	mgr := s.fireworkManager()
-	mgr.mu.Lock()
-	if len(mgr.rockets) == 0 {
-		mgr.mu.Unlock()
+	mgr := s.peekFireworkManager()
+	if mgr == nil || mgr.rocketCount.Load() == 0 {
 		return
 	}
-	ids := make([]int32, 0, len(mgr.rockets))
+	scratch := fireworkTickScratchPool.Get().(*fireworkTickScratch)
+	ids := scratch.ids[:0]
+	mgr.mu.Lock()
 	for id := range mgr.rockets {
 		ids = append(ids, id)
 	}
 	mgr.mu.Unlock()
+	scratch.ids = ids
+
+	defer func() {
+		scratch.ids = scratch.ids[:0]
+		clear(scratch.entities)
+		scratch.entities = scratch.entities[:0]
+		clear(scratch.players)
+		scratch.players = scratch.players[:0]
+		clear(scratch.viewers)
+		scratch.viewers = scratch.viewers[:0]
+		fireworkTickScratchPool.Put(scratch)
+	}()
+
+	if len(ids) == 0 {
+		return
+	}
+
+	// Snapshot joined player viewers once per tick for motion/teleport broadcasts.
+	players := scratch.players[:0]
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p != nil && p.IsJoined() && p.send != nil {
+			players = append(players, p)
+		}
+	}
+	s.playersMu.RUnlock()
+	scratch.players = players
+
+	viewers := scratch.viewers[:0]
+	for _, p := range players {
+		p.mu.RLock()
+		px, pz := p.position[0], p.position[2]
+		vd := p.viewDist
+		p.mu.RUnlock()
+		viewers = append(viewers, fireworkViewerSnap{
+			player:   p,
+			dim:      p.Dimension(),
+			cx:       int32(int64(math.Floor(px)) >> 4),
+			cz:       int32(int64(math.Floor(pz)) >> 4),
+			viewDist: int32(vd),
+		})
+	}
+	scratch.viewers = viewers
 
 	for _, id := range ids {
-		s.tickSingleFireworkRocket(id)
+		s.tickSingleFireworkRocket(id, scratch)
 	}
 }
 
-func (s *Server) tickSingleFireworkRocket(entityID int32) {
+func (s *Server) tickSingleFireworkRocket(entityID int32, scratch *fireworkTickScratch) {
 	mgr := s.fireworkManager()
 	mgr.mu.Lock()
 	st, ok := mgr.rockets[entityID]
@@ -1372,24 +1474,33 @@ func (s *Server) tickSingleFireworkRocket(entityID int32) {
 	}
 
 	var explodeNow bool
+	var attachedPlayer *PlayerSession
+	var attachedEntityID int32
+	var sendAttachedMotion bool
+	var checkCollision bool
+	var shooterID int32
+	var shotAtAngle bool
+
 	if st.AttachedPlayer != nil {
-		if st.AttachedPlayer.IsDead() || !st.AttachedPlayer.IsFallFlying() {
+		attachedPlayer = st.AttachedPlayer
+		if attachedPlayer.IsDead() || !attachedPlayer.IsFallFlying() {
 			explodeNow = true
 		} else {
-			psnap := st.AttachedPlayer.Snapshot()
-			vx, vy, vz := st.AttachedPlayer.ElytraVelocity()
-			nvx, nvy, nvz := StepElytraFireworkBoostVelocity(vx, vy, vz, psnap.Yaw, psnap.Pitch)
-			st.AttachedPlayer.SetElytraVelocity(nvx, nvy, nvz)
-			st.X = psnap.X
-			st.Y = psnap.Y
-			st.Z = psnap.Z
+			attachedPlayer.mu.RLock()
+			px, py, pz := attachedPlayer.position[0], attachedPlayer.position[1], attachedPlayer.position[2]
+			pyaw, ppitch := attachedPlayer.yaw, attachedPlayer.pitch
+			attachedPlayer.mu.RUnlock()
+			vx, vy, vz := attachedPlayer.ElytraVelocity()
+			nvx, nvy, nvz := StepElytraFireworkBoostVelocity(vx, vy, vz, pyaw, ppitch)
+			attachedPlayer.SetElytraVelocity(nvx, nvy, nvz)
+			st.X = px
+			st.Y = py
+			st.Z = pz
 			st.VX = nvx
 			st.VY = nvy
 			st.VZ = nvz
-			if st.AttachedPlayer.send != nil {
-				_ = st.AttachedPlayer.send(protocol.PlaySetEntityMotion,
-					EncodeSetEntityMotionPacket(psnap.EntityID, nvx, nvy, nvz))
-			}
+			attachedEntityID = attachedPlayer.EntityID
+			sendAttachedMotion = attachedPlayer.send != nil
 		}
 	} else {
 		if !st.ShotAtAngle {
@@ -1398,17 +1509,12 @@ func (s *Server) tickSingleFireworkRocket(entityID int32) {
 			st.VZ *= 1.15
 			st.VY += 0.04
 		}
-		nextX := st.X + st.VX
-		nextY := st.Y + st.VY
-		nextZ := st.Z + st.VZ
-
-		// Check block or entity collision along step.
-		if s.checkFireworkCollision(st.Dimension, nextX, nextY, nextZ, st.ShooterEntityID, st.ShotAtAngle) {
-			explodeNow = true
-		}
-		st.X = nextX
-		st.Y = nextY
-		st.Z = nextZ
+		st.X += st.VX
+		st.Y += st.VY
+		st.Z += st.VZ
+		checkCollision = true
+		shooterID = st.ShooterEntityID
+		shotAtAngle = st.ShotAtAngle
 	}
 
 	st.Life++
@@ -1421,14 +1527,35 @@ func (s *Server) tickSingleFireworkRocket(entityID int32) {
 	isAttached := st.AttachedPlayer != nil
 	mgr.mu.Unlock()
 
+	if sendAttachedMotion {
+		_ = attachedPlayer.send(protocol.PlaySetEntityMotion,
+			EncodeSetEntityMotionPacket(attachedEntityID, vx, vy, vz))
+	}
+
+	if checkCollision {
+		if s.checkFireworkCollision(dim, newX, newY, newZ, shooterID, shotAtAngle, scratch) {
+			explodeNow = true
+		}
+	}
+
+	velX := clampVelocityShort(vx)
+	velY := clampVelocityShort(vy)
+	velZ := clampVelocityShort(vz)
+	var entExisted bool
+	var entYaw, entPitch float32
+	var entOnGround bool
 	if s.entities != nil {
 		s.entities.Update(entityID, func(e *world.Entity) {
 			e.X = newX
 			e.Y = newY
 			e.Z = newZ
-			e.VelocityX = clampVelocityShort(vx)
-			e.VelocityY = clampVelocityShort(vy)
-			e.VelocityZ = clampVelocityShort(vz)
+			e.VelocityX = velX
+			e.VelocityY = velY
+			e.VelocityZ = velZ
+			entExisted = true
+			entYaw = e.Yaw
+			entPitch = e.Pitch
+			entOnGround = e.OnGround
 		})
 	}
 
@@ -1437,20 +1564,45 @@ func (s *Server) tickSingleFireworkRocket(entityID int32) {
 		return
 	}
 
+	if len(scratch.viewers) == 0 {
+		return
+	}
+
 	cx := int32(int64(math.Floor(newX)) >> 4)
 	cz := int32(int64(math.Floor(newZ)) >> 4)
-	s.BroadcastDimensionChunk(dim, cx, cz, protocol.PlaySetEntityMotion,
-		EncodeSetEntityMotionPacket(entityID, vx, vy, vz))
-	if !isAttached && s.entities != nil {
-		if ent := s.entities.Get(entityID); ent != nil {
-			s.BroadcastDimensionChunk(dim, cx, cz, protocol.PlayTeleportEntity,
-				encodeTeleportEntityPacket(nil, ent))
+	var motionPkt, teleportPkt []byte
+	for i := range scratch.viewers {
+		v := &scratch.viewers[i]
+		if v.dim != dim || chunkDistance(v.cx, v.cz, cx, cz) > v.viewDist {
+			continue
+		}
+		if motionPkt == nil {
+			motionPkt = EncodeSetEntityMotionPacket(entityID, vx, vy, vz)
+			if !isAttached && entExisted {
+				stackEnt := world.Entity{
+					ID:        entityID,
+					X:         newX,
+					Y:         newY,
+					Z:         newZ,
+					VelocityX: velX,
+					VelocityY: velY,
+					VelocityZ: velZ,
+					Yaw:       entYaw,
+					Pitch:     entPitch,
+					OnGround:  entOnGround,
+				}
+				teleportPkt = encodeTeleportEntityPacket(make([]byte, 0, 72), &stackEnt)
+			}
+		}
+		_ = v.player.send(protocol.PlaySetEntityMotion, motionPkt)
+		if teleportPkt != nil {
+			_ = v.player.send(protocol.PlayTeleportEntity, teleportPkt)
 		}
 	}
 }
 
-func (s *Server) checkFireworkCollision(dim string, x, y, z float64, shooterID int32, checkEntities bool) bool {
-	if cache := s.DimensionChunks(dim); cache != nil {
+func (s *Server) checkFireworkCollision(dim string, x, y, z float64, shooterID int32, checkEntities bool, scratch *fireworkTickScratch) bool {
+	if cache := s.chunksForDim(dim); cache != nil {
 		bx := int(math.Floor(x))
 		by := int(math.Floor(y))
 		bz := int(math.Floor(z))
@@ -1464,7 +1616,8 @@ func (s *Server) checkFireworkCollision(dim string, x, y, z float64, shooterID i
 	}
 	cx := int32(int64(math.Floor(x)) >> 4)
 	cz := int32(int64(math.Floor(z)) >> 4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
+	nearby := s.entities.AppendInChunkRange(scratch.entities[:0], cx, cz, 1)
+	scratch.entities = nearby
 	for i := range nearby {
 		ent := &nearby[i]
 		if ent.ID == shooterID || ent.IsItem() || ent.IsExperienceOrb() ||
