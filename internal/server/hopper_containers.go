@@ -1160,7 +1160,7 @@ func (s *Server) hopperInsertIntoFurnaceWithCtx(
 
 	fs := s.furnaceState()
 	fs.mu.Lock()
-	f := s.getOrCreateFurnaceLocked(fs, x, y, z, "")
+	f := s.getOrCreateFurnaceLockedInDim(fs, normDim, x, y, z, "")
 	cur := f.Items[targetSlot]
 	if cur.IsEmpty() {
 		normStack := hopperSingleStack(single)
@@ -1182,13 +1182,13 @@ func (s *Server) hopperInsertIntoFurnaceWithCtx(
 	fs.mu.Unlock()
 
 	if ctx != nil {
-		ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+		ctx.markDirtyFurnaceChunk(normDim, int32(x>>4), int32(z>>4))
 	} else {
-		s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+		s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 	}
 	s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
 	if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
-		_ = s.syncFurnaceViewers(nil, x, y, z)
+		_ = s.syncFurnaceViewersInDim(nil, normDim, x, y, z)
 	}
 	return true
 }
@@ -1217,9 +1217,9 @@ func (s *Server) hopperExtractFromFurnaceWithCtx(
 	ctx *hopperTickContext,
 ) (world.ItemStack, bool) {
 	fs := s.furnaceState()
-	key := furnaceKey{x: x, y: y, z: z}
+	key := furnaceKey{dim: normDim, x: x, y: y, z: z}
 	fs.mu.Lock()
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(x>>4), int32(z>>4))
 	f := fs.furnaces[key]
 	if f == nil {
 		fs.mu.Unlock()
@@ -1238,13 +1238,13 @@ func (s *Server) hopperExtractFromFurnaceWithCtx(
 			}
 			fs.mu.Unlock()
 			if ctx != nil {
-				ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+				ctx.markDirtyFurnaceChunk(normDim, int32(x>>4), int32(z>>4))
 			} else {
-				s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+				s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 			}
 			s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
 			if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
-				_ = s.syncFurnaceViewers(nil, x, y, z)
+				_ = s.syncFurnaceViewersInDim(nil, normDim, x, y, z)
 			}
 			return single, true
 		}
@@ -1259,13 +1259,13 @@ func (s *Server) hopperExtractFromFurnaceWithCtx(
 			}
 			fs.mu.Unlock()
 			if ctx != nil {
-				ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+				ctx.markDirtyFurnaceChunk(normDim, int32(x>>4), int32(z>>4))
 			} else {
-				s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+				s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 			}
 			s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
 			if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
-				_ = s.syncFurnaceViewers(nil, x, y, z)
+				_ = s.syncFurnaceViewersInDim(nil, normDim, x, y, z)
 			}
 			return single, true
 		}
@@ -1292,13 +1292,13 @@ func (s *Server) hopperExtractFromFurnaceWithCtx(
 				}
 				fs.mu.Unlock()
 				if ctx != nil {
-					ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+					ctx.markDirtyFurnaceChunk(normDim, int32(x>>4), int32(z>>4))
 				} else {
-					s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+					s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 				}
 				s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
 				if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
-					_ = s.syncFurnaceViewers(nil, x, y, z)
+					_ = s.syncFurnaceViewersInDim(nil, normDim, x, y, z)
 				}
 				return single, true
 			}
@@ -1320,13 +1320,13 @@ func (s *Server) hopperExtractFromFurnaceWithCtx(
 				}
 				fs.mu.Unlock()
 				if ctx != nil {
-					ctx.markDirtyFurnaceChunk(int32(x>>4), int32(z>>4))
+					ctx.markDirtyFurnaceChunk(normDim, int32(x>>4), int32(z>>4))
 				} else {
-					s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+					s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 				}
 				s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, ctx)
 				if (ctx != nil && ctx.hasPlayers) || (ctx == nil && s.hasConnectedPlayers()) {
-					_ = s.syncFurnaceViewers(nil, x, y, z)
+					_ = s.syncFurnaceViewersInDim(nil, normDim, x, y, z)
 				}
 				return single, true
 			}

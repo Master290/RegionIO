@@ -336,19 +336,20 @@ func (s *Server) HandleContainerClick(session *PlayerSession, containerID int32,
 		return s.syncOpenContainer(session)
 	case MenuTypeFurnace, MenuTypeBlastFurnace, MenuTypeSmoker:
 		menuType := tr.open.MenuType
+		dim := tr.open.Dimension
 		bx, by, bz := tr.open.BlockX, tr.open.BlockY, tr.open.BlockZ
-		prevOut := s.FurnaceSlots(bx, by, bz)[world.FurnaceSlotOutput]
-		s.applyFurnaceClickLocked(session, tr, menuType, bx, by, bz, slot, button, mode)
+		prevOut := s.FurnaceSlotsInDim(dim, bx, by, bz)[world.FurnaceSlotOutput]
+		s.applyFurnaceClickLockedInDim(session, tr, dim, menuType, bx, by, bz, slot, button, mode)
 		tr.mu.Unlock()
 		if slot == world.FurnaceSlotOutput && !prevOut.IsEmpty() {
-			newOut := s.FurnaceSlots(bx, by, bz)[world.FurnaceSlotOutput]
+			newOut := s.FurnaceSlotsInDim(dim, bx, by, bz)[world.FurnaceSlotOutput]
 			if taken := prevOut.Count - newOut.Count; taken > 0 {
 				s.RecordItemCrafted(session, prevOut.ResolvedID(), taken)
 			}
 		}
 		s.TriggerInventoryChanged(session)
 		s.UnlockRecipesForInventory(session)
-		return s.syncFurnaceViewers(session, bx, by, bz)
+		return s.syncFurnaceViewersInDim(session, dim, bx, by, bz)
 	case MenuTypeEnchantment:
 		s.applyEnchantingTableClickLocked(session, tr, slot, button, mode)
 		tr.mu.Unlock()

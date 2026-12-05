@@ -587,11 +587,12 @@ func (s *Server) applyQuickCraftDistributeLocked(session *PlayerSession, tr *pla
 		}
 		setCarriedSlotDataLocked(session, tr, carried)
 	case MenuTypeFurnace, MenuTypeBlastFurnace, MenuTypeSmoker:
+		dim := tr.open.Dimension
 		bx, by, bz := tr.open.BlockX, tr.open.BlockY, tr.open.BlockZ
-		slots := s.buildFurnaceMenuSlots(session, bx, by, bz)
+		slots := s.buildFurnaceMenuSlotsInDim(session, dim, bx, by, bz)
 		distributeQuickCraftOnSlice(slots, &tr.carried, dragSlots, dragType, nil)
 		for i := 0; i < FurnaceSlotCount; i++ {
-			s.SetFurnaceSlot(bx, by, bz, i, slots[i])
+			s.SetFurnaceSlotInDim(dim, bx, by, bz, i, slots[i])
 		}
 		for i := 0; i < 27; i++ {
 			session.SetInventorySlot(9+i, slots[3+i])

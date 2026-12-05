@@ -9,11 +9,13 @@ import (
 )
 
 type furnaceLitUpdate struct {
+	dim     string
 	x, y, z int
 	isLit   bool
 }
 
 type furnaceViewerUpdate struct {
+	dim          string
 	x, y, z      int
 	slotsChanged bool
 	litRem       int16
@@ -32,7 +34,7 @@ type furnaceTickContext struct {
 	removed       []furnaceKey
 	litUpdates    []furnaceLitUpdate
 	compUpdates   []furnaceKey
-	dirtyChunks   [][2]int32
+	dirtyChunks   []furnaceChunkKey
 	viewerUpdates []furnaceViewerUpdate
 	blockChanges  []world.BlockChange
 	lightChunks   []world.ChunkPos
@@ -54,8 +56,8 @@ func (ctx *furnaceTickContext) reset() {
 	ctx.activeViewers = ctx.activeViewers[:0]
 }
 
-func (ctx *furnaceTickContext) addDirtyChunk(cx, cz int32) {
-	ck := [2]int32{cx, cz}
+func (ctx *furnaceTickContext) addDirtyChunk(dim string, cx, cz int32) {
+	ck := furnaceChunkKey{dim: dim, cx: cx, cz: cz}
 	for _, existing := range ctx.dirtyChunks {
 		if existing == ck {
 			return
@@ -91,11 +93,20 @@ func releaseFurnaceTickContext(ctx *furnaceTickContext) {
 }
 
 func (s *Server) syncFurnaceLitBlockStateAt(x, y, z int, wantLit bool) {
-	if s == nil || s.chunks == nil {
+	s.syncFurnaceLitBlockStateInDim(world.DimensionOverworld, x, y, z, wantLit)
+}
+
+func (s *Server) syncFurnaceLitBlockStateInDim(dim string, x, y, z int, wantLit bool) {
+	if s == nil {
+		return
+	}
+	normDim := normalizeFurnaceDim(dim)
+	cache := s.DimensionChunks(normDim)
+	if cache == nil {
 		return
 	}
 	initFurnaceLookupTables()
-	curState := s.chunks.GetBlock(x, y, z)
+	curState := cache.GetBlock(x, y, z)
 	meta := furnaceBlockMetaTable[curState]
 	if meta == 0 {
 		return
@@ -104,9 +115,9 @@ func (s *Server) syncFurnaceLitBlockStateAt(x, y, z int, wantLit bool) {
 		return
 	}
 	if nextState, ok := furnaceStateSetLitFast(curState, wantLit); ok && nextState != curState {
-		_, _ = s.chunks.SetBlockWithLight(x, y, z, nextState)
+		_, _ = cache.SetBlockWithLight(x, y, z, nextState)
 		if s.hasConnectedPlayers() {
-			s.broadcastBlockUpdateInDim(world.DimensionOverworld, x, y, z, nextState)
+			s.broadcastBlockUpdateInDim(normDim, x, y, z, nextState)
 		}
 	}
 }
@@ -118,12 +129,18 @@ func FurnaceComparatorSignal(f world.FurnaceBlockEntity) int {
 }
 
 // FurnaceComparatorSignalAt returns the redstone comparator output (0..15) for
-// the furnace, blast_furnace, or smoker at (x, y, z).
+// the Overworld furnace, blast_furnace, or smoker at (x, y, z).
 func (s *Server) FurnaceComparatorSignalAt(x, y, z int) int {
+	return s.FurnaceComparatorSignalAtInDim(world.DimensionOverworld, x, y, z)
+}
+
+// FurnaceComparatorSignalAtInDim returns the redstone comparator output (0..15)
+// for the furnace, blast_furnace, or smoker at (x, y, z) in dim.
+func (s *Server) FurnaceComparatorSignalAtInDim(dim string, x, y, z int) int {
 	if s == nil {
 		return 0
 	}
-	slots := s.FurnaceSlots(x, y, z)
+	slots := s.FurnaceSlotsInDim(dim, x, y, z)
 	return CalculateContainerComparatorSignal(slots[:])
 }
 
@@ -133,30 +150,38 @@ func isFurnaceIdleLocked(f *world.FurnaceBlockEntity) bool {
 		(f.Items[world.FurnaceSlotInput].IsEmpty() || f.Items[world.FurnaceSlotFuel].IsEmpty())
 }
 
-// TickFurnaceAt advances the furnace block entity at (x, y, z) by one game tick,
-// matching vanilla 26.1.2 AbstractFurnaceBlockEntity.serverTick. It returns true
-// if the furnace state, inventory, or lit block state changed.
+// TickFurnaceAt advances the Overworld furnace block entity at (x, y, z) by one
+// game tick, matching vanilla 26.1.2 AbstractFurnaceBlockEntity.serverTick. It
+// returns true if the furnace state, inventory, or lit block state changed.
 func (s *Server) TickFurnaceAt(x, y, z int) bool {
+	return s.TickFurnaceAtInDim(world.DimensionOverworld, x, y, z)
+}
+
+// TickFurnaceAtInDim advances the furnace block entity at (x, y, z) in dim by
+// one game tick, matching vanilla 26.1.2 AbstractFurnaceBlockEntity.serverTick.
+func (s *Server) TickFurnaceAtInDim(dim string, x, y, z int) bool {
 	if s == nil {
 		return false
 	}
 	initFurnaceLookupTables()
+	normDim := normalizeFurnaceDim(dim)
+	fs := s.furnaceState()
+	cache := s.furnaceDimCache(fs, normDim)
 	resolvedID := ""
-	if s.chunks != nil {
-		state := s.chunks.GetBlock(x, y, z)
+	if cache != nil {
+		state := cache.GetBlock(x, y, z)
 		meta := furnaceBlockMetaTable[state]
 		if meta == 0 {
 			// If a furnace block was removed from the world, drop its contents.
-			s.DropFurnaceContents(x, y, z)
+			s.DropFurnaceContentsInDim(normDim, x, y, z)
 			return false
 		}
 		resolvedID = furnaceBlockEntityIDs[meta&furnaceMetaKindMask]
 	}
 
 	book := DefaultSmeltingBook()
-	fs := s.furnaceState()
 	fs.mu.Lock()
-	f := s.getOrCreateFurnaceWithIDLocked(fs, x, y, z, resolvedID)
+	f := s.getOrCreateFurnaceWithIDLockedInDim(fs, normDim, x, y, z, resolvedID)
 	changed, slotsChanged, litChanged, isLit := stepFurnaceTickLocked(f, book)
 	litRem, litTotal, cookTimer, cookTotal := f.LitTimeRemaining, f.LitTotalTime, f.CookingTimer, f.CookingTotalTime
 	fs.mu.Unlock()
@@ -166,30 +191,32 @@ func (s *Server) TickFurnaceAt(x, y, z int) bool {
 	}
 
 	hasPlayers := s.hasConnectedPlayers()
-	if litChanged && s.chunks != nil {
-		curState := s.chunks.GetBlock(x, y, z)
+	if litChanged && cache != nil {
+		curState := cache.GetBlock(x, y, z)
 		if newState, ok := furnaceStateSetLitFast(curState, isLit); ok && newState != curState {
-			if valid, lightChunks := s.chunks.SetBlockWithLight(x, y, z, newState); valid && hasPlayers {
-				s.broadcastBlockAndLightUpdate(x, y, z, newState, lightChunks)
+			if valid, lightChunks := cache.SetBlockWithLight(x, y, z, newState); valid && hasPlayers {
+				s.broadcastDimensionBlockChanges(normDim, cache, []world.BlockChange{{
+					Pos:      world.BlockPos{X: x, Y: y, Z: z},
+					NewState: newState,
+				}}, lightChunks)
 			}
 		}
 	}
 
 	if slotsChanged {
-		cache := s.furnaceOverworldCache(fs)
-		s.updateHopperComparatorsAndBroadcastWithCache(world.DimensionOverworld, cache, x, y, z, nil)
+		s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, nil)
 	}
-	if (slotsChanged || litChanged) && s.chunks != nil && s.chunks.Store() != nil {
-		s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+	if (slotsChanged || litChanged) && cache != nil && cache.Store() != nil {
+		s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 	}
 	if hasPlayers {
-		s.broadcastFurnaceProgressValuesToViewers(x, y, z, slotsChanged, litRem, litTotal, cookTimer, cookTotal)
+		s.broadcastFurnaceProgressValuesToViewersInDim(normDim, x, y, z, slotsChanged, litRem, litTotal, cookTimer, cookTotal)
 	}
 	return changed
 }
 
-// TickFurnaces advances all tracked furnace block entities by one game tick and
-// returns the number of furnaces whose state changed.
+// TickFurnaces advances all tracked furnace block entities across all
+// dimensions by one game tick and returns the number of furnaces whose state changed.
 func (s *Server) TickFurnaces() int {
 	if s == nil {
 		return 0
@@ -200,8 +227,6 @@ func (s *Server) TickFurnaces() int {
 	ctx := acquireFurnaceTickContext()
 	defer releaseFurnaceTickContext(ctx)
 
-	chunks := s.chunks
-	hasBackingStore := chunks != nil && chunks.Store() != nil
 	changedCount := 0
 
 	fs.mu.Lock()
@@ -216,14 +241,22 @@ func (s *Server) TickFurnaces() int {
 		fs.rebuildCachedEntriesLocked()
 	}
 
+	var curDim string
+	var curCache *world.Cache
+	var curHasBackingStore bool
 	for _, entry := range fs.cachedEntries {
 		f := entry.f
 		if f == nil || isFurnaceIdleLocked(f) {
 			continue
 		}
 		k := entry.key
-		if chunks != nil {
-			st := chunks.GetBlock(k.x, k.y, k.z)
+		if k.dim != curDim {
+			curDim = k.dim
+			curCache = s.furnaceDimCacheFast(fs, curDim)
+			curHasBackingStore = curCache != nil && curCache.Store() != nil
+		}
+		if curCache != nil {
+			st := curCache.GetBlock(k.x, k.y, k.z)
 			meta := furnaceBlockMetaTable[st]
 			if meta == 0 {
 				ctx.removed = append(ctx.removed, k)
@@ -235,21 +268,23 @@ func (s *Server) TickFurnaces() int {
 		if changed {
 			changedCount++
 		}
-		if litChanged && chunks != nil {
+		if litChanged && curCache != nil {
 			ctx.litUpdates = append(ctx.litUpdates, furnaceLitUpdate{
-				x: k.x, y: k.y, z: k.z,
+				dim: k.dim,
+				x:   k.x, y: k.y, z: k.z,
 				isLit: isLit,
 			})
 		}
 		if slotsChanged {
 			ctx.compUpdates = append(ctx.compUpdates, k)
 		}
-		if (slotsChanged || litChanged) && hasBackingStore {
-			ctx.addDirtyChunk(int32(k.x>>4), int32(k.z>>4))
+		if (slotsChanged || litChanged) && curHasBackingStore {
+			ctx.addDirtyChunk(k.dim, int32(k.x>>4), int32(k.z>>4))
 		}
 		if changed || slotsChanged {
 			ctx.viewerUpdates = append(ctx.viewerUpdates, furnaceViewerUpdate{
-				x: k.x, y: k.y, z: k.z,
+				dim: k.dim,
+				x:   k.x, y: k.y, z: k.z,
 				slotsChanged: slotsChanged,
 				litRem:       f.LitTimeRemaining,
 				litTotal:     f.LitTotalTime,
@@ -266,7 +301,7 @@ func (s *Server) TickFurnaces() int {
 	}
 
 	for _, k := range ctx.removed {
-		s.DropFurnaceContents(k.x, k.y, k.z)
+		s.DropFurnaceContentsInDim(k.dim, k.x, k.y, k.z)
 	}
 
 	hasPlayers := false
@@ -274,11 +309,25 @@ func (s *Server) TickFurnaces() int {
 		hasPlayers = s.hasConnectedPlayers()
 	}
 
-	if len(ctx.litUpdates) > 0 && chunks != nil {
+	if len(ctx.litUpdates) > 0 {
+		var luDim string
+		var luCache *world.Cache
 		for _, lu := range ctx.litUpdates {
-			curState := chunks.GetBlock(lu.x, lu.y, lu.z)
+			if lu.dim != luDim {
+				if hasPlayers && luCache != nil && (len(ctx.blockChanges) > 0 || len(ctx.lightChunks) > 0) {
+					s.broadcastDimensionBlockChanges(luDim, luCache, ctx.blockChanges, ctx.lightChunks)
+					ctx.blockChanges = ctx.blockChanges[:0]
+					ctx.lightChunks = ctx.lightChunks[:0]
+				}
+				luDim = lu.dim
+				luCache = s.furnaceDimCache(fs, luDim)
+			}
+			if luCache == nil {
+				continue
+			}
+			curState := luCache.GetBlock(lu.x, lu.y, lu.z)
 			if newState, ok := furnaceStateSetLitFast(curState, lu.isLit); ok && newState != curState {
-				if valid, lightChunks := chunks.SetBlockWithLight(lu.x, lu.y, lu.z, newState); valid && hasPlayers {
+				if valid, lightChunks := luCache.SetBlockWithLight(lu.x, lu.y, lu.z, newState); valid && hasPlayers {
 					ctx.blockChanges = append(ctx.blockChanges, world.BlockChange{
 						Pos:      world.BlockPos{X: lu.x, Y: lu.y, Z: lu.z},
 						NewState: newState,
@@ -289,20 +338,25 @@ func (s *Server) TickFurnaces() int {
 				}
 			}
 		}
-		if hasPlayers && (len(ctx.blockChanges) > 0 || len(ctx.lightChunks) > 0) {
-			s.broadcastDimensionBlockChanges(world.DimensionOverworld, chunks, ctx.blockChanges, ctx.lightChunks)
+		if hasPlayers && luCache != nil && (len(ctx.blockChanges) > 0 || len(ctx.lightChunks) > 0) {
+			s.broadcastDimensionBlockChanges(luDim, luCache, ctx.blockChanges, ctx.lightChunks)
 		}
 	}
 
 	if len(ctx.compUpdates) > 0 {
-		cache := s.furnaceOverworldCache(fs)
+		var compDim string
+		var compCache *world.Cache
 		for _, k := range ctx.compUpdates {
-			s.updateHopperComparatorsAndBroadcastWithCache(world.DimensionOverworld, cache, k.x, k.y, k.z, nil)
+			if k.dim != compDim {
+				compDim = k.dim
+				compCache = s.furnaceDimCache(fs, compDim)
+			}
+			s.updateHopperComparatorsAndBroadcastWithCache(compDim, compCache, k.x, k.y, k.z, nil)
 		}
 	}
 
 	for _, ck := range ctx.dirtyChunks {
-		s.persistChunkFurnaces(ck[0], ck[1])
+		s.persistChunkFurnacesInDim(ck.dim, ck.cx, ck.cz)
 	}
 
 	if hasPlayers && len(ctx.viewerUpdates) > 0 {
@@ -323,7 +377,7 @@ func (s *Server) TickFurnaces() int {
 		}
 		if len(ctx.activeViewers) > 0 {
 			for _, vu := range ctx.viewerUpdates {
-				vKey := furnaceKey{vu.x, vu.y, vu.z}
+				vKey := furnaceKey{dim: vu.dim, x: vu.x, y: vu.y, z: vu.z}
 				for _, av := range ctx.activeViewers {
 					if av.key != vKey {
 						continue

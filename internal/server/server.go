@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -387,6 +390,10 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		_ = s.LoadPortalsFile()
 		_ = s.LoadEquinesAndLlamasFile()
 		_ = s.LoadVillagersFile()
+		_ = s.LoadBeesAndBeehivesFile(filepath.Join(cfg.WorldDir, "bees_and_beehives.json"))
+		_ = s.LoadBrushableBlocks()
+		_ = s.LoadTrialSpawnersAndVaults()
+		_ = s.LoadWorldEntitiesFile()
 	}
 	s.startupLoaded.Store(true)
 	return s
@@ -420,6 +427,17 @@ func (s *Server) SaveAll() error {
 		firstErr = err
 	}
 	if err := s.SaveBeehives(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if s.cfg.WorldDir != "" {
+		if err := s.SaveBeesAndBeehivesFile(filepath.Join(s.cfg.WorldDir, "bees_and_beehives.json")); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := s.SaveBrushableBlocks(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := s.SaveTrialSpawnersAndVaults(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if err := s.SaveFurnaces(); err != nil && firstErr == nil {
@@ -465,6 +483,9 @@ func (s *Server) SaveAll() error {
 		firstErr = err
 	}
 	if err := s.SaveDecorationsFile(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := s.SaveWorldEntitiesFile(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if err := s.SaveAllMaps(); err != nil && firstErr == nil {
@@ -587,6 +608,40 @@ func (s *Server) StopCh() <-chan struct{} {
 // is currently running.
 func (s *Server) IsSpawningActive() bool {
 	return s != nil && s.spawningActive.Load() > 0
+}
+
+// StopSpawning signals the background entity/spawning tick loops to stop and
+// waits until any running StartSpawning entityTickLoop goroutine has exited.
+// Safe to call when StartSpawning was never started, multiple times, or concurrently.
+func (s *Server) StopSpawning() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+		s.stopMu.Lock()
+		fn := s.stopFunc
+		s.stopMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	})
+	if s.spawningActive.Load() <= 0 {
+		return
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for i := 0; s.spawningActive.Load() > 0; i++ {
+		if time.Now().After(deadline) {
+			return
+		}
+		if i < 8 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
 }
 
 // RequestStop saves the world (dirty chunks + world clock) and signals the
@@ -1123,17 +1178,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.closed.Store(true)
-	s.stopOnce.Do(func() {
-		if s.stopCh != nil {
-			close(s.stopCh)
-		}
-		s.stopMu.Lock()
-		fn := s.stopFunc
-		s.stopMu.Unlock()
-		if fn != nil {
-			fn()
-		}
-	})
+	s.StopSpawning()
 
 	s.playersMu.Lock()
 	remaining := make([]*PlayerSession, 0, len(s.players))

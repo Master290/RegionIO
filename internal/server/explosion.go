@@ -565,39 +565,12 @@ func (s *Server) collectAndClearBlockEntityDropsDetailed(dim string, x, y, z int
 		}
 
 	case name == "minecraft:furnace" || name == "minecraft:smoker" || name == "minecraft:blast_furnace":
-		if normDim == world.DimensionOverworld {
-			for _, it := range s.FurnaceSlots(x, y, z) {
-				if !it.IsEmpty() {
-					alreadySpawned = append(alreadySpawned, it)
-				}
-			}
-			s.DropFurnaceContents(x, y, z)
-		} else {
-			// Furnace block entities are currently keyed by (x, y, z); only remove and
-			// drop in non-Overworld dimensions when no Overworld furnace occupies (x, y, z).
-			owHasFurnace := s.chunks != nil && IsFurnaceBlock(s.chunks.GetBlock(x, y, z))
-			if !owHasFurnace {
-				fs := s.furnaceState()
-				fs.mu.Lock()
-				key := furnaceKey{x, y, z}
-				f := fs.furnaces[key]
-				if f != nil {
-					delete(fs.furnaces, key)
-					fs.entriesGen++
-				}
-				fs.mu.Unlock()
-				if f != nil {
-					for _, it := range f.Items {
-						if !it.IsEmpty() {
-							unspawned = append(unspawned, it)
-						}
-					}
-					if totalXP := calculateFurnaceRecipesXP(f.RecipesUsed); totalXP > 0 {
-						s.SpawnExperienceOrbsInDimension(normDim, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, int32(totalXP))
-					}
-				}
+		for _, it := range s.FurnaceSlotsInDim(normDim, x, y, z) {
+			if !it.IsEmpty() {
+				alreadySpawned = append(alreadySpawned, it)
 			}
 		}
+		s.DropFurnaceContentsInDim(normDim, x, y, z)
 
 	case name == "minecraft:chest" || name == "minecraft:trapped_chest" || name == "minecraft:barrel" || world.IsCopperChestBlock(state):
 		slots := s.ChestSlotsInDim(normDim, x, y, z)

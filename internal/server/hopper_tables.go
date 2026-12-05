@@ -647,7 +647,7 @@ type hopperTickContext struct {
 	ptrs               []*HopperBlockEntity // scratch used only under hs.mu
 	readyComposters    []hopperBlockKey
 	dirtyStorageChunks []hopperChunkKey
-	dirtyFurnaceChunks [][2]int32
+	dirtyFurnaceChunks []furnaceChunkKey
 
 	hasPlayers    bool
 	noEntities    bool
@@ -693,6 +693,7 @@ func releaseHopperTickContext(ctx *hopperTickContext) {
 	ctx.readyComposters = ctx.readyComposters[:0]
 	clear(ctx.dirtyStorageChunks)
 	ctx.dirtyStorageChunks = ctx.dirtyStorageChunks[:0]
+	clear(ctx.dirtyFurnaceChunks)
 	ctx.dirtyFurnaceChunks = ctx.dirtyFurnaceChunks[:0]
 	if ctx.entitiesBuilt {
 		clear(ctx.scannedChunks)
@@ -717,8 +718,8 @@ func (ctx *hopperTickContext) markDirtyStorageChunk(dim string, cx, cz int32) {
 	ctx.dirtyStorageChunks = append(ctx.dirtyStorageChunks, ck)
 }
 
-func (ctx *hopperTickContext) markDirtyFurnaceChunk(cx, cz int32) {
-	ck := [2]int32{cx, cz}
+func (ctx *hopperTickContext) markDirtyFurnaceChunk(dim string, cx, cz int32) {
+	ck := furnaceChunkKey{dim: dim, cx: cx, cz: cz}
 	for _, existing := range ctx.dirtyFurnaceChunks {
 		if existing == ck {
 			return

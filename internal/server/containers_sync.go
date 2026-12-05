@@ -391,7 +391,7 @@ func (s *Server) syncOpenContainer(session *PlayerSession) error {
 	case MenuTypeCrafting:
 		slots = s.buildCraftingMenuSlots(session, openCopy.Crafting, openCopy.Result)
 	case MenuTypeFurnace, MenuTypeBlastFurnace, MenuTypeSmoker:
-		slots = s.buildFurnaceMenuSlots(session, openCopy.BlockX, openCopy.BlockY, openCopy.BlockZ)
+		slots = s.buildFurnaceMenuSlotsInDim(session, openCopy.Dimension, openCopy.BlockX, openCopy.BlockY, openCopy.BlockZ)
 		isFurnace = true
 	case MenuTypeEnchantment:
 		slots = s.buildEnchantingMenuSlots(session, openCopy.EnchantSlots)
@@ -471,7 +471,7 @@ func (s *Server) syncOpenContainer(session *PlayerSession) error {
 		return s.sendCrafterDataProperties(session, openCopy.ContainerID, session.Dimension(), openCopy.BlockX, openCopy.BlockY, openCopy.BlockZ)
 	}
 	if isFurnace {
-		return s.sendFurnaceDataProperties(session, openCopy.ContainerID, openCopy.BlockX, openCopy.BlockY, openCopy.BlockZ)
+		return s.sendFurnaceDataPropertiesInDim(session, openCopy.ContainerID, openCopy.Dimension, openCopy.BlockX, openCopy.BlockY, openCopy.BlockZ)
 	}
 	if isEnchant {
 		return s.sendEnchantingDataProperties(

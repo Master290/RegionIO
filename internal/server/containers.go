@@ -547,7 +547,7 @@ func (s *Server) InteractBlockWithHand(session *PlayerSession, dim string, x, y,
 			return false, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
-		cid, err := s.OpenFurnace(session, x, y, z)
+		cid, err := s.OpenFurnaceInDim(session, normDim, x, y, z)
 		if err == nil {
 			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}

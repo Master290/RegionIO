@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -141,8 +142,27 @@ func furnaceIDForMenuType(menuType int32) string {
 	}
 }
 
+func normalizeFurnaceDim(dim string) string {
+	switch dim {
+	case "", world.DimensionOverworld:
+		return world.DimensionOverworld
+	case world.DimensionNether:
+		return world.DimensionNether
+	case world.DimensionEnd:
+		return world.DimensionEnd
+	default:
+		return world.NormalizeDimension(dim)
+	}
+}
+
 type furnaceKey struct {
+	dim     string
 	x, y, z int
+}
+
+type furnaceChunkKey struct {
+	dim    string
+	cx, cz int32
 }
 
 type furnaceEntry struct {
@@ -151,6 +171,9 @@ type furnaceEntry struct {
 }
 
 func compareFurnaceEntry(a, b furnaceEntry) int {
+	if c := cmp.Compare(a.key.dim, b.key.dim); c != 0 {
+		return c
+	}
 	if c := cmp.Compare(a.key.y, b.key.y); c != 0 {
 		return c
 	}
@@ -163,12 +186,14 @@ func compareFurnaceEntry(a, b furnaceEntry) int {
 type serverFurnaceState struct {
 	mu             sync.Mutex
 	loadedStore    bool
-	loadedChunk    map[[2]int32]bool
+	loadedChunk    map[furnaceChunkKey]bool
 	furnaces       map[furnaceKey]*world.FurnaceBlockEntity
 	cachedEntries  []furnaceEntry
 	entriesGen     uint64
 	cachedGen      uint64
 	boundOverworld atomic.Pointer[world.Cache]
+	boundNether    atomic.Pointer[world.Cache]
+	boundEnd       atomic.Pointer[world.Cache]
 }
 
 var serverFurnaces sync.Map // map[*Server]*serverFurnaceState
@@ -178,24 +203,80 @@ func (s *Server) furnaceState() *serverFurnaceState {
 		return v.(*serverFurnaceState)
 	}
 	actual, _ := serverFurnaces.LoadOrStore(s, &serverFurnaceState{
-		loadedChunk: make(map[[2]int32]bool),
+		loadedChunk: make(map[furnaceChunkKey]bool),
 		furnaces:    make(map[furnaceKey]*world.FurnaceBlockEntity),
 	})
 	return actual.(*serverFurnaceState)
 }
 
-func (s *Server) furnaceOverworldCache(fs *serverFurnaceState) *world.Cache {
-	if s == nil || s.chunks == nil {
+func (s *Server) furnaceDimCache(fs *serverFurnaceState, dim string) *world.Cache {
+	if s == nil {
 		return nil
 	}
-	if fs.boundOverworld.Load() == s.chunks {
+	normDim := normalizeFurnaceDim(dim)
+	switch normDim {
+	case world.DimensionOverworld:
+		if s.chunks == nil {
+			return nil
+		}
+		if fs.boundOverworld.Load() == s.chunks {
+			return s.chunks
+		}
+		cache := s.BindNoteBlockAndJukeboxRedstone(world.DimensionOverworld)
+		if cache != nil && cache == s.chunks {
+			fs.boundOverworld.Store(cache)
+		}
+		return cache
+	case world.DimensionNether:
+		if c := fs.boundNether.Load(); c != nil {
+			return c
+		}
+		cache := s.BindNoteBlockAndJukeboxRedstone(world.DimensionNether)
+		if cache != nil {
+			fs.boundNether.Store(cache)
+		}
+		return cache
+	case world.DimensionEnd:
+		if c := fs.boundEnd.Load(); c != nil {
+			return c
+		}
+		cache := s.BindNoteBlockAndJukeboxRedstone(world.DimensionEnd)
+		if cache != nil {
+			fs.boundEnd.Store(cache)
+		}
+		return cache
+	default:
+		return s.BindNoteBlockAndJukeboxRedstone(normDim)
+	}
+}
+
+func (s *Server) furnaceDimCacheFast(fs *serverFurnaceState, normDim string) *world.Cache {
+	if s == nil {
+		return nil
+	}
+	switch normDim {
+	case world.DimensionOverworld:
+		if c := fs.boundOverworld.Load(); c != nil && c == s.chunks {
+			return c
+		}
 		return s.chunks
+	case world.DimensionNether:
+		if c := fs.boundNether.Load(); c != nil {
+			return c
+		}
+		return s.loadedDimensionCache(world.DimensionNether)
+	case world.DimensionEnd:
+		if c := fs.boundEnd.Load(); c != nil {
+			return c
+		}
+		return s.loadedDimensionCache(world.DimensionEnd)
+	default:
+		return s.loadedDimensionCache(normDim)
 	}
-	cache := s.BindNoteBlockAndJukeboxRedstone(world.DimensionOverworld)
-	if cache != nil && cache == s.chunks {
-		fs.boundOverworld.Store(cache)
-	}
-	return cache
+}
+
+func (s *Server) furnaceOverworldCache(fs *serverFurnaceState) *world.Cache {
+	return s.furnaceDimCache(fs, world.DimensionOverworld)
 }
 
 func (fs *serverFurnaceState) rebuildCachedEntriesLocked() {
@@ -228,33 +309,56 @@ func (s *Server) activeFurnaceStore() *world.Store {
 	return nil
 }
 
+func (s *Server) activeFurnaceStoreForDim(normDim string) *world.Store {
+	if s == nil {
+		return nil
+	}
+	if normDim == world.DimensionOverworld {
+		return s.activeFurnaceStore()
+	}
+	if cache := s.loadedDimensionCache(normDim); cache != nil && cache.Store() != nil {
+		return cache.Store()
+	}
+	if s.store != nil && s.cfg.WorldDir != "" {
+		if _, err := os.Stat(world.DimensionStorageDir(s.cfg.WorldDir, normDim)); err == nil {
+			if ds, err := s.store.DimensionStore(normDim); err == nil {
+				return ds
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) ensureFurnacesLoadedLocked(fs *serverFurnaceState) {
 	if fs.loadedStore {
 		return
 	}
 	fs.loadedStore = true
-	store := s.activeFurnaceStore()
-	if store == nil {
-		return
-	}
-	persisted, err := store.LoadAllFurnaces()
-	if err != nil {
-		return
-	}
-	for _, f := range persisted {
-		key := furnaceKey{f.X, f.Y, f.Z}
-		if _, exists := fs.furnaces[key]; !exists {
-			cp := f.Clone()
-			fs.furnaces[key] = &cp
-			fs.entriesGen++
+	for _, dim := range []string{world.DimensionOverworld, world.DimensionNether, world.DimensionEnd} {
+		store := s.activeFurnaceStoreForDim(dim)
+		if store == nil {
+			continue
 		}
-		fs.loadedChunk[[2]int32{int32(f.X >> 4), int32(f.Z >> 4)}] = true
+		persisted, err := store.LoadAllFurnaces()
+		if err != nil {
+			continue
+		}
+		for _, f := range persisted {
+			key := furnaceKey{dim: dim, x: f.X, y: f.Y, z: f.Z}
+			if _, exists := fs.furnaces[key]; !exists {
+				cp := f.Clone()
+				fs.furnaces[key] = &cp
+				fs.entriesGen++
+			}
+			fs.loadedChunk[furnaceChunkKey{dim: dim, cx: int32(f.X >> 4), cz: int32(f.Z >> 4)}] = true
+		}
 	}
 }
 
-func (s *Server) ensureChunkFurnacesLoadedLocked(fs *serverFurnaceState, cx, cz int32) {
+func (s *Server) ensureChunkFurnacesLoadedLockedInDim(fs *serverFurnaceState, dim string, cx, cz int32) {
 	s.ensureFurnacesLoadedLocked(fs)
-	ck := [2]int32{cx, cz}
+	normDim := normalizeFurnaceDim(dim)
+	ck := furnaceChunkKey{dim: normDim, cx: cx, cz: cz}
 	if fs.loadedChunk[ck] {
 		return
 	}
@@ -264,16 +368,16 @@ func (s *Server) ensureChunkFurnacesLoadedLocked(fs *serverFurnaceState, cx, cz 
 	}
 	var persisted []world.FurnaceBlockEntity
 	var err error
-	if s.chunks != nil {
-		persisted, err = s.chunks.LoadChunkFurnaces(cx, cz)
-	} else if store := s.activeFurnaceStore(); store != nil {
+	if cache := s.furnaceDimCacheFast(fs, normDim); cache != nil {
+		persisted, err = cache.LoadChunkFurnaces(cx, cz)
+	} else if store := s.activeFurnaceStoreForDim(normDim); store != nil {
 		persisted, err = store.LoadChunkFurnaces(cx, cz)
 	}
 	if err != nil {
 		return
 	}
 	for _, f := range persisted {
-		key := furnaceKey{f.X, f.Y, f.Z}
+		key := furnaceKey{dim: normDim, x: f.X, y: f.Y, z: f.Z}
 		if _, exists := fs.furnaces[key]; !exists {
 			cp := f.Clone()
 			fs.furnaces[key] = &cp
@@ -282,11 +386,18 @@ func (s *Server) ensureChunkFurnacesLoadedLocked(fs *serverFurnaceState, cx, cz 
 	}
 }
 
-func (s *Server) resolveFurnaceIDAt(x, y, z int, fallback string) string {
-	if s != nil && s.chunks != nil {
-		initFurnaceLookupTables()
-		if meta := furnaceBlockMetaTable[s.chunks.GetBlock(x, y, z)]; meta != 0 {
-			return furnaceBlockEntityIDs[meta&furnaceMetaKindMask]
+func (s *Server) ensureChunkFurnacesLoadedLocked(fs *serverFurnaceState, cx, cz int32) {
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, world.DimensionOverworld, cx, cz)
+}
+
+func (s *Server) resolveFurnaceIDInDim(dim string, x, y, z int, fallback string) string {
+	normDim := normalizeFurnaceDim(dim)
+	if s != nil {
+		if cache := s.DimensionChunks(normDim); cache != nil {
+			initFurnaceLookupTables()
+			if meta := furnaceBlockMetaTable[cache.GetBlock(x, y, z)]; meta != 0 {
+				return furnaceBlockEntityIDs[meta&furnaceMetaKindMask]
+			}
 		}
 	}
 	switch fallback {
@@ -299,9 +410,14 @@ func (s *Server) resolveFurnaceIDAt(x, y, z int, fallback string) string {
 	return "minecraft:furnace"
 }
 
-func (s *Server) getOrCreateFurnaceWithIDLocked(fs *serverFurnaceState, x, y, z int, resolvedID string) *world.FurnaceBlockEntity {
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
-	key := furnaceKey{x, y, z}
+func (s *Server) resolveFurnaceIDAt(x, y, z int, fallback string) string {
+	return s.resolveFurnaceIDInDim(world.DimensionOverworld, x, y, z, fallback)
+}
+
+func (s *Server) getOrCreateFurnaceWithIDLockedInDim(fs *serverFurnaceState, dim string, x, y, z int, resolvedID string) *world.FurnaceBlockEntity {
+	normDim := normalizeFurnaceDim(dim)
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(x>>4), int32(z>>4))
+	key := furnaceKey{dim: normDim, x: x, y: y, z: z}
 	f := fs.furnaces[key]
 	if f == nil {
 		f = &world.FurnaceBlockEntity{
@@ -319,35 +435,54 @@ func (s *Server) getOrCreateFurnaceWithIDLocked(fs *serverFurnaceState, x, y, z 
 	return f
 }
 
-func (s *Server) getOrCreateFurnaceLocked(fs *serverFurnaceState, x, y, z int, fallbackID string) *world.FurnaceBlockEntity {
-	resolvedID := s.resolveFurnaceIDAt(x, y, z, fallbackID)
-	return s.getOrCreateFurnaceWithIDLocked(fs, x, y, z, resolvedID)
+func (s *Server) getOrCreateFurnaceWithIDLocked(fs *serverFurnaceState, x, y, z int, resolvedID string) *world.FurnaceBlockEntity {
+	return s.getOrCreateFurnaceWithIDLockedInDim(fs, world.DimensionOverworld, x, y, z, resolvedID)
 }
 
-func (s *Server) collectChunkFurnacesLocked(fs *serverFurnaceState, cx, cz int32) []world.FurnaceBlockEntity {
+func (s *Server) getOrCreateFurnaceLockedInDim(fs *serverFurnaceState, dim string, x, y, z int, fallbackID string) *world.FurnaceBlockEntity {
+	resolvedID := s.resolveFurnaceIDInDim(dim, x, y, z, fallbackID)
+	return s.getOrCreateFurnaceWithIDLockedInDim(fs, dim, x, y, z, resolvedID)
+}
+
+func (s *Server) getOrCreateFurnaceLocked(fs *serverFurnaceState, x, y, z int, fallbackID string) *world.FurnaceBlockEntity {
+	return s.getOrCreateFurnaceLockedInDim(fs, world.DimensionOverworld, x, y, z, fallbackID)
+}
+
+func (s *Server) collectChunkFurnacesLockedInDim(fs *serverFurnaceState, dim string, cx, cz int32) []world.FurnaceBlockEntity {
+	normDim := normalizeFurnaceDim(dim)
 	var out []world.FurnaceBlockEntity
 	for key, f := range fs.furnaces {
-		if int32(key.x>>4) == cx && int32(key.z>>4) == cz && f != nil {
+		if key.dim == normDim && int32(key.x>>4) == cx && int32(key.z>>4) == cz && f != nil {
 			out = append(out, f.Clone())
 		}
 	}
 	return out
 }
 
-// FurnaceAt returns a snapshot of the furnace block entity at (x, y, z).
+func (s *Server) collectChunkFurnacesLocked(fs *serverFurnaceState, cx, cz int32) []world.FurnaceBlockEntity {
+	return s.collectChunkFurnacesLockedInDim(fs, world.DimensionOverworld, cx, cz)
+}
+
+// FurnaceAt returns a snapshot of the Overworld furnace block entity at (x, y, z).
 func (s *Server) FurnaceAt(x, y, z int) (world.FurnaceBlockEntity, bool) {
+	return s.FurnaceAtInDim(world.DimensionOverworld, x, y, z)
+}
+
+// FurnaceAtInDim returns a snapshot of the furnace block entity at (x, y, z) in dim.
+func (s *Server) FurnaceAtInDim(dim string, x, y, z int) (world.FurnaceBlockEntity, bool) {
 	if s == nil {
 		return world.FurnaceBlockEntity{}, false
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
 	fs.mu.Lock()
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
-	f := fs.furnaces[furnaceKey{x, y, z}]
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(x>>4), int32(z>>4))
+	f := fs.furnaces[furnaceKey{dim: normDim, x: x, y: y, z: z}]
 	if f == nil {
 		fs.mu.Unlock()
-		if s.chunks != nil {
+		if cache := s.DimensionChunks(normDim); cache != nil {
 			initFurnaceLookupTables()
-			if meta := furnaceBlockMetaTable[s.chunks.GetBlock(x, y, z)]; meta != 0 {
+			if meta := furnaceBlockMetaTable[cache.GetBlock(x, y, z)]; meta != 0 {
 				return world.FurnaceBlockEntity{ID: furnaceBlockEntityIDs[meta&furnaceMetaKindMask], X: x, Y: y, Z: z}, true
 			}
 		}
@@ -358,18 +493,26 @@ func (s *Server) FurnaceAt(x, y, z int) (world.FurnaceBlockEntity, bool) {
 	return cp, true
 }
 
-// SetFurnaceState replaces or inserts the furnace block entity at (f.X, f.Y, f.Z)
-// and persists it to the chunk's block_entities list.
+// SetFurnaceState replaces or inserts the Overworld furnace block entity at
+// (f.X, f.Y, f.Z) and persists it to the chunk's block_entities list.
 func (s *Server) SetFurnaceState(f world.FurnaceBlockEntity) {
+	s.SetFurnaceStateInDim(world.DimensionOverworld, f)
+}
+
+// SetFurnaceStateInDim replaces or inserts the furnace block entity at
+// (f.X, f.Y, f.Z) in dim and persists it to the chunk's block_entities list.
+func (s *Server) SetFurnaceStateInDim(dim string, f world.FurnaceBlockEntity) {
 	if s == nil {
 		return
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
-	cache := s.furnaceOverworldCache(fs)
+	cache := s.furnaceDimCache(fs, normDim)
+	resolvedID := s.resolveFurnaceIDInDim(normDim, f.X, f.Y, f.Z, f.ID)
 	fs.mu.Lock()
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(f.X>>4), int32(f.Z>>4))
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(f.X>>4), int32(f.Z>>4))
 	cp := f.Clone()
-	cp.ID = s.resolveFurnaceIDAt(f.X, f.Y, f.Z, f.ID)
+	cp.ID = resolvedID
 	if cp.RecipesUsed == nil {
 		cp.RecipesUsed = make(map[string]int32)
 	}
@@ -378,24 +521,31 @@ func (s *Server) SetFurnaceState(f world.FurnaceBlockEntity) {
 			cp.CookingTotalTime = rec.CookingTime
 		}
 	}
-	fs.furnaces[furnaceKey{f.X, f.Y, f.Z}] = &cp
+	fs.furnaces[furnaceKey{dim: normDim, x: f.X, y: f.Y, z: f.Z}] = &cp
 	fs.entriesGen++
 	fs.mu.Unlock()
-	s.syncFurnaceLitBlockStateAt(f.X, f.Y, f.Z, cp.LitTimeRemaining > 0)
-	s.persistChunkFurnaces(int32(f.X>>4), int32(f.Z>>4))
-	s.updateHopperComparatorsAndBroadcastWithCache(world.DimensionOverworld, cache, f.X, f.Y, f.Z, nil)
+	s.syncFurnaceLitBlockStateInDim(normDim, f.X, f.Y, f.Z, cp.LitTimeRemaining > 0)
+	s.persistChunkFurnacesInDim(normDim, int32(f.X>>4), int32(f.Z>>4))
+	s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, f.X, f.Y, f.Z, nil)
 }
 
 // FurnaceSlots returns a copy of the 3 slots (input, fuel, output) in the
-// furnace at (x, y, z).
+// Overworld furnace at (x, y, z).
 func (s *Server) FurnaceSlots(x, y, z int) [FurnaceSlotCount]world.ItemStack {
+	return s.FurnaceSlotsInDim(world.DimensionOverworld, x, y, z)
+}
+
+// FurnaceSlotsInDim returns a copy of the 3 slots (input, fuel, output) in the
+// furnace at (x, y, z) in dim.
+func (s *Server) FurnaceSlotsInDim(dim string, x, y, z int) [FurnaceSlotCount]world.ItemStack {
 	if s == nil {
 		return [FurnaceSlotCount]world.ItemStack{}
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
 	fs.mu.Lock()
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
-	f := fs.furnaces[furnaceKey{x, y, z}]
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(x>>4), int32(z>>4))
+	f := fs.furnaces[furnaceKey{dim: normDim, x: x, y: y, z: z}]
 	if f == nil {
 		fs.mu.Unlock()
 		return [FurnaceSlotCount]world.ItemStack{}
@@ -405,22 +555,30 @@ func (s *Server) FurnaceSlots(x, y, z int) [FurnaceSlotCount]world.ItemStack {
 	return items
 }
 
-// SetFurnaceSlot updates slot (0=input, 1=fuel, 2=output) in the furnace at
-// (x, y, z), resetting cooking progress when the input item changes (matching
-// vanilla AbstractFurnaceBlockEntity.setItem).
+// SetFurnaceSlot updates slot (0=input, 1=fuel, 2=output) in the Overworld
+// furnace at (x, y, z), resetting cooking progress when the input item changes
+// (matching vanilla AbstractFurnaceBlockEntity.setItem).
 func (s *Server) SetFurnaceSlot(x, y, z, slot int, stack world.ItemStack) bool {
+	return s.SetFurnaceSlotInDim(world.DimensionOverworld, x, y, z, slot, stack)
+}
+
+// SetFurnaceSlotInDim updates slot (0=input, 1=fuel, 2=output) in the furnace
+// at (x, y, z) in dim, resetting cooking progress when the input item changes.
+func (s *Server) SetFurnaceSlotInDim(dim string, x, y, z, slot int, stack world.ItemStack) bool {
 	if s == nil || slot < 0 || slot >= FurnaceSlotCount {
 		return false
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
-	cache := s.furnaceOverworldCache(fs)
+	cache := s.furnaceDimCache(fs, normDim)
+	resolvedID := s.resolveFurnaceIDInDim(normDim, x, y, z, "")
 	var normalized world.ItemStack
 	if !stack.IsEmpty() {
 		normalized = world.NewItemStack(stack.ResolvedItemID(), stack.Count)
 	}
 
 	fs.mu.Lock()
-	f := s.getOrCreateFurnaceLocked(fs, x, y, z, "")
+	f := s.getOrCreateFurnaceWithIDLockedInDim(fs, normDim, x, y, z, resolvedID)
 	prev := f.Items[slot]
 	f.Items[slot] = normalized
 	if slot == world.FurnaceSlotInput {
@@ -436,17 +594,23 @@ func (s *Server) SetFurnaceSlot(x, y, z, slot int, stack world.ItemStack) bool {
 	}
 	fs.mu.Unlock()
 
-	s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
-	s.updateHopperComparatorsAndBroadcastWithCache(world.DimensionOverworld, cache, x, y, z, nil)
+	s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
+	s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, nil)
 	return true
 }
 
 func (s *Server) setFurnaceSlotsBatch(x, y, z int, nextSlots [FurnaceSlotCount]world.ItemStack) {
+	s.setFurnaceSlotsBatchInDim(world.DimensionOverworld, x, y, z, nextSlots)
+}
+
+func (s *Server) setFurnaceSlotsBatchInDim(dim string, x, y, z int, nextSlots [FurnaceSlotCount]world.ItemStack) {
 	if s == nil {
 		return
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
-	cache := s.furnaceOverworldCache(fs)
+	cache := s.furnaceDimCache(fs, normDim)
+	resolvedID := s.resolveFurnaceIDInDim(normDim, x, y, z, "")
 	var norm [FurnaceSlotCount]world.ItemStack
 	for i := 0; i < FurnaceSlotCount; i++ {
 		if !nextSlots[i].IsEmpty() {
@@ -455,7 +619,7 @@ func (s *Server) setFurnaceSlotsBatch(x, y, z int, nextSlots [FurnaceSlotCount]w
 	}
 
 	fs.mu.Lock()
-	f := s.getOrCreateFurnaceLocked(fs, x, y, z, "")
+	f := s.getOrCreateFurnaceWithIDLockedInDim(fs, normDim, x, y, z, resolvedID)
 	anyChanged := false
 	for slot := 0; slot < FurnaceSlotCount; slot++ {
 		prev := f.Items[slot]
@@ -479,26 +643,35 @@ func (s *Server) setFurnaceSlotsBatch(x, y, z int, nextSlots [FurnaceSlotCount]w
 	fs.mu.Unlock()
 
 	if anyChanged {
-		s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
-		s.updateHopperComparatorsAndBroadcastWithCache(world.DimensionOverworld, cache, x, y, z, nil)
+		s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
+		s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, nil)
 	}
 }
 
-// DropFurnaceContents removes any stored furnace block entity at (x, y, z),
-// closes any open furnace screens targeting that position, spawns non-empty
-// input/fuel/output stacks as item entities in the world, spawns stored
-// smelting XP orbs from RecipesUsed, and updates disk state.
+// DropFurnaceContents removes any stored Overworld furnace block entity at
+// (x, y, z), closes any open furnace screens targeting that position, spawns
+// non-empty input/fuel/output stacks as item entities, spawns stored smelting
+// XP orbs, and updates disk state.
 func (s *Server) DropFurnaceContents(x, y, z int) {
+	s.DropFurnaceContentsInDim(world.DimensionOverworld, x, y, z)
+}
+
+// DropFurnaceContentsInDim removes any stored furnace block entity at (x, y, z)
+// in dim, closes any open furnace screens targeting that position, spawns
+// non-empty input/fuel/output stacks and stored smelting XP orbs in dim, and
+// updates disk state.
+func (s *Server) DropFurnaceContentsInDim(dim string, x, y, z int) {
 	if s == nil {
 		return
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
+	targetKey := furnaceKey{dim: normDim, x: x, y: y, z: z}
 	fs.mu.Lock()
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
-	key := furnaceKey{x, y, z}
-	f := fs.furnaces[key]
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(x>>4), int32(z>>4))
+	f := fs.furnaces[targetKey]
 	if f != nil {
-		delete(fs.furnaces, key)
+		delete(fs.furnaces, targetKey)
 		fs.entriesGen++
 	}
 	fs.mu.Unlock()
@@ -512,7 +685,7 @@ func (s *Server) DropFurnaceContents(x, y, z int) {
 		}
 		s.playersMu.RUnlock()
 		for _, sess := range sessions {
-			if cid, key, ok := openFurnaceForSession(sess); ok && key == (furnaceKey{x, y, z}) {
+			if cid, key, ok := openFurnaceForSession(sess); ok && key == targetKey {
 				_ = s.CloseContainer(sess, cid, true)
 			}
 		}
@@ -521,29 +694,36 @@ func (s *Server) DropFurnaceContents(x, y, z int) {
 	if f != nil {
 		for _, st := range f.Items {
 			if !st.IsEmpty() {
-				s.SpawnItemEntity(float64(x)+0.5, float64(y)+0.25, float64(z)+0.5, st)
+				_, _ = s.SpawnItemEntityInDimension(normDim, float64(x)+0.5, float64(y)+0.25, float64(z)+0.5, st)
 			}
 		}
 		if totalXP := calculateFurnaceRecipesXP(f.RecipesUsed); totalXP > 0 {
-			s.SpawnExperienceOrbs(float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, int32(totalXP))
+			s.SpawnExperienceOrbsInDimension(normDim, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, int32(totalXP))
 		}
-		s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+		s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 	}
-	cache := s.furnaceOverworldCache(fs)
-	s.updateHopperComparatorsAndBroadcastWithCache(world.DimensionOverworld, cache, x, y, z, nil)
+	cache := s.furnaceDimCache(fs, normDim)
+	s.updateHopperComparatorsAndBroadcastWithCache(normDim, cache, x, y, z, nil)
 }
 
-// AwardFurnaceExperience computes the total stored XP from a furnace's
-// RecipesUsed map, clears the map, and spawns experience orbs at the furnace
-// (matching AbstractFurnaceBlockEntity.getRecipesToAwardAndPopExperience).
+// AwardFurnaceExperience computes the total stored XP from an Overworld
+// furnace's RecipesUsed map, clears the map, and spawns experience orbs at the
+// furnace (matching AbstractFurnaceBlockEntity.getRecipesToAwardAndPopExperience).
 func (s *Server) AwardFurnaceExperience(x, y, z int) int {
+	return s.AwardFurnaceExperienceInDim(world.DimensionOverworld, x, y, z)
+}
+
+// AwardFurnaceExperienceInDim computes the total stored XP from the furnace at
+// (x, y, z) in dim, clears its RecipesUsed map, and spawns experience orbs in dim.
+func (s *Server) AwardFurnaceExperienceInDim(dim string, x, y, z int) int {
 	if s == nil {
 		return 0
 	}
+	normDim := normalizeFurnaceDim(dim)
 	fs := s.furnaceState()
 	fs.mu.Lock()
-	s.ensureChunkFurnacesLoadedLocked(fs, int32(x>>4), int32(z>>4))
-	f := fs.furnaces[furnaceKey{x, y, z}]
+	s.ensureChunkFurnacesLoadedLockedInDim(fs, normDim, int32(x>>4), int32(z>>4))
+	f := fs.furnaces[furnaceKey{dim: normDim, x: x, y: y, z: z}]
 	if f == nil || len(f.RecipesUsed) == 0 {
 		fs.mu.Unlock()
 		return 0
@@ -554,8 +734,8 @@ func (s *Server) AwardFurnaceExperience(x, y, z int) int {
 
 	totalXP := calculateFurnaceRecipesXP(used)
 	if totalXP > 0 {
-		s.SpawnExperienceOrbs(float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, int32(totalXP))
+		s.SpawnExperienceOrbsInDimension(normDim, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, int32(totalXP))
 	}
-	s.persistChunkFurnaces(int32(x>>4), int32(z>>4))
+	s.persistChunkFurnacesInDim(normDim, int32(x>>4), int32(z>>4))
 	return totalXP
 }

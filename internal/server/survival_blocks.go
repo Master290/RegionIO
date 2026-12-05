@@ -276,7 +276,7 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 		shulkerDropData = s.TakeShulkerBoxDropData(dim, x, y, z)
 	}
 	if IsFurnaceBlock(prevState) {
-		s.DropFurnaceContents(x, y, z)
+		s.DropFurnaceContentsInDim(dim, x, y, z)
 	}
 	if IsBrewingStandBlock(prevState) {
 		s.DropBrewingStandContentsInDim(dim, x, y, z)

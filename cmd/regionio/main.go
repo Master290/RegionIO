@@ -72,6 +72,7 @@ func main() {
 		log.Error("server stopped", "err", err)
 	}
 	saveStop()
+	srv.StopSpawning()
 	<-autosaveDone
 	if err := srv.SaveAll(); err != nil {
 		log.Error("saving world", "err", err)

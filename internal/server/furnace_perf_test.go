@@ -167,7 +167,7 @@ func BenchmarkTickFurnacesLitToggle(b *testing.B) {
 				fs.mu.Lock()
 				if i&1 == 0 {
 					for _, p := range positions {
-						f := fs.furnaces[furnaceKey{p[0], p[1], p[2]}]
+						f := fs.furnaces[furnaceKey{dim: world.DimensionOverworld, x: p[0], y: p[1], z: p[2]}]
 						f.LitTimeRemaining = 0
 						f.LitTotalTime = 0
 						f.CookingTimer = 0
@@ -177,7 +177,7 @@ func BenchmarkTickFurnacesLitToggle(b *testing.B) {
 					}
 				} else {
 					for _, p := range positions {
-						f := fs.furnaces[furnaceKey{p[0], p[1], p[2]}]
+						f := fs.furnaces[furnaceKey{dim: world.DimensionOverworld, x: p[0], y: p[1], z: p[2]}]
 						f.LitTimeRemaining = 1
 						f.Items[world.FurnaceSlotFuel] = world.ItemStack{}
 					}

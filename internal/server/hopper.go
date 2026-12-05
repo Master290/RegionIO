@@ -1194,7 +1194,7 @@ func (s *Server) TickHoppers() int {
 		_ = s.SaveChunkStorageContainers(ck.dim, ck.cx, ck.cz)
 	}
 	for _, ck := range ctx.dirtyFurnaceChunks {
-		s.persistChunkFurnaces(ck[0], ck[1])
+		s.persistChunkFurnacesInDim(ck.dim, ck.cx, ck.cz)
 	}
 
 	return movedCount
