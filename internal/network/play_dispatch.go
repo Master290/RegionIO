@@ -734,11 +734,21 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 	case protocol.PlayConfigurationAcknowledged:
 		return h.handleConfigurationAcknowledged()
 
+	case protocol.PlayDebugSubscriptionRequestSB:
+		return h.handleDebugSubscriptionRequest(pkt)
+
+	case protocol.PlayCustomClickActionSB:
+		return h.handleCustomClickAction(pkt)
+
+	case protocol.PlaySetTestBlockSB:
+		return h.handleSetTestBlock(pkt)
+
+	case protocol.PlayTestInstanceBlockActionSB:
+		return h.handleTestInstanceBlockAction(pkt)
+
 	case protocol.PlayClientTickEnd,
 		protocol.PlayPongSB,
-		protocol.PlayCustomPayload, protocol.PlayDebugSubscriptionRequestSB,
-		protocol.PlayCustomClickActionSB,
-		protocol.PlaySetTestBlockSB, protocol.PlayTestInstanceBlockActionSB:
+		protocol.PlayCustomPayload:
 		return nil
 
 	default:
@@ -1395,4 +1405,62 @@ func (h *handler) handleJigsawGenerate(pkt protocol.Packet) error {
 		_, _ = cache.JigsawBlockEntityAt(req.X, req.Y, req.Z)
 	}
 	return nil
+}
+
+// RegisterCustomClickActionCommandRunner wires ExecuteCommand into srv so
+// authorized dialog click-action command callbacks execute the full command set.
+func RegisterCustomClickActionCommandRunner(srv *server.Server) {
+	if srv == nil {
+		return
+	}
+	srv.SetCustomClickActionCommandRunner(func(session *server.PlayerSession, cmd string) string {
+		return ExecuteCommand(srv, session, cmd)
+	})
+}
+
+func (h *handler) handleCustomClickAction(pkt protocol.Packet) error {
+	req, err := server.DecodeCustomClickActionPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if h.srv == nil || h.session == nil {
+		return nil
+	}
+	RegisterCustomClickActionCommandRunner(h.srv)
+	return h.srv.HandleCustomClickAction(h.session, req)
+}
+
+func (h *handler) handleSetTestBlock(pkt protocol.Packet) error {
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	req, err := server.DecodeSetTestBlockPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	dim := world.NormalizeDimension(h.session.Dimension())
+	_, _ = h.srv.UpdateTestBlock(h.session, dim, req.X, req.Y, req.Z, req.Mode, req.Message)
+	return nil
+}
+
+func (h *handler) handleTestInstanceBlockAction(pkt protocol.Packet) error {
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	req, err := server.DecodeTestInstanceBlockActionPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	return h.srv.HandleTestInstanceBlockAction(h.session, req)
+}
+
+func (h *handler) handleDebugSubscriptionRequest(pkt protocol.Packet) error {
+	ids, err := server.DecodeDebugSubscriptionRequestPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if h.srv == nil || h.session == nil {
+		return nil
+	}
+	return h.srv.HandleDebugSubscriptionRequest(h.session, ids)
 }

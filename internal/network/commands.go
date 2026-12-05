@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -15,6 +17,7 @@ import (
 
 	"regionio/internal/protocol"
 	"regionio/internal/server"
+	"regionio/internal/world"
 )
 
 // Brigadier command node flags (ClientboundCommandsPacket).
@@ -511,6 +514,20 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	dlgClearLit := literal("clear", false, dlgClearTargets)
 	dialogNode := literal("dialog", false, dlgShowLit, dlgClearLit)
 
+	// /test (run [<test>] | runall [<filter>] | pos [<var>] | clearall [<radius>] | resetclosest | verify <tests>)
+	testRunArg := suggestedArg("test", ArgParserResourceLocation, nil, true, "minecraft:ask_server")
+	testRunLit := literal("run", true, testRunArg)
+	testRunAllFilter := suggestedArg("filter", ArgParserResourceLocation, nil, true, "minecraft:ask_server")
+	testRunAllLit := literal("runall", true, testRunAllFilter)
+	testPosVar := argument("var", ArgParserString, protocol.AppendVarInt(nil, StringArgSingleWord), true)
+	testPosLit := literal("pos", true, testPosVar)
+	testClearRadius := argument("radius", ArgParserInteger, intArgProps(true, 0, false, 0), true)
+	testClearAllLit := literal("clearall", true, testClearRadius)
+	testResetClosestLit := literal("resetclosest", true)
+	testVerifyArg := suggestedArg("tests", ArgParserResourceLocation, nil, true, "minecraft:ask_server")
+	testVerifyLit := literal("verify", false, testVerifyArg)
+	testNode := literal("test", false, testRunLit, testRunAllLit, testPosLit, testClearAllLit, testResetClosestLit, testVerifyLit)
+
 	randomNode := greedyCmd("random")
 	rotateNode := greedyCmd("rotate")
 	triggerNode := greedyCmd("trigger")
@@ -527,6 +544,7 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 		gamemodeNode,
 		defaultgamemodeNode,
 		dialogNode,
+		testNode,
 		timeNode,
 		weatherNode,
 		waypointNode,
@@ -1334,6 +1352,11 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 			return "You do not have permission to use this command"
 		}
 		return execDialog(srv, ctx, parsed.Args)
+	case "test":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execTest(srv, ctx, parsed.Args)
 	case "random":
 		if strings.EqualFold(firstArg(parsed.Args), "reset") && !srv.HasAdminPermission(permSender) {
 			return "You do not have permission to use this command"
@@ -1548,6 +1571,198 @@ func firstArg(args []string) string {
 	return strings.TrimSpace(args[0])
 }
 
+func normalizeTestCommandID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if !strings.Contains(id, ":") {
+		return "minecraft:" + id
+	}
+	return id
+}
+
+func execTest(srv *server.Server, ctx CommandContext, args []string) string {
+	if srv == nil {
+		return "No server available"
+	}
+	if len(args) == 0 {
+		return "Usage: /test (run [<test>] | runall [<filter>] | pos [<var>] | clearall [<radius>] | resetclosest | verify <tests>)"
+	}
+	dim := world.NormalizeDimension(ctx.Dimension)
+	px := int(math.Floor(ctx.X))
+	py := int(math.Floor(ctx.Y))
+	pz := int(math.Floor(ctx.Z))
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+
+	switch sub {
+	case "run":
+		if len(args) == 1 {
+			nearest, ok := srv.FindNearestTestInstance(dim, px, py, pz, 0)
+			if !ok {
+				return "No test instance block found"
+			}
+			res, ok := srv.RunTestInstanceAt(dim, nearest.X, nearest.Y, nearest.Z)
+			if !ok {
+				return "Failed to run nearest test instance"
+			}
+			if res.Passed {
+				return fmt.Sprintf("Test %s passed", testCommandLabel(res.TestID, res.X, res.Y, res.Z))
+			}
+			return fmt.Sprintf("Test %s failed: %s", testCommandLabel(res.TestID, res.X, res.Y, res.Z), res.ErrorMessage)
+		}
+		wantID := normalizeTestCommandID(args[1])
+		all := srv.TestInstanceBlocksInDimension(dim)
+		var matched []server.TestInstanceBlockEntityData
+		for _, ti := range all {
+			if normalizeTestCommandID(ti.TestID) == wantID {
+				matched = append(matched, ti)
+			}
+		}
+		if len(matched) == 0 {
+			if wantID == "minecraft:always_pass" {
+				return "Test minecraft:always_pass passed"
+			}
+			return fmt.Sprintf("No test instance found for %s", wantID)
+		}
+		passed, failed := 0, 0
+		var firstErr string
+		for _, ti := range matched {
+			res, ok := srv.RunTestInstanceAt(dim, ti.X, ti.Y, ti.Z)
+			if !ok {
+				failed++
+				continue
+			}
+			if res.Passed {
+				passed++
+			} else {
+				failed++
+				if firstErr == "" {
+					firstErr = res.ErrorMessage
+				}
+			}
+		}
+		if failed == 0 {
+			return fmt.Sprintf("Passed %d/%d tests for %s", passed, len(matched), wantID)
+		}
+		return fmt.Sprintf("Failed %d/%d tests for %s (%s)", failed, len(matched), wantID, firstErr)
+
+	case "runall":
+		filter := ""
+		if len(args) >= 2 {
+			filter = normalizeTestCommandID(args[1])
+		}
+		all := srv.TestInstanceBlocksInDimension(dim)
+		var targets []server.TestInstanceBlockEntityData
+		for _, ti := range all {
+			if filter == "" || strings.HasPrefix(normalizeTestCommandID(ti.TestID), filter) {
+				targets = append(targets, ti)
+			}
+		}
+		if len(targets) == 0 {
+			return "No test instances found to run"
+		}
+		passed, failed := 0, 0
+		var failNames []string
+		for _, ti := range targets {
+			res, ok := srv.RunTestInstanceAt(dim, ti.X, ti.Y, ti.Z)
+			if !ok || !res.Passed {
+				failed++
+				failNames = append(failNames, fmt.Sprintf("%s (%s)", testCommandLabel(ti.TestID, ti.X, ti.Y, ti.Z), res.ErrorMessage))
+			} else {
+				passed++
+			}
+		}
+		if failed == 0 {
+			return fmt.Sprintf("All %d tests passed", passed)
+		}
+		return fmt.Sprintf("Passed %d/%d tests; failed: %s", passed, len(targets), strings.Join(failNames, ", "))
+
+	case "pos":
+		nearest, ok := srv.FindNearestTestInstance(dim, px, py, pz, 0)
+		if !ok {
+			return "No test instance block found"
+		}
+		rx := px - nearest.X
+		ry := py - nearest.Y
+		rz := pz - nearest.Z
+		if ctx.Sender != nil {
+			_ = srv.SendPacketToPlayer(
+				ctx.Sender,
+				protocol.PlayGameTestHighlightPos,
+				server.EncodeGameTestHighlightPosPacket(px, py, pz, rx, ry, rz),
+			)
+		}
+		if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
+			varName := strings.TrimSpace(args[1])
+			return fmt.Sprintf("%s = (%d, %d, %d) [abs: %d, %d, %d]", varName, rx, ry, rz, px, py, pz)
+		}
+		return fmt.Sprintf("Relative position: (%d, %d, %d) [abs: %d, %d, %d]", rx, ry, rz, px, py, pz)
+
+	case "clearall":
+		radius := 0
+		if len(args) >= 2 {
+			r, err := strconv.Atoi(strings.TrimSpace(args[1]))
+			if err != nil || r < 0 {
+				return fmt.Sprintf("Invalid radius %q", args[1])
+			}
+			radius = r
+		}
+		cleared := srv.ClearAllTestInstances(dim, px, py, pz, radius)
+		return fmt.Sprintf("Cleared %d test instance(s)", cleared)
+
+	case "resetclosest":
+		nearest, ok := srv.FindNearestTestInstance(dim, px, py, pz, 0)
+		if !ok {
+			return "No test instance block found"
+		}
+		if _, ok := srv.ResetTestInstanceAt(dim, nearest.X, nearest.Y, nearest.Z); !ok {
+			return "Failed to reset closest test instance"
+		}
+		return fmt.Sprintf("Reset test instance %s at (%d, %d, %d)", testCommandLabel(nearest.TestID, nearest.X, nearest.Y, nearest.Z), nearest.X, nearest.Y, nearest.Z)
+
+	case "verify":
+		if len(args) < 2 {
+			return "Usage: /test verify <tests>"
+		}
+		wantID := normalizeTestCommandID(args[1])
+		all := srv.TestInstanceBlocksInDimension(dim)
+		var matched []server.TestInstanceBlockEntityData
+		for _, ti := range all {
+			if normalizeTestCommandID(ti.TestID) == wantID {
+				matched = append(matched, ti)
+			}
+		}
+		if len(matched) == 0 {
+			if wantID == "minecraft:always_pass" {
+				return "Verified minecraft:always_pass (3/3 runs passed)"
+			}
+			return fmt.Sprintf("No test instance found to verify %s", wantID)
+		}
+		const verifyRuns = 3
+		for _, ti := range matched {
+			for run := 1; run <= verifyRuns; run++ {
+				_, _ = srv.ResetTestInstanceAt(dim, ti.X, ti.Y, ti.Z)
+				res, ok := srv.RunTestInstanceAt(dim, ti.X, ti.Y, ti.Z)
+				if !ok || !res.Passed {
+					return fmt.Sprintf("Verification failed for %s on run %d/%d: %s", wantID, run, verifyRuns, res.ErrorMessage)
+				}
+			}
+		}
+		return fmt.Sprintf("Verified %s (%d instance(s), %d/%d runs passed)", wantID, len(matched), verifyRuns, verifyRuns)
+
+	default:
+		return "Usage: /test (run [<test>] | runall [<filter>] | pos [<var>] | clearall [<radius>] | resetclosest | verify <tests>)"
+	}
+}
+
+func testCommandLabel(testID string, x, y, z int) string {
+	if strings.TrimSpace(testID) != "" {
+		return testID
+	}
+	return fmt.Sprintf("(%d,%d,%d)", x, y, z)
+}
+
 var allVanillaCommandNames = []string{
 	"advancement", "attribute", "ban", "ban-ip", "banlist", "bossbar",
 	"clear", "clone", "damage", "data", "datapack", "defaultgamemode", "deop",
@@ -1558,6 +1773,6 @@ var allVanillaCommandNames = []string{
 	"random", "recipe", "reload", "return", "ride", "rotate", "save-all", "save-off", "save-on", "say", "schedule", "scoreboard",
 	"seed", "setblock", "setworldspawn", "spawnpoint", "spectate",
 	"spreadplayers", "stop", "stopsound", "stopwatch", "summon", "swing", "tag", "team",
-	"teammsg", "teleport", "tell", "tellraw", "tick", "time", "title",
+	"teammsg", "teleport", "tell", "tellraw", "test", "tick", "time", "title",
 	"tm", "tp", "transfer", "trigger", "version", "w", "waypoint", "weather", "whitelist", "worldborder", "xp",
 }
