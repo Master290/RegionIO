@@ -1140,11 +1140,20 @@ func (s *Server) stepWanderAI3D(
 	}
 
 	mem.stateTicks--
-	nx, ny, nz, yaw, moved := s.moveMobToward3D(
+	diff := DifficultyNormal
+	if s != nil {
+		diff = s.Difficulty()
+	}
+	wanderOpts := MobPathOptionsForMob(mobType, diff)
+	if wanderOpts.AvoidWater {
+		// Vanilla WaterAvoidingRandomStrollGoal: casual land wandering never steps into water.
+		wanderOpts.CanSwim = false
+	}
+	nx, ny, nz, yaw, moved := s.moveMobToward3DWithOpts(
 		dim, mobType, chunks, mem,
 		curX, curY, curZ,
 		mem.goalX, int(mem.goalY), mem.goalZ,
-		speed, 0.1,
+		speed, 0.1, wanderOpts,
 	)
 	if moved {
 		nextX, nextY, nextZ, nextYaw = nx, ny, nz, yaw

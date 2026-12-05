@@ -1123,6 +1123,29 @@ func (s *Server) moveMobToward3D(
 	speed float64,
 	stopDist float64,
 ) (nextX, nextY, nextZ float64, nextYaw float32, moved bool) {
+	diff := DifficultyNormal
+	if s != nil {
+		diff = s.Difficulty()
+	}
+	opts := MobPathOptionsForMob(mobType, diff)
+	return s.moveMobToward3DWithOpts(dim, mobType, chunks, mem, curX, curY, curZ, targetX, targetY, targetZ, speed, stopDist, opts)
+}
+
+func (s *Server) moveMobToward3DWithOpts(
+	dim string,
+	mobType string,
+	chunks *world.Cache,
+	mem *mobMemory,
+	curX float64,
+	curY int,
+	curZ float64,
+	targetX float64,
+	targetY int,
+	targetZ float64,
+	speed float64,
+	stopDist float64,
+	opts MobPathOptions,
+) (nextX, nextY, nextZ float64, nextYaw float32, moved bool) {
 	nextX = curX
 	nextY = float64(curY)
 	nextZ = curZ
@@ -1137,11 +1160,6 @@ func (s *Server) moveMobToward3D(
 		return nextX, nextY, nextZ, nextYaw, false
 	}
 
-	diff := DifficultyNormal
-	if s != nil {
-		diff = s.Difficulty()
-	}
-	opts := MobPathOptionsForMob(mobType, diff)
 	// Preserve loaded-chunk-only discipline whenever the mob's own chunk is loaded.
 	if chunks != nil && !chunks.IsChunkLoaded(int32(int(math.Floor(curX))>>4), int32(int(math.Floor(curZ))>>4)) {
 		opts.RequireLoadedChunks = false

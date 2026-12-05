@@ -112,7 +112,7 @@ func TestIntegrationTwoPlayersShareBlockAndChatUpdates(t *testing.T) {
 		t.Fatalf("shared block state = %d, want air", got)
 	}
 	assertPacketIDs(t, raw1.take(t), protocol.PlayBlockUpdate, protocol.PlayLightUpdate, protocol.PlayBlockChangedAck)
-	assertPacketIDs(t, raw2.take(t), protocol.PlayBlockUpdate, protocol.PlayLightUpdate)
+	assertPacketIDs(t, raw2.take(t), protocol.PlayBlockUpdate, protocol.PlayLightUpdate, protocol.PlayLevelEvent)
 
 	chat := protocol.NewWriter(16).String("hello")
 	if err := h1.handleChat(protocol.Packet{ID: protocol.PlayChatMessage, Data: chat.Bytes()}); err != nil {

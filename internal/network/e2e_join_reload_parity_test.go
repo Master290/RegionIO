@@ -558,11 +558,13 @@ func TestIssue43E2EPlayerJoinAndWorldReloadParity(t *testing.T) {
 		t.Fatalf("send PlayUseItemOn: %v", err)
 	}
 
-	// Drain packets until PlayBlockChangedAck (77) arrives, and verify PlayChunkCacheCenter(1, -1) was sent only ONCE.
+	// Drain packets until both PlayBlockChangedAck (77) and PlayChunkCacheCenter(1, -1) arrive
+	// (PlayChunkCacheCenter is emitted asynchronously by the chunk streamer goroutine),
+	// and verify PlayChunkCacheCenter(1, -1) was sent only ONCE.
 	center1Neg1Count := 0
 	gotBlockAck := false
 	deadline := time.Now().Add(5 * time.Second)
-	for !gotBlockAck && time.Now().Before(deadline) {
+	for !(gotBlockAck && center1Neg1Count >= 1) && time.Now().Before(deadline) {
 		pkt, err := client1.ReadPacket()
 		if err != nil {
 			t.Fatalf("read packet after move/place: %v", err)
@@ -584,6 +586,16 @@ func TestIssue43E2EPlayerJoinAndWorldReloadParity(t *testing.T) {
 				t.Fatalf("PlayBlockChangedAck = (%d, %v), want 77", seq, err)
 			}
 			gotBlockAck = true
+		}
+	}
+	for _, pkt := range drainPlayPackets(t, client1, 80*time.Millisecond) {
+		if pkt.ID == protocol.PlayChunkCacheCenter {
+			r := pkt.Body()
+			cx, _ := r.VarInt()
+			cz, _ := r.VarInt()
+			if cx == 1 && cz == -1 {
+				center1Neg1Count++
+			}
 		}
 	}
 	if !gotBlockAck {

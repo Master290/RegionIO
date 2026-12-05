@@ -259,6 +259,7 @@ func (s *Server) TickMobsInCauldrons() {
 				mm.hazardHurtCooldown = MobHazardHurtCooldownTicks
 			}
 			tr.mu.Unlock()
+			continue
 		}
 		s.StepMobEnvironmentalHazards(mob.ID)
 	}
@@ -1112,9 +1113,10 @@ func (s *Server) stepMobHazardsAndDrowning(entityID int32, checkOutOfWater bool)
 		if fireImmune {
 			s.SetEntityFireTicks(entityID, 0)
 		} else {
-			shouldBurn := !inLava && ft%20 == 0
-			s.SetEntityFireTicks(entityID, ft-1)
-			if shouldBurn && s.FireDamage() {
+			nextFT := ft - 1
+			s.SetEntityFireTicks(entityID, nextFT)
+			shouldBurn := !inLava && nextFT > 0 && nextFT%20 == 0
+			if shouldBurn && canTakeHazard && s.FireDamage() {
 				dealt, k := s.DamageMobWithSource(entityID, 1.0, "on_fire", 0)
 				hazardDmg += dealt
 				if k {
