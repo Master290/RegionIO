@@ -104,10 +104,11 @@ func (w WeatherState) Kind() WeatherKind {
 // not the other). Boolean pause flags are inverted so a zero-initialized Server
 // defaults to doDaylightCycle=true and doWeatherCycle=true.
 type worldClock struct {
-	gameTime       atomic.Int64
-	dayTime        atomic.Int64
-	daylightPaused atomic.Bool
-	weatherPaused  atomic.Bool
+	gameTime              atomic.Int64
+	dayTime               atomic.Int64
+	daylightPaused        atomic.Bool
+	weatherPaused         atomic.Bool
+	daylightProviderBound atomic.Bool
 
 	mu            sync.Mutex
 	weatherInit   bool
@@ -133,6 +134,12 @@ var (
 			return &s
 		},
 	}
+	clockChunkCoordsPool = sync.Pool{
+		New: func() any {
+			s := make([][2]int32, 0, 64)
+			return &s
+		},
+	}
 )
 
 // WorldTime returns the current game time and time of day.
@@ -144,6 +151,8 @@ func (s *Server) WorldTime() (gameTime, dayTime int64) {
 func (s *Server) SetWorldTime(gameTime, dayTime int64) {
 	s.clock.gameTime.Store(gameTime)
 	s.clock.dayTime.Store(dayTime)
+	s.syncTimeToOverworldCache(dayTime)
+	s.UpdateLoadedDaylightDetectors()
 	s.RunDueScheduledFunctions()
 }
 
@@ -161,6 +170,10 @@ func (s *Server) AdvanceWorldTicks(ticks int64) (gameTime, dayTime int64) {
 		dayTime = s.clock.dayTime.Add(ticks)
 	} else {
 		dayTime = s.clock.dayTime.Load()
+	}
+	s.syncTimeToOverworldCache(dayTime)
+	if gameTime%timeSyncTicks == 0 || ticks >= timeSyncTicks {
+		s.UpdateLoadedDaylightDetectors()
 	}
 	s.RunDueScheduledFunctions()
 	return gameTime, dayTime
@@ -223,15 +236,54 @@ func (s *Server) SkyDarkening() byte {
 	return 0
 }
 
-// advanceWorldTime moves the clock on by one tick, ticks active furnaces, and
-// returns the new values. When doDaylightCycle is false, gameTime still
-// increments while dayTime stays fixed.
+// syncTimeToOverworldCache mirrors the current dayTime and night flag onto the
+// Overworld chunk cache (for eyeblossom and turtle_egg random ticks) and binds
+// the daylight context provider once for interactive daylight detector toggles.
+func (s *Server) syncTimeToOverworldCache(dayTime int64) {
+	if s == nil || s.chunks == nil {
+		return
+	}
+	s.chunks.SetDayTime(dayTime)
+	tod := dayTime % TicksPerDay
+	if tod < 0 {
+		tod += TicksPerDay
+	}
+	s.chunks.SetDayTimeIsNight(tod >= NightStartTicks && tod < NightEndTicks)
+	if s.clock.daylightProviderBound.CompareAndSwap(false, true) {
+		s.chunks.SetDaylightContextProvider(func() (int64, bool, bool) {
+			return s.TimeOfDay(), s.IsRaining(), s.IsThundering()
+		})
+	}
+}
+
+// UpdateLoadedDaylightDetectors recalculates all loaded Overworld
+// minecraft:daylight_detector blocks for the current world time and weather
+// and broadcasts any resulting state/redstone updates.
+func (s *Server) UpdateLoadedDaylightDetectors() world.BlockUpdateResult {
+	if s == nil || s.chunks == nil {
+		return world.BlockUpdateResult{}
+	}
+	res := s.chunks.UpdateLoadedDaylightDetectors(s.TimeOfDay(), s.IsRaining(), s.IsThundering())
+	if len(res.Changes) > 0 || len(res.LightChanged) > 0 {
+		s.ApplyBlockUpdateResult(world.DimensionOverworld, res)
+	}
+	return res
+}
+
+// advanceWorldTime moves the clock on by one tick, syncs day/night state onto
+// the Overworld cache, refreshes loaded daylight detectors every 20 ticks,
+// ticks active furnaces, and returns the new values. When doDaylightCycle is
+// false, gameTime still increments while dayTime stays fixed.
 func (s *Server) advanceWorldTime() (gameTime, dayTime int64) {
 	gameTime = s.clock.gameTime.Add(1)
 	if s.DaylightCycle() {
 		dayTime = s.clock.dayTime.Add(1)
 	} else {
 		dayTime = s.clock.dayTime.Load()
+	}
+	s.syncTimeToOverworldCache(dayTime)
+	if gameTime%timeSyncTicks == 0 {
+		s.UpdateLoadedDaylightDetectors()
 	}
 	s.TickFurnaces()
 	s.RunDueScheduledFunctions()
@@ -363,14 +415,57 @@ func (s *Server) SetWeather(kind WeatherKind, durationTicks int64) {
 	thundering := s.clock.raining && s.clock.thundering
 	s.clock.mu.Unlock()
 
+	s.syncWeatherToOverworldCache(raining)
 	s.broadcastWeatherEvents(raining, thundering, true, true)
+	s.UpdateLoadedDaylightDetectors()
+}
+
+func (s *Server) syncWeatherToOverworldCache(raining bool) {
+	if s == nil || s.chunks == nil {
+		return
+	}
+	s.chunks.SetRaining(raining)
+}
+
+func (s *Server) tickOverworldPrecipitation(rng *rand.Rand) {
+	if s == nil || s.chunks == nil {
+		return
+	}
+	cache := s.chunks
+	coordsPtr := clockChunkCoordsPool.Get().(*[][2]int32)
+	coords := cache.AppendLoadedChunkCoords((*coordsPtr)[:0])
+	if len(coords) == 0 {
+		*coordsPtr = coords[:0]
+		clockChunkCoordsPool.Put(coordsPtr)
+		return
+	}
+	if rng == nil {
+		rng = rand.New(rand.NewSource(s.clock.gameTime.Load() ^ 0x5DEECE66D))
+	}
+	biomeAt := cache.BiomeNameAt
+	for _, cc := range coords {
+		res := cache.TickChunkWeatherPrecipitation(cc[0], cc[1], biomeAt, rng)
+		if len(res.Changes) > 0 || len(res.LightChanged) > 0 {
+			s.ApplyBlockUpdateResult(world.DimensionOverworld, res)
+		}
+		s.TickChunkCauldronsPrecipitation(world.DimensionOverworld, cc[0], cc[1], biomeAt, rng, false)
+	}
+	*coordsPtr = coords[:0]
+	clockChunkCoordsPool.Put(coordsPtr)
 }
 
 // TickWeather advances the vanilla rain and thunder timers by one game tick
-// when doWeatherCycle is enabled, broadcasting Game Event packets whenever the
-// rain or thunder state flips.
+// when doWeatherCycle is enabled, syncs raining state to the Overworld cache,
+// broadcasts Game Event packets whenever the rain or thunder state flips, and
+// ticks snow accumulation, water freezing, and cauldron precipitation while
+// raining/thundering.
 func (s *Server) TickWeather(rng *rand.Rand) {
 	if !s.WeatherCycle() {
+		raining := s.IsRaining()
+		s.syncWeatherToOverworldCache(raining)
+		if raining {
+			s.tickOverworldPrecipitation(rng)
+		}
 		return
 	}
 
@@ -419,10 +514,16 @@ func (s *Server) TickWeather(rng *rand.Rand) {
 	nowThundering := s.clock.raining && s.clock.thundering
 	s.clock.mu.Unlock()
 
+	s.syncWeatherToOverworldCache(nowRaining)
+
 	rainChanged := nowRaining != prevRaining
 	thunderChanged := nowThundering != prevThundering
 	if rainChanged || thunderChanged {
 		s.broadcastWeatherEvents(nowRaining, nowThundering, rainChanged, thunderChanged)
+		s.UpdateLoadedDaylightDetectors()
+	}
+	if nowRaining {
+		s.tickOverworldPrecipitation(rng)
 	}
 }
 

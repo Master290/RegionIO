@@ -459,7 +459,8 @@ func refIsRandomTickableBlock(state uint16) bool {
 		"minecraft:mangrove_propagule",
 		"minecraft:budding_amethyst",
 		"minecraft:turtle_egg",
-		"minecraft:snow", "minecraft:ice", "minecraft:frosted_ice":
+		"minecraft:snow", "minecraft:ice", "minecraft:frosted_ice",
+		"minecraft:lava":
 		return true
 	case "minecraft:pitcher_crop":
 		age, err := strconv.Atoi(info.Properties["age"])

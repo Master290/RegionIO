@@ -305,16 +305,37 @@ func (s *Server) DetonateExplosion(opts ExplosionOptions) ExplosionResult {
 		tileDrops := s.DoTileDrops()
 		tntExplodes := s.TNTExplodes()
 
-		var allChanges []world.BlockChange
+		var directChanges []world.BlockChange
 		var allLight []world.ChunkPos
+		var cascadedRes world.BlockUpdateResult
 		seenLight := make(map[world.ChunkPos]bool)
-		appendUpdate := func(upd world.BlockUpdateResult) {
-			allChanges = append(allChanges, upd.Changes...)
+		recordUpdate := func(primaryPos world.BlockPos, primaryState uint16, upd world.BlockUpdateResult) {
+			for _, ch := range upd.Changes {
+				if ch.Pos == primaryPos || isMultiBlockPartnerChange(primaryPos, primaryState, ch.Pos, ch.OldState) {
+					directChanges = append(directChanges, ch)
+				} else {
+					cascadedRes.Changes = append(cascadedRes.Changes, ch)
+				}
+			}
 			for _, lc := range upd.LightChanged {
 				if !seenLight[lc] {
 					seenLight[lc] = true
 					allLight = append(allLight, lc)
 				}
+			}
+			if len(upd.Drops) > 0 {
+				cascadedRes.Drops = append(cascadedRes.Drops, upd.Drops...)
+				for _, d := range upd.Drops {
+					if !d.Stack.IsEmpty() {
+						result.DroppedItems = append(result.DroppedItems, d.Stack)
+					}
+				}
+			}
+			if len(upd.Landings) > 0 {
+				cascadedRes.Landings = append(cascadedRes.Landings, upd.Landings...)
+			}
+			if len(upd.EntityPushUps) > 0 {
+				cascadedRes.EntityPushUps = append(cascadedRes.EntityPushUps, upd.EntityPushUps...)
 			}
 		}
 
@@ -328,7 +349,7 @@ func (s *Server) DetonateExplosion(opts ExplosionOptions) ExplosionResult {
 			if world.IsTNTBlock(st) {
 				if ok, upd := cache.BreakBlockWithUpdates(pos.X, pos.Y, pos.Z); ok {
 					result.DestroyedBlocks = append(result.DestroyedBlocks, pos)
-					appendUpdate(upd)
+					recordUpdate(pos, st, upd)
 					if tntExplodes {
 						fuse := world.RollChainTNTFuseTicks(rng)
 						entID := s.SpawnPrimedTNTWithFuse(dim, float64(pos.X)+0.5, float64(pos.Y), float64(pos.Z)+0.5, fuse, opts.Activator)
@@ -340,23 +361,89 @@ func (s *Server) DetonateExplosion(opts ExplosionOptions) ExplosionResult {
 				continue
 			}
 
+			blockName := world.BlockName(st)
+			isShulker := IsShulkerBoxItemOrBlock(blockName)
+			var shulkerDropData *ShulkerBoxItemData
+			if isShulker {
+				shulkerDropData = s.TakeShulkerBoxDropData(dim, pos.X, pos.Y, pos.Z)
+			}
+
+			isBanner := IsBannerBlock(st)
+			var bannerDrop world.ItemStack
+			var bannerPatterns BannerPatternsComponent
+			var bannerCustomName *ChatComponent
+			var hasBannerDrop bool
+			if isBanner {
+				bannerDrop, bannerPatterns, bannerCustomName, hasBannerDrop = s.RemoveBannerWithMetaAt(dim, pos.X, pos.Y, pos.Z)
+				if col, ok := BannerColorFromBlockState(st); ok {
+					bannerDrop = world.NewNamedItemStack(BannerItemFromColor(col), 1)
+					hasBannerDrop = !bannerDrop.IsEmpty()
+				}
+			}
+
 			// Drop any stored container / block entity items before breaking the block.
-			containerDrops := s.collectAndClearBlockEntityDrops(dim, pos.X, pos.Y, pos.Z, st)
+			containerDrops, alreadySpawnedDrops, extraUpd := s.collectAndClearBlockEntityDropsDetailed(dim, pos.X, pos.Y, pos.Z, st)
+			for _, stack := range alreadySpawnedDrops {
+				if !stack.IsEmpty() {
+					result.DroppedItems = append(result.DroppedItems, stack)
+				}
+			}
 			for _, stack := range containerDrops {
 				if !stack.IsEmpty() {
 					result.DroppedItems = append(result.DroppedItems, stack)
 					s.SpawnItemEntityInDimension(dim, float64(pos.X)+0.5, float64(pos.Y)+0.5, float64(pos.Z)+0.5, stack)
 				}
 			}
+			if len(extraUpd.Changes) > 0 || len(extraUpd.LightChanged) > 0 || len(extraUpd.Drops) > 0 || len(extraUpd.Landings) > 0 || len(extraUpd.EntityPushUps) > 0 {
+				recordUpdate(pos, st, extraUpd)
+			}
 
 			// Roll block drop according to drop decay rules.
-			if tileDrops && !isUpperHalfOfDoubleBlock(st) && RollExplosionBlockDrop(st, opts.Radius, decayEnabled, rng) {
-				if dropStack, ok := world.BlockDropItem(st); ok && !dropStack.IsEmpty() {
-					result.DroppedItems = append(result.DroppedItems, dropStack)
-					s.SpawnItemEntityInDimension(dim, float64(pos.X)+0.5, float64(pos.Y)+0.5, float64(pos.Z)+0.5, dropStack)
+			if tileDrops && !isUpperHalfOfDoubleBlock(st) {
+				switch {
+				case isShulker:
+					// Shulker boxes always survive explosions and preserve their contents!
+					shDrop := world.NewNamedItemStack(blockName, 1)
+					if !shDrop.IsEmpty() {
+						result.DroppedItems = append(result.DroppedItems, shDrop)
+						dropID, _ := s.SpawnItemEntityInDimension(dim, float64(pos.X)+0.5, float64(pos.Y)+0.5, float64(pos.Z)+0.5, shDrop)
+						if dropID > 0 && shulkerDropData != nil && !shulkerDropData.IsEmpty() {
+							s.AssociateDroppedShulkerBoxEntity(dropID, shulkerDropData)
+							if shulkerDropData.CustomName != "" {
+								ft := s.fishingTracker()
+								ft.mu.Lock()
+								ft.droppedMeta[dropID] = ItemMeta{CustomName: shulkerDropData.CustomName}
+								ft.mu.Unlock()
+							}
+						}
+					}
+				case isBanner:
+					if hasBannerDrop && !bannerDrop.IsEmpty() && RollExplosionBlockDrop(st, opts.Radius, decayEnabled, rng) {
+						result.DroppedItems = append(result.DroppedItems, bannerDrop)
+						dropID, _ := s.SpawnItemEntityInDimension(dim, float64(pos.X)+0.5, float64(pos.Y)+0.5, float64(pos.Z)+0.5, bannerDrop)
+						if dropID > 0 {
+							s.AssociateDroppedBannerEntity(dropID, bannerPatterns, bannerCustomName)
+							if bannerCustomName != nil && bannerCustomName.PlainText() != "" {
+								ft := s.fishingTracker()
+								ft.mu.Lock()
+								ft.droppedMeta[dropID] = ItemMeta{CustomName: bannerCustomName.PlainText()}
+								ft.mu.Unlock()
+							}
+						}
+					}
+				case blockName == "minecraft:decorated_pot":
+					// Decorated pot already shattered into sherds/bricks + stored item above.
+				default:
+					if RollExplosionBlockDrop(st, opts.Radius, decayEnabled, rng) {
+						if dropStack, ok := world.BlockDropItem(st); ok && !dropStack.IsEmpty() {
+							result.DroppedItems = append(result.DroppedItems, dropStack)
+							s.SpawnItemEntityInDimension(dim, float64(pos.X)+0.5, float64(pos.Y)+0.5, float64(pos.Z)+0.5, dropStack)
+						}
+					}
 				}
 			}
 
+			s.OnSculkBlockBroken(dim, pos.X, pos.Y, pos.Z, st)
 			s.OnWorkstationBlockBroken(dim, pos.X, pos.Y, pos.Z)
 			if world.IsLodestoneBlock(st) {
 				s.OnLodestoneBlockBroken(dim, pos.X, pos.Y, pos.Z)
@@ -366,7 +453,7 @@ func (s *Server) DetonateExplosion(opts ExplosionOptions) ExplosionResult {
 			}
 			if ok, upd := cache.BreakBlockWithUpdates(pos.X, pos.Y, pos.Z); ok {
 				result.DestroyedBlocks = append(result.DestroyedBlocks, pos)
-				appendUpdate(upd)
+				recordUpdate(pos, st, upd)
 				if world.IsInfestedBlock(st) && tileDrops && s.Difficulty() != DifficultyPeaceful {
 					_, _ = s.OnInfestedBlockBroken(dim, pos.X, pos.Y, pos.Z, st, false)
 				}
@@ -382,14 +469,20 @@ func (s *Server) DetonateExplosion(opts ExplosionOptions) ExplosionResult {
 				if fireSt, ok := cache.ResolveFireStateForPlacement(fpos.X, fpos.Y, fpos.Z, 0); ok {
 					if placed, upd := cache.ApplyBlockWithUpdates(fpos.X, fpos.Y, fpos.Z, fireSt); placed {
 						result.FirePlaced = append(result.FirePlaced, fpos)
-						appendUpdate(upd)
+						recordUpdate(fpos, world.StateAir, upd)
 					}
 				}
 			}
 		}
 
-		if len(allChanges) > 0 {
-			s.broadcastDimensionBlockChanges(dim, cache, allChanges, allLight)
+		if len(directChanges) > 0 || len(allLight) > 0 {
+			if len(directChanges) > 0 {
+				s.InvalidatePortalPOIs(dim, directChanges)
+			}
+			s.broadcastDimensionBlockChanges(dim, cache, directChanges, allLight)
+		}
+		if len(cascadedRes.Changes) > 0 || len(cascadedRes.LightChanged) > 0 || len(cascadedRes.Drops) > 0 || len(cascadedRes.Landings) > 0 || len(cascadedRes.EntityPushUps) > 0 {
+			s.ApplyBlockUpdateResult(dim, cascadedRes)
 		}
 	}
 
@@ -402,75 +495,156 @@ func isUpperHalfOfDoubleBlock(state uint16) bool {
 }
 
 func (s *Server) collectAndClearBlockEntityDrops(dim string, x, y, z int, state uint16) []world.ItemStack {
+	unspawned, _, extraUpd := s.collectAndClearBlockEntityDropsDetailed(dim, x, y, z, state)
+	if len(extraUpd.Changes) > 0 || len(extraUpd.LightChanged) > 0 || len(extraUpd.Drops) > 0 || len(extraUpd.Landings) > 0 || len(extraUpd.EntityPushUps) > 0 {
+		s.ApplyBlockUpdateResult(dim, extraUpd)
+	}
+	return unspawned
+}
+
+func (s *Server) collectAndClearBlockEntityDropsDetailed(dim string, x, y, z int, state uint16) (unspawned []world.ItemStack, alreadySpawned []world.ItemStack, extraUpd world.BlockUpdateResult) {
+	normDim := world.NormalizeDimension(dim)
 	name := world.BlockName(state)
-	var drops []world.ItemStack
 
 	switch {
 	case name == "minecraft:dispenser" || name == "minecraft:dropper":
-		slots := s.DispenserSlotsInDimension(dim, x, y, z)
+		slots := s.DispenserSlotsInDimension(normDim, x, y, z)
 		for _, it := range slots {
 			if !it.IsEmpty() {
-				drops = append(drops, it)
+				unspawned = append(unspawned, it)
 			}
 		}
 		ds := s.dispenserState()
 		ds.mu.Lock()
-		delete(ds.blocks, dispenserBlockKey{dim: normalizeDispenserDim(dim), x: x, y: y, z: z})
+		delete(ds.blocks, dispenserBlockKey{dim: normalizeDispenserDim(normDim), x: x, y: y, z: z})
 		ds.mu.Unlock()
 
 	case name == "minecraft:hopper":
-		s.BreakHopperAndDropItems(dim, x, y, z)
+		hs := s.hopperState()
+		hs.mu.Lock()
+		if be := hs.hoppers[hopperBlockKey{dim: normalizeHopperDim(normDim), x: x, y: y, z: z}]; be != nil {
+			for _, it := range be.Slots {
+				if !it.IsEmpty() && it.Count > 0 {
+					alreadySpawned = append(alreadySpawned, it)
+				}
+			}
+		}
+		hs.mu.Unlock()
+		s.BreakHopperAndDropItems(normDim, x, y, z)
 
 	case name == "minecraft:crafter":
-		cDrops, _, _ := s.RemoveCrafterAt(dim, x, y, z)
+		cDrops, _, _ := s.RemoveCrafterAt(normDim, x, y, z)
 		for _, it := range cDrops {
 			if !it.IsEmpty() {
-				drops = append(drops, it)
+				unspawned = append(unspawned, it)
 			}
 		}
 
 	case name == "minecraft:chiseled_bookshelf":
-		bDrops, _, _ := s.RemoveChiseledBookshelfAt(dim, x, y, z)
+		bDrops, _, _ := s.RemoveChiseledBookshelfAt(normDim, x, y, z)
 		for _, it := range bDrops {
 			if !it.IsEmpty() {
-				drops = append(drops, it)
+				unspawned = append(unspawned, it)
 			}
 		}
 
 	case name == "minecraft:decorated_pot":
 		// When destroyed by an explosion, decorated pot shatters into its stored item + sherds/bricks.
-		pDrops, _, _, _, _ := s.BreakDecoratedPotAt(dim, x, y, z, true, false)
+		pDrops, _, _, _, _ := s.BreakDecoratedPotAt(normDim, x, y, z, true, false)
 		for _, it := range pDrops {
 			if !it.IsEmpty() {
-				drops = append(drops, it)
+				unspawned = append(unspawned, it)
 			}
 		}
 
 	case name == "minecraft:campfire" || name == "minecraft:soul_campfire":
-		for _, it := range s.BreakCampfireAt(dim, x, y, z, false) {
+		for _, it := range s.BreakCampfireAt(normDim, x, y, z, false) {
 			if !it.IsEmpty() {
-				drops = append(drops, it)
+				unspawned = append(unspawned, it)
 			}
 		}
 
 	case name == "minecraft:furnace" || name == "minecraft:smoker" || name == "minecraft:blast_furnace":
-		if dim == world.DimensionOverworld {
-			s.DropFurnaceContents(x, y, z)
-		}
-
-	case name == "minecraft:chest" || name == "minecraft:trapped_chest" || name == "minecraft:barrel":
-		if dim == world.DimensionOverworld {
-			slots := s.ChestSlots(x, y, z)
-			for i, it := range slots {
+		if normDim == world.DimensionOverworld {
+			for _, it := range s.FurnaceSlots(x, y, z) {
 				if !it.IsEmpty() {
-					drops = append(drops, it)
-					s.SetChestSlot(x, y, z, i, world.ItemStack{})
+					alreadySpawned = append(alreadySpawned, it)
+				}
+			}
+			s.DropFurnaceContents(x, y, z)
+		} else {
+			// Furnace block entities are currently keyed by (x, y, z); only remove and
+			// drop in non-Overworld dimensions when no Overworld furnace occupies (x, y, z).
+			owHasFurnace := s.chunks != nil && IsFurnaceBlock(s.chunks.GetBlock(x, y, z))
+			if !owHasFurnace {
+				fs := s.furnaceState()
+				fs.mu.Lock()
+				key := furnaceKey{x, y, z}
+				f := fs.furnaces[key]
+				if f != nil {
+					delete(fs.furnaces, key)
+					fs.entriesGen++
+				}
+				fs.mu.Unlock()
+				if f != nil {
+					for _, it := range f.Items {
+						if !it.IsEmpty() {
+							unspawned = append(unspawned, it)
+						}
+					}
+					if totalXP := calculateFurnaceRecipesXP(f.RecipesUsed); totalXP > 0 {
+						s.SpawnExperienceOrbsInDimension(normDim, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, int32(totalXP))
+					}
 				}
 			}
 		}
+
+	case name == "minecraft:chest" || name == "minecraft:trapped_chest" || name == "minecraft:barrel" || world.IsCopperChestBlock(state):
+		slots := s.ChestSlotsInDim(normDim, x, y, z)
+		for _, it := range slots {
+			if !it.IsEmpty() && it.Count > 0 {
+				alreadySpawned = append(alreadySpawned, it)
+			}
+		}
+		s.DropChestContentsInDim(normDim, x, y, z)
+
+	case name == "minecraft:brewing_stand":
+		bs := s.brewingState()
+		bs.mu.Lock()
+		s.ensureBrewingLoadedLocked(bs)
+		if b := bs.stands[makeBrewingKey(normDim, x, y, z)]; b != nil {
+			for _, it := range b.Items {
+				if !it.IsEmpty() {
+					alreadySpawned = append(alreadySpawned, it)
+				}
+			}
+		}
+		bs.mu.Unlock()
+		s.DropBrewingStandContentsInDim(normDim, x, y, z)
+
+	case name == "minecraft:lectern":
+		if book, _, _, ok := s.RemoveLecternAt(normDim, x, y, z); ok && !book.IsEmpty() {
+			unspawned = append(unspawned, book)
+		}
+
+	case name == "minecraft:jukebox":
+		disc, jbRes := s.BreakJukeboxAt(normDim, x, y, z)
+		if !disc.IsEmpty() {
+			alreadySpawned = append(alreadySpawned, disc)
+		}
+		extraUpd = jbRes
+
+	case IsSignBlock(state):
+		s.RemoveSignAt(normDim, x, y, z)
+
+	case name == "minecraft:beacon":
+		s.RemoveBeaconInDim(normDim, x, y, z)
+
+	case name == "minecraft:conduit":
+		s.RemoveConduitInDim(normDim, x, y, z)
 	}
 
-	return drops
+	return unspawned, alreadySpawned, extraUpd
 }
 
 func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opts ExplosionOptions, cause string, result *ExplosionResult) {
@@ -552,7 +726,13 @@ func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opt
 		}
 	}
 
-	// 3. Damage and knock back mobs (and destroy fragile dropped item entities) within 2*Radius.
+	// 3. Damage and knock back mobs, destroy fragile dropped item entities, and
+	// chain-detonate exposed End Crystals within 2*Radius.
+	type crystalDetonation struct {
+		id  int32
+		dmg float32
+	}
+	var crystalsToDetonate []crystalDetonation
 	if s.entities != nil {
 		chunkRadius := int32(math.Ceil(diameter/16.0)) + 1
 		cx := int32(int64(math.Floor(opts.X)) >> 4)
@@ -591,6 +771,25 @@ func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opt
 			if ent.IsExperienceOrb() {
 				continue
 			}
+
+			normType := canonicalResourceName(ent.TypeName)
+			if normType == EntityTypeEndCrystal {
+				box := world.EntityAABB(ent.X, ent.Y, ent.Z, 2.0, 2.0)
+				exposure := 1.0
+				if cache != nil {
+					exposure = cache.ComputeExplosionExposure(opts.X, opts.Y, opts.Z, box)
+				}
+				impact, baseDmg := world.ComputeExplosionImpactAndDamage(opts.X, opts.Y, opts.Z, opts.Radius, box, exposure)
+				if impact > 0 && baseDmg > 0 {
+					crystalsToDetonate = append(crystalsToDetonate, crystalDetonation{id: ent.ID, dmg: baseDmg})
+				}
+				continue
+			}
+
+			if IsDecorationEntity(ent.TypeName) {
+				continue
+			}
+
 			curHP := s.MobHealth(ent.ID)
 			if curHP <= 0 {
 				continue
@@ -605,7 +804,7 @@ func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opt
 				continue
 			}
 
-			if canonicalResourceName(ent.TypeName) == MobTypeWither {
+			if normType == MobTypeWither {
 				if canonicalResourceName(opts.SourceMobType) != MobTypeWither {
 					dealt, _ := s.DamageWither(ent.ID, baseDmg, opts.Activator, false)
 					if dealt > 0 {
@@ -614,13 +813,95 @@ func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opt
 				}
 				continue
 			}
-
-			nextHP := curHP - baseDmg
-			if nextHP < 0 {
-				nextHP = 0
+			if normType == MobTypeEnderDragon {
+				dealt, _ := s.DamageEnderDragon(ent.ID, baseDmg, opts.Activator, false)
+				if dealt > 0 {
+					result.MobsDamaged++
+				}
+				continue
 			}
-			s.SetMobHealth(ent.ID, nextHP)
+
+			prevVX := float64(ent.VelocityX) / 8000.0
+			prevVY := float64(ent.VelocityY) / 8000.0
+			prevVZ := float64(ent.VelocityZ) / 8000.0
+
+			killed := s.applyDamageToMobInternal(ent, baseDmg, opts.Activator, 0, false, false, false, true, false)
 			result.MobsDamaged++
+
+			if killed {
+				if dim != world.DimensionOverworld {
+					cp := ent.ChunkPos()
+					s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayEntityEvent,
+						EncodeEntityEventPacket(ent.ID, EntityEventDeath))
+					s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayRemoveEntities,
+						encodeRemoveEntitiesPacket(nil, []int32{ent.ID}))
+				}
+				// Idempotent fallback for Slime / Magma Cube splitting if OnRaiderKilled in
+				// applyDamageToMobInternal removed the entity before SplitSlimeOrMagmaCubeOnDeath
+				// could run; becomes a no-op once SplitSlimeOrMagmaCubeOnDeath consumes slimeSizes[id].
+				if normType == MobTypeSlime || normType == MobTypeMagmaCube {
+					if remSize := s.SlimeSize(ent.ID); remSize > 1 {
+						fm := s.frogManager()
+						fm.mu.Lock()
+						delete(fm.slimeSizes, ent.ID)
+						fm.mu.Unlock()
+						if nextSize := remSize / 2; nextSize >= 1 {
+							gameTime, _ := s.WorldTime()
+							splitRng := rand.New(rand.NewSource(int64(ent.ID)*1103515245 + gameTime + 12345))
+							count := 2 + splitRng.Intn(3)
+							for ci := 0; ci < count; ci++ {
+								ox, dy, oz := ComputeSlimeSplitChildOffset2612(remSize, ci)
+								if normType == MobTypeMagmaCube {
+									_, _ = s.SpawnMagmaCube(dim, ent.X+ox, ent.Y+dy, ent.Z+oz, nextSize)
+								} else {
+									_, _ = s.SpawnSlime(dim, ent.X+ox, ent.Y+dy, ent.Z+oz, nextSize)
+								}
+							}
+						}
+						if normType == MobTypeMagmaCube && s.DoMobLoot() {
+							if cream := world.NewNamedItemStack(MagmaCreamItemID, 1); !cream.IsEmpty() {
+								_, _ = s.SpawnItemEntityInDimension(dim, ent.X, ent.Y+0.25, ent.Z, cream)
+							}
+						}
+					}
+				}
+				if canonicalResourceName(opts.SourceMobType) == MobTypeCreeper && opts.Radius >= ChargedCreeperExplosionRadius && s.DoMobLoot() {
+					for _, headDrop := range EvaluateSpecialKillerMobDrop2612(ent.TypeName, MobTypeCreeper, true, opts.Rng) {
+						if !headDrop.IsEmpty() {
+							s.SpawnItemEntityInDimension(dim, ent.X, ent.Y+0.25, ent.Z, headDrop)
+						}
+					}
+				}
+				continue
+			}
+
+			// Apply vanilla 3D explosion knockback velocity scaled by exposure, distance,
+			// and mob knockback resistance (Shulker.setDeltaMovement is a no-op in vanilla).
+			if normType != MobTypeShulker {
+				vx, vy, vz := world.ComputeExplosionKnockbackVector(opts.X, opts.Y, opts.Z, box, impact, 0)
+				if kbRes := ResolveMobKnockbackResistance2612(s, ent); kbRes > 0 {
+					scale := 1.0 - kbRes
+					if scale < 0 {
+						scale = 0
+					}
+					vx *= scale
+					vy *= scale
+					vz *= scale
+				}
+				if vx != 0 || vy != 0 || vz != 0 {
+					nvx, nvy, nvz := prevVX+vx, prevVY+vy, prevVZ+vz
+					s.entities.Update(ent.ID, func(e *world.Entity) {
+						e.VelocityX = clampVelocityShort(nvx)
+						e.VelocityY = clampVelocityShort(nvy)
+						e.VelocityZ = clampVelocityShort(nvz)
+					})
+					if updated := s.entities.Get(ent.ID); updated != nil {
+						cp := updated.ChunkPos()
+						s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlaySetEntityMotion,
+							EncodeSetEntityMotionPacket(ent.ID, nvx, nvy, nvz))
+					}
+				}
+			}
 		}
 	}
 
@@ -645,6 +926,14 @@ func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opt
 		}
 	}
 	ds.mu.Unlock()
+
+	// 5. Chain-detonate any exposed End Crystals caught in the blast radius
+	// (ignoring explosions sourced from the Ender Dragon itself per vanilla).
+	if canonicalResourceName(cause) != MobTypeEnderDragon && canonicalResourceName(opts.SourceMobType) != MobTypeEnderDragon {
+		for _, c := range crystalsToDetonate {
+			s.DestroyEndCrystal(c.id, opts.Activator)
+		}
+	}
 }
 
 func (s *Server) damagePlayerFromExplosion(session *PlayerSession, scaledDamage float32, cause string) float32 {

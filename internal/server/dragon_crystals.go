@@ -338,7 +338,7 @@ func (s *Server) PlaceEndCrystalItem(session *PlayerSession, dimension string, s
 		s.ConsumeHeldItem(session, 1)
 	}
 	if normDim == world.DimensionEnd {
-		s.TryRespawnEnderDragon()
+		s.StartEnderDragonRespawnSequence()
 	}
 	return id, true
 }
@@ -424,8 +424,20 @@ func (s *Server) DestroyEndCrystal(crystalID int32, attacker *PlayerSession) boo
 		}
 	}
 
-	// Radius 6.0 explosion.
-	s.TriggerWitherExplosion(snap.Dimension, snap.X, snap.Y, snap.Z, EndCrystalExplosionRadius, false, crystalID)
+	// Radius 6.0 block-category explosion (not Wither/mob, so death messages aren't
+	// attributed to Wither and mobGriefing=false doesn't suppress crystal blast destruction).
+	s.DetonateExplosion(ExplosionOptions{
+		Dimension:      snap.Dimension,
+		X:              snap.X,
+		Y:              snap.Y,
+		Z:              snap.Z,
+		Radius:         EndCrystalExplosionRadius,
+		Category:       ExplosionSourceBlock,
+		DamageCause:    "explosion",
+		SourceEntityID: crystalID,
+		Activator:      attacker,
+		CausesFire:     false,
+	})
 
 	// If the Ender Dragon was linked to this crystal, deal 10.0 damage to the dragon!
 	if dragonToDamage > 0 {

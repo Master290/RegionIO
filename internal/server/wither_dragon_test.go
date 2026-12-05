@@ -355,15 +355,27 @@ func TestEnderDragonPhasesDeathEggAndRespawn(t *testing.T) {
 		}
 	}
 
-	// After placing the 4th crystal, the Ender Dragon should be respawned and all 10 spike crystals restored!
+	// After placing the 4th crystal, the 100-tick respawn ceremony starts immediately
+	// (deactivating the exit portal) and spawns the new Ender Dragon + 10 spike crystals at tick 100!
+	ceremonyState := srv.GetEnderDragonFightState()
+	if !ceremonyState.Respawning {
+		t.Fatalf("expected 4th portal crystal to start Ender Dragon respawn ceremony, got %+v", ceremonyState)
+	}
+	// Exit portal should be deactivated while the respawn ceremony & respawned dragon run.
+	if gotPortal := endCache.GetBlock(1, portalY, 0); gotPortal != world.StateAir {
+		t.Fatalf("expected exit portal to be deactivated during respawn ceremony, got %s", world.BlockName(gotPortal))
+	}
+	respawnRng := rand.New(rand.NewSource(42))
+	for tick := 0; tick < EnderDragonRespawnDurationTicks; tick++ {
+		srv.TickEnderDragons(respawnRng)
+	}
 	respawnedState := srv.GetEnderDragonFightState()
 	if !respawnedState.DragonAlive || respawnedState.DragonEntityID <= 0 || respawnedState.DragonEntityID == dragonID {
-		t.Fatalf("expected new Ender Dragon to be respawned after 4 portal crystals, got %+v", respawnedState)
+		t.Fatalf("expected new Ender Dragon to be respawned after 4 portal crystals + 100-tick ceremony, got %+v", respawnedState)
 	}
 	if respawnedState.CrystalsAlive != 10 {
 		t.Fatalf("expected all 10 spike crystals regenerated on respawn, got %d", respawnedState.CrystalsAlive)
 	}
-	// Exit portal should be deactivated while the respawned dragon is alive.
 	if gotPortal := endCache.GetBlock(1, portalY, 0); gotPortal != world.StateAir {
 		t.Fatalf("expected exit portal to be deactivated during respawned fight, got %s", world.BlockName(gotPortal))
 	}

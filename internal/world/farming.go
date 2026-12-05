@@ -66,6 +66,7 @@ const (
 	rtFrostedIce
 	rtLeaves
 	rtCopper
+	rtLava
 )
 
 // Boolean block-state flags packed into farmingFlags[state].
@@ -95,6 +96,7 @@ const (
 	ffIsBigDripleafOrStem
 	ffIsGrassOrDirt
 	ffIsSaplingSuffix
+	ffIsDaylightDetector
 )
 
 // Eyeblossom metadata packed into farmingAux[state] for rtEyeblossom states.
@@ -639,6 +641,10 @@ func buildFarmingTables() {
 			dispatch = rtTickableBit | rtIce
 		case "minecraft:frosted_ice":
 			dispatch = rtTickableBit | rtFrostedIce
+		case "minecraft:lava":
+			dispatch = rtTickableBit | rtLava
+		case "minecraft:daylight_detector":
+			flags |= ffIsDaylightDetector
 		case "minecraft:moss_block", "minecraft:pale_moss_block",
 			"minecraft:netherrack", "minecraft:rooted_dirt",
 			"minecraft:crimson_fungus", "minecraft:warped_fungus",
@@ -816,14 +822,26 @@ type chunkTickableMaskEntry struct {
 // Per-Cache Farming State
 // ---------------------------------------------------------------------------
 
+// HatchedTurtleEgg records a minecraft:turtle_egg block that finished hatching
+// during random ticking, along with the number of baby turtles (1..4) to spawn.
+type HatchedTurtleEgg struct {
+	Pos    BlockPos
+	Babies int
+}
+
 type cacheFarmingState struct {
 	randomTickSpeed atomic.Int32
 	isNight         atomic.Bool
+	dayTime         atomic.Int64
 	mu              sync.Mutex
 	rng             *rand.Rand
 
-	maskMu     sync.RWMutex
-	chunkMasks map[[2]int32]chunkTickableMaskEntry
+	hatchedEggsMu sync.Mutex
+	hatchedEggs   []HatchedTurtleEgg
+
+	maskMu        sync.RWMutex
+	chunkMasks    map[[2]int32]chunkTickableMaskEntry
+	daylightMasks map[[2]int32]chunkTickableMaskEntry
 }
 
 func (fs *cacheFarmingState) nextSeed() int64 {
@@ -950,6 +968,204 @@ func (c *Cache) SetDayTimeIsNight(isNight bool) {
 		return
 	}
 	c.farmingState().isNight.Store(isNight)
+}
+
+// DayTime returns the world dayTime ticks currently synchronized to this Cache
+// (used by turtle_egg random-tick hatching).
+func (c *Cache) DayTime() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.farmingState().dayTime.Load()
+}
+
+// SetDayTime configures the world dayTime ticks on this Cache (used by
+// turtle_egg random-tick hatching).
+func (c *Cache) SetDayTime(dayTime int64) {
+	if c == nil {
+		return
+	}
+	c.farmingState().dayTime.Store(dayTime)
+}
+
+func (c *Cache) recordHatchedTurtleEgg(pos BlockPos, babies int) {
+	if c == nil || babies <= 0 {
+		return
+	}
+	fs := c.farmingState()
+	fs.hatchedEggsMu.Lock()
+	fs.hatchedEggs = append(fs.hatchedEggs, HatchedTurtleEgg{Pos: pos, Babies: babies})
+	fs.hatchedEggsMu.Unlock()
+}
+
+// DrainHatchedTurtleEggs atomically removes and returns all turtle eggs that
+// hatched during recent random ticks on c so the server can spawn baby turtles.
+func (c *Cache) DrainHatchedTurtleEggs() []HatchedTurtleEgg {
+	if c == nil {
+		return nil
+	}
+	fs := c.farmingState()
+	fs.hatchedEggsMu.Lock()
+	if len(fs.hatchedEggs) == 0 {
+		fs.hatchedEggsMu.Unlock()
+		return nil
+	}
+	out := fs.hatchedEggs
+	fs.hatchedEggs = nil
+	fs.hatchedEggsMu.Unlock()
+	return out
+}
+
+// AppendLoadedChunkCoords appends the (cx, cz) coordinates of all currently
+// loaded chunks in c to dst without triggering any chunk generation or disk loads.
+func (c *Cache) AppendLoadedChunkCoords(dst [][2]int32) [][2]int32 {
+	if c == nil {
+		return dst
+	}
+	c.mu.RLock()
+	if cap(dst)-len(dst) < len(c.chunks) {
+		next := make([][2]int32, len(dst), len(dst)+len(c.chunks))
+		copy(next, dst)
+		dst = next
+	}
+	for k, ch := range c.chunks {
+		if ch != nil {
+			dst = append(dst, k)
+		}
+	}
+	c.mu.RUnlock()
+	return dst
+}
+
+// BiomeNameAt returns the registry name (e.g. "minecraft:plains") of the biome
+// at world coordinates (x, y, z), defaulting to "minecraft:plains" if unavailable.
+func (c *Cache) BiomeNameAt(x, y, z int) string {
+	if c == nil || !c.inYBounds(y) {
+		return "minecraft:plains"
+	}
+	ch := c.farmingChunkAt(int32(x>>4), int32(z>>4))
+	if ch == nil {
+		return "minecraft:plains"
+	}
+	if name := biomeNameByID(ch.GetBiome(x, y, z)); name != "" {
+		return name
+	}
+	return "minecraft:plains"
+}
+
+func (fs *cacheFarmingState) daylightSectionMask(ch *Chunk) uint32 {
+	key := [2]int32{ch.X, ch.Z}
+	curRev := ch.revision.Load()
+
+	fs.maskMu.RLock()
+	if entry, ok := fs.daylightMasks[key]; ok && entry.ch == ch && entry.rev == curRev {
+		fs.maskMu.RUnlock()
+		return entry.mask
+	}
+	fs.maskMu.RUnlock()
+
+	startSec, endSec := ch.sectionBounds()
+	var mask uint32
+	ch.mu.RLock()
+	rev := ch.revision.Load()
+	for si := startSec; si < endSec; si++ {
+		sec := ch.sections[si]
+		if sec == nil {
+			continue
+		}
+		for idx := 0; idx < sectionVol; idx += 4 {
+			if (farmingFlags[sec[idx]]|farmingFlags[sec[idx+1]]|
+				farmingFlags[sec[idx+2]]|farmingFlags[sec[idx+3]])&ffIsDaylightDetector != 0 {
+				mask |= 1 << uint(si)
+				break
+			}
+		}
+	}
+	ch.mu.RUnlock()
+
+	fs.maskMu.Lock()
+	if fs.daylightMasks == nil {
+		fs.daylightMasks = make(map[[2]int32]chunkTickableMaskEntry, 64)
+	}
+	fs.daylightMasks[key] = chunkTickableMaskEntry{ch: ch, rev: rev, mask: mask}
+	fs.maskMu.Unlock()
+	return mask
+}
+
+// UpdateLoadedDaylightDetectors recalculates all `minecraft:daylight_detector`
+// blocks across currently loaded chunks in c for the given sky time and weather.
+// Chunks without daylight detectors are skipped in O(1) via revision-cached masks.
+func (c *Cache) UpdateLoadedDaylightDetectors(timeOfDay int64, isRaining, isThundering bool) BlockUpdateResult {
+	var total BlockUpdateResult
+	if c == nil || !c.DimensionType().HasSkylight {
+		return total
+	}
+	ensureFarmingTables()
+	fs := c.farmingState()
+
+	entriesPtr := loadedChunkEntriesPool.Get().(*[]loadedChunkEntry)
+	entries := (*entriesPtr)[:0]
+	c.mu.RLock()
+	if cap(entries) < len(c.chunks) {
+		entries = make([]loadedChunkEntry, 0, len(c.chunks))
+	}
+	for k, ch := range c.chunks {
+		if ch != nil {
+			entries = append(entries, loadedChunkEntry{sortKey: chunkSortKey(k[0], k[1]), ch: ch})
+		}
+	}
+	c.mu.RUnlock()
+
+	var posBuf [16]BlockPos
+	positions := posBuf[:0]
+	for i := range entries {
+		ch := entries[i].ch
+		entries[i].ch = nil
+		mask := fs.daylightSectionMask(ch)
+		if mask == 0 {
+			continue
+		}
+		positions = positions[:0]
+		baseX, baseZ := int(ch.X)*16, int(ch.Z)*16
+		ch.mu.RLock()
+		for m := mask; m != 0; m &= m - 1 {
+			si := bits.TrailingZeros32(m)
+			sec := ch.sections[si]
+			if sec == nil {
+				continue
+			}
+			baseY := MinY + si*16
+			for packed := 0; packed < sectionVol; packed++ {
+				st := sec[packed]
+				if st != StateAir && farmingFlags[st]&ffIsDaylightDetector != 0 {
+					lx := packed & 15
+					lz := (packed >> 4) & 15
+					ly := (packed >> 8) & 15
+					positions = append(positions, BlockPos{X: baseX + lx, Y: baseY + ly, Z: baseZ + lz})
+				}
+			}
+		}
+		ch.mu.RUnlock()
+		for _, pos := range positions {
+			_, sub := c.UpdateDaylightDetectorAt(pos.X, pos.Y, pos.Z, timeOfDay, isRaining, isThundering)
+			total.merge(sub)
+		}
+	}
+
+	fs.maskMu.RLock()
+	staleDaylight := len(fs.daylightMasks) > len(entries)*2+64
+	fs.maskMu.RUnlock()
+	if staleDaylight {
+		fs.maskMu.Lock()
+		if len(fs.daylightMasks) > len(entries)*2+64 {
+			clear(fs.daylightMasks)
+		}
+		fs.maskMu.Unlock()
+	}
+
+	*entriesPtr = entries[:0]
+	loadedChunkEntriesPool.Put(entriesPtr)
+	return total
 }
 
 // farmingChunkAt returns the chunk at (cx, cz) using a read-lock fast path for
@@ -1410,7 +1626,15 @@ func (c *Cache) randomTickBlockWithChunk(ch *Chunk, x, y, z int, state uint16, r
 	case rtMushroom:
 		c.randomTickMushroomWithChunk(ch, x, y, z, state, rng, res)
 	case rtEyeblossom:
-		c.randomTickEyeblossom(x, y, z, state, c.DayTimeIsNight(), rng, res)
+		if farmingAux[state]&eyeblossomFlagPotted != 0 {
+			if dim := c.FireDimension(); dim != DimensionNether && dim != DimensionEnd {
+				if _, upd := c.RandomTickPottedEyeblossomAt(x, y, z, c.DayTimeIsNight()); len(upd.Changes) > 0 {
+					res.merge(upd)
+				}
+			}
+		} else {
+			c.randomTickEyeblossom(x, y, z, state, c.DayTimeIsNight(), rng, res)
+		}
 	case rtGrassBlock, rtMycelium:
 		c.randomTickSpreadingTurfWithChunk(ch, x, y, z, kind, rng, res)
 	case rtNylium:
@@ -1427,7 +1651,10 @@ func (c *Cache) randomTickBlockWithChunk(ch *Chunk, x, y, z int, state uint16, r
 	case rtChorusFlower:
 		c.randomTickChorusFlower(x, y, z, state, rng, res)
 	case rtTurtleEgg:
-		_, _, _, upd := c.RandomTickTurtleEggAt(x, y, z, 21700, rng)
+		_, babies, _, upd := c.RandomTickTurtleEggAt(x, y, z, c.DayTime(), rng)
+		if babies > 0 {
+			c.recordHatchedTurtleEgg(BlockPos{X: x, Y: y, Z: z}, babies)
+		}
 		res.merge(upd)
 	case rtSnow:
 		_, upd := c.RandomTickSnowLayerAt(x, y, z)
@@ -1443,6 +1670,11 @@ func (c *Cache) randomTickBlockWithChunk(ch *Chunk, x, y, z int, state uint16, r
 	case rtCopper:
 		_, upd, _ := c.TryOxidizeCopperOnRandomTick(x, y, z, rng)
 		res.merge(upd)
+	case rtLava:
+		if c.DoFireTick() {
+			_, upd := c.RandomTickLavaAt(x, y, z, rng)
+			res.merge(upd)
+		}
 	}
 }
 

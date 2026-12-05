@@ -18,8 +18,8 @@ func (s *Server) RandomTickSpeed() int {
 	return s.chunks.RandomTickSpeed()
 }
 
-// SetRandomTickSpeed sets the randomTickSpeed gamerule on the server's world
-// caches.
+// SetRandomTickSpeed sets the randomTickSpeed gamerule across all dimension
+// world caches (Overworld, Nether, and End).
 func (s *Server) SetRandomTickSpeed(speed int) {
 	if s == nil {
 		return
@@ -27,20 +27,124 @@ func (s *Server) SetRandomTickSpeed(speed int) {
 	if s.chunks != nil {
 		s.chunks.SetRandomTickSpeed(speed)
 	}
+	for _, dim := range []string{world.DimensionOverworld, world.DimensionNether, world.DimensionEnd} {
+		if c := s.DimensionChunks(dim); c != nil && c != s.chunks {
+			c.SetRandomTickSpeed(speed)
+		}
+	}
+}
+
+// TickLoadedRandomBlocksInDimension runs one game tick of section-based random
+// block ticks on the loaded chunks of dim, applies all resulting block/light/
+// drop/push-up updates, spawns baby turtles for any hatched turtle eggs, and
+// returns the resulting BlockUpdateResult.
+func (s *Server) TickLoadedRandomBlocksInDimension(dim string) world.BlockUpdateResult {
+	if s == nil {
+		return world.BlockUpdateResult{}
+	}
+	normDim := world.NormalizeDimension(dim)
+	cache := s.chunksForDim(normDim)
+	if cache == nil {
+		return world.BlockUpdateResult{}
+	}
+	if s.chunks != nil && cache != s.chunks {
+		if wantSpeed := s.chunks.RandomTickSpeed(); cache.RandomTickSpeed() != wantSpeed {
+			cache.SetRandomTickSpeed(wantSpeed)
+		}
+	}
+	if normDim == world.DimensionOverworld {
+		_, dayTime := s.WorldTime()
+		cache.SetDayTime(dayTime)
+		cache.SetDayTimeIsNight(s.IsNight())
+	}
+	res := cache.RandomTickLoadedChunks()
+	if len(res.Changes) > 0 || len(res.LightChanged) > 0 || len(res.Drops) > 0 || len(res.Landings) > 0 || len(res.EntityPushUps) > 0 {
+		s.ApplyBlockUpdateResult(normDim, res)
+	}
+	if hatched := cache.DrainHatchedTurtleEggs(); len(hatched) > 0 {
+		s.spawnHatchedTurtleEggs(normDim, hatched)
+	}
+	return res
+}
+
+func (s *Server) spawnHatchedTurtleEggs(dim string, hatched []world.HatchedTurtleEgg) {
+	if s == nil || len(hatched) == 0 {
+		return
+	}
+	normDim := world.NormalizeDimension(dim)
+	for _, h := range hatched {
+		if h.Babies <= 0 {
+			continue
+		}
+		s.BroadcastDimensionChunk(normDim, int32(h.Pos.X>>4), int32(h.Pos.Z>>4), PlaySoundPacketID,
+			EncodeSoundPacket("minecraft:block.turtle_egg.hatch", SoundSourceBlocks, float64(h.Pos.X)+0.5, float64(h.Pos.Y)+0.5, float64(h.Pos.Z)+0.5, 0.7, 1.0, 0))
+		for i := 0; i < h.Babies; i++ {
+			offset := 0.3 + float64(i)*0.15
+			_, _ = s.SpawnBabyMob(normDim, float64(h.Pos.X)+offset, float64(h.Pos.Y), float64(h.Pos.Z)+0.5, "minecraft:turtle")
+		}
+	}
 }
 
 // TickRandomBlocks runs one game tick of section-based random block ticks on
-// the server's loaded chunks and returns all resulting block and lighting
-// updates so callers can broadcast them to nearby players.
+// all active dimensions (Overworld, plus Nether and End whenever players are
+// present or their caches are already loaded), applying block/drop/push-up
+// updates and spawning hatched baby turtles.
 func (s *Server) TickRandomBlocks() world.BlockUpdateResult {
-	if s == nil || s.chunks == nil {
+	if s == nil {
 		return world.BlockUpdateResult{}
 	}
-	res := s.chunks.RandomTickLoadedChunks()
-	if len(res.EntityPushUps) > 0 {
-		s.ApplyEntityPushUps(world.DimensionOverworld, res.EntityPushUps)
+	var activeDims [3]bool // 0=Overworld, 1=Nether, 2=End
+	if s.chunks != nil {
+		activeDims[0] = true
 	}
-	return res
+	for _, p := range s.onlinePlayersSnapshot() {
+		if p == nil {
+			continue
+		}
+		switch world.NormalizeDimension(p.Dimension()) {
+		case world.DimensionOverworld:
+			activeDims[0] = true
+		case world.DimensionNether:
+			activeDims[1] = true
+		case world.DimensionEnd:
+			activeDims[2] = true
+		}
+	}
+	if ds := s.dimState(); ds != nil {
+		ds.mu.Lock()
+		if ds.caches[world.DimensionNether] != nil {
+			activeDims[1] = true
+		}
+		if ds.caches[world.DimensionEnd] != nil {
+			activeDims[2] = true
+		}
+		ds.mu.Unlock()
+	}
+
+	dimNames := [3]string{world.DimensionOverworld, world.DimensionNether, world.DimensionEnd}
+	var combined world.BlockUpdateResult
+	for i, active := range activeDims {
+		if !active {
+			continue
+		}
+		sub := s.TickLoadedRandomBlocksInDimension(dimNames[i])
+		if len(sub.Changes) > 0 {
+			combined.Changes = append(combined.Changes, sub.Changes...)
+		}
+		if len(sub.LightChanged) > 0 {
+			combined.LightChanged = append(combined.LightChanged, sub.LightChanged...)
+		}
+		if len(sub.Landings) > 0 {
+			combined.Landings = append(combined.Landings, sub.Landings...)
+		}
+		if len(sub.Drops) > 0 {
+			combined.Drops = append(combined.Drops, sub.Drops...)
+		}
+		if len(sub.EntityPushUps) > 0 {
+			combined.EntityPushUps = append(combined.EntityPushUps, sub.EntityPushUps...)
+		}
+	}
+	return combined
 }
 
 // ApplyEntityPushUps mirrors vanilla `Block.pushEntitiesUp(oldState, newState, level, pos)`

@@ -180,6 +180,12 @@ func blockBlastResistanceByName(name string) float64 {
 	case "minecraft:water", "minecraft:lava", "minecraft:bubble_column":
 		return FluidBlastResistance
 
+	// Trial spawner & vault (50.0), heavy core (30.0)
+	case "minecraft:trial_spawner", "minecraft:vault":
+		return 50.0
+	case "minecraft:heavy_core":
+		return 30.0
+
 	// End stone (9.0)
 	case "minecraft:end_stone", "minecraft:end_stone_bricks", "minecraft:end_stone_brick_stairs", "minecraft:end_stone_brick_slab", "minecraft:end_stone_brick_wall":
 		return 9.0
