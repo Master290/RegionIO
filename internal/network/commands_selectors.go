@@ -1,17 +1,101 @@
 package network
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"regionio/internal/server"
 	"regionio/internal/world"
 )
+
+// trimSpaceFast avoids scanning when s has no leading or trailing whitespace
+// (including non-ASCII whitespace bytes >= 0x80).
+func trimSpaceFast(s string) string {
+	n := len(s)
+	if n == 0 {
+		return s
+	}
+	first := s[0]
+	last := s[n-1]
+	if first > ' ' && first < 0x80 && last > ' ' && last < 0x80 {
+		return s
+	}
+	return strings.TrimSpace(s)
+}
+
+// toLowerASCIIFast returns s without allocation when it is already lowercase ASCII.
+func toLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func normalizeDimensionFast(dim string) string {
+	switch dim {
+	case "", world.DimensionOverworld, "overworld":
+		return world.DimensionOverworld
+	case world.DimensionNether, "nether", "the_nether":
+		return world.DimensionNether
+	case world.DimensionEnd, "end", "the_end":
+		return world.DimensionEnd
+	case world.DimensionOverworldCaves, "overworld_caves":
+		return world.DimensionOverworldCaves
+	default:
+		return world.NormalizeDimension(dim)
+	}
+}
+
+func isValidDimensionFast(norm string) bool {
+	return norm == world.DimensionOverworld || norm == world.DimensionNether || norm == world.DimensionEnd
+}
+
+// parseUUIDBytes parses a canonical 36-byte hyphenated UUID string
+// ("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx") into [16]byte without allocating.
+func parseUUIDBytes(s string) ([16]byte, bool) {
+	var out [16]byte
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return out, false
+	}
+	pos := 0
+	for i := 0; i < 16; i++ {
+		if pos == 8 || pos == 13 || pos == 18 || pos == 23 {
+			pos++
+		}
+		hi := hexNibble(s[pos])
+		lo := hexNibble(s[pos+1])
+		if hi|lo == 0xff {
+			return out, false
+		}
+		out[i] = (hi << 4) | lo
+		pos += 2
+	}
+	return out, true
+}
+
+func hexNibble(b byte) byte {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0'
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10
+	default:
+		return 0xff
+	}
+}
 
 // CoordArg represents a single coordinate argument: absolute, tilde-relative
 // (~offset), or caret-local (^offset along entity look axes).
@@ -32,27 +116,25 @@ func (c CoordArg) Resolve(origin float64) float64 {
 // ParseCoordArg parses an absolute coordinate ("12.5"), tilde-relative
 // coordinate ("~" or "~-3.5"), or caret-local coordinate ("^" or "^2.5").
 func ParseCoordArg(raw string) (CoordArg, error) {
-	raw = strings.TrimSpace(raw)
+	raw = trimSpaceFast(raw)
 	if raw == "" {
 		return CoordArg{}, errors.New("empty coordinate")
 	}
-	if strings.HasPrefix(raw, "~") {
-		rest := strings.TrimPrefix(raw, "~")
-		if rest == "" {
+	switch raw[0] {
+	case '~':
+		if len(raw) == 1 {
 			return CoordArg{Value: 0, Relative: true}, nil
 		}
-		v, err := strconv.ParseFloat(rest, 64)
+		v, err := strconv.ParseFloat(raw[1:], 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return CoordArg{}, fmt.Errorf("invalid relative coordinate %q", raw)
 		}
 		return CoordArg{Value: v, Relative: true}, nil
-	}
-	if strings.HasPrefix(raw, "^") {
-		rest := strings.TrimPrefix(raw, "^")
-		if rest == "" {
+	case '^':
+		if len(raw) == 1 {
 			return CoordArg{Value: 0, Local: true}, nil
 		}
-		v, err := strconv.ParseFloat(rest, 64)
+		v, err := strconv.ParseFloat(raw[1:], 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return CoordArg{}, fmt.Errorf("invalid local coordinate %q", raw)
 		}
@@ -80,17 +162,7 @@ func ParseVec3Args(rawX, rawY, rawZ string) (cx, cy, cz CoordArg, err error) {
 	if err != nil {
 		return cx, cy, cz, fmt.Errorf("Invalid Z coordinate: %v", err)
 	}
-	localCount := 0
-	if cx.Local {
-		localCount++
-	}
-	if cy.Local {
-		localCount++
-	}
-	if cz.Local {
-		localCount++
-	}
-	if localCount > 0 && localCount < 3 {
+	if cx.Local != cy.Local || cy.Local != cz.Local {
 		return cx, cy, cz, errors.New("Cannot mix world & local coordinates (everything must either use ^ or not)")
 	}
 	return cx, cy, cz, nil
@@ -105,12 +177,9 @@ func ResolveVec3(originX, originY, originZ float64, yaw, pitch float32, cx, cy, 
 		pitchRad := float64(-pitch) * math.Pi / 180.0
 		pitchPlus90Rad := float64(-pitch+90.0) * math.Pi / 180.0
 
-		cosYaw := math.Cos(yawRad)
-		sinYaw := math.Sin(yawRad)
-		cosPitch := math.Cos(pitchRad)
-		sinPitch := math.Sin(pitchRad)
-		cosPitch90 := math.Cos(pitchPlus90Rad)
-		sinPitch90 := math.Sin(pitchPlus90Rad)
+		sinYaw, cosYaw := math.Sincos(yawRad)
+		sinPitch, cosPitch := math.Sincos(pitchRad)
+		sinPitch90, cosPitch90 := math.Sincos(pitchPlus90Rad)
 
 		// Forwards vector:
 		fwdX := cosYaw * cosPitch
@@ -147,16 +216,15 @@ type RotArg struct {
 
 // ParseRotArg parses a yaw or pitch rotation token ("90", "-45", "~", "~15").
 func ParseRotArg(raw string) (RotArg, error) {
-	raw = strings.TrimSpace(raw)
+	raw = trimSpaceFast(raw)
 	if raw == "" {
 		return RotArg{}, errors.New("empty rotation")
 	}
-	if strings.HasPrefix(raw, "~") {
-		rest := strings.TrimPrefix(raw, "~")
-		if rest == "" {
+	if raw[0] == '~' {
+		if len(raw) == 1 {
 			return RotArg{Value: 0, Relative: true}, nil
 		}
-		v, err := strconv.ParseFloat(rest, 32)
+		v, err := strconv.ParseFloat(raw[1:], 32)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return RotArg{}, fmt.Errorf("invalid relative rotation %q", raw)
 		}
@@ -226,7 +294,7 @@ func ComputeFacingRotation(fromX, fromY, fromZ, toX, toY, toZ float64) (yaw, pit
 
 // ParseGameMode parses a game mode name or numeric alias into server.GameMode*.
 func ParseGameMode(raw string) (uint8, string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	switch toLowerASCIIFast(trimSpaceFast(raw)) {
 	case "survival", "s", "0":
 		return server.GameModeSurvival, "Survival", nil
 	case "creative", "c", "1":
@@ -244,7 +312,7 @@ func ParseGameMode(raw string) (uint8, string, error) {
 // (day, noon, night, midnight, sunrise, sunset) are accepted when allowPresets
 // is true; numeric values with optional t/s/d suffixes are always accepted.
 func ParseTimeValue(raw string, allowPresets bool) (int64, error) {
-	s := strings.ToLower(strings.TrimSpace(raw))
+	s := toLowerASCIIFast(trimSpaceFast(raw))
 	if s == "" {
 		return 0, errors.New("empty time value")
 	}
@@ -265,16 +333,16 @@ func ParseTimeValue(raw string, allowPresets bool) (int64, error) {
 		}
 	}
 	mult := 1.0
-	switch {
-	case strings.HasSuffix(s, "d"):
+	switch s[len(s)-1] {
+	case 'd':
 		mult = 24000.0
-		s = strings.TrimSuffix(s, "d")
-	case strings.HasSuffix(s, "s"):
+		s = s[:len(s)-1]
+	case 's':
 		mult = 20.0
-		s = strings.TrimSuffix(s, "s")
-	case strings.HasSuffix(s, "t"):
+		s = s[:len(s)-1]
+	case 't':
 		mult = 1.0
-		s = strings.TrimSuffix(s, "t")
+		s = s[:len(s)-1]
 	}
 	if mult == 1.0 {
 		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
@@ -320,6 +388,13 @@ func (t CommandTarget) Name() string {
 		return t.Entity.TypeName
 	}
 	return server.FormatUUID(t.Entity.UUID)
+}
+
+func entityDisplayName(e *world.Entity) string {
+	if e.TypeName != "" {
+		return e.TypeName
+	}
+	return server.FormatUUID(e.UUID)
 }
 
 // UUID returns the 16-byte UUID of this target.
@@ -386,7 +461,7 @@ func (t CommandTarget) EyeHeight() float64 {
 // AnchorPosition returns the position at the given anchor ("eyes" or "feet").
 func (t CommandTarget) AnchorPosition(anchor string) (x, y, z float64) {
 	x, y, z = t.Position()
-	if strings.EqualFold(anchor, "eyes") {
+	if anchor == "eyes" || strings.EqualFold(anchor, "eyes") {
 		y += t.EyeHeight()
 	}
 	return x, y, z
@@ -402,11 +477,30 @@ func (t CommandTarget) Rotation() (yaw, pitch float32) {
 }
 
 func normalizeEntityTypeID(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
+	s := trimSpaceFast(raw)
 	if s == "" {
 		return ""
 	}
-	if !strings.Contains(s, ":") {
+	hasUpper := false
+	hasColon := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		} else if c == ':' {
+			hasColon = true
+		} else if c >= 0x80 {
+			s = strings.ToLower(s)
+			if !strings.Contains(s, ":") {
+				return "minecraft:" + s
+			}
+			return s
+		}
+	}
+	if hasUpper {
+		s = strings.ToLower(s)
+	}
+	if !hasColon {
 		return "minecraft:" + s
 	}
 	return s
@@ -435,7 +529,7 @@ func NewCommandContext(srv *server.Server, sender *server.PlayerSession) Command
 	}
 	if sender != nil {
 		snap := sender.Snapshot()
-		ctx.Dimension = world.NormalizeDimension(snap.Dimension)
+		ctx.Dimension = normalizeDimensionFast(snap.Dimension)
 		ctx.X = snap.X
 		ctx.Y = snap.Y
 		ctx.Z = snap.Z
@@ -462,13 +556,24 @@ func (ctx CommandContext) Target() (CommandTarget, bool) {
 	return CommandTarget{}, false
 }
 
+// hasTarget reports whether ctx has an active executor (`@s`) without copying world.Entity.
+func (ctx CommandContext) hasTarget() bool {
+	return ctx.ExecutorPlayer != nil || ctx.ExecutorEntity != nil
+}
+
 // AnchorOrigin returns (X, Y, Z) adjusted by the current executor's eye height
 // when ctx.Anchor == "eyes".
 func (ctx CommandContext) AnchorOrigin() (x, y, z float64) {
 	x, y, z = ctx.X, ctx.Y, ctx.Z
-	if strings.EqualFold(ctx.Anchor, "eyes") {
-		if t, ok := ctx.Target(); ok {
-			y += t.EyeHeight()
+	if ctx.Anchor != "feet" && (ctx.Anchor == "eyes" || strings.EqualFold(ctx.Anchor, "eyes")) {
+		if ctx.ExecutorPlayer != nil {
+			if ctx.ExecutorPlayer.IsSneaking() {
+				y += 1.27
+			} else {
+				y += 1.62
+			}
+		} else if ctx.ExecutorEntity != nil {
+			y += (CommandTarget{Entity: *ctx.ExecutorEntity}).EyeHeight()
 		} else {
 			y += 1.62
 		}
@@ -478,7 +583,7 @@ func (ctx CommandContext) AnchorOrigin() (x, y, z float64) {
 
 // WithTarget returns a copy of ctx with its executor switched to target.
 func (ctx CommandContext) WithTarget(t CommandTarget) CommandContext {
-	if t.IsPlayer() {
+	if t.Player != nil {
 		ctx.ExecutorPlayer = t.Player
 		ctx.ExecutorEntity = nil
 	} else {
@@ -489,13 +594,65 @@ func (ctx CommandContext) WithTarget(t CommandTarget) CommandContext {
 	return ctx
 }
 
+// withTargetPtr avoids copying world.Entity onto the heap when the backing
+// CommandTarget outlives the recursive /execute call.
+func (ctx CommandContext) withTargetPtr(t *CommandTarget) CommandContext {
+	if t.Player != nil {
+		ctx.ExecutorPlayer = t.Player
+		ctx.ExecutorEntity = nil
+	} else {
+		ctx.ExecutorPlayer = nil
+		ctx.ExecutorEntity = &t.Entity
+	}
+	return ctx
+}
+
 // WithAtTarget returns a copy of ctx with its position, rotation, and dimension
 // copied from target.
 func (ctx CommandContext) WithAtTarget(t CommandTarget) CommandContext {
-	ctx.Dimension = world.NormalizeDimension(t.Dimension())
-	ctx.X, ctx.Y, ctx.Z = t.Position()
-	ctx.Yaw, ctx.Pitch = t.Rotation()
+	if t.Player != nil {
+		snap := t.Player.Snapshot()
+		ctx.Dimension = normalizeDimensionFast(snap.Dimension)
+		ctx.X, ctx.Y, ctx.Z = snap.X, snap.Y, snap.Z
+		ctx.Yaw, ctx.Pitch = snap.Yaw, snap.Pitch
+		return ctx
+	}
+	ctx.Dimension = t.Entity.EffectiveDimension()
+	ctx.X, ctx.Y, ctx.Z = t.Entity.X, t.Entity.Y, t.Entity.Z
+	ctx.Yaw, ctx.Pitch = t.Entity.Yaw, t.Entity.Pitch
 	return ctx
+}
+
+func (ctx CommandContext) withAtTargetPtr(t *CommandTarget) CommandContext {
+	if t.Player != nil {
+		snap := t.Player.Snapshot()
+		ctx.Dimension = normalizeDimensionFast(snap.Dimension)
+		ctx.X, ctx.Y, ctx.Z = snap.X, snap.Y, snap.Z
+		ctx.Yaw, ctx.Pitch = snap.Yaw, snap.Pitch
+		return ctx
+	}
+	ctx.Dimension = t.Entity.EffectiveDimension()
+	ctx.X, ctx.Y, ctx.Z = t.Entity.X, t.Entity.Y, t.Entity.Z
+	ctx.Yaw, ctx.Pitch = t.Entity.Yaw, t.Entity.Pitch
+	return ctx
+}
+
+func (ctx CommandContext) withAtSelf() (CommandContext, bool) {
+	if ctx.ExecutorPlayer != nil {
+		snap := ctx.ExecutorPlayer.Snapshot()
+		ctx.Dimension = normalizeDimensionFast(snap.Dimension)
+		ctx.X, ctx.Y, ctx.Z = snap.X, snap.Y, snap.Z
+		ctx.Yaw, ctx.Pitch = snap.Yaw, snap.Pitch
+		return ctx, true
+	}
+	if ctx.ExecutorEntity != nil {
+		e := ctx.ExecutorEntity
+		ctx.Dimension = e.EffectiveDimension()
+		ctx.X, ctx.Y, ctx.Z = e.X, e.Y, e.Z
+		ctx.Yaw, ctx.Pitch = e.Yaw, e.Pitch
+		return ctx, true
+	}
+	return ctx, false
 }
 
 type floatRange struct {
@@ -506,13 +663,13 @@ type floatRange struct {
 }
 
 func parseFloatRange(raw string) (floatRange, error) {
-	s := strings.TrimSpace(raw)
+	s := trimSpaceFast(raw)
 	if s == "" {
 		return floatRange{}, errors.New("empty range")
 	}
 	if idx := strings.Index(s, ".."); idx >= 0 {
-		left := strings.TrimSpace(s[:idx])
-		right := strings.TrimSpace(s[idx+2:])
+		left := trimSpaceFast(s[:idx])
+		right := trimSpaceFast(s[idx+2:])
 		if left == "" && right == "" {
 			return floatRange{}, fmt.Errorf("invalid range %q", raw)
 		}
@@ -555,488 +712,1334 @@ func (r floatRange) matches(v float64) bool {
 	return true
 }
 
-// ResolveTargets resolves a vanilla target selector (@s, @p, @r, @a, @e with
-// optional [...] filter arguments), player username, or entity UUID.
-func ResolveTargets(srv *server.Server, ctx CommandContext, rawSelector string) ([]CommandTarget, error) {
-	if srv == nil {
-		return nil, errors.New("server unavailable")
+type selectorKind uint8
+
+const (
+	selSelf selectorKind = iota
+	selNearest
+	selRandom
+	selAllPlayers
+	selAllEntities
+)
+
+type selectorSort uint8
+
+const (
+	sortArbitrary selectorSort = iota
+	sortNearest
+	sortFurthest
+	sortRandom
+)
+
+// parsedSelector is an immutable, pre-validated representation of a target
+// selector string that can be safely shared across concurrent goroutines.
+type parsedSelector struct {
+	kind           selectorKind
+	sortMode       selectorSort
+	limit          int
+	hasLimit       bool
+	includeMobs    bool
+	excludePlayers bool
+	playersOnly    bool
+	hasFilters     bool
+	requireSameDim bool
+
+	typeInclude []string
+	typeExclude []string
+	nameInclude []string
+	nameExclude []string
+	tagInclude  []string
+	tagExclude  []string
+	teamInclude []string
+	teamExclude []string
+	gmInclude   []uint8
+	gmExclude   []uint8
+
+	hasDistRange  bool
+	distRange     floatRange
+	hasLevelRange bool
+	levelRange    floatRange
+
+	hasRefX, hasRefY, hasRefZ bool
+	refX, refY, refZ          float64
+	hasDX, hasDY, hasDZ       bool
+	dxVal, dyVal, dzVal       float64
+	hasBox                    bool
+	hasSpatial                bool
+
+	// Inline storage for single-entry filter slices to avoid per-slice heap
+	// allocations when parsing uncached selectors.
+	inlineStr     [8]string
+	inlineStrUsed int
+	inlineGM      [2]uint8
+	inlineGMUsed  int
+}
+
+func appendInlineStr(sel *parsedSelector, s []string, v string) []string {
+	if len(s) == 0 && sel.inlineStrUsed < len(sel.inlineStr) {
+		idx := sel.inlineStrUsed
+		sel.inlineStrUsed++
+		sel.inlineStr[idx] = v
+		return sel.inlineStr[idx : idx+1 : idx+1]
 	}
-	token := strings.TrimSpace(rawSelector)
-	if token == "" {
-		return nil, errors.New("empty target selector")
+	return append(s, v)
+}
+
+func appendInlineGM(sel *parsedSelector, s []uint8, v uint8) []uint8 {
+	if len(s) == 0 && sel.inlineGMUsed < len(sel.inlineGM) {
+		idx := sel.inlineGMUsed
+		sel.inlineGMUsed++
+		sel.inlineGM[idx] = v
+		return sel.inlineGM[idx : idx+1 : idx+1]
+	}
+	return append(s, v)
+}
+
+var (
+	bareSelSelf        = parsedSelector{kind: selSelf, sortMode: sortArbitrary, limit: 1, hasLimit: true}
+	bareSelNearest     = parsedSelector{kind: selNearest, sortMode: sortNearest, limit: 1, hasLimit: true, requireSameDim: true}
+	bareSelRandom      = parsedSelector{kind: selRandom, sortMode: sortRandom, limit: 1, hasLimit: true, requireSameDim: true}
+	bareSelAllPlayers  = parsedSelector{kind: selAllPlayers, sortMode: sortArbitrary}
+	bareSelAllEntities = parsedSelector{kind: selAllEntities, sortMode: sortArbitrary, includeMobs: true}
+)
+
+type selectorCacheEntry struct {
+	raw string
+	sel *parsedSelector
+}
+
+const selectorCacheMask = 1023
+
+// Fixed-size lock-free direct-mapped cache for valid parsed selectors.
+// Bounded memory (1024 slots), zero mutex contention, safe under -race.
+var selectorCache [selectorCacheMask + 1]atomic.Pointer[selectorCacheEntry]
+
+func hashSelectorKey(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func getParsedSelector(token string) (*parsedSelector, error) {
+	switch token {
+	case "@s":
+		return &bareSelSelf, nil
+	case "@p":
+		return &bareSelNearest, nil
+	case "@r":
+		return &bareSelRandom, nil
+	case "@a":
+		return &bareSelAllPlayers, nil
+	case "@e":
+		return &bareSelAllEntities, nil
 	}
 
-	if !strings.HasPrefix(token, "@") {
-		if p := srv.PlayerByName(token); p != nil {
-			return []CommandTarget{{Player: p}}, nil
+	var slot uint64
+	cacheable := len(token) <= 256
+	if cacheable {
+		slot = hashSelectorKey(token) & selectorCacheMask
+		if entry := selectorCache[slot].Load(); entry != nil && entry.raw == token {
+			return entry.sel, nil
 		}
-		if srv.Entities() != nil {
-			for _, ent := range srv.Entities().All() {
-				if strings.EqualFold(server.FormatUUID(ent.UUID), token) {
-					return []CommandTarget{{Entity: ent}}, nil
-				}
-			}
-		}
-		return nil, fmt.Errorf("Player %q not found", token)
 	}
 
+	sel, err := parseSelector(token)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable {
+		selectorCache[slot].Store(&selectorCacheEntry{raw: token, sel: sel})
+	}
+	return sel, nil
+}
+
+func parseSelector(token string) (*parsedSelector, error) {
 	base := token
 	var filterStr string
 	if openIdx := strings.IndexByte(token, '['); openIdx >= 0 {
-		if !strings.HasSuffix(token, "]") {
+		if token[len(token)-1] != ']' {
 			return nil, fmt.Errorf("invalid selector syntax %q", token)
 		}
 		base = token[:openIdx]
-		filterStr = strings.TrimSpace(token[openIdx+1 : len(token)-1])
+		filterStr = trimSpaceFast(token[openIdx+1 : len(token)-1])
 	}
-	base = strings.ToLower(strings.TrimSpace(base))
+	base = toLowerASCIIFast(trimSpaceFast(base))
 
-	var (
-		defaultSort  string
-		defaultLimit int
-		includeMobs  bool
-		selfOnly     bool
-	)
+	sel := &parsedSelector{}
 	switch base {
 	case "@s":
-		selfOnly = true
-		defaultSort = "arbitrary"
-		defaultLimit = 1
+		sel.kind = selSelf
+		sel.sortMode = sortArbitrary
+		sel.limit = 1
+		sel.hasLimit = true
 	case "@p":
-		defaultSort = "nearest"
-		defaultLimit = 1
+		sel.kind = selNearest
+		sel.sortMode = sortNearest
+		sel.limit = 1
+		sel.hasLimit = true
 	case "@r":
-		defaultSort = "random"
-		defaultLimit = 1
+		sel.kind = selRandom
+		sel.sortMode = sortRandom
+		sel.limit = 1
+		sel.hasLimit = true
 	case "@a":
-		defaultSort = "arbitrary"
+		sel.kind = selAllPlayers
+		sel.sortMode = sortArbitrary
 	case "@e":
-		defaultSort = "arbitrary"
-		includeMobs = true
+		sel.kind = selAllEntities
+		sel.sortMode = sortArbitrary
+		sel.includeMobs = true
 	default:
 		return nil, fmt.Errorf("unknown selector %q", base)
 	}
 
-	refX, refY, refZ := ctx.X, ctx.Y, ctx.Z
-	sortMode := defaultSort
-	limit := defaultLimit
-	hasLimit := defaultLimit > 0
-
-	var (
-		typeInclude         []string
-		typeExclude         []string
-		nameInclude         []string
-		nameExclude         []string
-		tagInclude          []string
-		tagExclude          []string
-		teamInclude         []string
-		teamExclude         []string
-		gmInclude           []uint8
-		gmExclude           []uint8
-		hasDistRange        bool
-		distRange           floatRange
-		hasLevelRange       bool
-		levelRange          floatRange
-		hasDX, hasDY, hasDZ bool
-		dxVal, dyVal, dzVal float64
-		hasSpatial          bool
-	)
-
-	if filterStr != "" {
-		parts := strings.Split(filterStr, ",")
-		for _, part := range parts {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
+	for rem := filterStr; rem != ""; {
+		var part string
+		if comma := strings.IndexByte(rem, ','); comma >= 0 {
+			part = rem[:comma]
+			rem = rem[comma+1:]
+		} else {
+			part = rem
+			rem = ""
+		}
+		part = trimSpaceFast(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("invalid selector argument %q", part)
+		}
+		key := toLowerASCIIFast(trimSpaceFast(part[:eq]))
+		val := trimSpaceFast(part[eq+1:])
+		switch key {
+		case "type":
+			if len(val) > 0 && val[0] == '!' {
+				sel.typeExclude = appendInlineStr(sel, sel.typeExclude, normalizeEntityTypeID(val[1:]))
+			} else {
+				tID := normalizeEntityTypeID(val)
+				sel.typeInclude = appendInlineStr(sel, sel.typeInclude, tID)
+				if tID != "minecraft:player" && sel.kind == selRandom {
+					sel.includeMobs = true
+				}
 			}
-			eq := strings.IndexByte(part, '=')
-			if eq <= 0 {
-				return nil, fmt.Errorf("invalid selector argument %q", part)
+		case "name":
+			neg := len(val) > 0 && val[0] == '!'
+			if neg {
+				val = trimSpaceFast(val[1:])
 			}
-			key := strings.ToLower(strings.TrimSpace(part[:eq]))
-			val := strings.TrimSpace(part[eq+1:])
-			switch key {
-			case "type":
-				if strings.HasPrefix(val, "!") {
-					typeExclude = append(typeExclude, normalizeEntityTypeID(val[1:]))
-				} else {
-					tID := normalizeEntityTypeID(val)
-					typeInclude = append(typeInclude, tID)
-					if tID != "minecraft:player" && base == "@r" {
-						includeMobs = true
-					}
-				}
-			case "name":
-				neg := strings.HasPrefix(val, "!")
-				if neg {
-					val = strings.TrimSpace(val[1:])
-				}
-				val = strings.Trim(val, `"`)
-				if neg {
-					nameExclude = append(nameExclude, val)
-				} else {
-					nameInclude = append(nameInclude, val)
-				}
-			case "tag":
-				neg := strings.HasPrefix(val, "!")
-				if neg {
-					val = strings.TrimSpace(val[1:])
-					tagExclude = append(tagExclude, val)
-				} else {
-					tagInclude = append(tagInclude, val)
-				}
-			case "team":
-				neg := strings.HasPrefix(val, "!")
-				if neg {
-					val = strings.TrimSpace(val[1:])
-					teamExclude = append(teamExclude, val)
-				} else {
-					teamInclude = append(teamInclude, val)
-				}
-			case "distance":
-				r, err := parseFloatRange(val)
-				if err != nil {
-					return nil, fmt.Errorf("invalid distance=%s: %w", val, err)
-				}
-				if r.hasMin && r.min < 0 {
-					return nil, fmt.Errorf("distance cannot be negative")
-				}
-				hasDistRange = true
-				distRange = r
-				hasSpatial = true
-			case "x":
-				v, err := strconv.ParseFloat(val, 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-					return nil, fmt.Errorf("invalid x=%s", val)
-				}
-				refX = v
-				hasSpatial = true
-			case "y":
-				v, err := strconv.ParseFloat(val, 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-					return nil, fmt.Errorf("invalid y=%s", val)
-				}
-				refY = v
-				hasSpatial = true
-			case "z":
-				v, err := strconv.ParseFloat(val, 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-					return nil, fmt.Errorf("invalid z=%s", val)
-				}
-				refZ = v
-				hasSpatial = true
-			case "dx":
-				v, err := strconv.ParseFloat(val, 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-					return nil, fmt.Errorf("invalid dx=%s", val)
-				}
-				hasDX = true
-				dxVal = v
-				hasSpatial = true
-			case "dy":
-				v, err := strconv.ParseFloat(val, 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-					return nil, fmt.Errorf("invalid dy=%s", val)
-				}
-				hasDY = true
-				dyVal = v
-				hasSpatial = true
-			case "dz":
-				v, err := strconv.ParseFloat(val, 64)
-				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-					return nil, fmt.Errorf("invalid dz=%s", val)
-				}
-				hasDZ = true
-				dzVal = v
-				hasSpatial = true
-			case "limit", "c":
-				n, err := strconv.Atoi(val)
-				if err != nil || (key == "limit" && n <= 0) || n == 0 {
-					return nil, fmt.Errorf("invalid %s=%s", key, val)
-				}
-				if n < 0 {
-					limit = -n
-					sortMode = "furthest"
-				} else {
-					limit = n
-				}
-				hasLimit = true
-			case "sort":
-				sm := strings.ToLower(val)
-				switch sm {
-				case "nearest", "furthest", "random", "arbitrary":
-					sortMode = sm
-				default:
-					return nil, fmt.Errorf("unknown sort order %q", val)
-				}
-			case "gamemode":
-				neg := strings.HasPrefix(val, "!")
-				if neg {
-					val = strings.TrimSpace(val[1:])
-				}
-				gm, _, err := ParseGameMode(val)
-				if err != nil {
-					return nil, err
-				}
-				if neg {
-					gmExclude = append(gmExclude, gm)
-				} else {
-					gmInclude = append(gmInclude, gm)
-				}
-			case "level":
-				r, err := parseFloatRange(val)
-				if err != nil {
-					return nil, fmt.Errorf("invalid level=%s: %w", val, err)
-				}
-				hasLevelRange = true
-				levelRange = r
+			val = strings.Trim(val, `"`)
+			if neg {
+				sel.nameExclude = appendInlineStr(sel, sel.nameExclude, val)
+			} else {
+				sel.nameInclude = appendInlineStr(sel, sel.nameInclude, val)
+			}
+		case "tag":
+			if len(val) > 0 && val[0] == '!' {
+				sel.tagExclude = appendInlineStr(sel, sel.tagExclude, trimSpaceFast(val[1:]))
+			} else {
+				sel.tagInclude = appendInlineStr(sel, sel.tagInclude, val)
+			}
+		case "team":
+			if len(val) > 0 && val[0] == '!' {
+				sel.teamExclude = appendInlineStr(sel, sel.teamExclude, trimSpaceFast(val[1:]))
+			} else {
+				sel.teamInclude = appendInlineStr(sel, sel.teamInclude, val)
+			}
+		case "distance":
+			r, err := parseFloatRange(val)
+			if err != nil {
+				return nil, fmt.Errorf("invalid distance=%s: %w", val, err)
+			}
+			if r.hasMin && r.min < 0 {
+				return nil, fmt.Errorf("distance cannot be negative")
+			}
+			sel.hasDistRange = true
+			sel.distRange = r
+			sel.hasSpatial = true
+		case "x":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid x=%s", val)
+			}
+			sel.hasRefX = true
+			sel.refX = v
+			sel.hasSpatial = true
+		case "y":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid y=%s", val)
+			}
+			sel.hasRefY = true
+			sel.refY = v
+			sel.hasSpatial = true
+		case "z":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid z=%s", val)
+			}
+			sel.hasRefZ = true
+			sel.refZ = v
+			sel.hasSpatial = true
+		case "dx":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid dx=%s", val)
+			}
+			sel.hasDX = true
+			sel.dxVal = v
+			sel.hasBox = true
+			sel.hasSpatial = true
+		case "dy":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid dy=%s", val)
+			}
+			sel.hasDY = true
+			sel.dyVal = v
+			sel.hasBox = true
+			sel.hasSpatial = true
+		case "dz":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid dz=%s", val)
+			}
+			sel.hasDZ = true
+			sel.dzVal = v
+			sel.hasBox = true
+			sel.hasSpatial = true
+		case "limit", "c":
+			n, err := strconv.Atoi(val)
+			if err != nil || (key == "limit" && n <= 0) || n == 0 {
+				return nil, fmt.Errorf("invalid %s=%s", key, val)
+			}
+			if n < 0 {
+				sel.limit = -n
+				sel.sortMode = sortFurthest
+			} else {
+				sel.limit = n
+			}
+			sel.hasLimit = true
+		case "sort":
+			switch toLowerASCIIFast(val) {
+			case "nearest":
+				sel.sortMode = sortNearest
+			case "furthest":
+				sel.sortMode = sortFurthest
+			case "random":
+				sel.sortMode = sortRandom
+			case "arbitrary":
+				sel.sortMode = sortArbitrary
 			default:
-				return nil, fmt.Errorf("unknown selector option %q", key)
+				return nil, fmt.Errorf("unknown sort order %q", val)
 			}
+		case "gamemode":
+			neg := len(val) > 0 && val[0] == '!'
+			if neg {
+				val = trimSpaceFast(val[1:])
+			}
+			gm, _, err := ParseGameMode(val)
+			if err != nil {
+				return nil, err
+			}
+			if neg {
+				sel.gmExclude = appendInlineGM(sel, sel.gmExclude, gm)
+			} else {
+				sel.gmInclude = appendInlineGM(sel, sel.gmInclude, gm)
+			}
+		case "level":
+			r, err := parseFloatRange(val)
+			if err != nil {
+				return nil, fmt.Errorf("invalid level=%s: %w", val, err)
+			}
+			sel.hasLevelRange = true
+			sel.levelRange = r
+		default:
+			return nil, fmt.Errorf("unknown selector option %q", key)
 		}
 	}
 
-	var candidates []CommandTarget
-	if selfOnly {
-		if t, ok := ctx.Target(); ok {
-			candidates = append(candidates, t)
-		}
-	} else {
-		snaps := srv.PlayerSnapshots()
-		sort.Slice(snaps, func(i, j int) bool {
-			return snaps[i].EntityID < snaps[j].EntityID
-		})
-		for _, s := range snaps {
-			if p := srv.PlayerByName(s.Profile.Name); p != nil {
-				candidates = append(candidates, CommandTarget{Player: p})
+	sel.requireSameDim = sel.hasSpatial || sel.kind == selNearest || sel.kind == selRandom
+	sel.playersOnly = len(sel.gmInclude) > 0 || len(sel.gmExclude) > 0 || sel.hasLevelRange
+	if len(sel.typeInclude) > 0 {
+		allowsPlayer := false
+		for _, want := range sel.typeInclude {
+			if want == "minecraft:player" {
+				allowsPlayer = true
+				break
 			}
 		}
-		if includeMobs && srv.Entities() != nil {
-			ents := srv.Entities().All()
-			sort.Slice(ents, func(i, j int) bool {
-				return ents[i].ID < ents[j].ID
-			})
-			for _, ent := range ents {
-				candidates = append(candidates, CommandTarget{Entity: ent})
+		if !allowsPlayer {
+			sel.excludePlayers = true
+		}
+	}
+	if !sel.excludePlayers {
+		for _, ex := range sel.typeExclude {
+			if ex == "minecraft:player" {
+				sel.excludePlayers = true
+				break
 			}
 		}
 	}
+	sel.hasFilters = sel.requireSameDim ||
+		len(sel.typeInclude) > 0 || len(sel.typeExclude) > 0 ||
+		len(sel.nameInclude) > 0 || len(sel.nameExclude) > 0 ||
+		len(sel.tagInclude) > 0 || len(sel.tagExclude) > 0 ||
+		len(sel.teamInclude) > 0 || len(sel.teamExclude) > 0 ||
+		len(sel.gmInclude) > 0 || len(sel.gmExclude) > 0 ||
+		sel.hasDistRange || sel.hasLevelRange || sel.hasBox
 
-	ctxDim := world.NormalizeDimension(ctx.Dimension)
-	requireSameDim := hasSpatial || base == "@p" || base == "@r"
+	return sel, nil
+}
 
-	matches := make([]CommandTarget, 0, len(candidates))
-	for _, c := range candidates {
-		if requireSameDim && ctxDim != "" && world.NormalizeDimension(c.Dimension()) != ctxDim {
-			continue
+var entitySlicePool = sync.Pool{
+	New: func() any {
+		s := make([]world.Entity, 0, 64)
+		return &s
+	},
+}
+
+func borrowEntitySlice() *[]world.Entity {
+	return entitySlicePool.Get().(*[]world.Entity)
+}
+
+func returnEntitySlice(p *[]world.Entity) {
+	if cap(*p) <= 4096 {
+		*p = (*p)[:0]
+		entitySlicePool.Put(p)
+	}
+}
+
+var targetSlicePool = sync.Pool{
+	New: func() any {
+		s := make([]CommandTarget, 0, 16)
+		return &s
+	},
+}
+
+func borrowTargetSlice() *[]CommandTarget {
+	return targetSlicePool.Get().(*[]CommandTarget)
+}
+
+func returnTargetSlice(p *[]CommandTarget) {
+	s := *p
+	clear(s)
+	if cap(s) <= 256 {
+		*p = s[:0]
+		targetSlicePool.Put(p)
+	}
+}
+
+type selectorEvalParams struct {
+	refX, refY, refZ float64
+	ctxDim           string
+	boxMinX, boxMaxX float64
+	boxMinY, boxMaxY float64
+	boxMinZ, boxMaxZ float64
+}
+
+func makeEvalParams(ctx CommandContext, sel *parsedSelector) selectorEvalParams {
+	p := selectorEvalParams{
+		refX: ctx.X,
+		refY: ctx.Y,
+		refZ: ctx.Z,
+	}
+	if sel.hasRefX {
+		p.refX = sel.refX
+	}
+	if sel.hasRefY {
+		p.refY = sel.refY
+	}
+	if sel.hasRefZ {
+		p.refZ = sel.refZ
+	}
+	if sel.requireSameDim {
+		p.ctxDim = normalizeDimensionFast(ctx.Dimension)
+	}
+	if sel.hasBox {
+		p.boxMinX, p.boxMaxX = p.refX, p.refX+sel.dxVal
+		if p.boxMinX > p.boxMaxX {
+			p.boxMinX, p.boxMaxX = p.boxMaxX, p.boxMinX
 		}
-		tID := c.TypeName()
-		if len(typeInclude) > 0 {
-			ok := false
-			for _, want := range typeInclude {
-				if tID == want {
-					ok = true
-					break
-				}
+		p.boxMinY, p.boxMaxY = p.refY, p.refY+sel.dyVal
+		if p.boxMinY > p.boxMaxY {
+			p.boxMinY, p.boxMaxY = p.boxMaxY, p.boxMinY
+		}
+		p.boxMinZ, p.boxMaxZ = p.refZ, p.refZ+sel.dzVal
+		if p.boxMinZ > p.boxMaxZ {
+			p.boxMinZ, p.boxMaxZ = p.boxMaxZ, p.boxMinZ
+		}
+	}
+	return p
+}
+
+// loadCandidateEntities appends entities that could spatially match sel into buf.
+// Returns (buf, true) when entities were loaded, or (buf, false) when the
+// spatial bounds are empty so zero entities can match.
+func loadCandidateEntities(em *world.EntityManager, buf []world.Entity, sel *parsedSelector, ep *selectorEvalParams) ([]world.Entity, bool) {
+	var minX, maxX, minZ, maxZ float64
+	hasXZBounds := false
+	if sel.hasDistRange && sel.distRange.hasMax {
+		d := sel.distRange.max
+		minX, maxX = ep.refX-d, ep.refX+d
+		minZ, maxZ = ep.refZ-d, ep.refZ+d
+		hasXZBounds = true
+	}
+	if sel.hasBox {
+		if !hasXZBounds {
+			minX, maxX = ep.boxMinX, ep.boxMaxX
+			minZ, maxZ = ep.boxMinZ, ep.boxMaxZ
+			hasXZBounds = true
+		} else {
+			if ep.boxMinX > minX {
+				minX = ep.boxMinX
 			}
-			if !ok {
-				continue
+			if ep.boxMaxX < maxX {
+				maxX = ep.boxMaxX
+			}
+			if ep.boxMinZ > minZ {
+				minZ = ep.boxMinZ
+			}
+			if ep.boxMaxZ < maxZ {
+				maxZ = ep.boxMaxZ
 			}
 		}
-		excluded := false
-		for _, ex := range typeExclude {
-			if tID == ex {
-				excluded = true
+	}
+	if hasXZBounds {
+		if minX > maxX || minZ > maxZ {
+			return buf[:0], false
+		}
+		if maxX-minX <= 4096 && maxZ-minZ <= 4096 && math.Abs(minX) < 1e9 && math.Abs(minZ) < 1e9 {
+			minCX := int64(math.Floor(minX-1e-9)) >> 4
+			maxCX := int64(math.Floor(maxX+1e-9)) >> 4
+			minCZ := int64(math.Floor(minZ-1e-9)) >> 4
+			maxCZ := int64(math.Floor(maxZ+1e-9)) >> 4
+			centerCX := (minCX + maxCX) >> 1
+			centerCZ := (minCZ + maxCZ) >> 1
+			rx := max(maxCX-centerCX, centerCX-minCX)
+			rz := max(maxCZ-centerCZ, centerCZ-minCZ)
+			radius := max(rx, rz)
+			if radius <= 64 {
+				return em.AppendInChunkRange(buf[:0], int32(centerCX), int32(centerCZ), int32(radius)), true
+			}
+		}
+	}
+	return em.AppendAll(buf[:0]), true
+}
+
+func matchesName(name string, inc, exc []string) bool {
+	if len(inc) > 0 {
+		ok := false
+		for _, want := range inc {
+			if strings.EqualFold(name, want) {
+				ok = true
 				break
 			}
 		}
-		if excluded {
-			continue
+		if !ok {
+			return false
 		}
+	}
+	for _, ex := range exc {
+		if strings.EqualFold(name, ex) {
+			return false
+		}
+	}
+	return true
+}
 
-		name := c.Name()
-		if len(nameInclude) > 0 {
-			ok := false
-			for _, want := range nameInclude {
-				if strings.EqualFold(name, want) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-		}
-		for _, ex := range nameExclude {
-			if strings.EqualFold(name, ex) {
-				excluded = true
+func matchesType(tID string, inc, exc []string) bool {
+	if len(inc) > 0 {
+		ok := false
+		for _, want := range inc {
+			if tID == want {
+				ok = true
 				break
 			}
 		}
-		if excluded {
+		if !ok {
+			return false
+		}
+	}
+	for _, ex := range exc {
+		if tID == ex {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesGameMode(gm uint8, inc, exc []uint8) bool {
+	if len(inc) > 0 {
+		ok := false
+		for _, want := range inc {
+			if gm == want {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	for _, ex := range exc {
+		if gm == ex {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesTeam(srv *server.Server, name string, inc, exc []string) bool {
+	teamName := ""
+	if tm, ok := srv.PlayerTeam(name); ok && tm != nil {
+		teamName = tm.Name
+	}
+	for _, req := range inc {
+		if !strings.EqualFold(teamName, req) {
+			return false
+		}
+	}
+	for _, ex := range exc {
+		if strings.EqualFold(teamName, ex) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesPlayerTags(srv *server.Server, p *server.PlayerSession, inc, exc []string) bool {
+	for _, req := range inc {
+		if !srv.HasPlayerTag(p, req) {
+			return false
+		}
+	}
+	for _, ex := range exc {
+		if srv.HasPlayerTag(p, ex) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesEntityTags(srv *server.Server, entityID int32, inc, exc []string) bool {
+	for _, req := range inc {
+		if !srv.HasEntityTag(entityID, req) {
+			return false
+		}
+	}
+	for _, ex := range exc {
+		if srv.HasEntityTag(entityID, ex) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesSpatialPos(x, y, z float64, sel *parsedSelector, ep *selectorEvalParams) (distSq float64, ok bool) {
+	if sel.hasBox {
+		if x < ep.boxMinX || x > ep.boxMaxX || y < ep.boxMinY || y > ep.boxMaxY || z < ep.boxMinZ || z > ep.boxMaxZ {
+			return 0, false
+		}
+	}
+	if sel.hasDistRange || sel.sortMode == sortNearest || sel.sortMode == sortFurthest {
+		dx := x - ep.refX
+		dy := y - ep.refY
+		dz := z - ep.refZ
+		if sel.hasDistRange {
+			if sel.distRange.hasMax {
+				maxD := sel.distRange.max
+				if dx > maxD || dx < -maxD || dy > maxD || dy < -maxD || dz > maxD || dz < -maxD {
+					return 0, false
+				}
+			}
+			distSq = dx*dx + dy*dy + dz*dz
+			if !sel.distRange.matches(math.Sqrt(distSq)) {
+				return 0, false
+			}
+			return distSq, true
+		}
+		return dx*dx + dy*dy + dz*dz, true
+	}
+	return 0, true
+}
+
+// matchesPlayerCheap checks all lock-free predicates on a PlayerSnapshot.
+func matchesPlayerCheap(s *server.PlayerSnapshot, sel *parsedSelector, ep *selectorEvalParams) (distSq float64, ok bool) {
+	if ep.ctxDim != "" && normalizeDimensionFast(s.Dimension) != ep.ctxDim {
+		return 0, false
+	}
+	if len(sel.nameInclude) > 0 || len(sel.nameExclude) > 0 {
+		if !matchesName(s.Profile.Name, sel.nameInclude, sel.nameExclude) {
+			return 0, false
+		}
+	}
+	if len(sel.gmInclude) > 0 || len(sel.gmExclude) > 0 {
+		if !matchesGameMode(s.GameMode, sel.gmInclude, sel.gmExclude) {
+			return 0, false
+		}
+	}
+	return matchesSpatialPos(s.X, s.Y, s.Z, sel, ep)
+}
+
+// matchesPlayerSlow checks lock-acquiring predicates (level, tags, team).
+// Returns the resolved *server.PlayerSession if looked up (may be nil if not
+// needed yet; ok==false if the player disconnected or failed a predicate).
+func matchesPlayerSlow(srv *server.Server, s *server.PlayerSnapshot, sel *parsedSelector) (*server.PlayerSession, bool) {
+	var p *server.PlayerSession
+	if sel.hasLevelRange || len(sel.tagInclude) > 0 || len(sel.tagExclude) > 0 {
+		p = srv.PlayerByName(s.Profile.Name)
+		if p == nil {
+			return nil, false
+		}
+		if sel.hasLevelRange && !sel.levelRange.matches(float64(p.ExperienceLevel())) {
+			return nil, false
+		}
+		if len(sel.tagInclude) > 0 || len(sel.tagExclude) > 0 {
+			if !matchesPlayerTags(srv, p, sel.tagInclude, sel.tagExclude) {
+				return nil, false
+			}
+		}
+	}
+	if len(sel.teamInclude) > 0 || len(sel.teamExclude) > 0 {
+		if !matchesTeam(srv, s.Profile.Name, sel.teamInclude, sel.teamExclude) {
+			return nil, false
+		}
+	}
+	return p, true
+}
+
+// matchesEntityCheap checks all lock-free predicates on a world.Entity.
+func matchesEntityCheap(e *world.Entity, sel *parsedSelector, ep *selectorEvalParams) (distSq float64, ok bool) {
+	if ep.ctxDim != "" && e.EffectiveDimension() != ep.ctxDim {
+		return 0, false
+	}
+	if len(sel.typeInclude) > 0 || len(sel.typeExclude) > 0 {
+		if !matchesType(normalizeEntityTypeID(e.TypeName), sel.typeInclude, sel.typeExclude) {
+			return 0, false
+		}
+	}
+	if len(sel.nameInclude) > 0 || len(sel.nameExclude) > 0 {
+		if !matchesName(entityDisplayName(e), sel.nameInclude, sel.nameExclude) {
+			return 0, false
+		}
+	}
+	return matchesSpatialPos(e.X, e.Y, e.Z, sel, ep)
+}
+
+// matchesEntitySlow checks lock-acquiring predicates (tags, team) on a world.Entity.
+func matchesEntitySlow(srv *server.Server, e *world.Entity, sel *parsedSelector) bool {
+	if len(sel.tagInclude) > 0 || len(sel.tagExclude) > 0 {
+		if !matchesEntityTags(srv, e.ID, sel.tagInclude, sel.tagExclude) {
+			return false
+		}
+	}
+	if len(sel.teamInclude) > 0 || len(sel.teamExclude) > 0 {
+		if !matchesTeam(srv, entityDisplayName(e), sel.teamInclude, sel.teamExclude) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesSelf(srv *server.Server, ctx CommandContext, sel *parsedSelector, ep *selectorEvalParams, t *CommandTarget) bool {
+	if t.Player != nil {
+		if sel.excludePlayers {
+			return false
+		}
+		if len(sel.nameInclude) > 0 || len(sel.nameExclude) > 0 {
+			if !matchesName(t.Player.Profile.Name, sel.nameInclude, sel.nameExclude) {
+				return false
+			}
+		}
+		needSnap := ep.ctxDim != "" || len(sel.gmInclude) > 0 || len(sel.gmExclude) > 0 || sel.hasDistRange || sel.hasBox
+		if needSnap {
+			snap := t.Player.Snapshot()
+			if ep.ctxDim != "" && normalizeDimensionFast(snap.Dimension) != ep.ctxDim {
+				return false
+			}
+			if len(sel.gmInclude) > 0 || len(sel.gmExclude) > 0 {
+				if !matchesGameMode(snap.GameMode, sel.gmInclude, sel.gmExclude) {
+					return false
+				}
+			}
+			if sel.hasDistRange || sel.hasBox {
+				if _, ok := matchesSpatialPos(snap.X, snap.Y, snap.Z, sel, ep); !ok {
+					return false
+				}
+			}
+		}
+		if sel.hasLevelRange && !sel.levelRange.matches(float64(t.Player.ExperienceLevel())) {
+			return false
+		}
+		if len(sel.tagInclude) > 0 || len(sel.tagExclude) > 0 {
+			if !matchesPlayerTags(srv, t.Player, sel.tagInclude, sel.tagExclude) {
+				return false
+			}
+		}
+		if len(sel.teamInclude) > 0 || len(sel.teamExclude) > 0 {
+			if !matchesTeam(srv, t.Player.Profile.Name, sel.teamInclude, sel.teamExclude) {
+				return false
+			}
+		}
+		return true
+	}
+
+	if sel.playersOnly {
+		return false
+	}
+	e := &t.Entity
+	if _, ok := matchesEntityCheap(e, sel, ep); !ok {
+		return false
+	}
+	return matchesEntitySlow(srv, e, sel)
+}
+
+type matchRef struct {
+	player   *server.PlayerSession
+	snapIdx  int32 // >= 0 for player snapshot index; -1 for entity
+	entIdx   int32 // >= 0 for entBuf index; -1 for player
+	entityID int32
+	distSq   float64
+}
+
+func cmpMatchRefArbitrary(a, b matchRef) int {
+	aEnt := a.entIdx >= 0
+	bEnt := b.entIdx >= 0
+	if aEnt != bEnt {
+		if !aEnt {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(a.entityID, b.entityID)
+}
+
+func cmpMatchRefNearest(a, b matchRef) int {
+	if a.distSq != b.distSq {
+		if a.distSq < b.distSq {
+			return -1
+		}
+		return 1
+	}
+	return cmpMatchRefArbitrary(a, b)
+}
+
+func cmpMatchRefFurthest(a, b matchRef) int {
+	if a.distSq != b.distSq {
+		if a.distSq > b.distSq {
+			return -1
+		}
+		return 1
+	}
+	return cmpMatchRefArbitrary(a, b)
+}
+
+func cmpMatchRef(mode selectorSort, a, b matchRef) int {
+	switch mode {
+	case sortNearest:
+		return cmpMatchRefNearest(a, b)
+	case sortFurthest:
+		return cmpMatchRefFurthest(a, b)
+	default:
+		return cmpMatchRefArbitrary(a, b)
+	}
+}
+
+func insertTopK(refs []matchRef, limit int, mode selectorSort, cand matchRef) []matchRef {
+	n := len(refs)
+	if n < limit {
+		refs = append(refs, cand)
+		i := n
+		for i > 0 && cmpMatchRef(mode, cand, refs[i-1]) < 0 {
+			refs[i] = refs[i-1]
+			i--
+		}
+		refs[i] = cand
+		return refs
+	}
+	if cmpMatchRef(mode, cand, refs[limit-1]) >= 0 {
+		return refs
+	}
+	i := limit - 1
+	for i > 0 && cmpMatchRef(mode, cand, refs[i-1]) < 0 {
+		refs[i] = refs[i-1]
+		i--
+	}
+	refs[i] = cand
+	return refs
+}
+
+// ResolveTargets resolves a vanilla target selector (@s, @p, @r, @a, @e with
+// optional [...] filter arguments), player username, or entity UUID.
+func ResolveTargets(srv *server.Server, ctx CommandContext, rawSelector string) ([]CommandTarget, error) {
+	if rawSelector == "@s" {
+		if srv == nil {
+			return nil, errors.New("server unavailable")
+		}
+		if ctx.ExecutorPlayer != nil {
+			return []CommandTarget{{Player: ctx.ExecutorPlayer}}, nil
+		}
+		if ctx.ExecutorEntity != nil {
+			return []CommandTarget{{Entity: *ctx.ExecutorEntity}}, nil
+		}
+		return []CommandTarget{}, nil
+	}
+	out, err := resolveTargetsInto(nil, srv, ctx, rawSelector)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return []CommandTarget{}, nil
+	}
+	return out, nil
+}
+
+func resolveTargetsInto(dst []CommandTarget, srv *server.Server, ctx CommandContext, rawSelector string) ([]CommandTarget, error) {
+	if srv == nil {
+		return nil, errors.New("server unavailable")
+	}
+	token := trimSpaceFast(rawSelector)
+	if token == "" {
+		return nil, errors.New("empty target selector")
+	}
+
+	if token[0] != '@' {
+		if p := srv.PlayerByName(token); p != nil {
+			return append(dst, CommandTarget{Player: p}), nil
+		}
+		if wantUUID, ok := parseUUIDBytes(token); ok && srv.Entities() != nil {
+			entPtr := borrowEntitySlice()
+			entBuf := srv.Entities().AppendAll((*entPtr)[:0])
+			for i := range entBuf {
+				if entBuf[i].UUID == wantUUID {
+					ent := entBuf[i]
+					*entPtr = entBuf
+					returnEntitySlice(entPtr)
+					return append(dst, CommandTarget{Entity: ent}), nil
+				}
+			}
+			*entPtr = entBuf
+			returnEntitySlice(entPtr)
+		}
+		return nil, fmt.Errorf("Player %q not found", token)
+	}
+
+	sel, err := getParsedSelector(token)
+	if err != nil {
+		return nil, err
+	}
+
+	if sel.kind == selSelf {
+		t, ok := ctx.Target()
+		if !ok {
+			return dst, nil
+		}
+		if !sel.hasFilters {
+			return append(dst, t), nil
+		}
+		ep := makeEvalParams(ctx, sel)
+		if matchesSelf(srv, ctx, sel, &ep, &t) {
+			return append(dst, t), nil
+		}
+		return dst, nil
+	}
+
+	ep := makeEvalParams(ctx, sel)
+	checkPlayers := !sel.excludePlayers
+	checkMobs := sel.includeMobs && !sel.playersOnly && srv.Entities() != nil
+
+	// Fast path for single-target selectors (@p, @r, @e[...,limit=1], etc.).
+	if sel.hasLimit && sel.limit == 1 {
+		if res, ok := resolveSingleTarget(dst, srv, sel, &ep, checkPlayers, checkMobs); ok {
+			return res, nil
+		}
+		// Fall through to general path only if a winning player disconnected
+		// between PlayerSnapshots() and PlayerByName().
+	}
+
+	var snaps []server.PlayerSnapshot
+	if checkPlayers {
+		snaps = srv.PlayerSnapshots()
+	}
+
+	var refBuf [32]matchRef
+	refs := refBuf[:0]
+	topK := sel.hasLimit && sel.limit <= 16 && sel.sortMode != sortRandom
+
+	for i := range snaps {
+		s := &snaps[i]
+		distSq, ok := matchesPlayerCheap(s, sel, &ep)
+		if !ok {
 			continue
 		}
-
-		if len(tagInclude) > 0 || len(tagExclude) > 0 {
-			hasTag := func(tag string) bool {
-				if c.IsPlayer() {
-					return srv.HasPlayerTag(c.Player, tag)
-				}
-				return srv.HasEntityTag(c.Entity.ID, tag)
-			}
-			for _, req := range tagInclude {
-				if !hasTag(req) {
-					excluded = true
-					break
-				}
-			}
-			if excluded {
-				continue
-			}
-			for _, ex := range tagExclude {
-				if hasTag(ex) {
-					excluded = true
-					break
-				}
-			}
-			if excluded {
-				continue
-			}
+		cand := matchRef{
+			snapIdx:  int32(i),
+			entIdx:   -1,
+			entityID: s.EntityID,
+			distSq:   distSq,
 		}
-
-		if len(teamInclude) > 0 || len(teamExclude) > 0 {
-			teamName := ""
-			if tm, ok := srv.PlayerTeam(c.Name()); ok && tm != nil {
-				teamName = tm.Name
-			}
-			for _, req := range teamInclude {
-				if !strings.EqualFold(teamName, req) {
-					excluded = true
-					break
-				}
-			}
-			if excluded {
-				continue
-			}
-			for _, ex := range teamExclude {
-				if strings.EqualFold(teamName, ex) {
-					excluded = true
-					break
-				}
-			}
-			if excluded {
-				continue
-			}
+		if topK && len(refs) == sel.limit && cmpMatchRef(sel.sortMode, cand, refs[sel.limit-1]) >= 0 {
+			continue
 		}
+		p, ok := matchesPlayerSlow(srv, s, sel)
+		if !ok {
+			continue
+		}
+		cand.player = p
+		if topK {
+			refs = insertTopK(refs, sel.limit, sel.sortMode, cand)
+		} else {
+			refs = append(refs, cand)
+		}
+	}
 
-		if len(gmInclude) > 0 || len(gmExclude) > 0 {
-			if !c.IsPlayer() {
-				continue
-			}
-			gm := c.Player.Snapshot().GameMode
-			if len(gmInclude) > 0 {
-				ok := false
-				for _, want := range gmInclude {
-					if gm == want {
-						ok = true
-						break
-					}
+	// For sortArbitrary, all players precede all entities; if we already have
+	// enough matching players to satisfy limit, skip entity scanning completely.
+	if checkMobs && sel.sortMode == sortArbitrary && sel.hasLimit && len(refs) >= sel.limit {
+		checkMobs = false
+	}
+
+	var entPtr *[]world.Entity
+	var entBuf []world.Entity
+	if checkMobs {
+		entPtr = borrowEntitySlice()
+		var ok bool
+		entBuf, ok = loadCandidateEntities(srv.Entities(), (*entPtr)[:0], sel, &ep)
+		if ok {
+			arbPrune := topK && sel.sortMode == sortArbitrary
+			for i := range entBuf {
+				e := &entBuf[i]
+				if arbPrune && len(refs) == sel.limit && refs[sel.limit-1].entIdx >= 0 && e.ID >= refs[sel.limit-1].entityID {
+					continue
 				}
+				distSq, ok := matchesEntityCheap(e, sel, &ep)
 				if !ok {
 					continue
 				}
+				cand := matchRef{
+					snapIdx:  -1,
+					entIdx:   int32(i),
+					entityID: e.ID,
+					distSq:   distSq,
+				}
+				if topK && len(refs) == sel.limit && cmpMatchRef(sel.sortMode, cand, refs[sel.limit-1]) >= 0 {
+					continue
+				}
+				if !matchesEntitySlow(srv, e, sel) {
+					continue
+				}
+				if topK {
+					refs = insertTopK(refs, sel.limit, sel.sortMode, cand)
+				} else {
+					refs = append(refs, cand)
+				}
 			}
-			for _, ex := range gmExclude {
-				if gm == ex {
-					excluded = true
+		}
+	}
+
+	if !topK && len(refs) > 1 {
+		switch sel.sortMode {
+		case sortArbitrary:
+			slices.SortFunc(refs, cmpMatchRefArbitrary)
+		case sortNearest:
+			slices.SortFunc(refs, cmpMatchRefNearest)
+		case sortFurthest:
+			slices.SortFunc(refs, cmpMatchRefFurthest)
+		case sortRandom:
+			rand.Shuffle(len(refs), func(i, j int) {
+				refs[i], refs[j] = refs[j], refs[i]
+			})
+		}
+	}
+
+	if sel.hasLimit && len(refs) > sel.limit {
+		refs = refs[:sel.limit]
+	}
+
+	if len(refs) > 0 {
+		if dst == nil {
+			dst = make([]CommandTarget, 0, len(refs))
+		}
+		for i := range refs {
+			r := &refs[i]
+			if r.entIdx >= 0 {
+				dst = append(dst, CommandTarget{Entity: entBuf[r.entIdx]})
+			} else {
+				p := r.player
+				if p == nil {
+					p = srv.PlayerByName(snaps[r.snapIdx].Profile.Name)
+				}
+				if p != nil {
+					dst = append(dst, CommandTarget{Player: p})
+				}
+			}
+		}
+	}
+
+	if entPtr != nil {
+		*entPtr = entBuf
+		returnEntitySlice(entPtr)
+	}
+	return dst, nil
+}
+
+// resolveSingleTarget handles limit==1 selectors (@p, @r, @e[...,limit=1]) in a
+// single pass without allocating candidate slices or sorting.
+func resolveSingleTarget(dst []CommandTarget, srv *server.Server, sel *parsedSelector, ep *selectorEvalParams, checkPlayers, checkMobs bool) ([]CommandTarget, bool) {
+	var snaps []server.PlayerSnapshot
+	if checkPlayers {
+		snaps = srv.PlayerSnapshots()
+	}
+
+	hasBest := false
+	var best matchRef
+	randomSeen := 0
+
+	for i := range snaps {
+		s := &snaps[i]
+		distSq, ok := matchesPlayerCheap(s, sel, ep)
+		if !ok {
+			continue
+		}
+		cand := matchRef{
+			snapIdx:  int32(i),
+			entIdx:   -1,
+			entityID: s.EntityID,
+			distSq:   distSq,
+		}
+		if sel.sortMode != sortRandom && hasBest && cmpMatchRef(sel.sortMode, cand, best) >= 0 {
+			continue
+		}
+		p, ok := matchesPlayerSlow(srv, s, sel)
+		if !ok {
+			continue
+		}
+		cand.player = p
+		if sel.sortMode == sortRandom {
+			randomSeen++
+			if randomSeen == 1 || rand.Intn(randomSeen) == 0 {
+				best = cand
+				hasBest = true
+			}
+		} else {
+			best = cand
+			hasBest = true
+		}
+	}
+
+	// For sortArbitrary, any matching player beats every entity.
+	if checkMobs && sel.sortMode == sortArbitrary && hasBest {
+		checkMobs = false
+	}
+
+	var entPtr *[]world.Entity
+	var entBuf []world.Entity
+	if checkMobs {
+		entPtr = borrowEntitySlice()
+		var ok bool
+		entBuf, ok = loadCandidateEntities(srv.Entities(), (*entPtr)[:0], sel, ep)
+		if ok {
+			arbPrune := sel.sortMode == sortArbitrary
+			for i := range entBuf {
+				e := &entBuf[i]
+				if arbPrune && hasBest && e.ID >= best.entityID {
+					continue
+				}
+				distSq, ok := matchesEntityCheap(e, sel, ep)
+				if !ok {
+					continue
+				}
+				cand := matchRef{
+					snapIdx:  -1,
+					entIdx:   int32(i),
+					entityID: e.ID,
+					distSq:   distSq,
+				}
+				if sel.sortMode != sortRandom && hasBest && cmpMatchRef(sel.sortMode, cand, best) >= 0 {
+					continue
+				}
+				if !matchesEntitySlow(srv, e, sel) {
+					continue
+				}
+				if sel.sortMode == sortRandom {
+					randomSeen++
+					if randomSeen == 1 || rand.Intn(randomSeen) == 0 {
+						best = cand
+						hasBest = true
+					}
+				} else {
+					best = cand
+					hasBest = true
+				}
+			}
+		}
+	}
+
+	if !hasBest {
+		if entPtr != nil {
+			*entPtr = entBuf
+			returnEntitySlice(entPtr)
+		}
+		return dst, true
+	}
+
+	if best.entIdx >= 0 {
+		ent := entBuf[best.entIdx]
+		*entPtr = entBuf
+		returnEntitySlice(entPtr)
+		return append(dst, CommandTarget{Entity: ent}), true
+	}
+
+	if entPtr != nil {
+		*entPtr = entBuf
+		returnEntitySlice(entPtr)
+	}
+	p := best.player
+	if p == nil {
+		p = srv.PlayerByName(snaps[best.snapIdx].Profile.Name)
+	}
+	if p == nil {
+		return dst, false
+	}
+	return append(dst, CommandTarget{Player: p}), true
+}
+
+// selectorCount counts targets matching rawSelector without allocating
+// CommandTarget slices or sorting. When stopAtFirst is true, it short-circuits
+// as soon as 1 matching target is found (used by non-terminal /execute if|unless entity).
+func selectorCount(srv *server.Server, ctx CommandContext, rawSelector string, stopAtFirst bool) (int, error) {
+	if srv == nil {
+		return 0, errors.New("server unavailable")
+	}
+	token := trimSpaceFast(rawSelector)
+	if token == "" {
+		return 0, errors.New("empty target selector")
+	}
+	if token[0] != '@' {
+		if srv.PlayerByName(token) != nil {
+			return 1, nil
+		}
+		if wantUUID, ok := parseUUIDBytes(token); ok && srv.Entities() != nil {
+			entPtr := borrowEntitySlice()
+			entBuf := srv.Entities().AppendAll((*entPtr)[:0])
+			found := 0
+			for i := range entBuf {
+				if entBuf[i].UUID == wantUUID {
+					found = 1
 					break
 				}
 			}
-			if excluded {
-				continue
+			*entPtr = entBuf
+			returnEntitySlice(entPtr)
+			if found > 0 {
+				return 1, nil
 			}
 		}
+		return 0, fmt.Errorf("Player %q not found", token)
+	}
 
-		if hasLevelRange {
-			if !c.IsPlayer() {
+	sel, err := getParsedSelector(token)
+	if err != nil {
+		return 0, err
+	}
+
+	if sel.kind == selSelf {
+		if !ctx.hasTarget() {
+			return 0, nil
+		}
+		if !sel.hasFilters {
+			return 1, nil
+		}
+		t, _ := ctx.Target()
+		ep := makeEvalParams(ctx, sel)
+		if matchesSelf(srv, ctx, sel, &ep, &t) {
+			return 1, nil
+		}
+		return 0, nil
+	}
+
+	ep := makeEvalParams(ctx, sel)
+	maxCount := 0
+	if stopAtFirst {
+		maxCount = 1
+	} else if sel.hasLimit {
+		maxCount = sel.limit
+	}
+
+	count := 0
+	if !sel.excludePlayers {
+		snaps := srv.PlayerSnapshots()
+		for i := range snaps {
+			s := &snaps[i]
+			if _, ok := matchesPlayerCheap(s, sel, &ep); !ok {
 				continue
 			}
-			lvl := float64(c.Player.ExperienceLevel())
-			if !levelRange.matches(lvl) {
+			p, ok := matchesPlayerSlow(srv, s, sel)
+			if !ok {
 				continue
+			}
+			if p == nil && srv.PlayerByName(s.Profile.Name) == nil {
+				continue
+			}
+			count++
+			if maxCount > 0 && count >= maxCount {
+				return count, nil
 			}
 		}
+	}
 
-		cx, cy, cz := c.Position()
-		if hasDistRange {
-			dist := math.Sqrt((cx-refX)*(cx-refX) + (cy-refY)*(cy-refY) + (cz-refZ)*(cz-refZ))
-			if !distRange.matches(dist) {
-				continue
+	if sel.includeMobs && !sel.playersOnly && srv.Entities() != nil {
+		entPtr := borrowEntitySlice()
+		entBuf, ok := loadCandidateEntities(srv.Entities(), (*entPtr)[:0], sel, &ep)
+		if ok {
+			for i := range entBuf {
+				e := &entBuf[i]
+				if _, ok := matchesEntityCheap(e, sel, &ep); !ok {
+					continue
+				}
+				if !matchesEntitySlow(srv, e, sel) {
+					continue
+				}
+				count++
+				if maxCount > 0 && count >= maxCount {
+					*entPtr = entBuf
+					returnEntitySlice(entPtr)
+					return count, nil
+				}
 			}
 		}
-		if hasDX || hasDY || hasDZ {
-			minX, maxX := refX, refX+dxVal
-			if minX > maxX {
-				minX, maxX = maxX, minX
-			}
-			minY, maxY := refY, refY+dyVal
-			if minY > maxY {
-				minY, maxY = maxY, minY
-			}
-			minZ, maxZ := refZ, refZ+dzVal
-			if minZ > maxZ {
-				minZ, maxZ = maxZ, minZ
-			}
-			if cx < minX || cx > maxX || cy < minY || cy > maxY || cz < minZ || cz > maxZ {
-				continue
-			}
-		}
-
-		matches = append(matches, c)
+		*entPtr = entBuf
+		returnEntitySlice(entPtr)
 	}
-
-	distSq := func(t CommandTarget) float64 {
-		tx, ty, tz := t.Position()
-		dx := tx - refX
-		dy := ty - refY
-		dz := tz - refZ
-		return dx*dx + dy*dy + dz*dz
-	}
-
-	switch sortMode {
-	case "nearest":
-		sort.SliceStable(matches, func(i, j int) bool {
-			return distSq(matches[i]) < distSq(matches[j])
-		})
-	case "furthest":
-		sort.SliceStable(matches, func(i, j int) bool {
-			return distSq(matches[i]) > distSq(matches[j])
-		})
-	case "random":
-		rand.Shuffle(len(matches), func(i, j int) {
-			matches[i], matches[j] = matches[j], matches[i]
-		})
-	}
-
-	if hasLimit && len(matches) > limit {
-		matches = matches[:limit]
-	}
-	return matches, nil
+	return count, nil
 }
 
 // ResolveTargetSessions resolves a selector or player name to matching online
 // player sessions.
 func ResolveTargetSessions(srv *server.Server, ctx CommandContext, token string) ([]*server.PlayerSession, error) {
-	targets, err := ResolveTargets(srv, ctx, token)
+	tp := borrowTargetSlice()
+	targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, token)
 	if err != nil {
+		*tp = targets
+		returnTargetSlice(tp)
 		return nil, err
 	}
 	players := make([]*server.PlayerSession, 0, len(targets))
-	for _, t := range targets {
-		if t.Player != nil {
-			players = append(players, t.Player)
+	for i := range targets {
+		if targets[i].Player != nil {
+			players = append(players, targets[i].Player)
 		}
 	}
+	*tp = targets
+	returnTargetSlice(tp)
 	return players, nil
 }
 
@@ -1049,19 +2052,38 @@ func resolveTargetSession(srv *server.Server, sender *server.PlayerSession, toke
 }
 
 func resolveScoreHolder(srv *server.Server, ctx CommandContext, token string) (string, bool) {
-	if strings.HasPrefix(token, "@") {
-		targets, err := ResolveTargets(srv, ctx, token)
-		if err != nil || len(targets) != 1 {
+	if len(token) > 0 && token[0] == '@' {
+		if token == "@s" {
+			if ctx.ExecutorPlayer != nil {
+				return ctx.ExecutorPlayer.Profile.Name, true
+			}
+			if ctx.ExecutorEntity != nil {
+				return entityDisplayName(ctx.ExecutorEntity), true
+			}
 			return "", false
 		}
-		return targets[0].Name(), true
+		tp := borrowTargetSlice()
+		targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, token)
+		var name string
+		ok := err == nil && len(targets) == 1
+		if ok {
+			name = targets[0].Name()
+		}
+		*tp = targets
+		returnTargetSlice(tp)
+		return name, ok
 	}
-	return strings.TrimSpace(token), token != ""
+	return trimSpaceFast(token), token != ""
 }
 
 func findTargetByEntityID(srv *server.Server, entityID int32) (CommandTarget, bool) {
 	if srv == nil || entityID <= 0 {
 		return CommandTarget{}, false
+	}
+	if entityID > 1000 && srv.Entities() != nil {
+		if ent := srv.Entities().Get(entityID); ent != nil {
+			return CommandTarget{Entity: *ent}, true
+		}
 	}
 	for _, snap := range srv.PlayerSnapshots() {
 		if snap.EntityID == entityID {
@@ -1070,7 +2092,7 @@ func findTargetByEntityID(srv *server.Server, entityID int32) (CommandTarget, bo
 			}
 		}
 	}
-	if srv.Entities() != nil {
+	if entityID <= 1000 && srv.Entities() != nil {
 		if ent := srv.Entities().Get(entityID); ent != nil {
 			return CommandTarget{Entity: *ent}, true
 		}
@@ -1079,16 +2101,21 @@ func findTargetByEntityID(srv *server.Server, entityID int32) (CommandTarget, bo
 }
 
 func expandSelectorTokenToPlayerNames(srv *server.Server, ctx CommandContext, tok string) []string {
-	if !strings.HasPrefix(tok, "@") {
+	if len(tok) == 0 || tok[0] != '@' {
 		return []string{tok}
 	}
-	targets, err := ResolveTargets(srv, ctx, tok)
+	tp := borrowTargetSlice()
+	targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, tok)
 	if err != nil || len(targets) == 0 {
+		*tp = targets
+		returnTargetSlice(tp)
 		return []string{tok}
 	}
 	out := make([]string, 0, len(targets))
-	for _, t := range targets {
-		out = append(out, t.Name())
+	for i := range targets {
+		out = append(out, targets[i].Name())
 	}
+	*tp = targets
+	returnTargetSlice(tp)
 	return out
 }

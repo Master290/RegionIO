@@ -11,11 +11,64 @@ import (
 	"regionio/internal/world"
 )
 
+func execExecuteRunFast(srv *server.Server, ctx CommandContext, rest []string) (string, bool) {
+	if srv == nil {
+		return "Server unavailable", true
+	}
+	if len(rest) == 0 {
+		return "", false
+	}
+	for _, tok := range rest {
+		if tok == "" {
+			return "", false
+		}
+		for i := 0; i < len(tok); i++ {
+			if tok[i] <= ' ' || tok[i] >= 0x80 {
+				return "", false
+			}
+		}
+	}
+	cmd := rest[0]
+	if cmd[0] == '/' {
+		cmd = cmd[1:]
+		if cmd == "" {
+			return "", false
+		}
+	}
+	cmd = toLowerASCIIFast(cmd)
+	switch cmd {
+	case "return":
+		if !srv.HasAdminPermission(ctx.Sender) {
+			return "You do not have permission to use this command", true
+		}
+		return execReturn(srv, ctx, rest[1:]), true
+	case "execute":
+		if !srv.HasAdminPermission(ctx.Sender) {
+			return "You do not have permission to use this command", true
+		}
+		return execExecute(srv, ctx, rest[1:]), true
+	case "function":
+		if !srv.HasAdminPermission(ctx.Sender) {
+			return "You do not have permission to use this command", true
+		}
+		return execFunction(srv, ctx, rest[1:]), true
+	case "schedule":
+		if !srv.HasAdminPermission(ctx.Sender) {
+			return "You do not have permission to use this command", true
+		}
+		return execSchedule(srv, ctx, rest[1:]), true
+	case "trigger":
+		return execTrigger(srv, ctx, rest[1:]), true
+	default:
+		return "", false
+	}
+}
+
 func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 	if len(args) == 0 {
 		return "Usage: /execute <subcommands...> [run <command>]"
 	}
-	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	sub := toLowerASCIIFast(trimSpaceFast(args[0]))
 	rest := args[1:]
 
 	switch sub {
@@ -23,58 +76,102 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(rest) == 0 {
 			return "Usage: /execute ... run <command>"
 		}
+		if reply, ok := execExecuteRunFast(srv, ctx, rest); ok {
+			return reply
+		}
 		return ExecuteCommandWithContext(srv, ctx, strings.Join(rest, " "))
 
 	case "as":
 		if len(rest) < 1 {
 			return "Usage: /execute as <targets> ..."
 		}
-		targets, err := ResolveTargets(srv, ctx, rest[0])
+		if rest[0] == "@s" {
+			if !ctx.hasTarget() {
+				return ""
+			}
+			return execExecute(srv, ctx, rest[1:])
+		}
+		tp := borrowTargetSlice()
+		targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, rest[0])
 		if err != nil || len(targets) == 0 {
+			*tp = targets
+			returnTargetSlice(tp)
 			return ""
 		}
 		var lastReply string
-		for _, t := range targets {
-			if reply := execExecute(srv, ctx.WithTarget(t), rest[1:]); reply != "" {
+		for i := range targets {
+			if reply := execExecute(srv, ctx.withTargetPtr(&targets[i]), rest[1:]); reply != "" {
 				lastReply = reply
 			}
 		}
+		*tp = targets
+		returnTargetSlice(tp)
 		return lastReply
 
 	case "at":
 		if len(rest) < 1 {
 			return "Usage: /execute at <targets> ..."
 		}
-		targets, err := ResolveTargets(srv, ctx, rest[0])
+		if rest[0] == "@s" {
+			next, ok := ctx.withAtSelf()
+			if !ok {
+				return ""
+			}
+			return execExecute(srv, next, rest[1:])
+		}
+		tp := borrowTargetSlice()
+		targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, rest[0])
 		if err != nil || len(targets) == 0 {
+			*tp = targets
+			returnTargetSlice(tp)
 			return ""
 		}
 		var lastReply string
-		for _, t := range targets {
-			if reply := execExecute(srv, ctx.WithAtTarget(t), rest[1:]); reply != "" {
+		for i := range targets {
+			if reply := execExecute(srv, ctx.withAtTargetPtr(&targets[i]), rest[1:]); reply != "" {
 				lastReply = reply
 			}
 		}
+		*tp = targets
+		returnTargetSlice(tp)
 		return lastReply
 
 	case "positioned":
-		if len(rest) >= 2 && strings.EqualFold(rest[0], "as") {
-			targets, err := ResolveTargets(srv, ctx, rest[1])
+		if len(rest) >= 2 && (rest[0] == "as" || strings.EqualFold(rest[0], "as")) {
+			if rest[1] == "@s" {
+				if !ctx.hasTarget() {
+					return ""
+				}
+				next := ctx
+				if ctx.ExecutorPlayer != nil {
+					snap := ctx.ExecutorPlayer.Snapshot()
+					next.X, next.Y, next.Z = snap.X, snap.Y, snap.Z
+				} else {
+					next.X, next.Y, next.Z = ctx.ExecutorEntity.X, ctx.ExecutorEntity.Y, ctx.ExecutorEntity.Z
+				}
+				return execExecute(srv, next, rest[2:])
+			}
+			tp := borrowTargetSlice()
+			targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, rest[1])
 			if err != nil || len(targets) == 0 {
+				*tp = targets
+				returnTargetSlice(tp)
 				return ""
 			}
 			var lastReply string
-			for _, t := range targets {
+			for i := range targets {
 				next := ctx
-				next.X, next.Y, next.Z = t.Position()
+				next.X, next.Y, next.Z = targets[i].Position()
 				if reply := execExecute(srv, next, rest[2:]); reply != "" {
 					lastReply = reply
 				}
 			}
+			*tp = targets
+			returnTargetSlice(tp)
 			return lastReply
 		}
-		if len(rest) >= 2 && strings.EqualFold(rest[0], "over") {
-			hmType := strings.ToLower(strings.TrimSpace(rest[1]))
+		if len(rest) >= 2 && (rest[0] == "over" || strings.EqualFold(rest[0], "over")) {
+			hmType := toLowerASCIIFast(trimSpaceFast(rest[1]))
 			switch hmType {
 			case "world_surface", "motion_blocking", "motion_blocking_no_leaves", "ocean_floor":
 			default:
@@ -103,7 +200,7 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(rest) < 1 {
 			return "Usage: /execute on (attacker|controller|leasher|origin|owner|passengers|target|vehicle) ..."
 		}
-		rel := strings.ToLower(strings.TrimSpace(rest[0]))
+		rel := toLowerASCIIFast(trimSpaceFast(rest[0]))
 		related, ok := resolveExecuteOnRelation(srv, ctx, rel)
 		if !ok {
 			return fmt.Sprintf("Unknown /execute on relation %q", rest[0])
@@ -112,8 +209,8 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 			return ""
 		}
 		var lastReply string
-		for _, t := range related {
-			if reply := execExecute(srv, ctx.WithTarget(t), rest[1:]); reply != "" {
+		for i := range related {
+			if reply := execExecute(srv, ctx.withTargetPtr(&related[i]), rest[1:]); reply != "" {
 				lastReply = reply
 			}
 		}
@@ -136,19 +233,37 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		return execExecuteStore(srv, ctx, rest)
 
 	case "rotated":
-		if len(rest) >= 2 && strings.EqualFold(rest[0], "as") {
-			targets, err := ResolveTargets(srv, ctx, rest[1])
+		if len(rest) >= 2 && (rest[0] == "as" || strings.EqualFold(rest[0], "as")) {
+			if rest[1] == "@s" {
+				if !ctx.hasTarget() {
+					return ""
+				}
+				next := ctx
+				if ctx.ExecutorPlayer != nil {
+					snap := ctx.ExecutorPlayer.Snapshot()
+					next.Yaw, next.Pitch = snap.Yaw, snap.Pitch
+				} else {
+					next.Yaw, next.Pitch = ctx.ExecutorEntity.Yaw, ctx.ExecutorEntity.Pitch
+				}
+				return execExecute(srv, next, rest[2:])
+			}
+			tp := borrowTargetSlice()
+			targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, rest[1])
 			if err != nil || len(targets) == 0 {
+				*tp = targets
+				returnTargetSlice(tp)
 				return ""
 			}
 			var lastReply string
-			for _, t := range targets {
+			for i := range targets {
 				next := ctx
-				next.Yaw, next.Pitch = t.Rotation()
+				next.Yaw, next.Pitch = targets[i].Rotation()
 				if reply := execExecute(srv, next, rest[2:]); reply != "" {
 					lastReply = reply
 				}
 			}
+			*tp = targets
+			returnTargetSlice(tp)
 			return lastReply
 		}
 		if len(rest) < 2 {
@@ -168,15 +283,18 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		return execExecute(srv, next, rest[2:])
 
 	case "facing":
-		if len(rest) >= 2 && strings.EqualFold(rest[0], "entity") {
+		if len(rest) >= 2 && (rest[0] == "entity" || strings.EqualFold(rest[0], "entity")) {
 			if len(rest) < 3 {
 				return "Usage: /execute facing entity <targets> (eyes|feet) ..."
 			}
-			targets, err := ResolveTargets(srv, ctx, rest[1])
+			tp := borrowTargetSlice()
+			targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, rest[1])
 			if err != nil || len(targets) == 0 {
+				*tp = targets
+				returnTargetSlice(tp)
 				return ""
 			}
-			anchor := strings.ToLower(strings.TrimSpace(rest[2]))
+			anchor := toLowerASCIIFast(trimSpaceFast(rest[2]))
 			consumed := 3
 			if anchor != "eyes" && anchor != "feet" {
 				anchor = "feet"
@@ -184,14 +302,16 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 			}
 			fromX, fromY, fromZ := ctx.AnchorOrigin()
 			var lastReply string
-			for _, t := range targets {
-				tx, ty, tz := t.AnchorPosition(anchor)
+			for i := range targets {
+				tx, ty, tz := targets[i].AnchorPosition(anchor)
 				next := ctx
 				next.Yaw, next.Pitch = ComputeFacingRotation(fromX, fromY, fromZ, tx, ty, tz)
 				if reply := execExecute(srv, next, rest[consumed:]); reply != "" {
 					lastReply = reply
 				}
 			}
+			*tp = targets
+			returnTargetSlice(tp)
 			return lastReply
 		}
 		if len(rest) < 3 {
@@ -211,13 +331,13 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(rest) < 1 {
 			return "Usage: /execute align <axes> ..."
 		}
-		axes := strings.ToLower(strings.TrimSpace(rest[0]))
+		axes := toLowerASCIIFast(trimSpaceFast(rest[0]))
 		if axes == "" {
 			return "Invalid align axes"
 		}
 		var seenX, seenY, seenZ bool
-		for _, ch := range axes {
-			switch ch {
+		for i := 0; i < len(axes); i++ {
+			switch axes[i] {
 			case 'x':
 				seenX = true
 			case 'y':
@@ -244,7 +364,7 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(rest) < 1 {
 			return "Usage: /execute anchored (eyes|feet) ..."
 		}
-		anc := strings.ToLower(strings.TrimSpace(rest[0]))
+		anc := toLowerASCIIFast(trimSpaceFast(rest[0]))
 		if anc != "eyes" && anc != "feet" {
 			return fmt.Sprintf("Invalid anchor %q (expected eyes or feet)", rest[0])
 		}
@@ -256,8 +376,8 @@ func execExecute(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(rest) < 1 {
 			return "Usage: /execute in <dimension> ..."
 		}
-		norm := world.NormalizeDimension(rest[0])
-		if !world.IsValidDimension(norm) {
+		norm := normalizeDimensionFast(rest[0])
+		if !isValidDimensionFast(norm) {
 			return fmt.Sprintf("Unknown dimension %q", rest[0])
 		}
 		next := ctx
@@ -296,7 +416,7 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 	if len(args) == 0 {
 		return false, 0, 0, "Usage: /execute (if|unless) (block|blocks|entity|dimension|score) ..."
 	}
-	kind := strings.ToLower(strings.TrimSpace(args[0]))
+	kind := toLowerASCIIFast(trimSpaceFast(args[0]))
 	switch kind {
 	case "block":
 		if len(args) < 5 {
@@ -378,21 +498,22 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 		if len(args) < 2 {
 			return false, 0, 0, "Usage: /execute (if|unless) entity <targets>"
 		}
-		targets, err := ResolveTargets(srv, ctx, args[1])
+		stopAtFirst := len(args) > 2
+		cnt, err := selectorCount(srv, ctx, args[1], stopAtFirst)
 		if err != nil {
 			return false, 0, 2, ""
 		}
-		return len(targets) > 0, len(targets), 2, ""
+		return cnt > 0, cnt, 2, ""
 
 	case "dimension":
 		if len(args) < 2 {
 			return false, 0, 0, "Usage: /execute (if|unless) dimension <dimension>"
 		}
-		norm := world.NormalizeDimension(args[1])
-		if !world.IsValidDimension(norm) {
+		norm := normalizeDimensionFast(args[1])
+		if !isValidDimensionFast(norm) {
 			return false, 0, 0, fmt.Sprintf("Unknown dimension %q", args[1])
 		}
-		if world.NormalizeDimension(ctx.Dimension) == norm {
+		if normalizeDimensionFast(ctx.Dimension) == norm {
 			return true, 1, 2, ""
 		}
 		return false, 0, 2, ""
@@ -406,7 +527,7 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 			return false, 0, 5, ""
 		}
 		objA := args[2]
-		op := strings.ToLower(strings.TrimSpace(args[3]))
+		op := toLowerASCIIFast(trimSpaceFast(args[3]))
 		scoreA, hasA := srv.GetScore(holderA, objA)
 		if op == "matches" {
 			r, err := parseFloatRange(args[4])
@@ -529,18 +650,23 @@ func evalExecuteCondition(srv *server.Server, ctx CommandContext, args []string)
 			}
 			return false, 0, 4, ""
 		case "entity":
-			targets, err := ResolveTargets(srv, ctx, args[2])
+			tp := borrowTargetSlice()
+			targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, args[2])
 			if err != nil || len(targets) == 0 {
+				*tp = targets
+				returnTargetSlice(tp)
 				return false, 0, 4, ""
 			}
 			path := args[3]
 			matched := 0
-			for _, t := range targets {
-				root := buildEntityDataCompound(srv, t)
+			for i := range targets {
+				root := buildEntityDataCompound(srv, targets[i])
 				if _, ok := root.Get(path); ok {
 					matched++
 				}
 			}
+			*tp = targets
+			returnTargetSlice(tp)
 			return matched > 0, matched, 4, ""
 		case "block":
 			if len(args) < 6 {
@@ -794,46 +920,141 @@ func resolveExecuteOnRelation(srv *server.Server, ctx CommandContext, rel string
 	}
 }
 
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isFailureReplyPrefix(trimmed string) bool {
+	if len(trimmed) == 0 {
+		return false
+	}
+	first := trimmed[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	switch first {
+	case 'c':
+		return hasPrefixFoldASCII(trimmed, "could not") ||
+			hasPrefixFoldASCII(trimmed, "can't") ||
+			hasPrefixFoldASCII(trimmed, "cannot")
+	case 'e':
+		return hasPrefixFoldASCII(trimmed, "error:")
+	case 'f':
+		return hasPrefixFoldASCII(trimmed, "failed") ||
+			hasPrefixFoldASCII(trimmed, "found no elements")
+	case 'i':
+		return hasPrefixFoldASCII(trimmed, "invalid ")
+	case 'm':
+		return hasPrefixFoldASCII(trimmed, "missing ")
+	case 'n':
+		return hasPrefixFoldASCII(trimmed, "no ") ||
+			hasPrefixFoldASCII(trimmed, "nothing changed")
+	case 'o':
+		return hasPrefixFoldASCII(trimmed, "only one")
+	case 's':
+		return hasPrefixFoldASCII(trimmed, "source and destination can not")
+	case 't':
+		return hasPrefixFoldASCII(trimmed, "test failed") ||
+			hasPrefixFoldASCII(trimmed, "too many") ||
+			hasPrefixFoldASCII(trimmed, "that position is out of") ||
+			hasPrefixFoldASCII(trimmed, "target has no") ||
+			hasPrefixFoldASCII(trimmed, "target(s) do not")
+	case 'u':
+		return hasPrefixFoldASCII(trimmed, "usage:") ||
+			hasPrefixFoldASCII(trimmed, "unknown ") ||
+			hasPrefixFoldASCII(trimmed, "unable to")
+	case 'y':
+		return hasPrefixFoldASCII(trimmed, "you do not have permission")
+	default:
+		return false
+	}
+}
+
+func parseReplyTokenNumeric(tok string) (int32, bool) {
+	tok = strings.Trim(tok, "[],():.")
+	if tok == "" {
+		return 0, false
+	}
+	if v, err := strconv.ParseInt(tok, 10, 32); err == nil {
+		return int32(v), true
+	}
+	if len(tok) > 1 {
+		lastCh := tok[len(tok)-1]
+		if lastCh == 'b' || lastCh == 'B' || lastCh == 's' || lastCh == 'S' || lastCh == 'l' || lastCh == 'L' || lastCh == 'f' || lastCh == 'F' || lastCh == 'd' || lastCh == 'D' {
+			if f, err := strconv.ParseFloat(tok[:len(tok)-1], 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return int32(math.Floor(f)), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r'
+}
+
 func evaluateReplySuccessAndResult(reply string) (success int32, result int32) {
-	trimmed := strings.TrimSpace(reply)
+	trimmed := trimSpaceFast(reply)
 	if trimmed == "" {
 		return 0, 0
 	}
-	lower := strings.ToLower(trimmed)
-	for _, failPrefix := range []string{
-		"usage:", "unknown ", "invalid ", "no ", "could not", "can't", "cannot",
-		"unable to", "nothing changed", "test failed", "failed", "too many",
-		"that position is out of", "source and destination can not", "only one",
-		"you do not have permission", "error:", "target has no", "target(s) do not",
-		"found no elements", "missing ",
-	} {
-		if strings.HasPrefix(lower, failPrefix) {
-			return 0, 0
-		}
-	}
 	if strings.HasPrefix(trimmed, "Returned ") {
-		if v, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(trimmed, "Returned ")), 10, 32); err == nil {
+		if v, err := strconv.ParseInt(trimSpaceFast(trimmed[len("Returned "):]), 10, 32); err == nil {
 			return 1, int32(v)
 		}
+	}
+	if isFailureReplyPrefix(trimmed) {
+		return 0, 0
 	}
 	if idx := strings.LastIndex(trimmed, "count: "); idx >= 0 {
-		if v, err := strconv.ParseInt(strings.TrimSpace(trimmed[idx+7:]), 10, 32); err == nil {
+		if v, err := strconv.ParseInt(trimSpaceFast(trimmed[idx+7:]), 10, 32); err == nil {
 			return 1, int32(v)
 		}
+	}
+	// Fast zero-alloc reverse scan for pure ASCII replies.
+	hasNonASCII := false
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		end := len(trimmed)
+		for end > 0 {
+			for end > 0 && isASCIIWhitespace(trimmed[end-1]) {
+				end--
+			}
+			if end == 0 {
+				break
+			}
+			start := end
+			for start > 0 && !isASCIIWhitespace(trimmed[start-1]) {
+				start--
+			}
+			if v, ok := parseReplyTokenNumeric(trimmed[start:end]); ok {
+				return 1, v
+			}
+			end = start
+		}
+		return 1, 1
 	}
 	fields := strings.Fields(trimmed)
 	for i := len(fields) - 1; i >= 0; i-- {
-		tok := strings.Trim(fields[i], "[],():.")
-		if v, err := strconv.ParseInt(tok, 10, 32); err == nil {
-			return 1, int32(v)
-		}
-		if len(tok) > 1 {
-			lastCh := tok[len(tok)-1]
-			if lastCh == 'b' || lastCh == 'B' || lastCh == 's' || lastCh == 'S' || lastCh == 'l' || lastCh == 'L' || lastCh == 'f' || lastCh == 'F' || lastCh == 'd' || lastCh == 'D' {
-				if f, err := strconv.ParseFloat(tok[:len(tok)-1], 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-					return 1, int32(math.Floor(f))
-				}
-			}
+		if v, ok := parseReplyTokenNumeric(fields[i]); ok {
+			return 1, v
 		}
 	}
 	return 1, 1
@@ -1075,11 +1296,11 @@ func execExecuteStore(srv *server.Server, ctx CommandContext, args []string) str
 	if len(args) < 3 {
 		return "Usage: /execute store (result|success) (score|bossbar|entity|block|storage) ..."
 	}
-	mode := strings.ToLower(strings.TrimSpace(args[0]))
+	mode := toLowerASCIIFast(trimSpaceFast(args[0]))
 	if mode != "result" && mode != "success" {
 		return fmt.Sprintf("Invalid /execute store mode %q (expected result or success)", args[0])
 	}
-	dest := strings.ToLower(strings.TrimSpace(args[1]))
+	dest := toLowerASCIIFast(trimSpaceFast(args[1]))
 	switch dest {
 	case "score":
 		if len(args) < 5 {
@@ -1087,13 +1308,58 @@ func execExecuteStore(srv *server.Server, ctx CommandContext, args []string) str
 		}
 		targetTok := args[2]
 		objName := args[3]
+		var singleHolder string
+		hasSingleHolder := false
 		var holders []string
-		if resolved, err := ResolveTargets(srv, ctx, targetTok); err == nil && len(resolved) > 0 {
-			for _, t := range resolved {
-				holders = append(holders, t.Name())
+		if targetTok == "@s" {
+			if ctx.ExecutorPlayer != nil {
+				singleHolder = ctx.ExecutorPlayer.Profile.Name
+				hasSingleHolder = true
+			} else if ctx.ExecutorEntity != nil {
+				singleHolder = entityDisplayName(ctx.ExecutorEntity)
+				hasSingleHolder = true
 			}
-		} else if !strings.HasPrefix(targetTok, "@") {
-			holders = []string{targetTok}
+		} else if len(targetTok) > 0 && targetTok[0] != '@' {
+			tok := trimSpaceFast(targetTok)
+			if p := srv.PlayerByName(tok); p != nil {
+				singleHolder = p.Profile.Name
+				hasSingleHolder = true
+			} else if wantUUID, ok := parseUUIDBytes(tok); ok && srv.Entities() != nil {
+				entPtr := borrowEntitySlice()
+				entBuf := srv.Entities().AppendAll((*entPtr)[:0])
+				for i := range entBuf {
+					if entBuf[i].UUID == wantUUID {
+						singleHolder = entityDisplayName(&entBuf[i])
+						hasSingleHolder = true
+						break
+					}
+				}
+				*entPtr = entBuf
+				returnEntitySlice(entPtr)
+				if !hasSingleHolder {
+					singleHolder = targetTok
+					hasSingleHolder = true
+				}
+			} else {
+				singleHolder = targetTok
+				hasSingleHolder = true
+			}
+		} else {
+			tp := borrowTargetSlice()
+			resolved, err := resolveTargetsInto((*tp)[:0], srv, ctx, targetTok)
+			if err == nil && len(resolved) > 0 {
+				if len(resolved) == 1 {
+					singleHolder = resolved[0].Name()
+					hasSingleHolder = true
+				} else {
+					holders = make([]string, len(resolved))
+					for i := range resolved {
+						holders[i] = resolved[i].Name()
+					}
+				}
+			}
+			*tp = resolved
+			returnTargetSlice(tp)
 		}
 		reply := execExecute(srv, ctx, args[4:])
 		succ, res := evaluateReplySuccessAndResult(reply)
@@ -1101,8 +1367,12 @@ func execExecuteStore(srv *server.Server, ctx CommandContext, args []string) str
 		if mode == "success" {
 			val = succ
 		}
-		for _, h := range holders {
-			_, _ = srv.SetScore(h, objName, val)
+		if hasSingleHolder {
+			_, _ = srv.SetScore(singleHolder, objName, val)
+		} else {
+			for _, h := range holders {
+				_, _ = srv.SetScore(h, objName, val)
+			}
 		}
 		return reply
 
@@ -1179,10 +1449,16 @@ func execExecuteStore(srv *server.Server, ctx CommandContext, args []string) str
 		if len(args) < 7 {
 			return "Usage: /execute store (result|success) entity <target> <path> <type> <scale> ..."
 		}
-		targets, err := ResolveTargets(srv, ctx, args[2])
+		tp := borrowTargetSlice()
+		targets, err := resolveTargetsInto((*tp)[:0], srv, ctx, args[2])
 		if err != nil || len(targets) != 1 {
+			*tp = targets
+			returnTargetSlice(tp)
 			return ""
 		}
+		target := targets[0]
+		*tp = targets
+		returnTargetSlice(tp)
 		path := args[3]
 		nbtType := args[4]
 		scale, err := strconv.ParseFloat(args[5], 64)
@@ -1195,11 +1471,11 @@ func execExecuteStore(srv *server.Server, ctx CommandContext, args []string) str
 		if mode == "success" {
 			val = succ
 		}
-		if !targets[0].IsPlayer() && targets[0].Entity.ID > 0 {
-			storageKey := fmt.Sprintf("entity:%d", targets[0].Entity.ID)
+		if !target.IsPlayer() && target.Entity.ID > 0 {
+			storageKey := fmt.Sprintf("entity:%d", target.Entity.ID)
 			store := srv.CommandStorage(storageKey)
 			storeScaledNBTValue(store, path, nbtType, val, scale)
-			applyEntityNBTToServer(srv, targets[0].Entity.ID, store)
+			applyEntityNBTToServer(srv, target.Entity.ID, store)
 		}
 		return reply
 
@@ -1208,23 +1484,31 @@ func execExecuteStore(srv *server.Server, ctx CommandContext, args []string) str
 	}
 }
 
+var (
+	executeHotbarSlots    = makeExecuteSlotRange(world.HotbarContainerOffset, world.HotbarSlotCount)
+	executeInventorySlots = makeExecuteSlotRange(9, 27)
+	executeArmorSlots     = []int{server.ArmorSlotHead, server.ArmorSlotChest, server.ArmorSlotLegs, server.ArmorSlotFeet}
+	executePlayerAllSlots = makeExecuteSlotRange(0, world.PlayerInventorySlots)
+	executeBlockAllSlots  = makeExecuteSlotRange(0, server.ChestSlotCount)
+)
+
+func makeExecuteSlotRange(start, count int) []int {
+	out := make([]int, count)
+	for i := 0; i < count; i++ {
+		out[i] = start + i
+	}
+	return out
+}
+
 func expandExecutePlayerSlots(session *server.PlayerSession, slotPattern string) []int {
-	s := strings.ToLower(strings.TrimSpace(slotPattern))
+	s := toLowerASCIIFast(trimSpaceFast(slotPattern))
 	switch s {
 	case "hotbar.*", "hotbar":
-		out := make([]int, world.HotbarSlotCount)
-		for i := 0; i < world.HotbarSlotCount; i++ {
-			out[i] = world.HotbarContainerOffset + i
-		}
-		return out
+		return executeHotbarSlots
 	case "inventory.*", "inventory":
-		out := make([]int, 27)
-		for i := 0; i < 27; i++ {
-			out[i] = 9 + i
-		}
-		return out
+		return executeInventorySlots
 	case "armor.*", "armor":
-		return []int{server.ArmorSlotHead, server.ArmorSlotChest, server.ArmorSlotLegs, server.ArmorSlotFeet}
+		return executeArmorSlots
 	case "weapon.*":
 		sel := 0
 		if session != nil {
@@ -1235,11 +1519,7 @@ func expandExecutePlayerSlots(session *server.PlayerSession, slotPattern string)
 		}
 		return []int{world.HotbarContainerOffset + sel, 45}
 	case "container.*", "contents":
-		out := make([]int, 0, world.PlayerInventorySlots)
-		for i := 0; i < world.PlayerInventorySlots; i++ {
-			out = append(out, i)
-		}
-		return out
+		return executePlayerAllSlots
 	}
 	if sl, err := server.ResolvePlayerInventorySlot(session, s); err == nil {
 		return []int{sl}
@@ -1248,13 +1528,9 @@ func expandExecutePlayerSlots(session *server.PlayerSession, slotPattern string)
 }
 
 func expandExecuteBlockSlots(slotPattern string) []int {
-	s := strings.ToLower(strings.TrimSpace(slotPattern))
+	s := toLowerASCIIFast(trimSpaceFast(slotPattern))
 	if s == "container.*" || s == "contents" {
-		out := make([]int, server.ChestSlotCount)
-		for i := 0; i < server.ChestSlotCount; i++ {
-			out[i] = i
-		}
-		return out
+		return executeBlockAllSlots
 	}
 	if sl, err := server.ParseBlockContainerSlot(s); err == nil {
 		return []int{sl}
@@ -1356,7 +1632,7 @@ func execReturn(srv *server.Server, ctx CommandContext, args []string) string {
 	if len(args) == 0 {
 		return "Usage: /return (<value>|fail|run <command>)"
 	}
-	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	sub := toLowerASCIIFast(trimSpaceFast(args[0]))
 	if sub == "fail" {
 		return "Test failed"
 	}
@@ -1364,13 +1640,22 @@ func execReturn(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(args) < 2 {
 			return "Usage: /return run <command>"
 		}
+		if reply, ok := execExecuteRunFast(srv, ctx, args[1:]); ok {
+			return reply
+		}
 		return ExecuteCommandWithContext(srv, ctx, strings.Join(args[1:], " "))
 	}
 	val, err := strconv.ParseInt(args[0], 10, 32)
 	if err != nil {
 		return fmt.Sprintf("Invalid return value %q", args[0])
 	}
-	return fmt.Sprintf("Returned %d", val)
+	switch val {
+	case 0:
+		return "Returned 0"
+	case 1:
+		return "Returned 1"
+	}
+	return "Returned " + strconv.FormatInt(val, 10)
 }
 
 func execTrigger(srv *server.Server, ctx CommandContext, args []string) string {
