@@ -409,7 +409,7 @@ func TestIssue45E2EPlayerDeathRespawnAndReloadParity(t *testing.T) {
 	watcherConn := dialServerWithRetry(t, addr1)
 	defer func() { _ = watcherConn.Close() }()
 	runE2ELoginAndConfiguration(t, watcherConn, watcherName, clientViewDist)
-	collectPlayJoinAndChunks(t, watcherConn, wantChunks)
+	watcherJoinPkts, _, _, _ := collectPlayJoinAndChunks(t, watcherConn, wantChunks)
 	_ = watcherConn.Send(protocol.PlayPlayerLoaded, nil)
 
 	mortisSession := findOnlineSession(t, srv1, victimName)
@@ -430,20 +430,31 @@ func TestIssue45E2EPlayerDeathRespawnAndReloadParity(t *testing.T) {
 		return mortisSession.Snapshot().GameMode == server.GameModeSurvival
 	})
 
-	// Ensure Watcher's entitySyncLoop has added Mortis before death happens.
-	waitWatcherTracksMortis := readPlayPacketsUntil(t, watcherConn, 2*time.Second, func(pkt protocol.Packet, all []protocol.Packet) bool {
-		if pkt.ID != protocol.PlayAddEntity {
-			return false
-		}
-		eid, err := pkt.Body().VarInt()
-		return err == nil && eid == mortisSession.EntityID
-	})
+	// Ensure Watcher's entitySyncLoop has added Mortis before death happens
+	// (at 20 Hz entity sync, PlayAddEntity may already arrive during initial chunk streaming).
 	foundTrack := false
-	for _, p := range waitWatcherTracksMortis {
+	for _, p := range watcherJoinPkts {
 		if p.ID == protocol.PlayAddEntity {
 			if eid, err := p.Body().VarInt(); err == nil && eid == mortisSession.EntityID {
 				foundTrack = true
 				break
+			}
+		}
+	}
+	if !foundTrack {
+		waitWatcherTracksMortis := readPlayPacketsUntil(t, watcherConn, 2*time.Second, func(pkt protocol.Packet, all []protocol.Packet) bool {
+			if pkt.ID != protocol.PlayAddEntity {
+				return false
+			}
+			eid, err := pkt.Body().VarInt()
+			return err == nil && eid == mortisSession.EntityID
+		})
+		for _, p := range waitWatcherTracksMortis {
+			if p.ID == protocol.PlayAddEntity {
+				if eid, err := p.Body().VarInt(); err == nil && eid == mortisSession.EntityID {
+					foundTrack = true
+					break
+				}
 			}
 		}
 	}

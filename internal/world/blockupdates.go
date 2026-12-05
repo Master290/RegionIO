@@ -627,10 +627,10 @@ func (c *Cache) RemainingBlockUpdateDelay(x, y, z int, kind BlockUpdateKind) (in
 	return rem, true
 }
 
-func (c *Cache) scheduledEntryFromUpdateLocked(s *BlockUpdateScheduler, u scheduledUpdate) ScheduledBlockTickEntry {
+func (c *Cache) scheduledEntryFromUpdate(tick uint64, fallDist int, u scheduledUpdate) ScheduledBlockTickEntry {
 	delay := 1
-	if u.dueTick > s.tick {
-		delay = int(u.dueTick - s.tick)
+	if u.dueTick > tick {
+		delay = int(u.dueTick - tick)
 	}
 	blockID := "minecraft:air"
 	if c != nil {
@@ -665,7 +665,7 @@ func (c *Cache) scheduledEntryFromUpdateLocked(s *BlockUpdateScheduler, u schedu
 		Delay:        delay,
 		Priority:     int(u.priority),
 		BlockID:      blockID,
-		FallDistance: s.fallDist[u.pos],
+		FallDistance: fallDist,
 	}
 }
 
@@ -696,17 +696,23 @@ func (c *Cache) ExportScheduledBlockTicks() []ScheduledBlockTickEntry {
 	if c == nil {
 		return nil
 	}
+	type pendingSnap struct {
+		u        scheduledUpdate
+		fallDist int
+	}
 	s := c.BlockUpdates()
 	s.mu.Lock()
-	raw := make([]scheduledUpdate, 0, len(s.pending))
+	tick := s.tick
+	raw := make([]pendingSnap, 0, len(s.pending))
 	for _, u := range s.pending {
-		raw = append(raw, u)
-	}
-	out := make([]ScheduledBlockTickEntry, 0, len(raw))
-	for _, u := range raw {
-		out = append(out, c.scheduledEntryFromUpdateLocked(s, u))
+		raw = append(raw, pendingSnap{u: u, fallDist: s.fallDist[u.pos]})
 	}
 	s.mu.Unlock()
+
+	out := make([]ScheduledBlockTickEntry, 0, len(raw))
+	for _, item := range raw {
+		out = append(out, c.scheduledEntryFromUpdate(tick, item.fallDist, item.u))
+	}
 	sortScheduledTickEntries(out)
 	return out
 }
@@ -763,15 +769,25 @@ func (c *Cache) ExportChunkScheduledBlockTicks(cx, cz int32) []ScheduledBlockTic
 	if c == nil {
 		return nil
 	}
+	type pendingSnap struct {
+		u        scheduledUpdate
+		fallDist int
+	}
 	s := c.BlockUpdates()
 	s.mu.Lock()
-	var out []ScheduledBlockTickEntry
+	tick := s.tick
+	var raw []pendingSnap
 	for _, u := range s.pending {
 		if int32(u.pos.X>>4) == cx && int32(u.pos.Z>>4) == cz {
-			out = append(out, c.scheduledEntryFromUpdateLocked(s, u))
+			raw = append(raw, pendingSnap{u: u, fallDist: s.fallDist[u.pos]})
 		}
 	}
 	s.mu.Unlock()
+
+	out := make([]ScheduledBlockTickEntry, 0, len(raw))
+	for _, item := range raw {
+		out = append(out, c.scheduledEntryFromUpdate(tick, item.fallDist, item.u))
+	}
 	sortScheduledTickEntries(out)
 	return out
 }
@@ -782,17 +798,27 @@ func (c *Cache) UnloadChunkScheduledBlockTicks(cx, cz int32) []ScheduledBlockTic
 	if c == nil {
 		return nil
 	}
+	type pendingSnap struct {
+		u        scheduledUpdate
+		fallDist int
+	}
 	s := c.BlockUpdates()
 	s.mu.Lock()
-	var out []ScheduledBlockTickEntry
+	tick := s.tick
+	var raw []pendingSnap
 	for key, u := range s.pending {
 		if int32(u.pos.X>>4) == cx && int32(u.pos.Z>>4) == cz {
-			out = append(out, c.scheduledEntryFromUpdateLocked(s, u))
+			raw = append(raw, pendingSnap{u: u, fallDist: s.fallDist[u.pos]})
 			delete(s.pending, key)
 			delete(s.fallDist, u.pos)
 		}
 	}
 	s.mu.Unlock()
+
+	out := make([]ScheduledBlockTickEntry, 0, len(raw))
+	for _, item := range raw {
+		out = append(out, c.scheduledEntryFromUpdate(tick, item.fallDist, item.u))
+	}
 	sortScheduledTickEntries(out)
 	return out
 }

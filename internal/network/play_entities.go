@@ -108,9 +108,9 @@ type visibleEntity struct {
 	respawnSeq uint32
 }
 
-// entitySyncLoop maintains tab-list membership and chunk-scoped entity state.
+// entitySyncLoop maintains tab-list membership and chunk-scoped entity state at 20 Hz.
 func (h *handler) entitySyncLoop() {
-	ticker := time.NewTicker(200 * time.Millisecond)
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -158,14 +158,17 @@ func (h *handler) syncVisibleEntities() error {
 		}
 	}
 
-	currentEntities := make(map[int32]visibleEntity)
-	deadPlayers := make(map[int32]bool)
+	currentEntities := make(map[int32]visibleEntity, len(h.knownEntities))
+	var deadPlayers map[int32]bool
 	for _, player := range players {
 		if player.EntityID == viewer.EntityID || player.RemovedAfterDeath || !playerVisible(viewer, player, radius) ||
 			!h.entityChunkResident(player.X, player.Z) {
 			continue
 		}
 		if player.Health <= 0 {
+			if deadPlayers == nil {
+				deadPlayers = make(map[int32]bool, 1)
+			}
 			deadPlayers[player.EntityID] = true
 		}
 		currentEntities[player.EntityID] = visibleEntity{
@@ -309,6 +312,18 @@ func (h *handler) syncVisibleEntities() error {
 					}
 				}
 			}
+			if h.srv != nil {
+				for _, metaPkt := range h.srv.EntitySpawnMetadataPackets(&entity) {
+					if err := h.conn.Send(protocol.PlaySetEntityData, metaPkt); err != nil {
+						return err
+					}
+				}
+				for _, eqPkt := range h.srv.EntitySpawnEquipmentPackets(&entity) {
+					if err := h.conn.Send(protocol.PlaySetEquipment, eqPkt); err != nil {
+						return err
+					}
+				}
+			}
 		} else if known != current {
 			entity := current.entity
 			if err := h.sendEntityDeltaOrTeleport(known, current); err != nil {
@@ -427,7 +442,11 @@ func (h *handler) sendAddEntity(e *world.Entity) error {
 	w.Byte(byte(e.Pitch * 256.0 / 360.0))
 	w.Byte(byte(e.Yaw * 256.0 / 360.0))
 	w.Byte(byte(e.HeadYaw * 256.0 / 360.0))
-	w.VarInt(0) // Data
+	var data int32
+	if h.srv != nil {
+		data = h.srv.EntityAddData(e)
+	}
+	w.VarInt(data)
 	return h.conn.SendWriter(protocol.PlayAddEntity, w)
 }
 

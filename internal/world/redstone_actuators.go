@@ -7,6 +7,7 @@ package world
 import (
 	"strconv"
 	"strings"
+	"sync"
 
 	"regionio/internal/nbt"
 )
@@ -557,6 +558,83 @@ func (c *Cache) evaluateCrafterRedstone(x, y, z int, state uint16, info stateNam
 // --- Chunk Reload Active-Tick Recovery & Redstone Runtime NBT Persistence ---
 
 // RecoverChunkActiveBlockTicks scans loaded non-empty sections of chunk (cx, cz)
+var (
+	recoverableBlockStateOnce sync.Once
+	recoverableBlockStateLUT  [65536]uint8 // 0=skip, 1=recoverable non-source, 2=fluid source (lvl=0)
+)
+
+func initRecoverableBlockStateLUT() {
+	for id := 1; id < 65536; id++ {
+		st := uint16(id)
+		info, ok := stateByID(st)
+		if !ok {
+			continue
+		}
+		name := info.Name
+		props := info.Properties
+		switch {
+		case name == "minecraft:observer",
+			strings.HasSuffix(name, "_button"),
+			strings.HasSuffix(name, "lightning_rod"),
+			name == "minecraft:tripwire",
+			name == "minecraft:tripwire_hook":
+			if props["powered"] == "true" {
+				recoverableBlockStateLUT[id] = 1
+			}
+		case name == "minecraft:target":
+			if p, _ := strconv.Atoi(props["power"]); p > 0 {
+				recoverableBlockStateLUT[id] = 1
+			}
+		case strings.HasSuffix(name, "_pressure_plate"):
+			p, _ := strconv.Atoi(props["power"])
+			if props["powered"] == "true" || p > 0 {
+				recoverableBlockStateLUT[id] = 1
+			}
+		case name == "minecraft:redstone_lamp":
+			if props["lit"] == "true" {
+				recoverableBlockStateLUT[id] = 1
+			}
+		case name == "minecraft:repeater":
+			if props["locked"] != "true" {
+				recoverableBlockStateLUT[id] = 1
+			}
+		case name == "minecraft:comparator",
+			name == "minecraft:redstone_torch",
+			name == "minecraft:redstone_wall_torch",
+			name == "minecraft:frosted_ice",
+			name == "minecraft:fire",
+			name == "minecraft:repeating_command_block":
+			recoverableBlockStateLUT[id] = 1
+		default:
+			if IsFallingBlock(st) {
+				recoverableBlockStateLUT[id] = 1
+			} else if _, lvl, isFluid := isStandaloneFluidBlock(st); isFluid {
+				if lvl > 0 {
+					recoverableBlockStateLUT[id] = 1
+				} else {
+					recoverableBlockStateLUT[id] = 2
+				}
+			}
+		}
+	}
+}
+
+func (c *Cache) getLoadedBlockOrNonAir(x, y, z int) uint16 {
+	if c == nil || !c.inYBounds(y) {
+		return StateStone
+	}
+	ch := c.LoadedChunk(int32(x>>4), int32(z>>4))
+	if ch == nil {
+		// Do not force-generate unloaded neighbor chunks during chunk-load recovery.
+		return StateStone
+	}
+	ch.mu.RLock()
+	st := ch.getBlock(x, y, z)
+	ch.mu.RUnlock()
+	return st
+}
+
+// RecoverChunkActiveBlockTicks scans all blocks in currently loaded chunk (cx, cz)
 // after chunk load/reload and ensures that any block in an active transient or
 // timed state (powered buttons, observers, target blocks, lightning rods,
 // tripwires, pressure plates, unpowered lit redstone lamps, mismatched repeaters,
@@ -566,6 +644,7 @@ func (c *Cache) RecoverChunkActiveBlockTicks(cx, cz int32) int {
 	if c == nil {
 		return 0
 	}
+	recoverableBlockStateOnce.Do(initRecoverableBlockStateLUT)
 	c.mu.Lock()
 	ch := c.chunks[[2]int32{cx, cz}]
 	c.mu.Unlock()
@@ -600,8 +679,20 @@ func (c *Cache) RecoverChunkActiveBlockTicks(cx, cz int32) int {
 				for lx := 0; lx < 16; lx++ {
 					x := baseX + lx
 					st := ch.getBlock(x, y, z)
-					if st == StateAir || st == StateStone || st == StateDirt || st == StateBedrock {
+					kind := recoverableBlockStateLUT[st]
+					if kind == 0 {
 						continue
+					}
+					if kind == 2 {
+						// Fluid source block (level=0): fast-skip interior blocks completely surrounded by non-air.
+						if lx > 0 && lx < 15 && lz > 0 && lz < 15 && y > minY &&
+							ch.getBlock(x, y-1, z) != 0 &&
+							ch.getBlock(x-1, y, z) != 0 &&
+							ch.getBlock(x+1, y, z) != 0 &&
+							ch.getBlock(x, y, z-1) != 0 &&
+							ch.getBlock(x, y, z+1) != 0 {
+							continue
+						}
 					}
 					candidates = append(candidates, candidateBlock{
 						x:     x,
@@ -722,11 +813,11 @@ func (c *Cache) RecoverChunkActiveBlockTicks(cx, cz int32) int {
 			} else if kind, lvl, isFluid := isStandaloneFluidBlock(cb.state); isFluid {
 				needsTick := lvl > 0
 				if !needsTick {
-					if cb.y > minY && c.GetBlock(cb.x, cb.y-1, cb.z) == 0 {
+					if cb.y > minY && c.getLoadedBlockOrNonAir(cb.x, cb.y-1, cb.z) == 0 {
 						needsTick = true
 					} else {
 						for _, d := range cardinalDirs {
-							if c.GetBlock(cb.x+d.dx, cb.y, cb.z+d.dz) == 0 {
+							if c.getLoadedBlockOrNonAir(cb.x+d.dx, cb.y, cb.z+d.dz) == 0 {
 								needsTick = true
 								break
 							}

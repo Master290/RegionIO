@@ -176,6 +176,11 @@ func (h *handler) beginPlay() error {
 	h.streamer.onChunkSent = func(cx, cz int32) {
 		if h.srv != nil && h.session != nil {
 			dim := h.session.Dimension()
+			var chunk *world.Chunk
+			if cache := h.srv.DimensionChunks(dim); cache != nil {
+				chunk = cache.LoadedChunk(cx, cz)
+			}
+			h.srv.HydrateLoadedChunk(dim, cx, cz, chunk)
 			h.srv.SendChunkBlockEntityPackets(h.session, dim, cx, cz)
 			h.srv.SendChunkEndGatewayBlockEntitiesToSession(h.session, dim, cx, cz)
 		}

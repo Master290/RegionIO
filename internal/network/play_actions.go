@@ -349,12 +349,15 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				}
 			}
 		}
-		opened, _, err := h.srv.InteractBlock(h.session, x, y, z)
+		opened, _, err := h.srv.InteractBlockWithHand(h.session, h.session.Dimension(), x, y, z, int(face), int(hand))
 		if err != nil {
 			return err
 		}
 		if opened {
 			h.syncHotbarFromSession()
+			if hand == server.HandOffHand {
+				h.syncInventorySlot(server.OffHandContainerSlot)
+			}
 			return h.sendBlockChangedAck(seq)
 		}
 	}
