@@ -28,6 +28,7 @@ const (
 // hands chunk streaming off to the background streamer. The streamer stops when
 // h.ctx (the connection lifetime context) is cancelled.
 func (h *handler) beginPlay() error {
+	RegisterCommandBlockDispatcher(h.srv)
 	wx, wy, wz, wyaw := h.srv.WorldSpawn()
 	session, err := h.srv.RegisterPlayerPending(h.conn.Profile, h.conn.Enqueue)
 	if err != nil {
@@ -149,6 +150,15 @@ func (h *handler) beginPlay() error {
 	if err := h.conn.Send(protocol.PlaySetTime, h.srv.SetTimePacket()); err != nil {
 		return err
 	}
+	if err := h.sendInitialWeatherAndRules(); err != nil {
+		return err
+	}
+	if err := h.sendTickingState(); err != nil {
+		return err
+	}
+	if err := h.srv.SendPlayerAttributes(session); err != nil {
+		return err
+	}
 	h.srv.SendWorldBorderToPlayer(session)
 	session.SetJoined(true)
 	h.srv.BroadcastPlayerInfoAdd(session)
@@ -220,25 +230,74 @@ func (h *handler) sendDefaultSpawnPosition() error {
 	return h.conn.SendWriter(protocol.PlayDefaultSpawnPos, w)
 }
 
+func (h *handler) sendInitialWeatherAndRules() error {
+	if h.srv == nil {
+		return nil
+	}
+	if h.srv.IsRaining() {
+		if err := h.conn.Send(protocol.PlayGameEvent, server.EncodeWeatherGameEvent(server.GameEventBeginRaining, 0)); err != nil {
+			return err
+		}
+		if err := h.conn.Send(protocol.PlayGameEvent, server.EncodeWeatherGameEvent(server.GameEventRainLevelChange, 1.0)); err != nil {
+			return err
+		}
+	}
+	if h.srv.IsThundering() {
+		if err := h.conn.Send(protocol.PlayGameEvent, server.EncodeWeatherGameEvent(server.GameEventThunderLevelChange, 1.0)); err != nil {
+			return err
+		}
+	}
+	respawnScreenVal := float32(0.0)
+	if h.srv.DoImmediateRespawn() {
+		respawnScreenVal = 1.0
+	}
+	if err := h.sendGameEvent(protocol.GameEventEnableRespawnScreen, respawnScreenVal); err != nil {
+		return err
+	}
+	limitedCraftingVal := float32(0.0)
+	if h.srv.DoLimitedCrafting() {
+		limitedCraftingVal = 1.0
+	}
+	if err := h.sendGameEvent(protocol.GameEventLimitedCrafting, limitedCraftingVal); err != nil {
+		return err
+	}
+	ruleNames := server.AllGameRuleNames()
+	ruleValues := make(map[string]string, len(ruleNames))
+	for _, name := range ruleNames {
+		if canon, val, ok := h.srv.GameRuleString(name); ok {
+			ruleValues["minecraft:"+canon] = val
+		}
+	}
+	if len(ruleValues) > 0 {
+		if err := h.conn.Send(protocol.PlayGameRuleValues, server.EncodeGameRuleValuesPacket(ruleValues)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *handler) sendTickingState() error {
+	rate, frozen := float32(20.0), false
+	if h.srv != nil {
+		r, f, _, _ := h.srv.TickState()
+		if r > 0 {
+			rate = r
+		}
+		frozen = f
+	}
+	w := protocol.NewWriter(5)
+	w.Float32(rate)
+	w.Bool(frozen)
+	return h.conn.SendWriter(protocol.PlayTickingState, w)
+}
+
 func (h *handler) sendPlayerAbilities() error {
-	mode := server.GameModeCreative
 	if h.session != nil {
-		mode = h.session.Snapshot().GameMode
+		ab := h.session.Abilities()
+		return h.conn.Send(protocol.PlayAbilities, server.EncodePlayerAbilitiesPacket(ab))
 	}
-	var flags byte
-	switch mode {
-	case server.GameModeCreative:
-		flags = 0x0F
-	case server.GameModeSpectator:
-		flags = 0x07
-	default:
-		flags = 0x00
-	}
-	w := protocol.NewWriter(9)
-	w.Byte(flags)
-	w.Float32(0.05)
-	w.Float32(0.1)
-	return h.conn.SendWriter(protocol.PlayAbilities, w)
+	ab := world.DefaultPlayerAbilities(server.GameModeCreative)
+	return h.conn.Send(protocol.PlayAbilities, server.EncodePlayerAbilitiesPacket(ab))
 }
 
 func (h *handler) sendSetHeldSlot(slot int32) error {
@@ -616,12 +675,13 @@ func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone 
 			}
 			if !srv.IsSpawningActive() {
 				// StartSpawning is not running its 20 TPS entityTickLoop;
-				// tick brewing stands, maps, status effects (including entity
-				// effects and lingering clouds), block breaking, raids, XP orbs,
+				// tick player hunger/eating/regen/effects/elytra, lingering clouds,
+				// brewing stands, maps, block breaking, raids, XP orbs,
 				// trial spawners/vaults, and boss/entity loops here.
+				srv.TickAllPlayersHunger()
+				srv.TickLingeringClouds()
 				srv.TickBrewingStands()
 				srv.TickMaps()
-				srv.TickAllPlayerEffects()
 				srv.TickAllPlayersBlockBreaking()
 				srv.TickVillagers()
 				srv.TickRaids()

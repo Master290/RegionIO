@@ -405,6 +405,9 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "Explorer switches to Survival", func() bool {
 		return explorerSession.Snapshot().GameMode == server.GameModeSurvival
 	})
+	// Disable natural regeneration so 16.0 HP stays exact across the 4s Nether portal
+	// warmup and End return now that the fallback tick loop ticks TickAllPlayersHunger.
+	srv1.SetNaturalRegeneration(false)
 	srv1.DamagePlayer(explorerSession, 4.0, "generic") // 16.0 HP
 	_ = srv1.AddPlayerExperience(explorerSession, 120)
 	_ = srv1.ApplyPlayerEffect(explorerSession, server.NewStatusEffectInstance(server.EffectFireResistance, 600, 0))

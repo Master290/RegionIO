@@ -7,13 +7,14 @@ import (
 	"strings"
 	"sync"
 
+	"regionio/internal/protocol"
 	"regionio/internal/world"
 	"regionio/internal/worldgen"
 )
 
 // Clientbound map_item_data packet ID and data component IDs for protocol 775 (Minecraft 26.1.2).
 const (
-	PlayMapItemDataCB int32 = 0x32
+	PlayMapItemDataCB int32 = protocol.PlayMapItemData
 
 	// BuiltInRegistries.DATA_COMPONENT_TYPE indices for map items (26.1.2).
 	DataComponentMapColor          int32 = 45

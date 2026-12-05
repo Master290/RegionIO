@@ -155,8 +155,16 @@ func (s *Server) SummonEntityCommand(dim, typeName string, x, y, z float64) (*wo
 	return saved, nil
 }
 
-// PlayStopSoundCB is ClientboundStopSoundPacket (0x76 in protocol 775).
-const PlayStopSoundCB int32 = 0x76
+// PlayStopSoundCB is ClientboundStopSoundPacket (0x77 in protocol 775).
+const PlayStopSoundCB int32 = protocol.PlayStopSound
+
+// SendPacketToPlayer sends an encoded Play packet directly to session when connected.
+func (s *Server) SendPacketToPlayer(session *PlayerSession, packetID int32, payload []byte) error {
+	if session == nil || session.send == nil {
+		return nil
+	}
+	return session.send(packetID, payload)
+}
 
 // PlayTransferCB is ClientboundTransferPacket (0x81 in protocol 775).
 const PlayTransferCB int32 = protocol.PlayTransfer

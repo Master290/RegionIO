@@ -4,7 +4,9 @@ package network
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"regionio/internal/nbt"
@@ -128,51 +130,59 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 
 	case server.PlayUseItemSB:
 		if h.srv != nil && h.session != nil {
-			_ = h.srv.TryCollectDragonBreath(h.session)
-			if hand, seq, yaw, pitch, err := server.DecodeUseItemPacket(pkt.Body()); err == nil {
-				if (hand != server.HandMain && hand != server.HandOffHand) ||
-					math.IsNaN(float64(yaw)) || math.IsNaN(float64(pitch)) ||
-					math.IsInf(float64(yaw), 0) || math.IsInf(float64(pitch), 0) {
-					return errors.New("use_item: invalid packet fields")
-				}
-				_ = h.syncHeldHandSlot(hand)
-				if _, handled := h.srv.UseEmptyBucketInAir(h.session, hand); handled {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if _, handled := h.srv.UseBundleInAir(h.session, hand); handled {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if h.srv.OpenPlayerWrittenBook(h.session, hand) {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if _, started := h.srv.StartUsingSpyglass(h.session, hand); started {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if h.srv.UsePlayerGoatHorn(h.session, hand) {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if h.srv.UseBeverageOrThrownPotion(h.session, hand) || h.srv.UseExperienceBottle(h.session, hand, nil) {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if _, placed := h.srv.UseBoatItemInAir(h.session, hand); placed {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if _, boosted := h.srv.UseFireworkRocketInAir(h.session, hand); boosted {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				if h.srv.UseEquippableArmorOrElytra(h.session, hand) {
-					h.syncHotbarFromSession()
-					return h.sendBlockChangedAck(seq)
-				}
-				_ = h.srv.UseProjectileItem(h.session, hand)
+			hand, seq, yaw, pitch, err := server.DecodeUseItemPacket(pkt.Body())
+			if err != nil {
+				return err
+			}
+			if (hand != server.HandMain && hand != server.HandOffHand) ||
+				math.IsNaN(float64(yaw)) || math.IsNaN(float64(pitch)) ||
+				math.IsInf(float64(yaw), 0) || math.IsInf(float64(pitch), 0) {
+				return errors.New("use_item: invalid packet fields")
+			}
+			_ = h.syncHeldHandSlot(hand)
+			if h.srv.TryCollectDragonBreath(h.session) {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if _, handled := h.srv.UseEmptyBucketInAir(h.session, hand); handled {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if _, handled := h.srv.UseBundleInAir(h.session, hand); handled {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if h.srv.OpenPlayerWrittenBook(h.session, hand) {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if _, started := h.srv.StartUsingSpyglass(h.session, hand); started {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if h.srv.UsePlayerGoatHorn(h.session, hand) {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if h.srv.UseBeverageOrThrownPotion(h.session, hand) || h.srv.UseExperienceBottle(h.session, hand, nil) {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if _, placed := h.srv.UseBoatItemInAir(h.session, hand); placed {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if _, boosted := h.srv.UseFireworkRocketInAir(h.session, hand); boosted {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if h.srv.UseEquippableArmorOrElytra(h.session, hand) {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
+			}
+			if h.srv.UseProjectileItem(h.session, hand) {
+				h.syncHotbarFromSession()
+				return h.sendBlockChangedAck(seq)
 			}
 			if err := h.srv.HandleUseItemPacket(h.session, pkt.Body()); err != nil {
 				return err
@@ -369,28 +379,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 
 	case protocol.PlayContainerSlotStateChanged:
 		if h.srv != nil && h.session != nil {
-			r := pkt.Body()
-			slotID, err := r.VarInt()
-			if err != nil {
-				return err
-			}
-			containerID, err := r.VarInt()
-			if err != nil {
-				return err
-			}
-			newState, err := r.Bool()
-			if err != nil {
-				return err
-			}
-			if open := h.session.OpenContainer(); open != nil && open.MenuType == server.CrafterMenuType && open.ContainerID == containerID {
-				dim := h.session.Dimension()
-				if dim == "" {
-					dim = world.DimensionOverworld
-				}
-				if h.srv.SetCrafterSlotDisabled(dim, open.BlockX, open.BlockY, open.BlockZ, int(slotID), !newState) {
-					h.srv.SyncCrafterViewers(h.session, open.BlockX, open.BlockY, open.BlockZ)
-				}
-			}
+			return h.srv.HandleContainerSlotStateChangedPacket(h.session, pkt.Body())
 		}
 		return nil
 
@@ -561,14 +550,26 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		}
 		return nil
 
+	case protocol.PlaySetCommandBlockSB:
+		return h.handleSetCommandBlock(pkt)
+
+	case protocol.PlaySetCommandMinecartSB:
+		return h.handleSetCommandMinecart(pkt)
+
+	case protocol.PlaySetStructureBlockSB:
+		return h.handleSetStructureBlock(pkt)
+
+	case protocol.PlaySetJigsawBlockSB:
+		return h.handleSetJigsawBlock(pkt)
+
+	case protocol.PlayJigsawGenerateSB:
+		return h.handleJigsawGenerate(pkt)
+
 	case protocol.PlayClientTickEnd,
 		protocol.PlayPongSB,
 		protocol.PlayConfigurationAcknowledged,
 		protocol.PlayCustomPayload, protocol.PlayDebugSubscriptionRequestSB,
 		protocol.PlayCustomClickActionSB,
-		protocol.PlayJigsawGenerateSB,
-		protocol.PlaySetCommandBlockSB, protocol.PlaySetCommandMinecartSB,
-		protocol.PlaySetJigsawBlockSB, protocol.PlaySetStructureBlockSB,
 		protocol.PlaySetTestBlockSB, protocol.PlayTestInstanceBlockActionSB:
 		return nil
 
@@ -763,6 +764,467 @@ func (h *handler) handleCreativeSlot(pkt protocol.Packet) error {
 	}
 	if slot >= 1 && slot < world.PlayerInventorySlots && h.conn != nil {
 		return h.sendContainerSetSlot(slot, stack)
+	}
+	return nil
+}
+
+// RegisterCommandBlockDispatcher wires ExecuteCommandWithContext into srv so
+// command blocks can execute the full command set (/tp, /give, /summon,
+// /setblock, /fill, /execute, etc.) positioned at the command block center.
+func RegisterCommandBlockDispatcher(srv *server.Server) {
+	if srv == nil {
+		return
+	}
+	srv.SetCustomCommandBlockDispatcher(func(dim string, x, y, z int, cmd string) (int, string, bool) {
+		ctx := CommandContext{
+			Sender:    nil,
+			Dimension: world.NormalizeDimension(dim),
+			X:         float64(x) + 0.5,
+			Y:         float64(y) + 0.5,
+			Z:         float64(z) + 0.5,
+			Anchor:    "feet",
+		}
+		reply := ExecuteCommandWithContext(srv, ctx, cmd)
+		parsed, parseErr := ParseCommandLine(cmd)
+		if parseErr == nil {
+			if parsed.Name == "gamerule" {
+				srv.BindCommandBlockCaches()
+			}
+			if reply == "" {
+				switch parsed.Name {
+				case "say", "me", "tellraw", "msg", "tell", "w", "teammsg", "tm":
+					return 1, "", true
+				}
+			}
+		}
+		succ, _ := evaluateReplySuccessAndResult(reply)
+		return int(succ), reply, true
+	})
+}
+
+// SetCommandBlockPacket represents a decoded ServerboundSetCommandBlockPacket (0x36).
+type SetCommandBlockPacket struct {
+	X, Y, Z     int
+	Command     string
+	Mode        string // world.CommandBlockModeSequence / Auto / Redstone
+	TrackOutput bool
+	Conditional bool
+	Automatic   bool
+}
+
+// DecodeSetCommandBlockPacket decodes ServerboundSetCommandBlockPacket (0x36, protocol 775):
+// BlockPos, String(command), VarInt(mode: 0=SEQUENCE, 1=AUTO, 2=REDSTONE), Byte(flags).
+func DecodeSetCommandBlockPacket(r *protocol.Reader) (SetCommandBlockPacket, error) {
+	x, y, z, err := r.Position()
+	if err != nil {
+		return SetCommandBlockPacket{}, err
+	}
+	cmd, err := r.String()
+	if err != nil {
+		return SetCommandBlockPacket{}, err
+	}
+	modeOrdinal, err := r.VarInt()
+	if err != nil {
+		return SetCommandBlockPacket{}, err
+	}
+	var mode string
+	switch modeOrdinal {
+	case 0:
+		mode = world.CommandBlockModeSequence
+	case 1:
+		mode = world.CommandBlockModeAuto
+	case 2:
+		mode = world.CommandBlockModeRedstone
+	default:
+		return SetCommandBlockPacket{}, fmt.Errorf("set_command_block: invalid mode %d", modeOrdinal)
+	}
+	flags, err := r.ReadByte()
+	if err != nil {
+		return SetCommandBlockPacket{}, err
+	}
+	return SetCommandBlockPacket{
+		X:           x,
+		Y:           y,
+		Z:           z,
+		Command:     cmd,
+		Mode:        mode,
+		TrackOutput: flags&0x01 != 0,
+		Conditional: flags&0x02 != 0,
+		Automatic:   flags&0x04 != 0,
+	}, nil
+}
+
+// SetCommandMinecartPacket represents a decoded ServerboundSetCommandMinecartPacket (0x37).
+type SetCommandMinecartPacket struct {
+	EntityID    int32
+	Command     string
+	TrackOutput bool
+}
+
+// DecodeSetCommandMinecartPacket decodes ServerboundSetCommandMinecartPacket (0x37, protocol 775):
+// VarInt(entityID), String(command), Bool(trackOutput).
+func DecodeSetCommandMinecartPacket(r *protocol.Reader) (SetCommandMinecartPacket, error) {
+	entityID, err := r.VarInt()
+	if err != nil {
+		return SetCommandMinecartPacket{}, err
+	}
+	cmd, err := r.String()
+	if err != nil {
+		return SetCommandMinecartPacket{}, err
+	}
+	trackOutput, err := r.Bool()
+	if err != nil {
+		return SetCommandMinecartPacket{}, err
+	}
+	return SetCommandMinecartPacket{
+		EntityID:    entityID,
+		Command:     cmd,
+		TrackOutput: trackOutput,
+	}, nil
+}
+
+// SetStructureBlockPacket represents a decoded ServerboundSetStructureBlockPacket (0x3b).
+type SetStructureBlockPacket struct {
+	X, Y, Z int
+	Action  string // "UPDATE_DATA", "SAVE_AREA", "LOAD_AREA", "SCAN_AREA"
+	Data    world.StructureBlockEntityData
+}
+
+func clampIntRange(v, minV, maxV int) int {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+// DecodeSetStructureBlockPacket decodes ServerboundSetStructureBlockPacket (0x3b, protocol 775):
+// BlockPos, VarInt(updateType), VarInt(mode), String(name), 3xInt8(offset), 3xInt8(size),
+// VarInt(mirror), VarInt(rotation), String(data), Float32(integrity), VarLong(seed), Byte(flags).
+func DecodeSetStructureBlockPacket(r *protocol.Reader) (SetStructureBlockPacket, error) {
+	x, y, z, err := r.Position()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	updateTypeOrd, err := r.VarInt()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	var action string
+	switch updateTypeOrd {
+	case 0:
+		action = "UPDATE_DATA"
+	case 1:
+		action = "SAVE_AREA"
+	case 2:
+		action = "LOAD_AREA"
+	case 3:
+		action = "SCAN_AREA"
+	default:
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: invalid update type %d", updateTypeOrd)
+	}
+	modeOrd, err := r.VarInt()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	var mode string
+	switch modeOrd {
+	case 0:
+		mode = world.StructureModeSave
+	case 1:
+		mode = world.StructureModeLoad
+	case 2:
+		mode = world.StructureModeCorner
+	case 3:
+		mode = world.StructureModeData
+	default:
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: invalid mode %d", modeOrd)
+	}
+	name, err := r.String()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	ox, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	oy, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	oz, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	sx, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	sy, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	sz, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	mirrorOrd, err := r.VarInt()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	var mirror string
+	switch mirrorOrd {
+	case 0:
+		mirror = world.StructureMirrorNone
+	case 1:
+		mirror = world.StructureMirrorLeftRight
+	case 2:
+		mirror = world.StructureMirrorFrontBack
+	default:
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: invalid mirror %d", mirrorOrd)
+	}
+	rotOrd, err := r.VarInt()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	var rotation string
+	switch rotOrd {
+	case 0:
+		rotation = world.StructureRotationNone
+	case 1:
+		rotation = world.StructureRotationClockwise90
+	case 2:
+		rotation = world.StructureRotationClockwise180
+	case 3:
+		rotation = world.StructureRotationCounterClockwise90
+	default:
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: invalid rotation %d", rotOrd)
+	}
+	metadata, err := r.String()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	integrity, err := r.Float32()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	if math.IsNaN(float64(integrity)) || math.IsInf(float64(integrity), 0) {
+		return SetStructureBlockPacket{}, errors.New("set_structure_block: invalid integrity")
+	}
+	if integrity < 0 {
+		integrity = 0
+	} else if integrity > 1 {
+		integrity = 1
+	}
+	seed, err := r.VarLong()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	flags, err := r.ReadByte()
+	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	return SetStructureBlockPacket{
+		X:      x,
+		Y:      y,
+		Z:      z,
+		Action: action,
+		Data: world.StructureBlockEntityData{
+			X:               x,
+			Y:               y,
+			Z:               z,
+			Name:            name,
+			Metadata:        metadata,
+			PosX:            clampIntRange(int(int8(ox)), -world.MaxStructureOffset, world.MaxStructureOffset),
+			PosY:            clampIntRange(int(int8(oy)), -world.MaxStructureOffset, world.MaxStructureOffset),
+			PosZ:            clampIntRange(int(int8(oz)), -world.MaxStructureOffset, world.MaxStructureOffset),
+			SizeX:           clampIntRange(int(int8(sx)), 0, world.MaxStructureSize),
+			SizeY:           clampIntRange(int(int8(sy)), 0, world.MaxStructureSize),
+			SizeZ:           clampIntRange(int(int8(sz)), 0, world.MaxStructureSize),
+			Mirror:          mirror,
+			Rotation:        rotation,
+			Mode:            mode,
+			IgnoreEntities:  flags&0x01 != 0,
+			ShowAir:         flags&0x02 != 0,
+			ShowBoundingBox: flags&0x04 != 0,
+			Strict:          flags&0x08 != 0,
+			Integrity:       integrity,
+			Seed:            seed,
+		},
+	}, nil
+}
+
+// DecodeSetJigsawBlockPacket decodes ServerboundSetJigsawBlockPacket (0x3a, protocol 775):
+// BlockPos, String(name), String(target), String(pool), String(finalState), String(joint),
+// VarInt(selectionPriority), VarInt(placementPriority).
+func DecodeSetJigsawBlockPacket(r *protocol.Reader) (world.JigsawBlockEntityData, error) {
+	x, y, z, err := r.Position()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	name, err := r.String()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	target, err := r.String()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	pool, err := r.String()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	finalState, err := r.String()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	joint, err := r.String()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	selectionPriority, err := r.VarInt()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	placementPriority, err := r.VarInt()
+	if err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
+	return world.JigsawBlockEntityData{
+		X:                 x,
+		Y:                 y,
+		Z:                 z,
+		Name:              name,
+		Target:            target,
+		Pool:              pool,
+		FinalState:        finalState,
+		Joint:             joint,
+		SelectionPriority: int(selectionPriority),
+		PlacementPriority: int(placementPriority),
+	}, nil
+}
+
+// JigsawGeneratePacket represents a decoded ServerboundJigsawGeneratePacket (0x1b).
+type JigsawGeneratePacket struct {
+	X, Y, Z     int
+	Levels      int32
+	KeepJigsaws bool
+}
+
+// DecodeJigsawGeneratePacket decodes ServerboundJigsawGeneratePacket (0x1b, protocol 775):
+// BlockPos, VarInt(levels), Bool(keepJigsaws).
+func DecodeJigsawGeneratePacket(r *protocol.Reader) (JigsawGeneratePacket, error) {
+	x, y, z, err := r.Position()
+	if err != nil {
+		return JigsawGeneratePacket{}, err
+	}
+	levels, err := r.VarInt()
+	if err != nil {
+		return JigsawGeneratePacket{}, err
+	}
+	if levels < 0 {
+		levels = 0
+	} else if levels > 20 {
+		levels = 20
+	}
+	keepJigsaws, err := r.Bool()
+	if err != nil {
+		return JigsawGeneratePacket{}, err
+	}
+	return JigsawGeneratePacket{
+		X:           x,
+		Y:           y,
+		Z:           z,
+		Levels:      levels,
+		KeepJigsaws: keepJigsaws,
+	}, nil
+}
+
+func (h *handler) canEditGameMasterBlock() bool {
+	if h == nil || h.srv == nil || h.session == nil {
+		return false
+	}
+	return h.srv.HasAdminPermission(h.session) && h.session.Snapshot().GameMode == server.GameModeCreative
+}
+
+func (h *handler) handleSetCommandBlock(pkt protocol.Packet) error {
+	req, err := DecodeSetCommandBlockPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	RegisterCommandBlockDispatcher(h.srv)
+	dim := world.NormalizeDimension(h.session.Dimension())
+	_, _ = h.srv.UpdateCommandBlock(
+		h.session, dim, req.X, req.Y, req.Z,
+		req.Command, req.Mode, req.Conditional, req.TrackOutput, req.Automatic, "",
+	)
+	return nil
+}
+
+func (h *handler) handleSetCommandMinecart(pkt protocol.Packet) error {
+	req, err := DecodeSetCommandMinecartPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	RegisterCommandBlockDispatcher(h.srv)
+	if entities := h.srv.Entities(); entities != nil {
+		ent := entities.Get(req.EntityID)
+		if ent == nil || ent.TypeName != server.EntityTypeCommandBlockMinecart {
+			return nil
+		}
+		if strings.TrimSpace(req.Command) != "" && h.srv.SendCommandFeedback() {
+			_ = h.srv.SendSystemChat(h.session, fmt.Sprintf("Command set: %s", req.Command))
+		}
+	}
+	return nil
+}
+
+func (h *handler) handleSetStructureBlock(pkt protocol.Packet) error {
+	req, err := DecodeSetStructureBlockPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	dim := world.NormalizeDimension(h.session.Dimension())
+	req.Data.Author = h.session.Profile.Name
+	_, _ = h.srv.UpdateStructureBlock(h.session, dim, req.X, req.Y, req.Z, req.Data, req.Action)
+	return nil
+}
+
+func (h *handler) handleSetJigsawBlock(pkt protocol.Packet) error {
+	data, err := DecodeSetJigsawBlockPacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	dim := world.NormalizeDimension(h.session.Dimension())
+	_, _ = h.srv.UpdateJigsawBlock(h.session, dim, data.X, data.Y, data.Z, data)
+	return nil
+}
+
+func (h *handler) handleJigsawGenerate(pkt protocol.Packet) error {
+	req, err := DecodeJigsawGeneratePacket(pkt.Body())
+	if err != nil {
+		return err
+	}
+	if !h.canEditGameMasterBlock() {
+		return nil
+	}
+	dim := world.NormalizeDimension(h.session.Dimension())
+	if cache := h.srv.DimensionChunks(dim); cache != nil && world.IsJigsawBlock(cache.GetBlock(req.X, req.Y, req.Z)) {
+		_, _ = cache.JigsawBlockEntityAt(req.X, req.Y, req.Z)
 	}
 	return nil
 }

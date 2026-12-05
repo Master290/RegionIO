@@ -445,58 +445,82 @@ func (s *Server) SpawnPlayerDroppedItem(session *PlayerSession, d containerSlotD
 }
 
 // InteractBlock checks whether the block at (x, y, z) is an interactive
-// container (chest, crafting table, furnace/blast_furnace/smoker, enchanting
-// table, anvil, grindstone, or brewing stand) and opens its UI for session.
+// container or workstation and triggers its main-hand interaction for session.
 func (s *Server) InteractBlock(session *PlayerSession, x, y, z int) (opened bool, containerID int32, err error) {
+	dim := ""
+	if session != nil {
+		dim = session.Dimension()
+	}
+	return s.InteractBlockWithHand(session, dim, x, y, z, 0, int(HandMain))
+}
+
+// InteractBlockWithHand checks whether the block at (dim, x, y, z) is an
+// interactive container, workstation, or utility block and handles interaction
+// with the given hand (0=main hand, 1=off-hand) and clicked block face.
+func (s *Server) InteractBlockWithHand(session *PlayerSession, dim string, x, y, z, face, hand int) (opened bool, containerID int32, err error) {
+	_ = face
 	if s == nil || session == nil || session.IsDead() {
 		return false, 0, nil
 	}
-	cache := s.PlayerChunks(session)
+	normDim := dim
+	if normDim == "" {
+		normDim = session.Dimension()
+	}
+	normDim = world.NormalizeDimension(normDim)
+	cache := s.DimensionChunks(normDim)
+	if cache == nil {
+		cache = s.PlayerChunks(session)
+	}
 	if cache == nil {
 		return false, 0, nil
 	}
+	hand32 := HandMain
+	if hand == int(HandOffHand) {
+		hand32 = HandOffHand
+	}
+	sneakBypass := session.IsSneaking() && (!session.HeldItem().IsEmpty() || !session.InventorySlot(OffHandContainerSlot).IsEmpty())
+
 	state := cache.GetBlock(x, y, z)
 	blockName := world.BlockName(state)
 	switch {
 	case IsChestBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
-		chestDim := world.NormalizeDimension(session.Dimension())
-		if cache.IsChestBlockedAbove(x, y, z) || s.IsCatSittingOnChestAt(chestDim, x, y, z) {
+		if cache.IsChestBlockedAbove(x, y, z) || s.IsCatSittingOnChestAt(normDim, x, y, z) {
 			return true, 0, nil
 		}
-		if px, py, pz, _, ok := cache.DoubleChestPartnerAt(x, y, z); ok && (cache.IsChestBlockedAbove(px, py, pz) || s.IsCatSittingOnChestAt(chestDim, px, py, pz)) {
+		if px, py, pz, _, ok := cache.DoubleChestPartnerAt(x, y, z); ok && (cache.IsChestBlockedAbove(px, py, pz) || s.IsCatSittingOnChestAt(normDim, px, py, pz)) {
 			return true, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenChest(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsBarrelBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenBarrel(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsShulkerBoxItemOrBlock(blockName):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenShulkerBox(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsEnderChestBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		if cache.IsChestBlockedAbove(x, y, z) {
@@ -505,93 +529,120 @@ func (s *Server) InteractBlock(session *PlayerSession, x, y, z int) (opened bool
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenEnderChest(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsCraftingTableBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenCraftingTable(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsFurnaceBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenFurnace(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsEnchantingTableBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		cid, err := s.OpenEnchantingTable(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsAnvilBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenAnvil(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsGrindstoneBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenGrindstone(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsBrewingStandBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenBrewingStand(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsCartographyTableBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenCartographyTable(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsLoomBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenLoom(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsStonecutterBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenStonecutter(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsSmithingTableBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenSmithingTable(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsBeaconBlock(state):
+		if sneakBypass {
+			return false, 0, nil
+		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenBeacon(session, x, y, z)
 		if err == nil {
-			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, session.Dimension(), x, y, z, blockName)
+			s.EmitPlayerBlockVibration(session, GameEventContainerOpen, normDim, x, y, z, blockName)
 		}
 		return err == nil, cid, err
 	case IsJukeboxBlock(state):
-		handled, _ := s.InteractJukebox(session, 0, x, y, z)
+		handled, _ := s.InteractJukebox(session, hand32, x, y, z)
 		return handled, 0, nil
 	case world.IsNoteBlock(state):
 		handled, _ := s.InteractNoteBlock(session, x, y, z)
@@ -600,61 +651,66 @@ func (s *Server) InteractBlock(session *PlayerSession, x, y, z int) (opened bool
 		}
 		return handled, 0, nil
 	case IsCauldronBlock(state):
-		invSlot := session.HeldInventorySlot()
+		invSlot, _ := session.handSlotAndStack(hand32)
 		var prevItem string
 		var prevHasDyed bool
 		if invSlot >= 0 {
 			prevItem = session.InventorySlot(invSlot).ResolvedID()
 			prevHasDyed = HasSlotDyedColor(session, invSlot)
 		}
-		if handled, _ := s.InteractCauldronAt(session, x, y, z, invSlot); handled {
+		if handled, _ := s.InteractCauldronAtInDim(session, normDim, x, y, z, invSlot); handled {
 			s.RecordCauldronInteractionStat(session, prevItem, prevHasDyed, state)
 			return true, 0, nil
 		}
 		if blockName == "minecraft:water_cauldron" {
-			if cleaned := s.CleanBannerInCauldron(session, 0, x, y, z); cleaned {
+			if cleaned := s.CleanBannerInCauldron(session, hand32, x, y, z); cleaned {
 				s.AwardCustomStat(session, StatCleanBanner, 1)
 				return true, 0, nil
 			}
 		}
 		return false, 0, nil
 	case IsBedBlock(state):
-		dim := world.NormalizeDimension(session.Dimension())
+		if sneakBypass {
+			return false, 0, nil
+		}
 		headPos, footPos, hasPartner := ResolveBedPositions(cache, x, y, z)
-		if dt, _ := world.LookupDimensionType(dim); !dt.BedWorks {
-			s.WakePlayersInBedAt(dim, headPos.X, headPos.Y, headPos.Z)
+		if dt, _ := world.LookupDimensionType(normDim); !dt.BedWorks {
+			s.WakePlayersInBedAt(normDim, headPos.X, headPos.Y, headPos.Z)
 			if broken, upd := cache.BreakBlockWithUpdates(headPos.X, headPos.Y, headPos.Z); broken {
-				s.broadcastDimensionBlockChanges(dim, cache, upd.Changes, upd.LightChanged)
+				s.broadcastDimensionBlockChanges(normDim, cache, upd.Changes, upd.LightChanged)
 			}
 			if hasPartner {
 				if broken, upd := cache.BreakBlockWithUpdates(footPos.X, footPos.Y, footPos.Z); broken {
-					s.broadcastDimensionBlockChanges(dim, cache, upd.Changes, upd.LightChanged)
+					s.broadcastDimensionBlockChanges(normDim, cache, upd.Changes, upd.LightChanged)
 				}
 			}
-			s.ExplodeBlock(dim, headPos.X, headPos.Y, headPos.Z, 5.0, true)
+			s.ExplodeBlock(normDim, headPos.X, headPos.Y, headPos.Z, 5.0, true)
 			return true, 0, nil
 		}
-		if vid, ok := s.BedOwnerAt(dim, headPos.X, headPos.Y, headPos.Z); ok && s.IsVillagerSleeping(vid) {
+		if vid, ok := s.BedOwnerAt(normDim, headPos.X, headPos.Y, headPos.Z); ok && s.IsVillagerSleeping(vid) {
 			s.WakeSleepingVillager(vid)
 		} else if hasPartner {
-			if vid, ok := s.BedOwnerAt(dim, footPos.X, footPos.Y, footPos.Z); ok && s.IsVillagerSleeping(vid) {
+			if vid, ok := s.BedOwnerAt(normDim, footPos.X, footPos.Y, footPos.Z); ok && s.IsVillagerSleeping(vid) {
 				s.WakeSleepingVillager(vid)
 			}
 		}
 		s.InteractBed(session, x, y, z)
 		return true, 0, nil
 	case IsRespawnAnchorBlock(state):
-		dim := world.NormalizeDimension(session.Dimension())
+		if sneakBypass {
+			return false, 0, nil
+		}
 		charges := RespawnAnchorCharges(state)
-		if !(IsGlowstoneItem(session.HeldItem()) && charges < MaxRespawnAnchorCharges) && charges > 0 {
-			if dt, _ := world.LookupDimensionType(dim); !dt.RespawnAnchorWorks {
+		_, heldStack := session.handSlotAndStack(hand32)
+		if !(IsGlowstoneItem(heldStack) && charges < MaxRespawnAnchorCharges) && charges > 0 {
+			if dt, _ := world.LookupDimensionType(normDim); !dt.RespawnAnchorWorks {
 				inWater := cache.IsRespawnAnchorExplosionInWater(x, y, z)
 				if broken, upd := cache.BreakBlockWithUpdates(x, y, z); broken {
-					s.broadcastDimensionBlockChanges(dim, cache, upd.Changes, upd.LightChanged)
+					s.broadcastDimensionBlockChanges(normDim, cache, upd.Changes, upd.LightChanged)
 				}
 				breakBlocks := !inWater
 				s.DetonateExplosion(ExplosionOptions{
-					Dimension:   dim,
+					Dimension:   normDim,
 					X:           float64(x) + 0.5,
 					Y:           float64(y) + 0.5,
 					Z:           float64(z) + 0.5,
@@ -668,82 +724,115 @@ func (s *Server) InteractBlock(session *PlayerSession, x, y, z int) (opened bool
 				return true, 0, nil
 			}
 		}
+		if hand32 == HandOffHand {
+			snap := session.Snapshot()
+			if snap.GameMode == GameModeSpectator {
+				return false, 0, nil
+			}
+			if IsGlowstoneItem(heldStack) && charges < MaxRespawnAnchorCharges {
+				if snap.GameMode == GameModeSurvival {
+					if !s.consumeHandItemOne(session, hand32) {
+						return false, 0, nil
+					}
+				}
+				_, ok := s.ChargeRespawnAnchor(session, normDim, x, y, z)
+				return ok, 0, nil
+			}
+			if charges <= 0 {
+				return false, 0, nil
+			}
+			if dt, _ := world.LookupDimensionType(normDim); dt.RespawnAnchorWorks {
+				spawnChanged := !snap.HasSpawn ||
+					snap.SpawnX != int32(x) ||
+					snap.SpawnY != int32(y) ||
+					snap.SpawnZ != int32(z) ||
+					world.NormalizeDimension(snap.SpawnDimension) != normDim ||
+					snap.SpawnForced
+				s.SetPlayerDimensionSpawnPoint(session, normDim, int32(x), int32(y), int32(z), snap.Yaw, snap.Pitch, false)
+				if spawnChanged {
+					_ = s.SendSystemChat(session, MsgRespawnPointSet)
+					s.BroadcastDimensionChunk(normDim, int32(x>>4), int32(z>>4), PlaySoundPacketID,
+						EncodeSoundPacket("minecraft:block.respawn_anchor.set_spawn", SoundSourceBlocks, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, 1.0, 1.0, 0))
+				}
+				return true, 0, nil
+			}
+		}
 		return s.InteractRespawnAnchor(session, x, y, z), 0, nil
 	case world.IsLodestoneBlock(state):
-		return s.UseCompassOnLodestone(session, 0, x, y, z), 0, nil
+		return s.UseCompassOnLodestone(session, hand32, x, y, z), 0, nil
 	case world.IsBellBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
-		if s.InteractBell(session, session.Dimension(), x, y, z, world.DefaultBellRingDirection(state), 0.5) {
+		if s.InteractBell(session, normDim, x, y, z, world.DefaultBellRingDirection(state), 0.5) {
 			return true, 0, nil
 		}
 		return false, 0, nil
 	case IsDispenserOrDropperBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		s.RecordContainerOpenStat(session, blockName)
 		cid, err := s.OpenDispenserOrDropper(session, x, y, z)
 		return err == nil, cid, err
 	case IsHopperBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		cid, err := s.OpenHopper(session, x, y, z)
 		return err == nil, cid, err
 	case IsCrafterBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		cid, err := s.OpenCrafter(session, x, y, z)
 		return err == nil, cid, err
 	case IsDecoratedPotBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
-		_, wobbled := s.InteractDecoratedPot(session, session.Dimension(), x, y, z)
+		_, wobbled := s.InteractDecoratedPot(session, normDim, x, y, z)
 		return wobbled, 0, nil
 	case IsCampfireBlock(state):
-		_, ok := s.InteractCampfire(session, x, y, z)
+		_, ok := s.InteractCampfireWithHand(session, hand32, x, y, z)
 		return ok, 0, nil
 	case blockName == "minecraft:daylight_detector":
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		ok, _ := s.InteractDaylightDetector(session, x, y, z)
 		return ok, 0, nil
 	case IsLecternBlock(state):
 		s.RecordContainerOpenStat(session, blockName)
-		return s.InteractWithLectern(session, 0, x, y, z), 0, nil
+		return s.InteractWithLectern(session, hand32, x, y, z), 0, nil
 	case IsSignBlock(state):
-		return s.InteractWithSign(session, 0, x, y, z, true), 0, nil
+		return s.InteractWithSign(session, hand32, x, y, z, true), 0, nil
 	case world.IsDragonEggBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
-		_, ok := s.TeleportDragonEggBlock(session.Dimension(), x, y, z, nil)
+		_, ok := s.TeleportDragonEggBlock(normDim, x, y, z, nil)
 		return ok, 0, nil
 	case world.IsMovingPistonBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
 		ok, res := cache.InteractMovingPistonBlockAt(x, y, z)
 		if len(res.Changes) > 0 || len(res.LightChanged) > 0 {
-			s.broadcastDimensionBlockChanges(world.NormalizeDimension(session.Dimension()), cache, res.Changes, res.LightChanged)
+			s.broadcastDimensionBlockChanges(normDim, cache, res.Changes, res.LightChanged)
 		}
 		return ok, 0, nil
 	case world.IsFlowerPotBlock(state):
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
-		_, _, ok := s.InteractWithFlowerPot(session, session.Dimension(), x, y, z, 0)
+		_, _, ok := s.InteractWithFlowerPot(session, normDim, x, y, z, hand32)
 		return ok, 0, nil
 	case world.IsCakeBlock(state) || world.IsCandleCakeBlock(state) || world.IsCandleBlock(state) || blockName == "minecraft:composter":
-		if session.IsSneaking() && !session.HeldItem().IsEmpty() {
+		if sneakBypass {
 			return false, 0, nil
 		}
-		_, ok := s.InteractWithCakeCandleOrComposter(session, session.Dimension(), x, y, z, 0)
+		_, ok := s.InteractWithCakeCandleOrComposter(session, normDim, x, y, z, hand32)
 		return ok, 0, nil
 	default:
 		return false, 0, nil

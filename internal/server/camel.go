@@ -49,8 +49,8 @@ const (
 	CamelIdleSitMinTicks       = 400
 	CamelIdleSitMaxTicks       = 1200
 
-	// ClientboundSetPassengersPacket (0x67 in protocol 775).
-	PlaySetPassengersCB int32 = 0x67
+	// ClientboundSetPassengersPacket (0x6b in protocol 775).
+	PlaySetPassengersCB int32 = protocol.PlaySetPassengers
 
 	// SynchedEntityData indices and serializers for Camel in 26.1.2 (protocol 775).
 	EntityDataCamelDashID               byte  = 18 // Camel.DASH (BOOLEAN serializer = 8)

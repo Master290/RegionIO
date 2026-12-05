@@ -23,11 +23,11 @@ import (
 // Protocol 775 (26.1.2) sign & block-entity packet IDs.
 const (
 	// PlayBlockEntityDataCB is ClientboundBlockEntityDataPacket (0x06 in protocol 775).
-	PlayBlockEntityDataCB int32 = 0x06
+	PlayBlockEntityDataCB int32 = protocol.PlayBlockEntityData
 	// PlayOpenSignEditorCB is ClientboundOpenSignEditorPacket (0x3c in protocol 775).
-	PlayOpenSignEditorCB int32 = 0x3c
-	// PlaySignUpdateSB is ServerboundSignUpdatePacket (0x3c in protocol 775).
-	PlaySignUpdateSB int32 = 0x3c
+	PlayOpenSignEditorCB int32 = protocol.PlayOpenSignEditor
+	// PlaySignUpdateSB is ServerboundSignUpdatePacket (0x3d in protocol 775).
+	PlaySignUpdateSB int32 = protocol.PlaySignUpdate
 )
 
 // BuiltInRegistries.BLOCK_ENTITY_TYPE indices for signs (protocol 775 / 26.1.2).

@@ -183,7 +183,13 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	// /help [<command>]
 	greedyProps := protocol.NewWriter(2)
 	greedyProps.VarInt(StringArgGreedyPhrase)
-	helpArg := argument("command", ArgParserString, greedyProps.Bytes(), true)
+	helpArg := add(CommandNode{
+		Flags:        CommandNodeArgument | CommandFlagExecutable | CommandFlagCustomSuggestions,
+		Name:         "command",
+		ParserID:     ArgParserString,
+		Properties:   greedyProps.Bytes(),
+		SuggestionID: "minecraft:ask_server",
+	})
 	helpNode := literal("help", true, helpArg)
 
 	// /difficulty [peaceful|easy|normal|hard]
@@ -194,7 +200,13 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	difficultyNode := literal("difficulty", true, diffPeaceful, diffEasy, diffNormal, diffHard)
 
 	greedyCmd := func(name string) int32 {
-		arg := argument("args", ArgParserString, greedyProps.Bytes(), true)
+		arg := add(CommandNode{
+			Flags:        CommandNodeArgument | CommandFlagExecutable | CommandFlagCustomSuggestions,
+			Name:         "args",
+			ParserID:     ArgParserString,
+			Properties:   greedyProps.Bytes(),
+			SuggestionID: "minecraft:ask_server",
+		})
 		return literal(name, true, arg)
 	}
 	gameruleNode := greedyCmd("gamerule")
@@ -340,10 +352,83 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	return nodes, rootIdx
 }
 
+func isNonOpCommand(name string) bool {
+	switch name {
+	case "help", "list", "me", "msg", "tell", "w", "teammsg", "tm", "trigger", "seed", "random":
+		return true
+	default:
+		return false
+	}
+}
+
+// CommandTreeForPermission builds the Brigadier command graph filtered for the
+// player's permission level. Operators receive the full DefaultCommandTree;
+// non-operators receive only level-0 commands they are permitted to invoke.
+func CommandTreeForPermission(isAdmin bool) (nodes []CommandNode, rootIndex int32) {
+	allNodes, allRoot := DefaultCommandTree()
+	if isAdmin {
+		return allNodes, allRoot
+	}
+	filteredRootChildren := make([]int32, 0, 12)
+	for _, childIdx := range allNodes[allRoot].Children {
+		if int(childIdx) >= 0 && int(childIdx) < len(allNodes) && isNonOpCommand(allNodes[childIdx].Name) {
+			filteredRootChildren = append(filteredRootChildren, childIdx)
+		}
+	}
+	allNodes[allRoot].Children = filteredRootChildren
+
+	// Compact reachable nodes starting from allRoot so all child/redirect indices
+	// are contiguous and no unreachable admin nodes leak into the packet.
+	remap := make([]int32, len(allNodes))
+	for i := range remap {
+		remap[i] = -1
+	}
+	queue := []int32{allRoot}
+	remap[allRoot] = 0
+	for head := 0; head < len(queue); head++ {
+		oldIdx := queue[head]
+		n := allNodes[oldIdx]
+		for _, c := range n.Children {
+			if int(c) >= 0 && int(c) < len(allNodes) && remap[c] == -1 {
+				remap[c] = int32(len(queue))
+				queue = append(queue, c)
+			}
+		}
+		if n.Flags&CommandFlagRedirect != 0 && int(n.Redirect) >= 0 && int(n.Redirect) < len(allNodes) && remap[n.Redirect] == -1 {
+			remap[n.Redirect] = int32(len(queue))
+			queue = append(queue, n.Redirect)
+		}
+	}
+
+	compacted := make([]CommandNode, len(queue))
+	for newIdx, oldIdx := range queue {
+		n := allNodes[oldIdx]
+		if len(n.Children) > 0 {
+			children := make([]int32, len(n.Children))
+			for i, c := range n.Children {
+				children[i] = remap[c]
+			}
+			n.Children = children
+		}
+		if n.Flags&CommandFlagRedirect != 0 {
+			n.Redirect = remap[n.Redirect]
+		}
+		compacted[newIdx] = n
+	}
+	return compacted, 0
+}
+
 // EncodeCommandsPacket serializes the default Brigadier command tree into the
 // clientbound commands (0x10) packet payload.
 func EncodeCommandsPacket() []byte {
 	nodes, rootIdx := DefaultCommandTree()
+	return EncodeCommandTree(nodes, rootIdx)
+}
+
+// EncodeCommandsPacketForPermission serializes the Brigadier command tree
+// filtered for the player's admin/operator permission state.
+func EncodeCommandsPacketForPermission(isAdmin bool) []byte {
+	nodes, rootIdx := CommandTreeForPermission(isAdmin)
 	return EncodeCommandTree(nodes, rootIdx)
 }
 
@@ -380,7 +465,29 @@ func EncodeCommandTree(nodes []CommandNode, rootIndex int32) []byte {
 }
 
 func (h *handler) sendCommands() error {
-	return h.conn.Send(protocol.PlayCommands, EncodeCommandsPacket())
+	isAdmin := true
+	if h.srv != nil && h.session != nil {
+		isAdmin = h.srv.HasAdminPermission(h.session)
+	}
+	return h.conn.Send(protocol.PlayCommands, EncodeCommandsPacketForPermission(isAdmin))
+}
+
+func syncCommandsToPlayer(srv *server.Server, target *server.PlayerSession) {
+	if srv == nil || target == nil {
+		return
+	}
+	_ = srv.SendPacketToPlayer(target, protocol.PlayCommands, EncodeCommandsPacketForPermission(srv.HasAdminPermission(target)))
+}
+
+func syncCommandsToAllPlayers(srv *server.Server) {
+	if srv == nil {
+		return
+	}
+	for _, snap := range srv.PlayerSnapshots() {
+		if p := srv.PlayerByName(snap.Profile.Name); p != nil {
+			syncCommandsToPlayer(srv, p)
+		}
+	}
 }
 
 func (h *handler) handleChatCommand(pkt protocol.Packet) error {
@@ -522,8 +629,14 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 		if target := srv.PlayerByName(name); target != nil {
 			profile = target.Profile
 		}
+		wasEmpty := len(srv.Ops()) == 0
 		if err := srv.GrantOp(profile); err != nil {
 			return fmt.Sprintf("Failed to op %s: %v", name, err)
+		}
+		if wasEmpty {
+			syncCommandsToAllPlayers(srv)
+		} else if target := srv.PlayerByName(profile.Name); target != nil {
+			syncCommandsToPlayer(srv, target)
 		}
 		return fmt.Sprintf("Made %s a server operator", profile.Name)
 	case "deop":
@@ -536,6 +649,11 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 		name := parsed.Args[0]
 		if err := srv.RevokeOp(name); err != nil {
 			return fmt.Sprintf("Failed to deop %s: %v", name, err)
+		}
+		if len(srv.Ops()) == 0 {
+			syncCommandsToAllPlayers(srv)
+		} else if target := srv.PlayerByName(name); target != nil {
+			syncCommandsToPlayer(srv, target)
 		}
 		return fmt.Sprintf("Made %s no longer a server operator", name)
 	case "whitelist":
