@@ -19,59 +19,11 @@ import (
 // grow or spread (e.g. non-mature crops/stems/cocoa/berry bushes, saplings,
 // grass_block, mushrooms, bamboo, kelp).
 func CanBoneMeal(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
+	if state == StateAir {
 		return false
 	}
-	switch info.Name {
-	case "minecraft:wheat", "minecraft:carrots", "minecraft:potatoes",
-		"minecraft:melon_stem", "minecraft:pumpkin_stem":
-		age, err := strconv.Atoi(info.Properties["age"])
-		return err == nil && age < 7
-	case "minecraft:beetroots", "minecraft:sweet_berry_bush":
-		age, err := strconv.Atoi(info.Properties["age"])
-		return err == nil && age < 3
-	case "minecraft:torchflower_crop":
-		age, err := strconv.Atoi(info.Properties["age"])
-		return err == nil && age <= 1
-	case "minecraft:pitcher_crop":
-		age, err := strconv.Atoi(info.Properties["age"])
-		return err == nil && age < 4
-	case "minecraft:cocoa":
-		age, err := strconv.Atoi(info.Properties["age"])
-		return err == nil && age < 2
-	case "minecraft:mangrove_propagule":
-		if info.Properties["hanging"] == "true" {
-			age, err := strconv.Atoi(info.Properties["age"])
-			return err == nil && age < 4
-		}
-		return true
-	case "minecraft:grass_block",
-		"minecraft:moss_block", "minecraft:pale_moss_block",
-		"minecraft:crimson_nylium", "minecraft:warped_nylium", "minecraft:netherrack",
-		"minecraft:rooted_dirt",
-		"minecraft:crimson_fungus", "minecraft:warped_fungus",
-		"minecraft:glow_lichen", "minecraft:pale_hanging_moss",
-		"minecraft:weeping_vines", "minecraft:weeping_vines_plant",
-		"minecraft:twisting_vines", "minecraft:twisting_vines_plant",
-		"minecraft:azalea", "minecraft:flowering_azalea",
-		"minecraft:mangrove_leaves",
-		"minecraft:bamboo_sapling", "minecraft:bamboo",
-		"minecraft:kelp", "minecraft:kelp_plant",
-		"minecraft:brown_mushroom", "minecraft:red_mushroom",
-		"minecraft:short_grass", "minecraft:fern",
-		"minecraft:short_dry_grass", "minecraft:tall_dry_grass", "minecraft:bush",
-		"minecraft:seagrass",
-		"minecraft:pink_petals", "minecraft:wildflowers",
-		"minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony",
-		"minecraft:small_dripleaf", "minecraft:big_dripleaf", "minecraft:big_dripleaf_stem":
-		return true
-	case "minecraft:sea_pickle":
-		return info.Properties["waterlogged"] == "true"
-	case "minecraft:cave_vines", "minecraft:cave_vines_plant":
-		return !CaveVinesHasBerries(state)
-	}
-	return strings.HasSuffix(info.Name, "_sapling")
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingFlags[state]&ffCanBoneMeal != 0
 }
 
 // BoneMealDropsForBlock returns any item drops produced directly when bone meal
@@ -102,14 +54,41 @@ func (c *Cache) ApplyBoneMeal(x, y, z int, rng *rand.Rand) (consumed bool, res B
 		return false, res
 	}
 	if rng == nil {
-		fs := c.farmingState()
-		fs.mu.Lock()
-		rng = rand.New(rand.NewSource(fs.rng.Int63()))
-		fs.mu.Unlock()
+		prng := acquireFastFarmingRNG(c.farmingState().nextSeed())
+		defer releaseFastFarmingRNG(prng)
+		rng = prng.rng
 	}
 	state := c.GetBlock(x, y, z)
 	if !CanBoneMeal(state) {
 		return false, res
+	}
+	kind := farmingRTDispatch[state] & rtKindMask
+	switch kind {
+	case rtWheat, rtCarrots, rtPotatoes, rtMelonStem, rtPumpkinStem:
+		age := int(farmingVal[state])
+		newAge := age + 2 + rng.Intn(4) // +2..5
+		if newAge > 7 {
+			newAge = 7
+		}
+		if nextState := stateCropAges[kind][newAge]; nextState != 0 {
+			c.setBlockRecorded(x, y, z, nextState, &res)
+		}
+		return true, res
+	case rtBeetroots:
+		if rng.Float64() < 0.75 && farmingVal[state] < 3 {
+			if nextState := farmingNextState[state]; nextState != 0 {
+				c.setBlockRecorded(x, y, z, nextState, &res)
+			}
+		}
+		return true, res
+	case rtTorchflowerCrop:
+		c.advanceTorchflowerCropAt(x, y, z, state, &res)
+		return true, res
+	case rtCocoa, rtSweetBerryBush:
+		if nextState := farmingNextState[state]; nextState != 0 {
+			c.setBlockRecorded(x, y, z, nextState, &res)
+		}
+		return true, res
 	}
 	info, ok := stateByID(state)
 	if !ok {
@@ -117,31 +96,6 @@ func (c *Cache) ApplyBoneMeal(x, y, z int, rng *rand.Rand) (consumed bool, res B
 	}
 
 	switch info.Name {
-	case "minecraft:wheat", "minecraft:carrots", "minecraft:potatoes",
-		"minecraft:melon_stem", "minecraft:pumpkin_stem":
-		age, _ := strconv.Atoi(info.Properties["age"])
-		newAge := age + 2 + rng.Intn(4) // +2..5
-		if newAge > 7 {
-			newAge = 7
-		}
-		if nextState, ok := withStateProperty(state, "age", strconv.Itoa(newAge)); ok {
-			c.setBlockRecorded(x, y, z, nextState, &res)
-		}
-		return true, res
-
-	case "minecraft:beetroots":
-		age, _ := strconv.Atoi(info.Properties["age"])
-		if rng.Float64() < 0.75 && age < 3 {
-			if nextState, ok := withStateProperty(state, "age", strconv.Itoa(age+1)); ok {
-				c.setBlockRecorded(x, y, z, nextState, &res)
-			}
-		}
-		return true, res
-
-	case "minecraft:torchflower_crop":
-		c.advanceTorchflowerCropAt(x, y, z, state, info, &res)
-		return true, res
-
 	case "minecraft:pitcher_crop":
 		lowerY := y
 		if info.Properties["half"] == "upper" {
@@ -163,31 +117,12 @@ func (c *Cache) ApplyBoneMeal(x, y, z int, rng *rand.Rand) (consumed bool, res B
 		}
 		return true, res
 
-	case "minecraft:cocoa":
-		age, _ := strconv.Atoi(info.Properties["age"])
-		if age < 2 {
-			if nextState, ok := withStateProperty(state, "age", strconv.Itoa(age+1)); ok {
-				c.setBlockRecorded(x, y, z, nextState, &res)
-			}
-		}
-		return true, res
-
-	case "minecraft:sweet_berry_bush":
-		age, _ := strconv.Atoi(info.Properties["age"])
-		if age < 3 {
-			if nextState, ok := withStateProperty(state, "age", strconv.Itoa(age+1)); ok {
-				c.setBlockRecorded(x, y, z, nextState, &res)
-			}
-		}
-		return true, res
-
 	case "minecraft:mangrove_propagule":
-		if info.Properties["hanging"] == "true" {
-			age, err := strconv.Atoi(info.Properties["age"])
-			if err != nil || age >= 4 {
+		if farmingFlags[state]&ffMangroveHanging != 0 {
+			if farmingVal[state] >= 4 {
 				return false, res
 			}
-			if nextState, ok := withStateProperty(state, "age", strconv.Itoa(age+1)); ok {
+			if nextState := farmingNextState[state]; nextState != 0 {
 				c.setBlockRecorded(x, y, z, nextState, &res)
 			}
 			return true, res
@@ -510,12 +445,14 @@ var bonemealFlowers = []string{
 }
 
 func (c *Cache) bonemealGrassBlock(x, y, z int, rng *rand.Rand, res *BlockUpdateResult) {
-	shortGrass, okGrass := nameToStateID("minecraft:short_grass", nil)
-	if !okGrass {
+	ensureFarmingTables()
+	shortGrass := stateShortGrass
+	if shortGrass == 0 {
 		return
 	}
-	tallLower, okTallL := nameToStateID("minecraft:tall_grass", map[string]string{"half": "lower"})
-	tallUpper, okTallU := nameToStateID("minecraft:tall_grass", map[string]string{"half": "upper"})
+	tallLower := stateTallGrassLower
+	tallUpper := stateTallGrassUpper
+	minY, maxY := c.yBounds()
 
 	for i := 0; i < 64; i++ {
 		tx, ty, tz := x, y+1, z
@@ -524,27 +461,28 @@ func (c *Cache) bonemealGrassBlock(x, y, z int, rng *rand.Rand, res *BlockUpdate
 			tx += rng.Intn(3) - 1
 			ty += (rng.Intn(3) - 1) * rng.Intn(3) / 2
 			tz += rng.Intn(3) - 1
-			if !isBlockNamed(c.GetBlock(tx, ty-1, tz), "minecraft:grass_block") || isSolidState(c.GetBlock(tx, ty, tz)) {
+			below := c.GetBlock(tx, ty-1, tz)
+			if int(below) >= totalBlockStates || farmingRTDispatch[below]&rtKindMask != rtGrassBlock || isSolidState(c.GetBlock(tx, ty, tz)) {
 				valid = false
 				break
 			}
 		}
-		if !valid || ty < c.minY() || ty >= c.maxY() {
+		if !valid || ty < minY || ty >= maxY {
 			continue
 		}
 		cur := c.GetBlock(tx, ty, tz)
 		if !isAirState(cur) {
 			continue
 		}
-		if !isBlockNamed(c.GetBlock(tx, ty-1, tz), "minecraft:grass_block") {
+		below := c.GetBlock(tx, ty-1, tz)
+		if int(below) >= totalBlockStates || farmingRTDispatch[below]&rtKindMask != rtGrassBlock {
 			continue
 		}
 		if rng.Intn(8) == 0 {
-			flowerName := bonemealFlowers[rng.Intn(len(bonemealFlowers))]
-			if flowerState, ok := nameToStateID(flowerName, nil); ok {
+			if flowerState := stateBonemealFlowers[rng.Intn(len(stateBonemealFlowers))]; flowerState != 0 {
 				c.setBlockRecorded(tx, ty, tz, flowerState, res)
 			}
-		} else if rng.Intn(5) == 0 && okTallL && okTallU && ty+1 < c.maxY() && isAirState(c.GetBlock(tx, ty+1, tz)) {
+		} else if rng.Intn(5) == 0 && tallLower != 0 && tallUpper != 0 && ty+1 < maxY && isAirState(c.GetBlock(tx, ty+1, tz)) {
 			c.setBlockRecorded(tx, ty, tz, tallLower, res)
 			c.setBlockRecorded(tx, ty+1, tz, tallUpper, res)
 		} else {
@@ -564,19 +502,11 @@ func (c *Cache) canTurfSurviveUnder(x, y, z int) bool {
 		return true
 	}
 	above := c.GetBlock(x, y+1, z)
-	if isAirState(above) {
+	if above == StateAir {
 		return true
 	}
-	if aInfo, ok := stateByID(above); ok && aInfo.Name == "minecraft:snow" && aInfo.Properties["layers"] == "1" {
-		return true
-	}
-	if hasWaterFluid(above) || isLavaBlock(above) {
-		return false
-	}
-	if lightOpacity(above) >= 15 || isFullOpaqueTurfCover(above) {
-		return false
-	}
-	return true
+	ensureFarmingTables()
+	return int(above) >= totalBlockStates || farmingFlags[above]&ffTurfBlocksSurvive == 0
 }
 
 func isFullOpaqueTurfCover(state uint16) bool {
@@ -611,39 +541,170 @@ func isFullOpaqueTurfCover(state uint16) bool {
 	return isSolidState(state)
 }
 
-func (c *Cache) randomTickSpreadingTurf(x, y, z int, state uint16, info stateName, rng *rand.Rand, res *BlockUpdateResult) {
-	if !c.canTurfSurviveUnder(x, y, z) {
-		c.setBlockRecorded(x, y, z, StateDirt, res)
+func (c *Cache) randomTickSpreadingTurfWithChunk(ch *Chunk, x, y, z int, rtKind uint8, rng *rand.Rand, res *BlockUpdateResult) {
+	minY, maxY := c.yBounds()
+	cx, cz := int32(x>>4), int32(z>>4)
+	if ch == nil || ch.X != cx || ch.Z != cz {
+		ch = c.farmingChunkAt(cx, cz)
+	}
+
+	snowyPair := stateGrassSnowy
+	if rtKind == rtMycelium {
+		snowyPair = stateMyceliumSnowy
+	}
+
+	lx, lz := x&15, z&15
+	// Interior single-lock fast path: when all 4 spread candidates (dx, dz in -1..1)
+	// lie within ch and chunk lighting is materialized, check turf survival,
+	// brightness, and all 4 candidate targets under a single ch.mu.RLock().
+	if ch != nil && lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14 && y+1 < maxY {
+		ch.mu.RLock()
+		if ch.lightReady {
+			above := ch.getBlock(lx, y+1, lz)
+			if above != StateAir && farmingFlags[above]&ffTurfBlocksSurvive != 0 {
+				ch.mu.RUnlock()
+				c.setBlockRecorded(x, y, z, StateDirt, res)
+				return
+			}
+			sky := ch.getLight(false, lx, y+1, lz)
+			blk := ch.getLight(true, lx, y+1, lz)
+			bright := int(sky)
+			if int(blk) > bright {
+				bright = int(blk)
+			}
+			if bright < 9 {
+				ch.mu.RUnlock()
+				return
+			}
+
+			type spreadWrite struct {
+				x, y, z int
+				state   uint16
+			}
+			var writes [4]spreadWrite
+			nWrites := 0
+			for i := 0; i < 4; i++ {
+				tx := x + rng.Intn(3) - 1
+				ty := y + rng.Intn(5) - 3
+				tz := z + rng.Intn(3) - 1
+				if ty < minY || ty+1 >= maxY {
+					continue
+				}
+				tlx, tlz := tx&15, tz&15
+				if ch.getBlock(tlx, ty, tlz) != StateDirt {
+					continue
+				}
+				aboveTarget := ch.getBlock(tlx, ty+1, tlz)
+				if aboveTarget != StateAir && farmingFlags[aboveTarget]&(ffTurfBlocksSurvive|ffHasWaterFluid|ffIsLava) != 0 {
+					continue
+				}
+				tsky := ch.getLight(false, tlx, ty+1, tlz)
+				tblk := ch.getLight(true, tlx, ty+1, tlz)
+				if tsky < 4 && tblk < 4 {
+					continue
+				}
+				spreadState := snowyPair[0]
+				if aboveTarget != StateAir && farmingFlags[aboveTarget]&ffSnowBlockOrLayer != 0 {
+					spreadState = snowyPair[1]
+				}
+				if spreadState != 0 {
+					writes[nWrites] = spreadWrite{x: tx, y: ty, z: tz, state: spreadState}
+					nWrites++
+				}
+			}
+			ch.mu.RUnlock()
+			for i := 0; i < nWrites; i++ {
+				w := writes[i]
+				c.setBlockRecorded(w.x, w.y, w.z, w.state, res)
+			}
+			return
+		}
+		ch.mu.RUnlock()
+	}
+
+	brightness := 15
+	if y+1 < maxY {
+		var above uint16
+		lightReady := false
+		if ch != nil {
+			ch.mu.RLock()
+			above = ch.getBlock(lx, y+1, lz)
+			if ch.lightReady {
+				lightReady = true
+				sky := ch.getLight(false, lx, y+1, lz)
+				blk := ch.getLight(true, lx, y+1, lz)
+				if sky > blk {
+					brightness = int(sky)
+				} else {
+					brightness = int(blk)
+				}
+			}
+			ch.mu.RUnlock()
+		}
+		if above != StateAir && farmingFlags[above]&ffTurfBlocksSurvive != 0 {
+			c.setBlockRecorded(x, y, z, StateDirt, res)
+			return
+		}
+		if !lightReady {
+			brightness = c.rawBrightnessAtWithChunk(ch, x, y+1, z)
+		}
+	}
+	if brightness < 9 {
 		return
 	}
-	if c.RawBrightnessAt(x, y+1, z) < 9 {
-		return
-	}
+
 	for i := 0; i < 4; i++ {
 		tx := x + rng.Intn(3) - 1
 		ty := y + rng.Intn(5) - 3
 		tz := z + rng.Intn(3) - 1
-		if ty < c.minY() || ty+1 >= c.maxY() {
+		if ty < minY || ty+1 >= maxY {
 			continue
 		}
-		if !isBlockNamed(c.GetBlock(tx, ty, tz), "minecraft:dirt") {
+		tcx, tcz := int32(tx>>4), int32(tz>>4)
+		tch := ch
+		if tch == nil || tch.X != tcx || tch.Z != tcz {
+			tch = c.farmingChunkAt(tcx, tcz)
+			if tch == nil {
+				continue
+			}
+		}
+		tlx, tlz := tx&15, tz&15
+		tch.mu.RLock()
+		target := tch.getBlock(tlx, ty, tlz)
+		if target != StateDirt {
+			tch.mu.RUnlock()
 			continue
 		}
-		if !c.canTurfSurviveUnder(tx, ty, tz) {
+		aboveTarget := tch.getBlock(tlx, ty+1, tlz)
+		tReady := tch.lightReady
+		tBright := 0
+		if tReady {
+			sky := tch.getLight(false, tlx, ty+1, tlz)
+			blk := tch.getLight(true, tlx, ty+1, tlz)
+			if sky > blk {
+				tBright = int(sky)
+			} else {
+				tBright = int(blk)
+			}
+		}
+		tch.mu.RUnlock()
+
+		if aboveTarget != StateAir {
+			if farmingFlags[aboveTarget]&(ffTurfBlocksSurvive|ffHasWaterFluid|ffIsLava) != 0 {
+				continue
+			}
+		}
+		if !tReady {
+			tBright = c.rawBrightnessAtWithChunk(tch, tx, ty+1, tz)
+		}
+		if tBright < 4 {
 			continue
 		}
-		if c.RawBrightnessAt(tx, ty+1, tz) < 4 {
-			continue
+		spreadState := snowyPair[0]
+		if aboveTarget != StateAir && farmingFlags[aboveTarget]&ffSnowBlockOrLayer != 0 {
+			spreadState = snowyPair[1]
 		}
-		aboveTarget := c.GetBlock(tx, ty+1, tz)
-		if hasWaterFluid(aboveTarget) || isLavaBlock(aboveTarget) {
-			continue
-		}
-		snowy := "false"
-		if isSnowBlockOrLayer(aboveTarget) {
-			snowy = "true"
-		}
-		if spreadState, ok := nameToStateID(info.Name, map[string]string{"snowy": snowy}); ok {
+		if spreadState != 0 {
 			c.setBlockRecorded(tx, ty, tz, spreadState, res)
 		}
 	}
@@ -670,15 +731,11 @@ func IsMushroomLightOverrideSoil(state uint16) bool {
 	if state == StateMycelium {
 		return true
 	}
-	info, ok := stateByID(state)
-	if !ok {
+	if state == StateAir {
 		return false
 	}
-	switch info.Name {
-	case "minecraft:mycelium", "minecraft:podzol", "minecraft:crimson_nylium", "minecraft:warped_nylium":
-		return true
-	}
-	return false
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingFlags[state]&ffMushroomLightOverride != 0
 }
 
 // CanMushroomSurviveAt reports whether `minecraft:brown_mushroom` or
@@ -688,7 +745,11 @@ func IsMushroomLightOverrideSoil(state uint16) bool {
 //     survives at any light level.
 //   - Otherwise requires `RawBrightnessAt(x, y, z) < 13` and a solid full block below.
 func (c *Cache) CanMushroomSurviveAt(x, y, z int) bool {
-	if c == nil || y <= c.minY() || y >= c.maxY() {
+	if c == nil {
+		return false
+	}
+	minY, maxY := c.yBounds()
+	if y <= minY || y >= maxY {
 		return false
 	}
 	below := c.GetBlock(x, y-1, z)
@@ -698,29 +759,78 @@ func (c *Cache) CanMushroomSurviveAt(x, y, z int) bool {
 	return c.RawBrightnessAt(x, y, z) < MushroomMaxSpreadBrightness && isSturdySupportBlock(below)
 }
 
-func (c *Cache) randomTickMushroom(x, y, z int, state uint16, rng *rand.Rand, res *BlockUpdateResult) {
+func (c *Cache) randomTickMushroomWithChunk(ch *Chunk, x, y, z int, state uint16, rng *rand.Rand, res *BlockUpdateResult) {
 	if rng.Intn(25) != 0 {
 		return
 	}
-	info, ok := stateByID(state)
-	if !ok || (info.Name != "minecraft:brown_mushroom" && info.Name != "minecraft:red_mushroom") {
-		return
+	minY, maxY := c.yBounds()
+	y0 := y - 1
+	if y0 < minY {
+		y0 = minY
+	}
+	y1 := y + 1
+	if y1 >= maxY {
+		y1 = maxY - 1
 	}
 
 	remaining := MushroomMaxClusterCount
-	for dx := -4; dx <= 4; dx++ {
-		for dz := -4; dz <= 4; dz++ {
-			for dy := -1; dy <= 1; dy++ {
-				ny := y + dy
-				if ny < c.minY() || ny >= c.maxY() {
-					continue
+	if y0 <= y1 {
+		minX, maxX := x-4, x+4
+		minZ, maxZ := z-4, z+4
+		cx0, cx1 := int32(minX>>4), int32(maxX>>4)
+		cz0, cz1 := int32(minZ>>4), int32(maxZ>>4)
+		for cx := cx0; cx <= cx1; cx++ {
+			baseX := int(cx) * 16
+			lx0 := minX - baseX
+			if lx0 < 0 {
+				lx0 = 0
+			}
+			lx1 := maxX - baseX
+			if lx1 > 15 {
+				lx1 = 15
+			}
+			for cz := cz0; cz <= cz1; cz++ {
+				baseZ := int(cz) * 16
+				lz0 := minZ - baseZ
+				if lz0 < 0 {
+					lz0 = 0
 				}
-				if isBlockNamed(c.GetBlock(x+dx, ny, z+dz), info.Name) {
-					remaining--
-					if remaining <= 0 {
-						return
+				lz1 := maxZ - baseZ
+				if lz1 > 15 {
+					lz1 = 15
+				}
+				curCh := ch
+				if curCh == nil || curCh.X != cx || curCh.Z != cz {
+					curCh = c.farmingChunkAt(cx, cz)
+					if curCh == nil {
+						continue
 					}
 				}
+				curCh.mu.RLock()
+				for ny := y0; ny <= y1; ny++ {
+					si := (ny - MinY) >> 4
+					if !curCh.inSectionBounds(si) {
+						continue
+					}
+					sec := curCh.sections[si]
+					if sec == nil {
+						continue
+					}
+					yOff := (ny & 15) << 8
+					for lz := lz0; lz <= lz1; lz++ {
+						rowOff := yOff | (lz << 4)
+						for lx := lx0; lx <= lx1; lx++ {
+							if sec[rowOff|lx] == state {
+								remaining--
+								if remaining <= 0 {
+									curCh.mu.RUnlock()
+									return
+								}
+							}
+						}
+					}
+				}
+				curCh.mu.RUnlock()
 			}
 		}
 	}
@@ -730,14 +840,14 @@ func (c *Cache) randomTickMushroom(x, y, z int, state uint16, rng *rand.Rand, re
 	cy := py + rng.Intn(2) - rng.Intn(2)
 	cz := pz + rng.Intn(3) - 1
 	for k := 0; k < 4; k++ {
-		if cy > c.minY() && cy < c.maxY() && isAirState(c.GetBlock(cx, cy, cz)) && c.CanMushroomSurviveAt(cx, cy, cz) {
+		if cy > minY && cy < maxY && isAirState(c.GetBlock(cx, cy, cz)) && c.CanMushroomSurviveAt(cx, cy, cz) {
 			px, py, pz = cx, cy, cz
 		}
 		cx = px + rng.Intn(3) - 1
 		cy = py + rng.Intn(2) - rng.Intn(2)
 		cz = pz + rng.Intn(3) - 1
 	}
-	if cy > c.minY() && cy < c.maxY() && isAirState(c.GetBlock(cx, cy, cz)) && c.CanMushroomSurviveAt(cx, cy, cz) {
+	if cy > minY && cy < maxY && isAirState(c.GetBlock(cx, cy, cz)) && c.CanMushroomSurviveAt(cx, cy, cz) {
 		c.setBlockRecorded(cx, cy, cz, state, res)
 	}
 }
@@ -750,16 +860,11 @@ func (c *Cache) randomTickMushroom(x, y, z int, state uint16, rng *rand.Rand, re
 // `minecraft:closed_eyeblossom`, `minecraft:potted_open_eyeblossom`, or
 // `minecraft:potted_closed_eyeblossom`.
 func IsEyeblossomBlock(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
+	if state == StateAir {
 		return false
 	}
-	switch info.Name {
-	case "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom",
-		"minecraft:potted_open_eyeblossom", "minecraft:potted_closed_eyeblossom":
-		return true
-	}
-	return false
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingRTDispatch[state]&rtKindMask == rtEyeblossom
 }
 
 // RandomTickEyeblossomAt executes an eyeblossom random tick at (x, y, z) for
@@ -768,77 +873,66 @@ func IsEyeblossomBlock(state uint16) bool {
 // schedules wave cascade ticks on matching eyeblossoms in the 7x5x7
 // (`[-3..3] x [-2..2] x [-3..3]`) box (`EyeblossomBlock.tryChangingState`).
 func (c *Cache) RandomTickEyeblossomAt(x, y, z int, isNight bool, rng *rand.Rand) (changed bool, res BlockUpdateResult) {
-	if c == nil || y < c.minY() || y >= c.maxY() {
+	if c == nil {
+		return false, res
+	}
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return false, res
 	}
 	c.SetDayTimeIsNight(isNight)
 	if rng == nil {
 		rng = rand.New(rand.NewSource(1))
 	}
+	ensureFarmingTables()
 	state := c.GetBlock(x, y, z)
-	info, ok := stateByID(state)
-	if !ok {
-		return false, res
-	}
-	changed = c.tryChangeEyeblossomState(x, y, z, state, info, isNight, true, rng, &res)
+	changed = c.tryChangeEyeblossomState(x, y, z, state, isNight, true, rng, &res)
 	return changed, res
 }
 
-func (c *Cache) randomTickEyeblossom(x, y, z int, state uint16, info stateName, isNight bool, rng *rand.Rand, res *BlockUpdateResult) {
-	c.tryChangeEyeblossomState(x, y, z, state, info, isNight, true, rng, res)
+func (c *Cache) randomTickEyeblossom(x, y, z int, state uint16, isNight bool, rng *rand.Rand, res *BlockUpdateResult) {
+	c.tryChangeEyeblossomState(x, y, z, state, isNight, true, rng, res)
 }
 
 func (c *Cache) stepEyeblossomUpdate(x, y, z int, res *BlockUpdateResult) {
-	if c == nil || y < c.minY() || y >= c.maxY() {
+	if c == nil {
 		return
 	}
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
+		return
+	}
+	ensureFarmingTables()
 	state := c.GetBlock(x, y, z)
-	info, ok := stateByID(state)
-	if !ok {
+	if int(state) >= totalBlockStates || farmingRTDispatch[state]&rtKindMask != rtEyeblossom {
 		return
 	}
-	switch info.Name {
-	case "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom":
-		fs := c.farmingState()
-		fs.mu.Lock()
-		isNight := fs.isNight
-		rng := rand.New(rand.NewSource(fs.rng.Int63()))
-		fs.mu.Unlock()
-		c.tryChangeEyeblossomState(x, y, z, state, info, isNight, false, rng, res)
+	if farmingAux[state]&eyeblossomFlagPotted != 0 {
+		return
 	}
+	fs := c.farmingState()
+	isNight := fs.isNight.Load()
+	prng := acquireFastFarmingRNG(fs.nextSeed())
+	defer releaseFastFarmingRNG(prng)
+	c.tryChangeEyeblossomState(x, y, z, state, isNight, false, prng.rng, res)
 }
 
-func (c *Cache) tryChangeEyeblossomState(x, y, z int, state uint16, info stateName, isNight, cascade bool, rng *rand.Rand, res *BlockUpdateResult) bool {
+func (c *Cache) tryChangeEyeblossomState(x, y, z int, state uint16, isNight, cascade bool, rng *rand.Rand, res *BlockUpdateResult) bool {
 	// Vanilla EyeblossomBlock / FlowerPotBlock: only changes state in natural dimensions (Overworld).
 	if dim := c.FireDimension(); dim == DimensionNether || dim == DimensionEnd {
 		return false
 	}
-	var isOpen bool
-	var targetName string
-	isPotted := false
-	switch info.Name {
-	case "minecraft:open_eyeblossom":
-		isOpen = true
-		targetName = "minecraft:closed_eyeblossom"
-	case "minecraft:closed_eyeblossom":
-		isOpen = false
-		targetName = "minecraft:open_eyeblossom"
-	case "minecraft:potted_open_eyeblossom":
-		isOpen = true
-		isPotted = true
-		targetName = "minecraft:potted_closed_eyeblossom"
-	case "minecraft:potted_closed_eyeblossom":
-		isOpen = false
-		isPotted = true
-		targetName = "minecraft:potted_open_eyeblossom"
-	default:
+	if int(state) >= totalBlockStates || farmingRTDispatch[state]&rtKindMask != rtEyeblossom {
 		return false
 	}
+	aux := farmingAux[state]
+	isOpen := aux&eyeblossomFlagOpen != 0
+	isPotted := aux&eyeblossomFlagPotted != 0
 	if isOpen == isNight {
 		return false
 	}
-	nextState, ok := nameToStateID(targetName, nil)
-	if !ok {
+	nextState := farmingNextState[state]
+	if nextState == 0 {
 		return false
 	}
 	if !c.setBlockRecorded(x, y, z, nextState, res) {
@@ -848,9 +942,10 @@ func (c *Cache) tryChangeEyeblossomState(x, y, z int, state uint16, info stateNa
 		if rng == nil {
 			rng = rand.New(rand.NewSource(1))
 		}
+		minY, maxY := c.yBounds()
 		for dy := -2; dy <= 2; dy++ {
 			ny := y + dy
-			if ny < c.minY() || ny >= c.maxY() {
+			if ny < minY || ny >= maxY {
 				continue
 			}
 			for dz := -3; dz <= 3; dz++ {
@@ -944,22 +1039,28 @@ const HoneyBlockMaxSlideDownYDelta = -0.05
 // IsBeehiveOrBeeNestBlock reports whether state is `minecraft:beehive` or
 // `minecraft:bee_nest`.
 func IsBeehiveOrBeeNestBlock(state uint16) bool {
-	info, ok := stateByID(state)
-	return ok && (info.Name == "minecraft:beehive" || info.Name == "minecraft:bee_nest")
+	if state == StateAir {
+		return false
+	}
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingFlags[state]&ffIsBeehiveOrNest != 0
 }
 
 // BeehiveHoneyLevel returns the `honey_level` property (0..5) of a `beehive`
 // or `bee_nest` block state.
 func BeehiveHoneyLevel(state uint16) (int, bool) {
-	info, ok := stateByID(state)
-	if !ok || (info.Name != "minecraft:beehive" && info.Name != "minecraft:bee_nest") {
+	if state == StateAir {
 		return 0, false
 	}
-	lvl, err := strconv.Atoi(info.Properties["honey_level"])
-	if err != nil || lvl < 0 || lvl > BeehiveMaxHoneyLevel {
+	ensureFarmingTables()
+	if int(state) >= totalBlockStates || farmingFlags[state]&ffIsBeehiveOrNest == 0 {
 		return 0, false
 	}
-	return lvl, true
+	lvl := farmingVal[state]
+	if lvl > BeehiveMaxHoneyLevel {
+		return 0, false
+	}
+	return int(lvl), true
 }
 
 // MakeBeehiveState constructs the state ID for `minecraft:beehive` or
@@ -1048,7 +1149,11 @@ func (c *Cache) HarvestBeehiveAt(x, y, z int, toolName string) (harvested ItemSt
 
 // IsHoneyBlock reports whether state is `minecraft:honey_block`.
 func IsHoneyBlock(state uint16) bool {
-	return isBlockNamed(state, "minecraft:honey_block")
+	if state == StateAir {
+		return false
+	}
+	ensureFarmingTables()
+	return stateHoneyBlock != 0 && state == stateHoneyBlock
 }
 
 // IsEntitySlidingDownHoneyBlock reports whether an entity at `(ex, ey, ez)`

@@ -426,7 +426,7 @@ func buildBlockUpdateTables() {
 			name == "minecraft:blue_ice" || name == "minecraft:soul_soil" ||
 			IsCopperDoorBlock(id) || IsCopperChestBlock(id) || flags&buFlagHasPartnerBreak != 0 ||
 			flags&buFlagTripwireOrHook != 0 || IsPointedDripstoneBlock(id) ||
-			isLogOrStemBlock(id) || isLeafBlock(id) ||
+			isLogOrStemBlockName(name) || isLeafBlockName(name) ||
 			IsCopperBulbBlock(id) || IsCopperGolemStatueBlock(id) {
 			flags |= buFlagPostPlacementSpecial
 		}

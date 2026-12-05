@@ -369,7 +369,7 @@ func computePistonDestroyOnPush(state uint16, name string, air, standaloneFluid 
 	if air || standaloneFluid || IsBubbleColumnBlock(state) {
 		return true
 	}
-	if isPlantRequiringSoil(name) || isLeafBlock(state) || IsCopperGolemStatueBlock(state) {
+	if isPlantRequiringSoil(name) || isLeafBlockName(name) || IsCopperGolemStatueBlock(state) {
 		return true
 	}
 	if strings.HasSuffix(name, "_button") || strings.HasSuffix(name, "_pressure_plate") ||

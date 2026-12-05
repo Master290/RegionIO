@@ -16,14 +16,18 @@ import (
 // Saplings Growing into Trees
 // ---------------------------------------------------------------------------
 
-func (c *Cache) randomTickSapling(x, y, z int, state uint16, info stateName, rng *rand.Rand, res *BlockUpdateResult) {
-	if info.Name == "minecraft:mangrove_propagule" && info.Properties["hanging"] == "true" {
+func (c *Cache) randomTickSaplingWithChunk(ch *Chunk, x, y, z int, state uint16, rng *rand.Rand, res *BlockUpdateResult) {
+	if farmingFlags[state]&ffMangroveHanging != 0 {
 		return
 	}
-	if c.RawBrightnessAt(x, y+1, z) < 9 {
+	if c.rawBrightnessAtWithChunk(ch, x, y+1, z) < 9 {
 		return
 	}
 	if rng.Intn(7) != 0 {
+		return
+	}
+	if nextState := farmingNextState[state]; nextState != 0 {
+		c.setBlockRecorded(x, y, z, nextState, res)
 		return
 	}
 	c.AdvanceSapling(x, y, z, rng, res)
@@ -35,6 +39,18 @@ func (c *Cache) randomTickSapling(x, y, z int, state uint16, info stateName, rng
 // growth when ready.
 func (c *Cache) AdvanceSapling(x, y, z int, rng *rand.Rand, res *BlockUpdateResult) bool {
 	state := c.GetBlock(x, y, z)
+	ensureFarmingTables()
+	if int(state) < totalBlockStates &&
+		farmingRTDispatch[state]&rtKindMask == rtSapling &&
+		farmingFlags[state]&ffMangroveHanging == 0 {
+		if nextState := farmingNextState[state]; nextState != 0 {
+			return c.setBlockRecorded(x, y, z, nextState, res)
+		}
+		if rng == nil {
+			rng = rand.New(rand.NewSource(1))
+		}
+		return c.GrowTreeFromSapling(x, y, z, rng, res)
+	}
 	info, ok := stateByID(state)
 	if !ok {
 		return false
@@ -246,42 +262,83 @@ func (c *Cache) hasFlowerNearSapling(x, y, z int) bool {
 	if c == nil {
 		return false
 	}
-	for dy := -1; dy <= 1; dy++ {
-		ny := y + dy
-		if ny < c.minY() || ny >= c.maxY() {
-			continue
+	minY, maxY := c.yBounds()
+	y0 := y - 1
+	if y0 < minY {
+		y0 = minY
+	}
+	y1 := y + 1
+	if y1 >= maxY {
+		y1 = maxY - 1
+	}
+	if y0 > y1 {
+		return false
+	}
+	ensureFarmingTables()
+
+	minX, maxX := x-2, x+2
+	minZ, maxZ := z-2, z+2
+	cx0, cx1 := int32(minX>>4), int32(maxX>>4)
+	cz0, cz1 := int32(minZ>>4), int32(maxZ>>4)
+
+	for cx := cx0; cx <= cx1; cx++ {
+		baseX := int(cx) * 16
+		lx0 := minX - baseX
+		if lx0 < 0 {
+			lx0 = 0
 		}
-		for dx := -2; dx <= 2; dx++ {
-			for dz := -2; dz <= 2; dz++ {
-				if isSaplingFlowerBlock(c.GetBlock(x+dx, ny, z+dz)) {
-					return true
+		lx1 := maxX - baseX
+		if lx1 > 15 {
+			lx1 = 15
+		}
+		for cz := cz0; cz <= cz1; cz++ {
+			baseZ := int(cz) * 16
+			lz0 := minZ - baseZ
+			if lz0 < 0 {
+				lz0 = 0
+			}
+			lz1 := maxZ - baseZ
+			if lz1 > 15 {
+				lz1 = 15
+			}
+			ch := c.farmingChunkAt(cx, cz)
+			if ch == nil {
+				continue
+			}
+			ch.mu.RLock()
+			for ny := y0; ny <= y1; ny++ {
+				si := (ny - MinY) >> 4
+				if !ch.inSectionBounds(si) {
+					continue
+				}
+				sec := ch.sections[si]
+				if sec == nil {
+					continue
+				}
+				yOff := (ny & 15) << 8
+				for lz := lz0; lz <= lz1; lz++ {
+					rowOff := yOff | (lz << 4)
+					for lx := lx0; lx <= lx1; lx++ {
+						st := sec[rowOff|lx]
+						if st != StateAir && int(st) < totalBlockStates && farmingFlags[st]&ffIsSaplingFlower != 0 {
+							ch.mu.RUnlock()
+							return true
+						}
+					}
 				}
 			}
+			ch.mu.RUnlock()
 		}
 	}
 	return false
 }
 
 func isSaplingFlowerBlock(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
+	if state == StateAir {
 		return false
 	}
-	if strings.HasSuffix(info.Name, "_tulip") {
-		return true
-	}
-	switch info.Name {
-	case "minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid",
-		"minecraft:allium", "minecraft:azure_bluet", "minecraft:oxeye_daisy",
-		"minecraft:cornflower", "minecraft:lily_of_the_valley", "minecraft:wither_rose",
-		"minecraft:torchflower", "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom",
-		"minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony",
-		"minecraft:pitcher_plant", "minecraft:pink_petals", "minecraft:wildflowers",
-		"minecraft:flowering_azalea", "minecraft:flowering_azalea_leaves",
-		"minecraft:mangrove_propagule", "minecraft:cherry_leaves":
-		return true
-	}
-	return false
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingFlags[state]&ffIsSaplingFlower != 0
 }
 
 func (c *Cache) growFallbackTree(x, y, z int, saplingName string, is2x2 bool, rng *rand.Rand, res *BlockUpdateResult) bool {
@@ -495,25 +552,12 @@ func (c *Cache) growHugeMushroom(x, y, z int, mushroomName string, rng *rand.Ran
 // Leaf Distance & Leaf Decay
 // ---------------------------------------------------------------------------
 
-func isLeafBlock(state uint16) bool {
-	if state == StateOakLeaf {
-		return true
-	}
-	info, ok := stateByID(state)
-	return ok && strings.HasSuffix(info.Name, "_leaves")
+func isLeafBlockName(name string) bool {
+	return strings.HasSuffix(name, "_leaves")
 }
 
-func isLogOrStemBlock(state uint16) bool {
-	if state == StateOakLog {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	name := info.Name
-	if strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_wood") ||
-		strings.HasSuffix(name, "_hyphae") {
+func isLogOrStemBlockName(name string) bool {
+	if strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_wood") || strings.HasSuffix(name, "_hyphae") {
 		return true
 	}
 	switch name {
@@ -525,6 +569,42 @@ func isLogOrStemBlock(state uint16) bool {
 	return false
 }
 
+func isLeafBlock(state uint16) bool {
+	if state == StateOakLeaf {
+		return true
+	}
+	if state == StateAir {
+		return false
+	}
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingRTDispatch[state]&rtKindMask == rtLeaves
+}
+
+func isLogOrStemBlock(state uint16) bool {
+	if state == StateOakLog {
+		return true
+	}
+	if state == StateAir {
+		return false
+	}
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingFlags[state]&ffIsLogOrStem != 0
+}
+
+func leafStateWithDistance(state uint16, dist uint8) uint16 {
+	if int(state) < totalBlockStates && dist >= 1 && dist <= 7 {
+		if vIdx := farmingAux[state]; vIdx != 0 {
+			if st := farmingLeafDistState[vIdx][dist]; st != 0 {
+				return st
+			}
+		}
+	}
+	if updated, ok := withStateProperty(state, "distance", strconv.Itoa(int(dist))); ok {
+		return updated
+	}
+	return 0
+}
+
 func stateNameOf(state uint16) string {
 	info, ok := stateByID(state)
 	if !ok {
@@ -534,90 +614,245 @@ func stateNameOf(state uint16) string {
 }
 
 func (c *Cache) computeSingleLeafDistance(x, y, z int) int {
+	ensureFarmingTables()
+	return c.computeSingleLeafDistanceWithChunk(nil, x, y, z)
+}
+
+func (c *Cache) computeSingleLeafDistanceWithChunk(ch *Chunk, x, y, z int) int {
+	minY, maxY := c.yBounds()
 	best := 7
-	for _, off := range sixNeighborOffsets {
-		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < c.minY() || ny >= c.maxY() {
-			continue
+	lx, lz := x&15, z&15
+
+	if lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14 {
+		cx, cz := int32(x>>4), int32(z>>4)
+		if ch == nil || ch.X != cx || ch.Z != cz {
+			ch = c.farmingChunkAt(cx, cz)
+			if ch == nil {
+				return best
+			}
 		}
-		nState := c.GetBlock(nx, ny, nz)
-		if isLogOrStemBlock(nState) {
-			return 1
-		}
-		if isLeafBlock(nState) {
-			if nInfo, ok := stateByID(nState); ok {
-				if d, err := strconv.Atoi(nInfo.Properties["distance"]); err == nil && d+1 < best {
+		ch.mu.RLock()
+		for _, off := range sixNeighborOffsets {
+			ny := y + off[1]
+			if ny < minY || ny >= maxY {
+				continue
+			}
+			nState := ch.getBlock(lx+off[0], ny, lz+off[2])
+			if nState == StateAir || int(nState) >= totalBlockStates {
+				continue
+			}
+			if farmingFlags[nState]&ffIsLogOrStem != 0 {
+				ch.mu.RUnlock()
+				return 1
+			}
+			if farmingRTDispatch[nState]&rtKindMask == rtLeaves {
+				if d := int(farmingVal[nState]); d > 0 && d+1 < best {
 					best = d + 1
 				}
+			}
+		}
+		ch.mu.RUnlock()
+		return best
+	}
+
+	for _, off := range sixNeighborOffsets {
+		nx, ny, nz := x+off[0], y+off[1], z+off[2]
+		if ny < minY || ny >= maxY {
+			continue
+		}
+		var nState uint16
+		if ch != nil && ch.X == int32(nx>>4) && ch.Z == int32(nz>>4) {
+			nState = ch.GetBlock(nx&15, ny, nz&15)
+		} else {
+			nState = c.GetBlock(nx, ny, nz)
+		}
+		if nState == StateAir || int(nState) >= totalBlockStates {
+			continue
+		}
+		if farmingFlags[nState]&ffIsLogOrStem != 0 {
+			return 1
+		}
+		if farmingRTDispatch[nState]&rtKindMask == rtLeaves {
+			if d := int(farmingVal[nState]); d > 0 && d+1 < best {
+				best = d + 1
 			}
 		}
 	}
 	return best
 }
 
+const (
+	leafGridSide  = 15 // [-7..7] covers the [-6..6] shell plus its 1-block neighbor halo
+	leafGridPlane = leafGridSide * leafGridSide
+	leafGridVol   = leafGridSide * leafGridPlane
+)
+
 // updateLeafDistancesAround recalculates the distance property (1..7) of all
 // leaves connected within a 6-block Manhattan shell around (x, y, z) when a log
 // or leaf block is placed or broken.
 func (c *Cache) updateLeafDistancesAround(x, y, z int, res *BlockUpdateResult) {
-	leaves := make(map[BlockPos]int)
-	for dy := -6; dy <= 6; dy++ {
-		ny := y + dy
-		if ny < c.minY() || ny >= c.maxY() {
-			continue
-		}
-		for dx := -6; dx <= 6; dx++ {
-			for dz := -6; dz <= 6; dz++ {
-				if absInt(dx)+absInt(dy)+absInt(dz) > 7 {
-					continue
-				}
-				np := BlockPos{X: x + dx, Y: ny, Z: z + dz}
-				if isLeafBlock(c.GetBlock(np.X, np.Y, np.Z)) {
-					leaves[np] = 7
-				}
-			}
-		}
+	ensureFarmingTables()
+	minY, maxY := c.yBounds()
+
+	// Stack-allocated 15x15x15 neighborhood grid eliminates heap map allocations
+	// and replaces ~1,500+ individual GetBlock calls with 1..4 chunk-batched reads.
+	var grid [leafGridVol]uint16
+	var dist [leafGridVol]uint8 // 0 = not a leaf in the shell; 1..7 = current leaf distance
+	var leafIdx [673]uint16
+	leafCount := 0
+
+	y0 := y - 7
+	if y0 < minY {
+		y0 = minY
 	}
-	if len(leaves) == 0 {
+	y1 := y + 7
+	if y1 >= maxY {
+		y1 = maxY - 1
+	}
+	if y0 > y1 {
 		return
 	}
 
-	// Seed leaves adjacent to logs or outside-shell leaves.
-	for pos := range leaves {
-		best := 7
-		for _, off := range sixNeighborOffsets {
-			np := BlockPos{X: pos.X + off[0], Y: pos.Y + off[1], Z: pos.Z + off[2]}
-			if np.Y < c.minY() || np.Y >= c.maxY() {
+	minX, maxX := x-7, x+7
+	minZ, maxZ := z-7, z+7
+	cx0, cx1 := int32(minX>>4), int32(maxX>>4)
+	cz0, cz1 := int32(minZ>>4), int32(maxZ>>4)
+
+	for cx := cx0; cx <= cx1; cx++ {
+		baseX := int(cx) * 16
+		lx0 := minX - baseX
+		if lx0 < 0 {
+			lx0 = 0
+		}
+		lx1 := maxX - baseX
+		if lx1 > 15 {
+			lx1 = 15
+		}
+		for cz := cz0; cz <= cz1; cz++ {
+			baseZ := int(cz) * 16
+			lz0 := minZ - baseZ
+			if lz0 < 0 {
+				lz0 = 0
+			}
+			lz1 := maxZ - baseZ
+			if lz1 > 15 {
+				lz1 = 15
+			}
+			ch := c.farmingChunkAt(cx, cz)
+			if ch == nil {
 				continue
 			}
-			nState := c.GetBlock(np.X, np.Y, np.Z)
-			if isLogOrStemBlock(nState) {
-				best = 1
-				break
+			ch.mu.RLock()
+			startSec, endSec := ch.sectionBounds()
+			si0 := (y0 - MinY) >> 4
+			if si0 < startSec {
+				si0 = startSec
 			}
-			if _, inShell := leaves[np]; !inShell && isLeafBlock(nState) {
-				if nInfo, ok := stateByID(nState); ok {
-					if d, err := strconv.Atoi(nInfo.Properties["distance"]); err == nil && d+1 < best {
-						best = d + 1
+			si1 := (y1 - MinY) >> 4
+			if si1 >= endSec {
+				si1 = endSec - 1
+			}
+			for si := si0; si <= si1; si++ {
+				sec := ch.sections[si]
+				if sec == nil {
+					continue
+				}
+				secBaseY := MinY + si*16
+				ly0 := y0 - secBaseY
+				if ly0 < 0 {
+					ly0 = 0
+				}
+				ly1 := y1 - secBaseY
+				if ly1 > 15 {
+					ly1 = 15
+				}
+				for ly := ly0; ly <= ly1; ly++ {
+					wy := secBaseY + ly
+					dy := wy - y
+					ady := absInt(dy)
+					gyOff := (dy + 7) * leafGridPlane
+					yOff := ly << 8
+					for lz := lz0; lz <= lz1; lz++ {
+						dz := (baseZ + lz) - z
+						adyz := ady + absInt(dz)
+						if adyz > 8 {
+							continue
+						}
+						gzOff := gyOff + (dz+7)*leafGridSide
+						rowOff := yOff | (lz << 4)
+						for lx := lx0; lx <= lx1; lx++ {
+							dx := (baseX + lx) - x
+							manh := adyz + absInt(dx)
+							if manh > 8 {
+								continue
+							}
+							st := sec[rowOff|lx]
+							if st == StateAir {
+								continue
+							}
+							idx := gzOff + (dx + 7)
+							grid[idx] = st
+							if manh <= 7 && dx >= -6 && dx <= 6 && dy >= -6 && dy <= 6 && dz >= -6 && dz <= 6 {
+								if int(st) < totalBlockStates && farmingRTDispatch[st]&rtKindMask == rtLeaves {
+									dist[idx] = 7
+									leafIdx[leafCount] = uint16(idx)
+									leafCount++
+								}
+							}
+						}
 					}
 				}
 			}
+			ch.mu.RUnlock()
 		}
-		leaves[pos] = best
 	}
 
-	// Relax distances across 7 passes.
-	for pass := 0; pass < 7; pass++ {
-		changed := false
-		for pos, curDist := range leaves {
-			best := curDist
-			for _, off := range sixNeighborOffsets {
-				np := BlockPos{X: pos.X + off[0], Y: pos.Y + off[1], Z: pos.Z + off[2]}
-				if d, ok := leaves[np]; ok && d+1 < best {
+	if leafCount == 0 {
+		return
+	}
+
+	var neighborSteps = [6]int{-1, 1, -leafGridSide, leafGridSide, -leafGridPlane, leafGridPlane}
+
+	// Seed leaves adjacent to logs or outside-shell leaves.
+	for i := 0; i < leafCount; i++ {
+		idx := int(leafIdx[i])
+		best := uint8(7)
+		for _, step := range neighborSteps {
+			nIdx := idx + step
+			nState := grid[nIdx]
+			if nState == StateAir || int(nState) >= totalBlockStates {
+				continue
+			}
+			if farmingFlags[nState]&ffIsLogOrStem != 0 {
+				best = 1
+				break
+			}
+			if dist[nIdx] == 0 && farmingRTDispatch[nState]&rtKindMask == rtLeaves {
+				if d := farmingVal[nState]; d > 0 && d+1 < best {
 					best = d + 1
 				}
 			}
+		}
+		dist[idx] = best
+	}
+
+	// Relax distances across up to 7 passes.
+	for pass := 0; pass < 7; pass++ {
+		changed := false
+		for i := 0; i < leafCount; i++ {
+			idx := int(leafIdx[i])
+			curDist := dist[idx]
+			if curDist <= 1 {
+				continue
+			}
+			best := curDist
+			for _, step := range neighborSteps {
+				if nd := dist[idx+step]; nd != 0 && nd+1 < best {
+					best = nd + 1
+				}
+			}
 			if best != curDist {
-				leaves[pos] = best
+				dist[idx] = best
 				changed = true
 			}
 		}
@@ -626,35 +861,46 @@ func (c *Cache) updateLeafDistancesAround(x, y, z int, res *BlockUpdateResult) {
 		}
 	}
 
-	for pos, wantDist := range leaves {
-		st := c.GetBlock(pos.X, pos.Y, pos.Z)
-		info, ok := stateByID(st)
-		if !ok {
+	for i := 0; i < leafCount; i++ {
+		idx := int(leafIdx[i])
+		wantDist := dist[idx]
+		oldSt := grid[idx]
+		if farmingVal[oldSt] == wantDist {
 			continue
 		}
-		wantStr := strconv.Itoa(wantDist)
-		if info.Properties["distance"] == wantStr {
+		gy := idx / leafGridPlane
+		rem := idx - gy*leafGridPlane
+		gz := rem / leafGridSide
+		gx := rem - gz*leafGridSide
+		wx := x + gx - 7
+		wy := y + gy - 7
+		wz := z + gz - 7
+		curSt := c.GetBlock(wx, wy, wz)
+		if int(curSt) >= totalBlockStates || farmingRTDispatch[curSt]&rtKindMask != rtLeaves {
 			continue
 		}
-		if updated, ok := withStateProperty(st, "distance", wantStr); ok {
-			c.setBlockRecorded(pos.X, pos.Y, pos.Z, updated, res)
+		if farmingVal[curSt] == wantDist {
+			continue
+		}
+		if updated := leafStateWithDistance(curSt, wantDist); updated != 0 && updated != curSt {
+			c.setBlockRecorded(wx, wy, wz, updated, res)
 		}
 	}
 }
 
-func (c *Cache) randomTickLeaves(x, y, z int, state uint16, info stateName, res *BlockUpdateResult) {
-	if info.Properties["persistent"] != "false" {
+func (c *Cache) randomTickLeavesWithChunk(ch *Chunk, x, y, z int, state uint16, res *BlockUpdateResult) {
+	if farmingFlags[state]&ffLeafPersistent != 0 {
 		return
 	}
-	actualDist := c.computeSingleLeafDistance(x, y, z)
+	actualDist := c.computeSingleLeafDistanceWithChunk(ch, x, y, z)
 	if actualDist < 7 {
-		if updated, ok := withStateProperty(state, "distance", strconv.Itoa(actualDist)); ok && updated != state {
+		if updated := leafStateWithDistance(state, uint8(actualDist)); updated != 0 && updated != state {
 			c.setBlockRecorded(x, y, z, updated, res)
 		}
 		return
 	}
 	replacement := StateAir
-	if info.Properties["waterlogged"] == "true" {
+	if farmingFlags[state]&ffLeafWaterlogged != 0 {
 		replacement = StateWater
 	}
 	if c.setBlockRecorded(x, y, z, replacement, res) {

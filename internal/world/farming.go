@@ -4,11 +4,13 @@
 package world
 
 import (
+	"math/bits"
 	"math/rand"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/worldgen"
 )
@@ -17,11 +19,861 @@ import (
 // (3 random block picks per non-empty 16x16x16 chunk section per game tick).
 const DefaultRandomTickSpeed = 3
 
+// ---------------------------------------------------------------------------
+// Precomputed [totalBlockStates] Random-Tick & Farming Lookup Tables
+// ---------------------------------------------------------------------------
+
+// Random-tick dispatch kinds packed into the lower 7 bits of farmingRTDispatch.
+// Bit 7 (rtTickableBit) mirrors IsRandomTickableBlock(state) exactly, so the
+// 20-TPS section scanner only reads a single L1-cached byte per sampled block.
+const (
+	rtTickableBit uint8 = 0x80
+	rtKindMask    uint8 = 0x7F
+)
+
+const (
+	rtNone uint8 = iota
+	rtWheat
+	rtCarrots
+	rtPotatoes
+	rtBeetroots
+	rtTorchflowerCrop
+	rtPitcherCrop
+	rtMelonStem
+	rtPumpkinStem
+	rtNetherWart
+	rtCocoa
+	rtSweetBerryBush
+	rtFarmland
+	rtSugarCane
+	rtCactus
+	rtBambooSapling
+	rtBamboo
+	rtKelp
+	rtMushroom
+	rtEyeblossom
+	rtGrassBlock
+	rtMycelium
+	rtNylium
+	rtVines
+	rtSapling
+	rtPointedDripstone
+	rtBuddingAmethyst
+	rtChorusFlower
+	rtTurtleEgg
+	rtSnow
+	rtIce
+	rtFrostedIce
+	rtLeaves
+	rtCopper
+)
+
+// Boolean block-state flags packed into farmingFlags[state].
+const (
+	ffHasWaterFluid uint32 = 1 << iota
+	ffIsSourceWater
+	ffIsLava
+	ffTurfBlocksSurvive
+	ffSnowBlockOrLayer
+	ffMaintainsFarmland
+	ffValidStemFruitFloor
+	ffLeafPersistent
+	ffLeafWaterlogged
+	ffIsLogOrStem
+	ffIsJungleLog
+	ffIsSaplingFlower
+	ffMushroomLightOverride
+	ffCanBoneMeal
+	ffIsMatureFarmerCrop
+	ffIsSoulSand
+	ffIsSandOrRedSand
+	ffPitcherLower
+	ffMangroveHanging
+	ffIsBeehiveOrNest
+	ffIsSoilOrFarmland
+	ffIsKelpOrPlant
+	ffIsBigDripleafOrStem
+	ffIsGrassOrDirt
+	ffIsSaplingSuffix
+)
+
+// Eyeblossom metadata packed into farmingAux[state] for rtEyeblossom states.
+const (
+	eyeblossomFlagOpen   uint8 = 1 << 0
+	eyeblossomFlagPotted uint8 = 1 << 1
+)
+
+var (
+	farmingTablesOnce sync.Once
+	// 65536-entry flat tables keyed directly by uint16 state ID allow the Go
+	// compiler to prove every lookup in-bounds at compile time (zero bounds
+	// checks), while only indices < totalBlockStates (~29.9 KB for dispatch)
+	// are ever touched in CPU cache.
+	farmingRTDispatch    [65536]uint8
+	farmingFlags         [65536]uint32
+	farmingVal           [65536]uint8
+	farmingAux           [65536]uint8
+	farmingNextState     [65536]uint16
+	farmingLeafDistState [128][8]uint16
+
+	// Precomputed common block state IDs (zero-alloc transitions on hot paths).
+	stateFarmlandMoisture    [8]uint16
+	stateGrassSnowy          [2]uint16
+	stateMyceliumSnowy       [2]uint16
+	stateSugarCaneAge0       uint16
+	stateCactusAge0          uint16
+	stateCactusFlower        uint16
+	stateTorchflower         uint16
+	statePitcherLower        [5]uint16
+	statePitcherUpper        [5]uint16
+	statePumpkin             uint16
+	stateMelon               uint16
+	stateAttachedPumpkinStem [4]uint16
+	stateAttachedMelonStem   [4]uint16
+	stateBambooBase          uint16
+	stateBambooSmall0        uint16
+	stateBambooTop           [2][3][2]uint16 // [age 0..1][leaves 0=none,1=small,2=large][stage 0..1]
+	stateKelpPlant           uint16
+	stateKelpAge             [26]uint16
+	stateSweetBerryAge1      uint16
+	stateShortGrass          uint16
+	stateTallGrassLower      uint16
+	stateTallGrassUpper      uint16
+	stateLargeFernLower      uint16
+	stateLargeFernUpper      uint16
+	stateTallSeagrassLower   uint16
+	stateTallSeagrassUpper   uint16
+	stateTallDryGrass        uint16
+	stateShortDryGrass       uint16
+	stateBonemealFlowers     [5]uint16
+	stateHoneyBlock          uint16
+	stateSeaPickleWet        [5]uint16 // index 1..4
+	stateRootedDirt          uint16
+	statePodzolNoSnow        uint16
+	stateCropAges            [9][8]uint16 // [rtKind 1..8][age 0..7]
+)
+
+func ensureFarmingTables() {
+	farmingTablesOnce.Do(buildFarmingTables)
+}
+
+func buildFarmingTables() {
+	stateByIDOnce.Do(buildStateTable)
+
+	// Precompute common named state IDs first so per-state transitions can reference them.
+	for m := 0; m < 8; m++ {
+		if id, ok := nameToStateID("minecraft:farmland", map[string]string{"moisture": strconv.Itoa(m)}); ok {
+			stateFarmlandMoisture[m] = id
+		}
+	}
+	if id, ok := nameToStateID("minecraft:grass_block", map[string]string{"snowy": "false"}); ok {
+		stateGrassSnowy[0] = id
+	}
+	if id, ok := nameToStateID("minecraft:grass_block", map[string]string{"snowy": "true"}); ok {
+		stateGrassSnowy[1] = id
+	}
+	if id, ok := nameToStateID("minecraft:mycelium", map[string]string{"snowy": "false"}); ok {
+		stateMyceliumSnowy[0] = id
+	}
+	if id, ok := nameToStateID("minecraft:mycelium", map[string]string{"snowy": "true"}); ok {
+		stateMyceliumSnowy[1] = id
+	}
+	stateSugarCaneAge0, _ = nameToStateID("minecraft:sugar_cane", map[string]string{"age": "0"})
+	stateCactusAge0, _ = nameToStateID("minecraft:cactus", map[string]string{"age": "0"})
+	stateCactusFlower, _ = nameToStateID("minecraft:cactus_flower", nil)
+	stateTorchflower, _ = nameToStateID("minecraft:torchflower", nil)
+	for age := 0; age <= 4; age++ {
+		as := strconv.Itoa(age)
+		statePitcherLower[age], _ = nameToStateID("minecraft:pitcher_crop", map[string]string{"age": as, "half": "lower"})
+		statePitcherUpper[age], _ = nameToStateID("minecraft:pitcher_crop", map[string]string{"age": as, "half": "upper"})
+	}
+	statePumpkin, _ = nameToStateID("minecraft:pumpkin", nil)
+	stateMelon, _ = nameToStateID("minecraft:melon", nil)
+	for i, dir := range stemDirections {
+		stateAttachedPumpkinStem[i], _ = nameToStateID("minecraft:attached_pumpkin_stem", map[string]string{"facing": dir.facing})
+		stateAttachedMelonStem[i], _ = nameToStateID("minecraft:attached_melon_stem", map[string]string{"facing": dir.facing})
+	}
+	stateBambooBase, _ = nameToStateID("minecraft:bamboo", map[string]string{"age": "0", "leaves": "none", "stage": "0"})
+	stateBambooSmall0, _ = nameToStateID("minecraft:bamboo", map[string]string{"age": "0", "leaves": "small", "stage": "0"})
+	bambooLeaves := [3]string{"none", "small", "large"}
+	for a := 0; a <= 1; a++ {
+		for l := 0; l < 3; l++ {
+			for s := 0; s <= 1; s++ {
+				stateBambooTop[a][l][s], _ = nameToStateID("minecraft:bamboo", map[string]string{
+					"age":    strconv.Itoa(a),
+					"leaves": bambooLeaves[l],
+					"stage":  strconv.Itoa(s),
+				})
+			}
+		}
+	}
+	stateKelpPlant, _ = nameToStateID("minecraft:kelp_plant", nil)
+	for age := 0; age <= 25; age++ {
+		stateKelpAge[age], _ = nameToStateID("minecraft:kelp", map[string]string{"age": strconv.Itoa(age)})
+	}
+	stateSweetBerryAge1, _ = nameToStateID("minecraft:sweet_berry_bush", map[string]string{"age": "1"})
+	stateShortGrass, _ = nameToStateID("minecraft:short_grass", nil)
+	stateTallGrassLower, _ = nameToStateID("minecraft:tall_grass", map[string]string{"half": "lower"})
+	stateTallGrassUpper, _ = nameToStateID("minecraft:tall_grass", map[string]string{"half": "upper"})
+	stateLargeFernLower, _ = nameToStateID("minecraft:large_fern", map[string]string{"half": "lower"})
+	stateLargeFernUpper, _ = nameToStateID("minecraft:large_fern", map[string]string{"half": "upper"})
+	stateTallSeagrassLower, _ = nameToStateID("minecraft:tall_seagrass", map[string]string{"half": "lower"})
+	stateTallSeagrassUpper, _ = nameToStateID("minecraft:tall_seagrass", map[string]string{"half": "upper"})
+	stateTallDryGrass, _ = nameToStateID("minecraft:tall_dry_grass", nil)
+	stateShortDryGrass, _ = nameToStateID("minecraft:short_dry_grass", nil)
+	for i, fn := range bonemealFlowers {
+		stateBonemealFlowers[i], _ = nameToStateID(fn, nil)
+	}
+	stateHoneyBlock, _ = nameToStateID("minecraft:honey_block", nil)
+	for p := 1; p <= 4; p++ {
+		stateSeaPickleWet[p], _ = nameToStateID("minecraft:sea_pickle", map[string]string{
+			"pickles":     strconv.Itoa(p),
+			"waterlogged": "true",
+		})
+	}
+	stateRootedDirt, _ = nameToStateID("minecraft:rooted_dirt", nil)
+	statePodzolNoSnow, _ = nameToStateID("minecraft:podzol", map[string]string{"snowy": "false"})
+
+	openEye, _ := nameToStateID("minecraft:open_eyeblossom", nil)
+	closedEye, _ := nameToStateID("minecraft:closed_eyeblossom", nil)
+	pottedOpenEye, _ := nameToStateID("minecraft:potted_open_eyeblossom", nil)
+	pottedClosedEye, _ := nameToStateID("minecraft:potted_closed_eyeblossom", nil)
+
+	type leafVariantKey struct {
+		name        string
+		persistent  bool
+		waterlogged bool
+	}
+	leafVariants := make(map[leafVariantKey]uint8, 64)
+	nextLeafVariant := uint8(1)
+
+	for id := 0; id < totalBlockStates; id++ {
+		st := uint16(id)
+		info := stateByIDTable[id]
+		name := info.Name
+		if name == "" {
+			continue
+		}
+		props := info.Properties
+
+		var flags uint32
+		var dispatch uint8
+		var val uint8
+		var aux uint8
+		var nextSt uint16
+
+		// Fluid / snow / soil / cover flags.
+		hasWater := hasWaterFluid(st)
+		if hasWater {
+			flags |= ffHasWaterFluid
+		}
+		if st == StateWater || (name == "minecraft:water" && props["level"] == "0") {
+			flags |= ffIsSourceWater
+		}
+		isLava := isLavaBlock(st)
+		if isLava {
+			flags |= ffIsLava
+		}
+		if isSnowBlockOrLayer(st) {
+			flags |= ffSnowBlockOrLayer
+		}
+		if !isAirState(st) {
+			if !(name == "minecraft:snow" && props["layers"] == "1") {
+				if hasWater || isLava || lightOpacity(st) >= 15 || isFullOpaqueTurfCover(st) {
+					flags |= ffTurfBlocksSurvive
+				}
+			}
+		}
+
+		// Maintains farmland tag (`#minecraft:maintains_farmland`).
+		if IsFenceGateBlock(st) {
+			flags |= ffMaintainsFarmland
+		}
+		if isSoilOrFarmland(st) {
+			flags |= ffIsSoilOrFarmland
+		}
+
+		// Valid stem fruit floor (`#minecraft:supports_stem_fruit`).
+		switch name {
+		case "minecraft:farmland", "minecraft:dirt", "minecraft:coarse_dirt",
+			"minecraft:rooted_dirt", "minecraft:podzol", "minecraft:mycelium",
+			"minecraft:grass_block", "minecraft:moss_block", "minecraft:pale_moss_block",
+			"minecraft:mud", "minecraft:muddy_mangrove_roots":
+			flags |= ffValidStemFruitFloor
+		}
+
+		// Logs/stems, jungle logs, sapling flowers, mushroom soil, sand.
+		if strings.HasSuffix(name, "_log") || strings.HasSuffix(name, "_wood") ||
+			strings.HasSuffix(name, "_hyphae") {
+			flags |= ffIsLogOrStem
+		}
+		switch name {
+		case "minecraft:crimson_stem", "minecraft:stripped_crimson_stem",
+			"minecraft:warped_stem", "minecraft:stripped_warped_stem",
+			"minecraft:mangrove_roots":
+			flags |= ffIsLogOrStem
+		}
+		switch name {
+		case "minecraft:jungle_log", "minecraft:stripped_jungle_log",
+			"minecraft:jungle_wood", "minecraft:stripped_jungle_wood":
+			flags |= ffIsJungleLog
+		}
+		if strings.HasSuffix(name, "_tulip") {
+			flags |= ffIsSaplingFlower
+		}
+		switch name {
+		case "minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid",
+			"minecraft:allium", "minecraft:azure_bluet", "minecraft:oxeye_daisy",
+			"minecraft:cornflower", "minecraft:lily_of_the_valley", "minecraft:wither_rose",
+			"minecraft:torchflower", "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom",
+			"minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony",
+			"minecraft:pitcher_plant", "minecraft:pink_petals", "minecraft:wildflowers",
+			"minecraft:flowering_azalea", "minecraft:flowering_azalea_leaves",
+			"minecraft:mangrove_propagule", "minecraft:cherry_leaves":
+			flags |= ffIsSaplingFlower
+		}
+		switch name {
+		case "minecraft:mycelium", "minecraft:podzol", "minecraft:crimson_nylium", "minecraft:warped_nylium":
+			flags |= ffMushroomLightOverride
+		}
+		switch name {
+		case "minecraft:soul_sand":
+			flags |= ffIsSoulSand
+		case "minecraft:sand", "minecraft:red_sand":
+			flags |= ffIsSandOrRedSand
+		case "minecraft:grass_block", "minecraft:dirt":
+			flags |= ffIsGrassOrDirt
+		case "minecraft:kelp", "minecraft:kelp_plant":
+			flags |= ffIsKelpOrPlant
+		case "minecraft:big_dripleaf", "minecraft:big_dripleaf_stem":
+			flags |= ffIsBigDripleafOrStem
+		case "minecraft:beehive", "minecraft:bee_nest":
+			flags |= ffIsBeehiveOrNest
+			if lvl, err := strconv.Atoi(props["honey_level"]); err == nil && lvl >= 0 && lvl <= BeehiveMaxHoneyLevel {
+				val = uint8(lvl)
+			} else {
+				val = 0xFF
+			}
+		}
+
+		// Per-block random-tick dispatch, bonemeal, farmer, and single-step transition.
+		switch name {
+		case "minecraft:wheat":
+			dispatch = rtTickableBit | rtWheat
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age >= 0 && age <= 7 {
+					stateCropAges[rtWheat][age] = st
+				}
+				if age < 7 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				} else {
+					flags |= ffIsMatureFarmerCrop
+				}
+			}
+		case "minecraft:carrots":
+			dispatch = rtTickableBit | rtCarrots
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age >= 0 && age <= 7 {
+					stateCropAges[rtCarrots][age] = st
+				}
+				if age < 7 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				} else {
+					flags |= ffIsMatureFarmerCrop
+				}
+			}
+		case "minecraft:potatoes":
+			dispatch = rtTickableBit | rtPotatoes
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age >= 0 && age <= 7 {
+					stateCropAges[rtPotatoes][age] = st
+				}
+				if age < 7 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				} else {
+					flags |= ffIsMatureFarmerCrop
+				}
+			}
+		case "minecraft:beetroots":
+			dispatch = rtTickableBit | rtBeetroots
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age >= 0 && age <= 3 {
+					stateCropAges[rtBeetroots][age] = st
+				}
+				if age < 3 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				} else {
+					flags |= ffIsMatureFarmerCrop
+				}
+			}
+		case "minecraft:torchflower_crop":
+			dispatch = rtTickableBit | rtTorchflowerCrop
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age <= 1 {
+					flags |= ffCanBoneMeal
+				}
+				if age <= 0 {
+					nextSt, _ = withStateProperty(st, "age", "1")
+				} else {
+					nextSt = stateTorchflower
+				}
+			}
+		case "minecraft:pitcher_crop":
+			dispatch = rtPitcherCrop
+			flags |= ffMaintainsFarmland
+			if props["half"] == "lower" {
+				flags |= ffPitcherLower
+			}
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 4 {
+					flags |= ffCanBoneMeal
+					if props["half"] == "lower" {
+						dispatch |= rtTickableBit
+					}
+				}
+			}
+		case "minecraft:melon_stem":
+			dispatch = rtTickableBit | rtMelonStem
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age >= 0 && age <= 7 {
+					stateCropAges[rtMelonStem][age] = st
+				}
+				if age < 7 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:pumpkin_stem":
+			dispatch = rtTickableBit | rtPumpkinStem
+			flags |= ffMaintainsFarmland
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age >= 0 && age <= 7 {
+					stateCropAges[rtPumpkinStem][age] = st
+				}
+				if age < 7 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:attached_pumpkin_stem", "minecraft:attached_melon_stem",
+			"minecraft:torchflower", "minecraft:moving_piston":
+			flags |= ffMaintainsFarmland
+		case "minecraft:nether_wart":
+			dispatch = rtTickableBit | rtNetherWart
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 3 {
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:cocoa":
+			dispatch = rtTickableBit | rtCocoa
+			aux = 0xFF
+			switch props["facing"] {
+			case "north":
+				aux = 0
+			case "south":
+				aux = 1
+			case "west":
+				aux = 2
+			case "east":
+				aux = 3
+			}
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 2 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:sweet_berry_bush":
+			dispatch = rtTickableBit | rtSweetBerryBush
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 3 {
+					flags |= ffCanBoneMeal
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:farmland":
+			dispatch = rtTickableBit | rtFarmland
+			if m, err := strconv.Atoi(props["moisture"]); err == nil {
+				val = uint8(m)
+				if m > 0 && m < 8 {
+					nextSt = stateFarmlandMoisture[m-1]
+				}
+			}
+		case "minecraft:sugar_cane":
+			dispatch = rtTickableBit | rtSugarCane
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 15 {
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:cactus":
+			dispatch = rtTickableBit | rtCactus
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 15 {
+					nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+				}
+			}
+		case "minecraft:bamboo_sapling":
+			dispatch = rtTickableBit | rtBambooSapling
+			flags |= ffCanBoneMeal
+		case "minecraft:bamboo":
+			dispatch = rtTickableBit | rtBamboo
+			flags |= ffCanBoneMeal
+			if props["stage"] != "0" {
+				val = 1
+			}
+		case "minecraft:kelp":
+			dispatch = rtTickableBit | rtKelp
+			flags |= ffCanBoneMeal
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < 25 {
+					nextSt = stateKelpAge[age+1]
+				}
+			}
+		case "minecraft:brown_mushroom", "minecraft:red_mushroom":
+			dispatch = rtTickableBit | rtMushroom
+			flags |= ffCanBoneMeal
+		case "minecraft:open_eyeblossom":
+			dispatch = rtTickableBit | rtEyeblossom
+			aux = eyeblossomFlagOpen
+			nextSt = closedEye
+		case "minecraft:closed_eyeblossom":
+			dispatch = rtTickableBit | rtEyeblossom
+			aux = 0
+			nextSt = openEye
+		case "minecraft:potted_open_eyeblossom":
+			dispatch = rtTickableBit | rtEyeblossom
+			aux = eyeblossomFlagOpen | eyeblossomFlagPotted
+			nextSt = pottedClosedEye
+		case "minecraft:potted_closed_eyeblossom":
+			dispatch = rtTickableBit | rtEyeblossom
+			aux = eyeblossomFlagPotted
+			nextSt = pottedOpenEye
+		case "minecraft:grass_block":
+			dispatch = rtTickableBit | rtGrassBlock
+			flags |= ffCanBoneMeal
+		case "minecraft:mycelium":
+			dispatch = rtTickableBit | rtMycelium
+		case "minecraft:crimson_nylium", "minecraft:warped_nylium":
+			dispatch = rtTickableBit | rtNylium
+			flags |= ffCanBoneMeal
+		case "minecraft:vine":
+			dispatch = rtTickableBit | rtVines
+		case "minecraft:cave_vines":
+			dispatch = rtTickableBit | rtVines
+			if !CaveVinesHasBerries(st) {
+				flags |= ffCanBoneMeal
+			}
+		case "minecraft:cave_vines_plant":
+			if !CaveVinesHasBerries(st) {
+				flags |= ffCanBoneMeal
+			}
+		case "minecraft:weeping_vines", "minecraft:twisting_vines":
+			dispatch = rtTickableBit | rtVines
+			flags |= ffCanBoneMeal
+		case "minecraft:azalea", "minecraft:flowering_azalea":
+			dispatch = rtTickableBit | rtSapling
+			flags |= ffCanBoneMeal
+		case "minecraft:mangrove_propagule":
+			dispatch = rtTickableBit | rtSapling
+			if props["hanging"] == "true" {
+				flags |= ffMangroveHanging
+				if age, err := strconv.Atoi(props["age"]); err == nil {
+					val = uint8(age)
+					if age < 4 {
+						flags |= ffCanBoneMeal
+						nextSt, _ = withStateProperty(st, "age", strconv.Itoa(age+1))
+					}
+				}
+			} else {
+				flags |= ffCanBoneMeal
+				if props["stage"] == "0" {
+					nextSt, _ = withStateProperty(st, "stage", "1")
+				}
+			}
+		case "minecraft:pointed_dripstone":
+			dispatch = rtTickableBit | rtPointedDripstone
+		case "minecraft:budding_amethyst":
+			dispatch = rtTickableBit | rtBuddingAmethyst
+		case "minecraft:chorus_flower":
+			dispatch = rtChorusFlower
+			if age, err := strconv.Atoi(props["age"]); err == nil {
+				val = uint8(age)
+				if age < ChorusFlowerMaxAge {
+					dispatch |= rtTickableBit
+				}
+			} else {
+				// Mirrors ChorusFlowerAge returning (0, true) when property missing.
+				dispatch |= rtTickableBit
+			}
+		case "minecraft:turtle_egg":
+			dispatch = rtTickableBit | rtTurtleEgg
+		case "minecraft:snow":
+			dispatch = rtTickableBit | rtSnow
+		case "minecraft:ice":
+			dispatch = rtTickableBit | rtIce
+		case "minecraft:frosted_ice":
+			dispatch = rtTickableBit | rtFrostedIce
+		case "minecraft:moss_block", "minecraft:pale_moss_block",
+			"minecraft:netherrack", "minecraft:rooted_dirt",
+			"minecraft:crimson_fungus", "minecraft:warped_fungus",
+			"minecraft:glow_lichen", "minecraft:pale_hanging_moss",
+			"minecraft:weeping_vines_plant", "minecraft:twisting_vines_plant",
+			"minecraft:kelp_plant",
+			"minecraft:short_grass", "minecraft:fern",
+			"minecraft:short_dry_grass", "minecraft:tall_dry_grass", "minecraft:bush",
+			"minecraft:seagrass",
+			"minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony",
+			"minecraft:small_dripleaf", "minecraft:big_dripleaf", "minecraft:big_dripleaf_stem":
+			flags |= ffCanBoneMeal
+		case "minecraft:pink_petals", "minecraft:wildflowers":
+			flags |= ffCanBoneMeal
+			if amt, err := strconv.Atoi(props["flower_amount"]); err == nil {
+				val = uint8(amt)
+				if amt < 4 {
+					nextSt, _ = withStateProperty(st, "flower_amount", strconv.Itoa(amt+1))
+				}
+			}
+		case "minecraft:sea_pickle":
+			if props["waterlogged"] == "true" {
+				flags |= ffCanBoneMeal
+			}
+			if cnt, err := strconv.Atoi(props["pickles"]); err == nil {
+				val = uint8(cnt)
+				if cnt < 4 {
+					nextSt, _ = withStateProperty(st, "pickles", strconv.Itoa(cnt+1))
+				}
+			}
+		default:
+			if strings.HasSuffix(name, "_sapling") {
+				dispatch = rtTickableBit | rtSapling
+				flags |= ffCanBoneMeal | ffIsSaplingSuffix
+				if props["stage"] == "0" {
+					nextSt, _ = withStateProperty(st, "stage", "1")
+				}
+			} else if strings.HasSuffix(name, "_leaves") {
+				dispatch = rtLeaves
+				if name == "minecraft:mangrove_leaves" {
+					flags |= ffCanBoneMeal
+				}
+				pers := props["persistent"] == "true"
+				wl := props["waterlogged"] == "true"
+				if pers {
+					flags |= ffLeafPersistent
+				}
+				if wl {
+					flags |= ffLeafWaterlogged
+				}
+				if props["persistent"] == "false" && props["distance"] == "7" {
+					dispatch |= rtTickableBit
+				}
+				if d, err := strconv.Atoi(props["distance"]); err == nil && d >= 1 && d <= 7 {
+					val = uint8(d)
+					if len(props) == 3 {
+						key := leafVariantKey{name: name, persistent: pers, waterlogged: wl}
+						vIdx, ok := leafVariants[key]
+						if !ok && int(nextLeafVariant) < len(farmingLeafDistState) {
+							vIdx = nextLeafVariant
+							nextLeafVariant++
+							leafVariants[key] = vIdx
+						}
+						if vIdx != 0 {
+							aux = vIdx
+							farmingLeafDistState[vIdx][d] = st
+						}
+					}
+				}
+			} else if fam, stage, waxed, ok := ClassifyCopperBlockName(name); ok {
+				if !waxed && stage < CopperStageOxidized {
+					dispatch = rtCopper
+					if !(fam.Kind == "copper_door" && props["half"] == "upper") &&
+						!(fam.Kind == "copper_chest" && props["type"] == "right") {
+						dispatch |= rtTickableBit
+					}
+				}
+			}
+		}
+
+		farmingRTDispatch[id] = dispatch
+		farmingFlags[id] = flags
+		farmingVal[id] = val
+		farmingAux[id] = aux
+		farmingNextState[id] = nextSt
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fast Pooled Per-Chunk PRNG, Chunk-Entry Buffers & Tickable Section Cache
+// ---------------------------------------------------------------------------
+
+// xoshiro256Source implements rand.Source and rand.Source64 using xoshiro256**
+// seeded with SplitMix64 (matching vanilla Minecraft 1.18+ XoroshiroRandomSource
+// quality). Seeding takes ~4ns and state is 32 bytes, eliminating Go's 5KB
+// lagged-Fibonacci math/rand.NewSource allocation and 607-step Seed loop on
+// every chunk tick.
+type xoshiro256Source struct {
+	s [4]uint64
+}
+
+func (x *xoshiro256Source) Seed(seed int64) {
+	z := uint64(seed)
+	for i := 0; i < 4; i++ {
+		z += 0x9e3779b97f4a7c15
+		v := z
+		v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9
+		v = (v ^ (v >> 27)) * 0x94d049bb133111eb
+		x.s[i] = v ^ (v >> 31)
+	}
+}
+
+func (x *xoshiro256Source) Uint64() uint64 {
+	res := bits.RotateLeft64(x.s[1]*5, 7) * 9
+	t := x.s[1] << 17
+	x.s[2] ^= x.s[0]
+	x.s[3] ^= x.s[1]
+	x.s[1] ^= x.s[2]
+	x.s[0] ^= x.s[3]
+	x.s[2] ^= t
+	x.s[3] = bits.RotateLeft64(x.s[3], 45)
+	return res
+}
+
+func (x *xoshiro256Source) Int63() int64 {
+	return int64(x.Uint64() >> 1)
+}
+
+type pooledFastRNG struct {
+	src xoshiro256Source
+	rng *rand.Rand
+}
+
+var fastFarmingRNGPool = sync.Pool{
+	New: func() any {
+		p := &pooledFastRNG{}
+		p.rng = rand.New(&p.src)
+		return p
+	},
+}
+
+func acquireFastFarmingRNG(seed int64) *pooledFastRNG {
+	p := fastFarmingRNGPool.Get().(*pooledFastRNG)
+	p.rng.Seed(seed)
+	return p
+}
+
+func releaseFastFarmingRNG(p *pooledFastRNG) {
+	fastFarmingRNGPool.Put(p)
+}
+
+type loadedChunkEntry struct {
+	sortKey uint64
+	ch      *Chunk
+}
+
+func chunkSortKey(cx, cz int32) uint64 {
+	return (uint64(uint32(cx)^0x80000000) << 32) | uint64(uint32(cz)^0x80000000)
+}
+
+var loadedChunkEntriesPool = sync.Pool{
+	New: func() any {
+		s := make([]loadedChunkEntry, 0, 256)
+		return &s
+	},
+}
+
+type chunkTickableMaskEntry struct {
+	ch   *Chunk
+	rev  uint64
+	mask uint32
+}
+
+// ---------------------------------------------------------------------------
+// Per-Cache Farming State
+// ---------------------------------------------------------------------------
+
 type cacheFarmingState struct {
+	randomTickSpeed atomic.Int32
+	isNight         atomic.Bool
 	mu              sync.Mutex
-	randomTickSpeed int
-	isNight         bool
 	rng             *rand.Rand
+
+	maskMu     sync.RWMutex
+	chunkMasks map[[2]int32]chunkTickableMaskEntry
+}
+
+func (fs *cacheFarmingState) nextSeed() int64 {
+	fs.mu.Lock()
+	seed := fs.rng.Int63()
+	fs.mu.Unlock()
+	return seed
+}
+
+// tickableSectionMask returns a bitmask of sections in ch that contain at least
+// one random-tickable block (mirroring vanilla LevelChunkSection.isRandomlyTicking).
+// The mask is cached by (*Chunk, ch.revision) so unchanged chunks skip scanning
+// underground stone/deepslate/air sections completely.
+func (fs *cacheFarmingState) tickableSectionMask(ch *Chunk) uint32 {
+	key := [2]int32{ch.X, ch.Z}
+	curRev := ch.revision.Load()
+
+	fs.maskMu.RLock()
+	if entry, ok := fs.chunkMasks[key]; ok && entry.ch == ch && entry.rev == curRev {
+		fs.maskMu.RUnlock()
+		return entry.mask
+	}
+	fs.maskMu.RUnlock()
+
+	startSec, endSec := ch.sectionBounds()
+	var mask uint32
+	ch.mu.RLock()
+	rev := ch.revision.Load()
+	for si := startSec; si < endSec; si++ {
+		sec := ch.sections[si]
+		if sec == nil {
+			continue
+		}
+		for idx := 0; idx < sectionVol; idx += 4 {
+			if (farmingRTDispatch[sec[idx]]|farmingRTDispatch[sec[idx+1]]|
+				farmingRTDispatch[sec[idx+2]]|farmingRTDispatch[sec[idx+3]])&rtTickableBit != 0 {
+				mask |= 1 << uint(si)
+				break
+			}
+		}
+	}
+	ch.mu.RUnlock()
+
+	fs.maskMu.Lock()
+	if fs.chunkMasks == nil {
+		fs.chunkMasks = make(map[[2]int32]chunkTickableMaskEntry, 64)
+	}
+	fs.chunkMasks[key] = chunkTickableMaskEntry{ch: ch, rev: rev, mask: mask}
+	fs.maskMu.Unlock()
+	return mask
 }
 
 var (
@@ -49,9 +901,9 @@ func (c *Cache) farmingState() *cacheFarmingState {
 		return s.(*cacheFarmingState)
 	}
 	created := &cacheFarmingState{
-		randomTickSpeed: DefaultRandomTickSpeed,
-		rng:             rand.New(rand.NewSource(0x5DEECE66D)),
+		rng: rand.New(rand.NewSource(0x5DEECE66D)),
 	}
+	created.randomTickSpeed.Store(DefaultRandomTickSpeed)
 	actual, _ := cacheFarmingStates.LoadOrStore(c, created)
 	return actual.(*cacheFarmingState)
 }
@@ -59,10 +911,7 @@ func (c *Cache) farmingState() *cacheFarmingState {
 // RandomTickSpeed returns the configured randomTickSpeed for this world cache
 // (default 3). A value <= 0 disables random block ticking.
 func (c *Cache) RandomTickSpeed() int {
-	fs := c.farmingState()
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	return fs.randomTickSpeed
+	return int(c.farmingState().randomTickSpeed.Load())
 }
 
 // SetRandomTickSpeed sets the number of random block picks per non-empty
@@ -72,10 +921,7 @@ func (c *Cache) SetRandomTickSpeed(speed int) {
 	if speed < 0 {
 		speed = 0
 	}
-	fs := c.farmingState()
-	fs.mu.Lock()
-	fs.randomTickSpeed = speed
-	fs.mu.Unlock()
+	c.farmingState().randomTickSpeed.Store(int32(speed))
 }
 
 // SetRandomTickSeed resets the deterministic PRNG used by random ticks on this
@@ -93,10 +939,7 @@ func (c *Cache) DayTimeIsNight() bool {
 	if c == nil {
 		return false
 	}
-	fs := c.farmingState()
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	return fs.isNight
+	return c.farmingState().isNight.Load()
 }
 
 // SetDayTimeIsNight configures whether the Cache's day/night state is currently
@@ -106,10 +949,25 @@ func (c *Cache) SetDayTimeIsNight(isNight bool) {
 	if c == nil {
 		return
 	}
-	fs := c.farmingState()
-	fs.mu.Lock()
-	fs.isNight = isNight
-	fs.mu.Unlock()
+	c.farmingState().isNight.Store(isNight)
+}
+
+// farmingChunkAt returns the chunk at (cx, cz) using a read-lock fast path for
+// already-loaded chunks (matching Cache.GetBlock) and falling back to chunkAt
+// only on cache miss.
+func (c *Cache) farmingChunkAt(cx, cz int32) *Chunk {
+	key := [2]int32{cx, cz}
+	c.mu.RLock()
+	ch := c.chunks[key]
+	if ch != nil {
+		if c.maxChunks > 0 {
+			c.markReadLocked(key)
+		}
+		c.mu.RUnlock()
+		return ch
+	}
+	c.mu.RUnlock()
+	return c.chunkAt(cx, cz)
 }
 
 // IsRandomTickableBlock reports whether state participates in vanilla random
@@ -117,68 +975,11 @@ func (c *Cache) SetDayTimeIsNight(isNight bool) {
 // nether wart, cocoa, sweet berry bush, grass block, mycelium, non-persistent
 // leaves).
 func IsRandomTickableBlock(state uint16) bool {
-	if state == StateAir || state == StateStone || state == StateBedrock ||
-		state == StateDirt || state == StateSand || state == StateGravel ||
-		state == StateWater {
+	if state == StateAir {
 		return false
 	}
-	if state == StateGrass || state == StateMycelium {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	name := info.Name
-	switch name {
-	case "minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots",
-		"minecraft:torchflower_crop",
-		"minecraft:melon_stem", "minecraft:pumpkin_stem",
-		"minecraft:nether_wart", "minecraft:cocoa", "minecraft:sweet_berry_bush",
-		"minecraft:farmland",
-		"minecraft:sugar_cane", "minecraft:cactus",
-		"minecraft:bamboo_sapling", "minecraft:bamboo",
-		"minecraft:kelp",
-		"minecraft:brown_mushroom", "minecraft:red_mushroom",
-		"minecraft:open_eyeblossom", "minecraft:closed_eyeblossom",
-		"minecraft:potted_open_eyeblossom", "minecraft:potted_closed_eyeblossom",
-		"minecraft:grass_block", "minecraft:mycelium",
-		"minecraft:crimson_nylium", "minecraft:warped_nylium",
-		"minecraft:vine", "minecraft:cave_vines", "minecraft:weeping_vines", "minecraft:twisting_vines",
-		"minecraft:azalea", "minecraft:flowering_azalea",
-		"minecraft:mangrove_propagule",
-		"minecraft:budding_amethyst",
-		"minecraft:turtle_egg",
-		"minecraft:snow", "minecraft:ice", "minecraft:frosted_ice":
-		return true
-	case "minecraft:pitcher_crop":
-		age, err := strconv.Atoi(info.Properties["age"])
-		return err == nil && age < 4 && info.Properties["half"] == "lower"
-	case "minecraft:chorus_flower":
-		age, ok := ChorusFlowerAge(state)
-		return ok && age < ChorusFlowerMaxAge
-	case "minecraft:pointed_dripstone":
-		return true
-	}
-	if strings.HasSuffix(name, "_sapling") {
-		return true
-	}
-	if strings.HasSuffix(name, "_leaves") {
-		return info.Properties["persistent"] == "false" && info.Properties["distance"] == "7"
-	}
-	if fam, stage, waxed, ok := ClassifyCopperBlock(state); ok {
-		if waxed || stage >= CopperStageOxidized {
-			return false
-		}
-		if fam.Kind == "copper_door" && info.Properties["half"] == "upper" {
-			return false
-		}
-		if fam.Kind == "copper_chest" && info.Properties["type"] == "right" {
-			return false
-		}
-		return true
-	}
-	return false
+	ensureFarmingTables()
+	return farmingRTDispatch[state]&rtTickableBit != 0
 }
 
 // RawBrightnessAt returns the effective light level (max of sky light and block
@@ -186,57 +987,200 @@ func IsRandomTickableBlock(state uint16) bool {
 // have already been computed, it reads them directly; otherwise it computes sky
 // visibility and nearby block emission on the fly.
 func (c *Cache) RawBrightnessAt(x, y, z int) int {
-	if y < c.minY() {
+	return c.rawBrightnessAtWithChunk(nil, x, y, z)
+}
+
+func (c *Cache) rawBrightnessAtWithChunk(ch *Chunk, x, y, z int) int {
+	minY, maxY := c.yBounds()
+	if y < minY {
 		return 0
 	}
-	if y >= c.maxY() {
+	if y >= maxY {
 		return 15
 	}
 	cx, cz := int32(x>>4), int32(z>>4)
-	ch := c.chunkAt(cx, cz)
-	if ch == nil {
-		return 15
+	if ch == nil || ch.X != cx || ch.Z != cz {
+		ch = c.farmingChunkAt(cx, cz)
+		if ch == nil {
+			return 15
+		}
 	}
 	lx, lz := x&15, z&15
-	sky, block, ready := ch.LightAt(lx, y, lz)
-	if ready {
-		if sky > block {
+	ch.mu.RLock()
+	if ch.lightReady {
+		sky := ch.getLight(false, lx, y, lz)
+		blk := ch.getLight(true, lx, y, lz)
+		ch.mu.RUnlock()
+		if sky > blk {
 			return int(sky)
 		}
-		return int(block)
+		return int(blk)
 	}
+	ch.mu.RUnlock()
+	return c.rawBrightnessUnlitFallback(ch, x, y, z, minY, maxY)
+}
 
+func (c *Cache) rawBrightnessUnlitFallback(ch *Chunk, x, y, z, minY, maxY int) int {
+	lx, lz := x&15, z&15
+	ch.mu.RLock()
+	if ch.lightReady {
+		sky := ch.getLight(false, lx, y, lz)
+		blk := ch.getLight(true, lx, y, lz)
+		ch.mu.RUnlock()
+		if sky > blk {
+			return int(sky)
+		}
+		return int(blk)
+	}
 	// Fallback when chunk lighting has not been materialized yet: check sky
-	// column exposure and nearby light-emitting blocks.
-	best := int(lightEmission(ch.GetBlock(lx, y, lz)))
+	// column exposure and nearby light-emitting blocks under a single lock.
+	best := int(lightEmission(ch.getBlock(lx, y, lz)))
 	if !ch.noSkylight {
 		skyOpen := true
-		for sy := y; sy < c.maxY(); sy++ {
-			st := ch.GetBlock(lx, sy, lz)
-			if st != StateAir && lightOpacity(st) > 0 {
-				skyOpen = false
+		startSec, endSec := ch.sectionBounds()
+		si := (y - MinY) >> 4
+		if si < startSec {
+			si = startSec
+		}
+		colOff := lz<<4 | lx
+		for ; si < endSec; si++ {
+			sec := ch.sections[si]
+			if sec == nil {
+				continue
+			}
+			secBaseY := MinY + si*16
+			lyStart := 0
+			if secBaseY < y {
+				lyStart = y - secBaseY
+			}
+			lyEnd := 16
+			if secBaseY+16 > maxY {
+				lyEnd = maxY - secBaseY
+			}
+			for ly := lyStart; ly < lyEnd; ly++ {
+				st := sec[ly<<8|colOff]
+				if st != StateAir && lightOpacity(st) > 0 {
+					skyOpen = false
+					break
+				}
+			}
+			if !skyOpen {
 				break
 			}
 		}
 		if skyOpen {
+			ch.mu.RUnlock()
 			return 15
 		}
 	}
-	for dy := -8; dy <= 8; dy++ {
-		ny := y + dy
-		if ny < c.minY() || ny >= c.maxY() {
-			continue
+	ch.mu.RUnlock()
+
+	return c.rawBrightnessBlockEmissionFallback(ch, x, y, z, minY, maxY, best)
+}
+
+func (c *Cache) rawBrightnessBlockEmissionFallback(centerCh *Chunk, x, y, z, minY, maxY, best int) int {
+	if best >= 14 {
+		return best
+	}
+	y0 := y - 8
+	if y0 < minY {
+		y0 = minY
+	}
+	y1 := y + 8
+	if y1 >= maxY {
+		y1 = maxY - 1
+	}
+	if y0 > y1 {
+		return best
+	}
+
+	minX, maxX := x-8, x+8
+	minZ, maxZ := z-8, z+8
+	cx0, cx1 := int32(minX>>4), int32(maxX>>4)
+	cz0, cz1 := int32(minZ>>4), int32(maxZ>>4)
+
+	for cx := cx0; cx <= cx1; cx++ {
+		baseX := int(cx) * 16
+		lx0 := minX - baseX
+		if lx0 < 0 {
+			lx0 = 0
 		}
-		for dx := -8; dx <= 8; dx++ {
-			for dz := -8; dz <= 8; dz++ {
-				dist := absInt(dx) + absInt(dy) + absInt(dz)
-				if dist == 0 || dist >= 15 {
+		lx1 := maxX - baseX
+		if lx1 > 15 {
+			lx1 = 15
+		}
+		for cz := cz0; cz <= cz1; cz++ {
+			baseZ := int(cz) * 16
+			lz0 := minZ - baseZ
+			if lz0 < 0 {
+				lz0 = 0
+			}
+			lz1 := maxZ - baseZ
+			if lz1 > 15 {
+				lz1 = 15
+			}
+			ch := centerCh
+			if ch == nil || ch.X != cx || ch.Z != cz {
+				ch = c.farmingChunkAt(cx, cz)
+				if ch == nil {
 					continue
 				}
-				em := int(lightEmission(c.GetBlock(x+dx, ny, z+dz)))
-				if em-dist > best {
-					best = em - dist
+			}
+			ch.mu.RLock()
+			startSec, endSec := ch.sectionBounds()
+			si0 := (y0 - MinY) >> 4
+			if si0 < startSec {
+				si0 = startSec
+			}
+			si1 := (y1 - MinY) >> 4
+			if si1 >= endSec {
+				si1 = endSec - 1
+			}
+			for si := si0; si <= si1; si++ {
+				sec := ch.sections[si]
+				if sec == nil {
+					continue
 				}
+				secBaseY := MinY + si*16
+				ly0 := y0 - secBaseY
+				if ly0 < 0 {
+					ly0 = 0
+				}
+				ly1 := y1 - secBaseY
+				if ly1 > 15 {
+					ly1 = 15
+				}
+				for ly := ly0; ly <= ly1; ly++ {
+					ady := absInt((secBaseY + ly) - y)
+					if 15-ady <= best {
+						continue
+					}
+					yOff := ly << 8
+					for lz := lz0; lz <= lz1; lz++ {
+						adyz := ady + absInt((baseZ+lz)-z)
+						if 15-adyz <= best {
+							continue
+						}
+						rowOff := yOff | (lz << 4)
+						for lx := lx0; lx <= lx1; lx++ {
+							dist := adyz + absInt((baseX+lx)-x)
+							if dist == 0 || dist >= 15 || 15-dist <= best {
+								continue
+							}
+							st := sec[rowOff|lx]
+							if st == StateAir {
+								continue
+							}
+							if em := int(lightEmission(st)); em-dist > best {
+								best = em - dist
+							}
+						}
+					}
+				}
+			}
+			ch.mu.RUnlock()
+			if best >= 14 {
+				return best
 			}
 		}
 	}
@@ -247,29 +1191,67 @@ func (c *Cache) RawBrightnessAt(x, y, z int) int {
 // currently loaded chunks in the Cache using the Cache's configured
 // randomTickSpeed.
 func (c *Cache) RandomTickLoadedChunks() BlockUpdateResult {
-	speed := c.RandomTickSpeed()
+	fs := c.farmingState()
+	speed := int(fs.randomTickSpeed.Load())
 	if speed <= 0 {
 		return BlockUpdateResult{}
 	}
-	c.mu.Lock()
-	keys := make([][2]int32, 0, len(c.chunks))
-	for k := range c.chunks {
-		keys = append(keys, k)
-	}
-	c.mu.Unlock()
 
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i][0] != keys[j][0] {
-			return keys[i][0] < keys[j][0]
+	entriesPtr := loadedChunkEntriesPool.Get().(*[]loadedChunkEntry)
+	entries := (*entriesPtr)[:0]
+
+	c.mu.RLock()
+	if cap(entries) < len(c.chunks) {
+		entries = make([]loadedChunkEntry, 0, len(c.chunks))
+	}
+	for k, ch := range c.chunks {
+		if ch != nil {
+			entries = append(entries, loadedChunkEntry{sortKey: chunkSortKey(k[0], k[1]), ch: ch})
 		}
-		return keys[i][1] < keys[j][1]
+	}
+	c.mu.RUnlock()
+
+	slices.SortFunc(entries, func(a, b loadedChunkEntry) int {
+		if a.sortKey < b.sortKey {
+			return -1
+		}
+		if a.sortKey > b.sortKey {
+			return 1
+		}
+		return 0
 	})
 
+	ensureFarmingTables()
+	prng := acquireFastFarmingRNG(0)
+
 	var total BlockUpdateResult
-	for _, k := range keys {
-		res := c.RandomTickChunk(k[0], k[1], speed)
-		total.merge(res)
+	for i := range entries {
+		ch := entries[i].ch
+		entries[i].ch = nil // clear pointer before pooling
+		mask := fs.tickableSectionMask(ch)
+		if mask == 0 {
+			continue
+		}
+		prng.rng.Seed(fs.nextSeed())
+		c.randomTickChunkMasked(ch, mask, speed, prng.rng, &total)
 	}
+
+	releaseFastFarmingRNG(prng)
+
+	// Periodically prune stale chunk mask entries if chunks were evicted.
+	fs.maskMu.RLock()
+	staleMasks := len(fs.chunkMasks) > len(entries)*2+64
+	fs.maskMu.RUnlock()
+	if staleMasks {
+		fs.maskMu.Lock()
+		if len(fs.chunkMasks) > len(entries)*2+64 {
+			clear(fs.chunkMasks)
+		}
+		fs.maskMu.Unlock()
+	}
+
+	*entriesPtr = entries[:0]
+	loadedChunkEntriesPool.Put(entriesPtr)
 	return total
 }
 
@@ -281,30 +1263,39 @@ func (c *Cache) RandomTickChunk(cx, cz int32, randomTickSpeed int) BlockUpdateRe
 	if randomTickSpeed <= 0 {
 		return res
 	}
-	c.mu.Lock()
-	ch := c.chunks[[2]int32{cx, cz}]
-	c.mu.Unlock()
+	ch := c.farmingChunkAt(cx, cz)
 	if ch == nil {
-		ch = c.chunkAt(cx, cz)
-		if ch == nil {
-			return res
-		}
+		return res
 	}
 
+	ensureFarmingTables()
 	fs := c.farmingState()
-	fs.mu.Lock()
-	rng := rand.New(rand.NewSource(fs.rng.Int63()))
-	fs.mu.Unlock()
-
-	startSec, endSec := ch.sectionBounds()
-	type pick struct {
-		x, y, z int
-		state   uint16
+	mask := fs.tickableSectionMask(ch)
+	if mask == 0 {
+		return res
 	}
-	var picks []pick
+
+	prng := acquireFastFarmingRNG(fs.nextSeed())
+	defer releaseFastFarmingRNG(prng)
+
+	c.randomTickChunkMasked(ch, mask, randomTickSpeed, prng.rng, &res)
+	return res
+}
+
+type randomTickPick struct {
+	x, y, z int
+	lx, lz  int
+	state   uint16
+}
+
+func (c *Cache) randomTickChunkMasked(ch *Chunk, mask uint32, randomTickSpeed int, rng *rand.Rand, res *BlockUpdateResult) {
+	var pickBuf [64]randomTickPick
+	picks := pickBuf[:0]
+	baseX, baseZ := int(ch.X)*16, int(ch.Z)*16
 
 	ch.mu.RLock()
-	for si := startSec; si < endSec; si++ {
+	for m := mask; m != 0; m &= m - 1 {
+		si := bits.TrailingZeros32(m)
 		sec := ch.sections[si]
 		if sec == nil {
 			continue
@@ -312,15 +1303,17 @@ func (c *Cache) RandomTickChunk(cx, cz int32, randomTickSpeed int) BlockUpdateRe
 		baseY := MinY + si*16
 		for i := 0; i < randomTickSpeed; i++ {
 			packed := rng.Intn(sectionVol)
-			lx := packed & 15
-			lz := (packed >> 4) & 15
-			ly := (packed >> 8) & 15
 			st := sec[packed]
-			if IsRandomTickableBlock(st) {
-				picks = append(picks, pick{
-					x:     int(cx)*16 + lx,
+			if st != StateAir && farmingRTDispatch[st]&rtTickableBit != 0 {
+				lx := packed & 15
+				lz := (packed >> 4) & 15
+				ly := (packed >> 8) & 15
+				picks = append(picks, randomTickPick{
+					x:     baseX + lx,
 					y:     baseY + ly,
-					z:     int(cz)*16 + lz,
+					z:     baseZ + lz,
+					lx:    lx,
+					lz:    lz,
 					state: st,
 				})
 			}
@@ -328,116 +1321,128 @@ func (c *Cache) RandomTickChunk(cx, cz int32, randomTickSpeed int) BlockUpdateRe
 	}
 	ch.mu.RUnlock()
 
-	for _, p := range picks {
-		// Re-read current state in case an earlier pick in the same section modified it.
-		cur := c.GetBlock(p.x, p.y, p.z)
+	for i := range picks {
+		p := &picks[i]
+		// Re-read current state in case an earlier pick or concurrent edit modified it.
+		cur := ch.GetBlock(p.lx, p.y, p.lz)
 		if cur != p.state {
 			continue
 		}
-		c.randomTickBlock(p.x, p.y, p.z, cur, rng, &res)
+		c.randomTickBlockWithChunk(ch, p.x, p.y, p.z, cur, rng, res)
 	}
-	return res
 }
 
 // RandomTickBlockAt executes a single random tick on the block at (x, y, z)
 // using the Cache's random tick PRNG.
 func (c *Cache) RandomTickBlockAt(x, y, z int) BlockUpdateResult {
-	fs := c.farmingState()
-	fs.mu.Lock()
-	rng := rand.New(rand.NewSource(fs.rng.Int63()))
-	fs.mu.Unlock()
-	return c.RandomTickBlockWithRNG(x, y, z, rng)
+	prng := acquireFastFarmingRNG(c.farmingState().nextSeed())
+	defer releaseFastFarmingRNG(prng)
+	return c.RandomTickBlockWithRNG(x, y, z, prng.rng)
 }
 
 // RandomTickBlockWithRNG executes a single random tick on the block at
 // (x, y, z) using the supplied PRNG.
 func (c *Cache) RandomTickBlockWithRNG(x, y, z int, rng *rand.Rand) BlockUpdateResult {
 	var res BlockUpdateResult
-	if y < c.minY() || y >= c.maxY() {
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return res
 	}
 	if rng == nil {
 		rng = rand.New(rand.NewSource(1))
 	}
-	state := c.GetBlock(x, y, z)
-	c.randomTickBlock(x, y, z, state, rng, &res)
+	ch := c.farmingChunkAt(int32(x>>4), int32(z>>4))
+	if ch == nil {
+		return res
+	}
+	state := ch.GetBlock(x&15, y, z&15)
+	if state == StateAir {
+		return res
+	}
+	ensureFarmingTables()
+	c.randomTickBlockWithChunk(ch, x, y, z, state, rng, &res)
 	return res
 }
 
 func (c *Cache) randomTickBlock(x, y, z int, state uint16, rng *rand.Rand, res *BlockUpdateResult) {
-	info, ok := stateByID(state)
-	if !ok {
+	if state == StateAir {
 		return
 	}
-	name := info.Name
-	switch name {
-	case "minecraft:wheat", "minecraft:carrots", "minecraft:potatoes":
-		c.randomTickStandardCrop(x, y, z, state, info, rng, res)
-	case "minecraft:beetroots":
-		c.randomTickBeetroot(x, y, z, state, info, rng, res)
-	case "minecraft:torchflower_crop":
-		c.randomTickTorchflowerCrop(x, y, z, state, info, rng, res)
-	case "minecraft:pitcher_crop":
-		c.randomTickPitcherCrop(x, y, z, state, info, rng, res)
-	case "minecraft:melon_stem", "minecraft:pumpkin_stem":
-		c.randomTickStem(x, y, z, state, info, rng, res)
-	case "minecraft:nether_wart":
-		c.randomTickNetherWart(x, y, z, state, info, rng, res)
-	case "minecraft:cocoa":
-		c.randomTickCocoa(x, y, z, state, info, rng, res)
-	case "minecraft:sweet_berry_bush":
-		c.randomTickSweetBerryBush(x, y, z, state, info, rng, res)
-	case "minecraft:farmland":
-		c.randomTickFarmland(x, y, z, state, info, res)
-	case "minecraft:sugar_cane":
-		c.randomTickSugarCane(x, y, z, state, info, res)
-	case "minecraft:cactus":
-		c.randomTickCactus(x, y, z, state, info, rng, res)
-	case "minecraft:bamboo_sapling", "minecraft:bamboo":
-		c.randomTickBamboo(x, y, z, state, info, rng, res)
-	case "minecraft:kelp":
-		c.randomTickKelp(x, y, z, state, info, rng, res)
-	case "minecraft:brown_mushroom", "minecraft:red_mushroom":
-		c.randomTickMushroom(x, y, z, state, rng, res)
-	case "minecraft:open_eyeblossom", "minecraft:closed_eyeblossom",
-		"minecraft:potted_open_eyeblossom", "minecraft:potted_closed_eyeblossom":
-		c.randomTickEyeblossom(x, y, z, state, info, c.DayTimeIsNight(), rng, res)
-	case "minecraft:grass_block", "minecraft:mycelium":
-		c.randomTickSpreadingTurf(x, y, z, state, info, rng, res)
-	case "minecraft:crimson_nylium", "minecraft:warped_nylium":
+	ensureFarmingTables()
+	c.randomTickBlockWithChunk(nil, x, y, z, state, rng, res)
+}
+
+func (c *Cache) randomTickBlockWithChunk(ch *Chunk, x, y, z int, state uint16, rng *rand.Rand, res *BlockUpdateResult) {
+	if int(state) >= totalBlockStates {
+		return
+	}
+	kind := farmingRTDispatch[state] & rtKindMask
+	if kind == rtNone {
+		return
+	}
+	switch kind {
+	case rtWheat, rtCarrots, rtPotatoes:
+		c.randomTickStandardCropWithChunk(ch, x, y, z, state, kind, rng, res)
+	case rtBeetroots:
+		c.randomTickBeetrootWithChunk(ch, x, y, z, state, rng, res)
+	case rtTorchflowerCrop:
+		c.randomTickTorchflowerCropWithChunk(ch, x, y, z, state, rng, res)
+	case rtPitcherCrop:
+		c.randomTickPitcherCropWithChunk(ch, x, y, z, state, rng, res)
+	case rtMelonStem, rtPumpkinStem:
+		c.randomTickStemWithChunk(ch, x, y, z, state, kind, rng, res)
+	case rtNetherWart:
+		c.randomTickNetherWartWithChunk(ch, x, y, z, state, rng, res)
+	case rtCocoa:
+		c.randomTickCocoaWithChunk(ch, x, y, z, state, rng, res)
+	case rtSweetBerryBush:
+		c.randomTickSweetBerryBushWithChunk(ch, x, y, z, state, rng, res)
+	case rtFarmland:
+		c.randomTickFarmlandWithChunk(ch, x, y, z, state, res)
+	case rtSugarCane:
+		c.randomTickSugarCaneWithChunk(ch, x, y, z, state, res)
+	case rtCactus:
+		c.randomTickCactusWithChunk(ch, x, y, z, state, rng, res)
+	case rtBambooSapling, rtBamboo:
+		c.randomTickBambooWithChunk(ch, x, y, z, state, kind, rng, res)
+	case rtKelp:
+		c.randomTickKelpWithChunk(ch, x, y, z, state, rng, res)
+	case rtMushroom:
+		c.randomTickMushroomWithChunk(ch, x, y, z, state, rng, res)
+	case rtEyeblossom:
+		c.randomTickEyeblossom(x, y, z, state, c.DayTimeIsNight(), rng, res)
+	case rtGrassBlock, rtMycelium:
+		c.randomTickSpreadingTurfWithChunk(ch, x, y, z, kind, rng, res)
+	case rtNylium:
 		c.RandomTickNyliumAt(x, y, z, res)
-	case "minecraft:vine", "minecraft:cave_vines", "minecraft:weeping_vines", "minecraft:twisting_vines":
+	case rtVines:
 		_, upd := c.RandomTickVinesAndFloraAt(x, y, z, rng)
 		res.merge(upd)
-	case "minecraft:azalea", "minecraft:flowering_azalea", "minecraft:mangrove_propagule":
-		c.randomTickSapling(x, y, z, state, info, rng, res)
-	case "minecraft:pointed_dripstone":
+	case rtSapling:
+		c.randomTickSaplingWithChunk(ch, x, y, z, state, rng, res)
+	case rtPointedDripstone:
 		c.randomTickPointedDripstone(x, y, z, state, rng, res)
-	case "minecraft:budding_amethyst":
+	case rtBuddingAmethyst:
 		c.randomTickBuddingAmethyst(x, y, z, rng, res)
-	case "minecraft:chorus_flower":
+	case rtChorusFlower:
 		c.randomTickChorusFlower(x, y, z, state, rng, res)
-	case "minecraft:turtle_egg":
+	case rtTurtleEgg:
 		_, _, _, upd := c.RandomTickTurtleEggAt(x, y, z, 21700, rng)
 		res.merge(upd)
-	case "minecraft:snow":
+	case rtSnow:
 		_, upd := c.RandomTickSnowLayerAt(x, y, z)
 		res.merge(upd)
-	case "minecraft:ice":
+	case rtIce:
 		_, upd := c.RandomTickIceAt(c.FireDimension(), x, y, z)
 		res.merge(upd)
-	case "minecraft:frosted_ice":
+	case rtFrostedIce:
 		_, upd := c.StepFrostedIceAt(c.FireDimension(), x, y, z, rng)
 		res.merge(upd)
-	default:
-		if strings.HasSuffix(name, "_sapling") {
-			c.randomTickSapling(x, y, z, state, info, rng, res)
-		} else if strings.HasSuffix(name, "_leaves") {
-			c.randomTickLeaves(x, y, z, state, info, res)
-		} else if CanCopperBlockOxidize(state) {
-			_, upd, _ := c.TryOxidizeCopperOnRandomTick(x, y, z, rng)
-			res.merge(upd)
-		}
+	case rtLeaves:
+		c.randomTickLeavesWithChunk(ch, x, y, z, state, res)
+	case rtCopper:
+		_, upd, _ := c.TryOxidizeCopperOnRandomTick(x, y, z, rng)
+		res.merge(upd)
 	}
 }
 
@@ -449,19 +1454,88 @@ func (c *Cache) randomTickBlock(x, y, z int, state uint16, rng *rand.Rand, res *
 // horizontally (dx in -4..4, dz in -4..4) and 0..1 blocks vertically (dy in 0..1)
 // of water or a waterlogged block (FarmBlock.isNearWater).
 func (c *Cache) IsFarmlandHydrated(x, y, z int) bool {
-	for dy := 0; dy <= 1; dy++ {
-		ny := y + dy
-		if ny < c.minY() || ny >= c.maxY() {
+	return c.isFarmlandHydratedWithChunk(nil, x, y, z)
+}
+
+func (c *Cache) isFarmlandHydratedWithChunk(ch *Chunk, x, y, z int) bool {
+	minY, maxY := c.yBounds()
+	y0 := y
+	y1 := y + 1
+	if y0 < minY {
+		y0 = minY
+	}
+	if y1 >= maxY {
+		y1 = maxY - 1
+	}
+	if y0 > y1 {
+		return false
+	}
+	ensureFarmingTables()
+
+	minX, maxX := x-4, x+4
+	minZ, maxZ := z-4, z+4
+	cx0, cx1 := int32(minX>>4), int32(maxX>>4)
+	cz0, cz1 := int32(minZ>>4), int32(maxZ>>4)
+
+	for cx := cx0; cx <= cx1; cx++ {
+		baseX := int(cx) * 16
+		lx0 := minX - baseX
+		if lx0 < 0 {
+			lx0 = 0
+		}
+		lx1 := maxX - baseX
+		if lx1 > 15 {
+			lx1 = 15
+		}
+		for cz := cz0; cz <= cz1; cz++ {
+			baseZ := int(cz) * 16
+			lz0 := minZ - baseZ
+			if lz0 < 0 {
+				lz0 = 0
+			}
+			lz1 := maxZ - baseZ
+			if lz1 > 15 {
+				lz1 = 15
+			}
+			curCh := ch
+			if curCh == nil || curCh.X != cx || curCh.Z != cz {
+				curCh = c.farmingChunkAt(cx, cz)
+				if curCh == nil {
+					continue
+				}
+			}
+			if chunkBoxHasWaterFluid(curCh, lx0, lx1, y0, y1, lz0, lz1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func chunkBoxHasWaterFluid(ch *Chunk, lx0, lx1, y0, y1, lz0, lz1 int) bool {
+	ch.mu.RLock()
+	for ny := y0; ny <= y1; ny++ {
+		si := (ny - MinY) >> 4
+		if !ch.inSectionBounds(si) {
 			continue
 		}
-		for dx := -4; dx <= 4; dx++ {
-			for dz := -4; dz <= 4; dz++ {
-				if hasWaterFluid(c.GetBlock(x+dx, ny, z+dz)) {
+		sec := ch.sections[si]
+		if sec == nil {
+			continue
+		}
+		yOff := (ny & 15) << 8
+		for lz := lz0; lz <= lz1; lz++ {
+			rowOff := yOff | (lz << 4)
+			for lx := lx0; lx <= lx1; lx++ {
+				st := sec[rowOff|lx]
+				if st != StateAir && int(st) < totalBlockStates && farmingFlags[st]&ffHasWaterFluid != 0 {
+					ch.mu.RUnlock()
 					return true
 				}
 			}
 		}
 	}
+	ch.mu.RUnlock()
 	return false
 }
 
@@ -471,23 +1545,11 @@ func (c *Cache) IsFarmlandHydrated(x, y, z int) bool {
 // `torchflower_crop`, `torchflower`, `pitcher_crop`, `wheat`, `moving_piston`,
 // and `#minecraft:fence_gates`).
 func IsMaintainsFarmlandBlock(state uint16) bool {
-	if IsFenceGateBlock(state) {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
+	if state == StateAir {
 		return false
 	}
-	switch info.Name {
-	case "minecraft:pumpkin_stem", "minecraft:attached_pumpkin_stem",
-		"minecraft:melon_stem", "minecraft:attached_melon_stem",
-		"minecraft:beetroots", "minecraft:carrots", "minecraft:potatoes",
-		"minecraft:torchflower_crop", "minecraft:torchflower",
-		"minecraft:pitcher_crop", "minecraft:wheat",
-		"minecraft:moving_piston":
-		return true
-	}
-	return false
+	ensureFarmingTables()
+	return int(state) < totalBlockStates && farmingFlags[state]&ffMaintainsFarmland != 0
 }
 
 // CanFarmlandSurviveAt mirrors vanilla 26.1.2 `FarmlandBlock.canSurvive`:
@@ -510,23 +1572,29 @@ func (c *Cache) isUnderCrops(x, y, z int) bool {
 	return IsMaintainsFarmlandBlock(c.GetBlock(x, y+1, z))
 }
 
-func (c *Cache) randomTickFarmland(x, y, z int, state uint16, info stateName, res *BlockUpdateResult) {
-	moisture, _ := strconv.Atoi(info.Properties["moisture"])
-	if c.IsFarmlandHydrated(x, y, z) || c.IsRainingAt(x, y+1, z) {
-		if moisture < 7 {
-			if nextState, ok := withStateProperty(state, "moisture", "7"); ok {
-				c.setBlockRecorded(x, y, z, nextState, res)
-			}
+func (c *Cache) randomTickFarmlandWithChunk(ch *Chunk, x, y, z int, state uint16, res *BlockUpdateResult) {
+	moisture := farmingVal[state]
+	if c.isFarmlandHydratedWithChunk(ch, x, y, z) || c.IsRainingAt(x, y+1, z) {
+		if moisture < 7 && stateFarmlandMoisture[7] != 0 {
+			c.setBlockRecorded(x, y, z, stateFarmlandMoisture[7], res)
 		}
 		return
 	}
 	if moisture > 0 {
-		if nextState, ok := withStateProperty(state, "moisture", strconv.Itoa(moisture-1)); ok {
+		if nextState := farmingNextState[state]; nextState != 0 {
 			c.setBlockRecorded(x, y, z, nextState, res)
 		}
 		return
 	}
-	if !c.isUnderCrops(x, y, z) {
+	var above uint16
+	if y+1 < c.maxY() {
+		if ch != nil && ch.X == int32(x>>4) && ch.Z == int32(z>>4) {
+			above = ch.GetBlock(x&15, y+1, z&15)
+		} else {
+			above = c.GetBlock(x, y+1, z)
+		}
+	}
+	if above == StateAir || int(above) >= totalBlockStates || farmingFlags[above]&ffMaintainsFarmland == 0 {
 		c.turnFarmlandToDirt(x, y, z, res)
 	}
 }
@@ -535,7 +1603,9 @@ func (c *Cache) stepFarmlandUpdate(x, y, z int, res *BlockUpdateResult) {
 	if c == nil || y < c.minY() || y >= c.maxY() {
 		return
 	}
-	if !isBlockNamed(c.GetBlock(x, y, z), "minecraft:farmland") {
+	ensureFarmingTables()
+	st := c.GetBlock(x, y, z)
+	if int(st) >= totalBlockStates || farmingRTDispatch[st]&rtKindMask != rtFarmland {
 		return
 	}
 	if !c.CanFarmlandSurviveAt(x, y, z) {
@@ -562,7 +1632,9 @@ func (c *Cache) turnFarmlandToDirt(x, y, z int, res *BlockUpdateResult) bool {
 // on top of it (vanilla FarmlandBlock.fallOn / turnToDirt).
 func (c *Cache) TrampleFarmland(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if !isBlockNamed(c.GetBlock(x, y, z), "minecraft:farmland") {
+	ensureFarmingTables()
+	st := c.GetBlock(x, y, z)
+	if int(st) >= totalBlockStates || farmingRTDispatch[st]&rtKindMask != rtFarmland {
 		return false, res
 	}
 	ok := c.turnFarmlandToDirt(x, y, z, &res)
@@ -602,7 +1674,8 @@ func CanEntityTrampleFarmland(isPlayer, mobGriefing bool, width, height, fallDis
 // minecraft:dirt (vanilla HoeItem behavior).
 func (c *Cache) TillSoilAt(x, y, z int) (bool, BlockUpdateResult) {
 	var res BlockUpdateResult
-	if y < c.minY() || y >= c.maxY() {
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
@@ -614,13 +1687,14 @@ func (c *Cache) TillSoilAt(x, y, z int) (bool, BlockUpdateResult) {
 		ok, res = c.ApplyBlockWithUpdates(x, y, z, StateDirt)
 		return ok, res
 	}
-	if y+1 < c.maxY() && !isAirState(c.GetBlock(x, y+1, z)) {
+	if y+1 < maxY && !isAirState(c.GetBlock(x, y+1, z)) {
 		return false, res
 	}
 	switch info.Name {
 	case "minecraft:grass_block", "minecraft:dirt", "minecraft:dirt_path":
-		farmland, ok := nameToStateID("minecraft:farmland", map[string]string{"moisture": "0"})
-		if !ok {
+		ensureFarmingTables()
+		farmland := stateFarmlandMoisture[0]
+		if farmland == 0 {
 			return false, res
 		}
 		ok, res = c.ApplyBlockWithUpdates(x, y, z, farmland)
