@@ -861,6 +861,8 @@ func TestE2EAncientCityShriekerWardenSonicBoom2612(t *testing.T) {
 				name, ok := decodeSoundName(p)
 				return ok && name == wantSound
 			})
+			// Clear Darkness before simulating the 110-tick cooldown so the next shriek refreshes Darkness over TCP deterministically.
+			h.srv.RemovePlayerEffect(sess, server.EffectDarkness)
 			// Advance remaining player warning cooldown (200 - 90 = 110 ticks) so next warning can trigger.
 			for i := 0; i < server.WardenWarningCooldownTicks-server.SculkShriekerDurationTicks+5; i++ {
 				h.srv.TickAllSculk()

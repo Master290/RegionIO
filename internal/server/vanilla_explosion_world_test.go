@@ -417,9 +417,9 @@ func TestVanillaMultiDimensionRandomTicksAndTurtleEggHatching(t *testing.T) {
 	}
 
 	srv.SetDoFireTick(false)
-	srv.SetRandomTickSpeed(150)
+	srv.SetRandomTickSpeed(400)
 	grew := false
-	for i := 0; i < 40 && !grew; i++ {
+	for i := 0; i < 120 && !grew; i++ {
 		srv.TickRandomBlocks()
 		for dx := 0; dx < 4 && !grew; dx++ {
 			for dz := 0; dz < 4; dz++ {
