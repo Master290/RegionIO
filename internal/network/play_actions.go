@@ -5,6 +5,7 @@ package network
 import (
 	"errors"
 	"math"
+	"strings"
 
 	"regionio/internal/protocol"
 	"regionio/internal/server"
@@ -242,9 +243,60 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					return h.sendBlockChangedAck(seq)
 				}
 			}
+			if server.IsFenceBlockForLeash(world.BlockName(clickedState)) {
+				if _, tied := h.srv.TieLeashedMobsToFence(h.session, dim, x, y, z); tied > 0 {
+					return h.sendBlockChangedAck(seq)
+				}
+			}
+			if _, _, _, isVault := server.ParseVaultBlockState(clickedState); isVault && (!sneaking || heldStack.IsEmpty()) {
+				heldKeyID := heldStack.ResolvedID()
+				if heldKeyID == server.ItemTrialKey || heldKeyID == server.ItemOminousTrialKey {
+					if action, ok := h.srv.InteractWithVault(h.session, dim, x, y, z, hand); ok {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					} else if action == "reject" || action == "busy" {
+						return h.sendBlockChangedAck(seq)
+					}
+				}
+			}
+			if world.IsBeehiveOrBeeNestBlock(clickedState) {
+				if heldStack.ResolvedID() == "minecraft:shears" {
+					if harvested, _ := h.srv.HarvestBeehiveWithShears(h.session, dim, x, y, z, hand, nil); harvested {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
+				} else if heldStack.ResolvedID() == "minecraft:glass_bottle" {
+					if harvested, _ := h.srv.HarvestBeehiveWithBottle(h.session, dim, x, y, z, hand, nil); harvested {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
+				}
+			}
+			if !isAdventure && !sneaking && world.BlockName(clickedState) == "minecraft:light" && heldStack.ResolvedID() == "minecraft:light" {
+				if _, ok := h.srv.InteractWithLightBlock(h.session, dim, x, y, z); ok {
+					return h.sendBlockChangedAck(seq)
+				}
+			}
 			if heldStack.ResolvedID() == "minecraft:bucket" {
-				if _, _, handled := h.srv.UseFluidBucketOnBlock(h.session, hand, x, y, z, face); handled {
+				if res, _, handled := h.srv.UseFluidBucketOnBlock(h.session, hand, x, y, z, face); handled {
+					h.srv.ApplyBlockUpdateSideEffects(dim, res, nil, 0)
 					h.syncHotbarFromSession()
+					return h.sendBlockChangedAck(seq)
+				}
+				if _, handled := h.srv.UsePowderSnowBucketOnBlock(h.session, hand, x, y, z, face); handled {
+					h.syncHotbarFromSession()
+					if invSlot >= 0 {
+						h.syncInventorySlot(invSlot)
+					}
 					return h.sendBlockChangedAck(seq)
 				}
 			}
@@ -313,8 +365,16 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 			dim = h.session.Dimension()
 		}
 		if cache := h.srv.PlayerChunks(h.session); cache != nil {
-			if h.session == nil || !h.session.IsSneaking() {
-				if world.IsFenceGateBlock(cache.GetBlock(x, y, z)) {
+			var heldForInteract world.ItemStack
+			if h.session != nil {
+				if slot := h.syncHeldHandSlot(hand); slot >= 0 {
+					heldForInteract = h.session.InventorySlot(slot)
+				}
+			}
+			allowBlockInteract := h.session == nil || !(h.session.IsSneaking() && !heldForInteract.IsEmpty())
+			if allowBlockInteract {
+				clickedNow := cache.GetBlock(x, y, z)
+				if world.IsFenceGateBlock(clickedNow) {
 					playerFacing := "south"
 					if h.session != nil {
 						playerFacing = server.HorizontalFacingFromYaw(h.session.Snapshot().Yaw)
@@ -326,24 +386,47 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 				if _, toggled := h.srv.InteractDoorWithPartner(h.session, dim, x, y, z); toggled {
 					return h.sendBlockChangedAck(seq)
 				}
-			}
-			if handled, res := cache.InteractRedstoneBlock(x, y, z); handled {
-				h.broadcastBlockChanges(dim, cache, res)
-				newState := cache.GetBlock(x, y, z)
-				evType := server.GameEventBlockDeactivate
-				if server.IsBlockActivatedState(newState) {
-					evType = server.GameEventBlockActivate
+				if strings.HasSuffix(world.BlockName(clickedNow), "_trapdoor") {
+					if _, toggled := h.srv.InteractTrapdoor(h.session, dim, x, y, z); toggled {
+						return h.sendBlockChangedAck(seq)
+					}
 				}
-				h.srv.EmitPlayerBlockVibration(h.session, evType, dim, x, y, z, world.BlockName(newState))
-				return h.sendBlockChangedAck(seq)
+				if handled, res := cache.InteractRedstoneBlock(x, y, z); handled {
+					h.srv.ApplyBlockUpdateResult(dim, res)
+					newState := cache.GetBlock(x, y, z)
+					evType := server.GameEventBlockDeactivate
+					if server.IsBlockActivatedState(newState) {
+						evType = server.GameEventBlockActivate
+					}
+					h.srv.EmitPlayerBlockVibration(h.session, evType, dim, x, y, z, world.BlockName(newState))
+					return h.sendBlockChangedAck(seq)
+				}
 			}
 			if h.session != nil && !h.session.IsDead() {
 				invSlot := h.syncHeldHandSlot(hand)
 				heldItem := h.session.InventorySlot(invSlot)
 				switch heldItem.ResolvedID() {
 				case "minecraft:bucket", "minecraft:water_bucket", "minecraft:lava_bucket":
-					if _, _, handled := h.srv.UseFluidBucketOnBlock(h.session, hand, x, y, z, face); handled {
+					if res, _, handled := h.srv.UseFluidBucketOnBlock(h.session, hand, x, y, z, face); handled {
+						h.srv.ApplyBlockUpdateSideEffects(dim, res, nil, 0)
 						h.syncHotbarFromSession()
+						return h.sendBlockChangedAck(seq)
+					}
+					if heldItem.ResolvedID() == "minecraft:bucket" {
+						if _, handled := h.srv.UsePowderSnowBucketOnBlock(h.session, hand, x, y, z, face); handled {
+							h.syncHotbarFromSession()
+							if invSlot >= 0 {
+								h.syncInventorySlot(invSlot)
+							}
+							return h.sendBlockChangedAck(seq)
+						}
+					}
+				case "minecraft:powder_snow_bucket":
+					if _, handled := h.srv.UsePowderSnowBucketOnBlock(h.session, hand, x, y, z, face); handled {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
 						return h.sendBlockChangedAck(seq)
 					}
 				}
@@ -397,6 +480,37 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					h.broadcastBlockChanges(dim, cache, res)
 					h.syncHotbarFromSession()
 					return h.sendBlockChangedAck(seq)
+				}
+				if server.IsShovelItem(heldItem.ResolvedID()) {
+					if changed, _, _ := h.srv.UseShovelOnBlock(h.session, x, y, z, server.BlockFaceDirectionName(face), invSlot, nil); changed {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
+				}
+				if world.IsAxeItemID(heldItem.ResolvedID()) {
+					if _, _, ok, _ := h.srv.UseAxeOnBlock(h.session, x, y, z, invSlot, nil); ok {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
+				}
+				heldToolID := heldItem.ResolvedID()
+				if heldToolID != "" && heldToolID != "minecraft:bucket" && heldToolID != "minecraft:water_bucket" &&
+					heldToolID != "minecraft:lava_bucket" && heldToolID != "minecraft:powder_snow_bucket" &&
+					heldToolID != "minecraft:flint_and_steel" && heldToolID != "minecraft:fire_charge" &&
+					heldToolID != "minecraft:bone_meal" && heldToolID != "minecraft:glass_bottle" {
+					if handled, _, _ := h.srv.InteractBlockWithToolOrItem(h.session, x, y, z, server.BlockFaceDirectionName(face), invSlot, nil); handled {
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
 				}
 				if face >= 0 && int(face) < len(faceOffsets) {
 					if planted, _, res := h.srv.PlantSeedOrCrop(h.session, x, y, z, int(face), invSlot); planted {
@@ -504,9 +618,52 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					h.syncHotbarFromSession()
 					return h.sendBlockChangedAck(seq)
 				}
+			case "minecraft:cod_bucket", "minecraft:salmon_bucket", "minecraft:pufferfish_bucket", "minecraft:tropical_fish_bucket":
+				if _, ok := h.srv.PlaceAquaticMobFromBucket(h.session, dim, float64(px)+0.5, float64(py)+0.5, float64(pz)+0.5); ok {
+					h.syncHotbarFromSession()
+					if invSlot >= 0 {
+						h.syncInventorySlot(invSlot)
+					}
+					return h.sendBlockChangedAck(seq)
+				}
 			case server.GoatHornItemID:
 				if h.srv.UsePlayerGoatHorn(h.session, hand) {
 					h.syncHotbarFromSession()
+					return h.sendBlockChangedAck(seq)
+				}
+			}
+			if entID, isSpawnEgg := server.SpawnEggEntityID(heldInHand.ResolvedID()); isSpawnEgg {
+				clickedSt := uint16(world.StateAir)
+				if cache := h.srv.PlayerChunks(h.session); cache != nil && y >= world.MinY && y < world.MinY+world.WorldHeight {
+					clickedSt = cache.GetBlock(x, y, z)
+				}
+				if world.IsSpawnerBlock(clickedSt) || world.IsTrialSpawnerBlock(clickedSt) {
+					prevCount := heldInHand.Count
+					if _, ok := h.srv.InteractSpawnerWithSpawnEgg(h.session, dim, x, y, z, heldInHand.ResolvedID()); ok {
+						if hand == server.HandOffHand && h.session.Snapshot().GameMode != server.GameModeCreative && invSlot >= 0 {
+							if cur := h.session.InventorySlot(invSlot); cur.Count == prevCount {
+								h.srv.ConsumeInventorySlotItem(h.session, invSlot, 1)
+							}
+						}
+						h.syncHotbarFromSession()
+						if invSlot >= 0 {
+							h.syncInventorySlot(invSlot)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
+				}
+				spawnX, spawnY, spawnZ := float64(px)+0.5, float64(py), float64(pz)+0.5
+				if len(world.BlockCollisionBoxesAt(x, y, z, clickedSt)) == 0 {
+					spawnX, spawnY, spawnZ = float64(x)+0.5, float64(y), float64(z)+0.5
+				}
+				if mobID, err := h.srv.SpawnMobInDimension(dim, spawnX, spawnY, spawnZ, entID); err == nil && mobID > 0 {
+					if h.session.Snapshot().GameMode != server.GameModeCreative && invSlot >= 0 {
+						h.srv.ConsumeInventorySlotItem(h.session, invSlot, 1)
+					}
+					h.syncHotbarFromSession()
+					if invSlot >= 0 {
+						h.syncInventorySlot(invSlot)
+					}
 					return h.sendBlockChangedAck(seq)
 				}
 			}
@@ -544,13 +701,24 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					}
 					off := faceOffsets[face]
 					px, py, pz = x+off[0], y+off[1], z+off[2]
+					baseName := world.BlockName(baseState)
+					stackingPickleOrEgg := (baseName == "minecraft:sea_pickle" && world.BlockName(clickedState) == "minecraft:sea_pickle" && world.BlockProperties(clickedState)["pickles"] != "4") ||
+						(baseName == "minecraft:turtle_egg" && world.BlockName(clickedState) == "minecraft:turtle_egg" && world.BlockProperties(clickedState)["eggs"] != "4")
 					if y >= world.MinY && y < world.MinY+world.WorldHeight &&
-						server.CanReplaceBlockForPlacement(clickedState, baseState, face, cursorY, true) {
+						(stackingPickleOrEgg || server.CanReplaceBlockForPlacement(clickedState, baseState, face, cursorY, true)) {
 						px, py, pz = x, y, z
-					} else if py < world.MinY || py >= world.MinY+world.WorldHeight ||
-						!server.CanReplaceBlockForPlacement(cache.GetBlock(px, py, pz), baseState, face, cursorY, false) {
-						h.sendUseItemOnRollback(cache, x, y, z, face)
-						return h.sendBlockChangedAck(seq)
+					} else {
+						targetExisting := uint16(world.StateAir)
+						if py >= world.MinY && py < world.MinY+world.WorldHeight {
+							targetExisting = cache.GetBlock(px, py, pz)
+						}
+						targetStacking := (baseName == "minecraft:sea_pickle" && world.BlockName(targetExisting) == "minecraft:sea_pickle" && world.BlockProperties(targetExisting)["pickles"] != "4") ||
+							(baseName == "minecraft:turtle_egg" && world.BlockName(targetExisting) == "minecraft:turtle_egg" && world.BlockProperties(targetExisting)["eggs"] != "4")
+						if py < world.MinY || py >= world.MinY+world.WorldHeight ||
+							(!targetStacking && !server.CanReplaceBlockForPlacement(targetExisting, baseState, face, cursorY, false)) {
+							h.sendUseItemOnRollback(cache, x, y, z, face)
+							return h.sendBlockChangedAck(seq)
+						}
 					}
 					if py < world.MinY || py >= world.MinY+world.WorldHeight {
 						h.sendUseItemOnRollback(cache, x, y, z, face)
@@ -564,15 +732,15 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 						state = resolvedTorch
 					}
 					if h.srv != nil {
-						state = h.srv.ResolvePlacedBlockState(h.session, state, face)
+						state = h.srv.ResolvePlacedBlockStateWithCursor(h.session, state, face, cursorY)
 					}
 				}
+				playerHorizFacing := "north"
+				if h.session != nil {
+					playerHorizFacing = server.HorizontalFacingFromYaw(h.session.Snapshot().Yaw)
+				}
 				if world.IsBellBlock(state) {
-					playerFacing := "north"
-					if h.session != nil {
-						playerFacing = server.HorizontalFacingFromYaw(h.session.Snapshot().Yaw)
-					}
-					bellSt, ok := cache.ResolveBellPlacementState(px, py, pz, server.BlockFaceDirectionName(face), playerFacing)
+					bellSt, ok := cache.ResolveBellPlacementState(px, py, pz, server.BlockFaceDirectionName(face), playerHorizFacing)
 					if !ok {
 						h.sendUseItemOnRollback(cache, x, y, z, face)
 						return h.sendBlockChangedAck(seq)
@@ -580,16 +748,12 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					state = bellSt
 				}
 				if world.IsFenceGateBlock(state) && h.session != nil {
-					if fgState, ok := cache.ResolveFenceGatePlacementAt(px, py, pz, world.BlockName(state), server.HorizontalFacingFromYaw(h.session.Snapshot().Yaw)); ok {
+					if fgState, ok := cache.ResolveFenceGatePlacementAt(px, py, pz, world.BlockName(state), playerHorizFacing); ok {
 						state = fgState
 					}
 				}
 				if world.IsStairsBlock(state) {
-					playerFacing := "north"
-					if h.session != nil {
-						playerFacing = server.HorizontalFacingFromYaw(h.session.Snapshot().Yaw)
-					}
-					state = cache.ResolveStairsPlacementAt(px, py, pz, state, playerFacing, server.BlockFaceDirectionName(face), float64(cursorY))
+					state = cache.ResolveStairsPlacementAt(px, py, pz, state, playerHorizFacing, server.BlockFaceDirectionName(face), float64(cursorY))
 				} else if world.IsSlabBlock(state) {
 					state, _ = cache.ResolveSlabPlacementAt(px, py, pz, state, server.BlockFaceDirectionName(face), float64(cursorY))
 				} else if world.IsFenceBlock(state) {
@@ -604,13 +768,19 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 						yaw = h.session.Snapshot().Yaw
 					}
 					state = cache.ResolveSkullPlacementAt(px, py, pz, state, server.BlockFaceDirectionName(face), yaw)
+				} else if sculkSt, isSculk := cache.ResolveSculkPlacementStateAt(px, py, pz, world.BlockName(state), playerHorizFacing); isSculk {
+					state = sculkSt
+				} else if server.IsConduitBlock(state) {
+					if condSt, ok := cache.ResolveConduitPlacementStateAt(px, py, pz); ok {
+						state = condSt
+					}
 				}
 				if server.IsRailBlockState(state) {
-					playerFacing := "south"
+					railFacing := "south"
 					if h.session != nil {
-						playerFacing = server.HorizontalFacingFromYaw(h.session.Snapshot().Yaw)
+						railFacing = playerHorizFacing
 					}
-					state = server.ResolveRailPlacementAt(cache, px, py, pz, state, playerFacing)
+					state = server.ResolveRailPlacementAt(cache, px, py, pz, state, railFacing)
 				}
 				if world.CanBlockBeWaterlogged(state) {
 					if cache.IsWaterEvaporatingDimension() {
@@ -624,11 +794,43 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					}
 				}
 				placed := false
-				if server.IsDoorBlockState(state) && h.srv != nil {
+				if world.IsCopperDoorBlock(state) && h.srv != nil {
+					doorClickX := (float64(x) + float64(cursorX)) - float64(px)
+					doorClickZ := (float64(z) + float64(cursorZ)) - float64(pz)
+					if dFacing, dHinge, canPlace := h.srv.CanPlaceAndResolveDoorHinge(h.session, dim, px, py, pz, state, doorClickX, doorClickZ); canPlace {
+						if okDoor, doorRes := cache.PlaceCopperDoorAt(px, py, pz, world.BlockName(state), dFacing, dHinge); okDoor {
+							state = cache.GetBlock(px, py, pz)
+							h.srv.ApplyBlockUpdateResultExcluding(dim, doorRes, world.BlockPos{X: px, Y: py, Z: pz}, 0)
+							if nb1 := cache.UpdateNeighbors(px, py, pz); len(nb1.Changes) > 0 || len(nb1.LightChanged) > 0 || len(nb1.Drops) > 0 || len(nb1.EntityPushUps) > 0 {
+								h.srv.ApplyBlockUpdateResult(dim, nb1)
+							}
+							if nb2 := cache.UpdateNeighbors(px, py+1, pz); len(nb2.Changes) > 0 || len(nb2.LightChanged) > 0 || len(nb2.Drops) > 0 || len(nb2.EntityPushUps) > 0 {
+								h.srv.ApplyBlockUpdateResult(dim, nb2)
+							}
+							placed = true
+						}
+					}
+					if !placed {
+						h.sendUseItemOnRollback(cache, x, y, z, face)
+						if h.conn != nil && py+1 < world.MinY+world.WorldHeight {
+							wUp := protocol.NewWriter(12)
+							wUp.Position(px, py+1, pz)
+							wUp.VarInt(int32(cache.GetBlock(px, py+1, pz)))
+							_ = h.conn.SendWriter(protocol.PlayBlockUpdate, wUp)
+						}
+						return h.sendBlockChangedAck(seq)
+					}
+				} else if server.IsDoorBlockState(state) && h.srv != nil {
 					doorClickX := (float64(x) + float64(cursorX)) - float64(px)
 					doorClickZ := (float64(z) + float64(cursorZ)) - float64(pz)
 					if finalDoor, ok := h.srv.PlaceDoorBlock(h.session, dim, px, py, pz, state, doorClickX, doorClickZ); ok {
 						state = finalDoor
+						if nb1 := cache.UpdateNeighbors(px, py, pz); len(nb1.Changes) > 0 || len(nb1.LightChanged) > 0 || len(nb1.Drops) > 0 || len(nb1.EntityPushUps) > 0 {
+							h.srv.ApplyBlockUpdateResult(dim, nb1)
+						}
+						if nb2 := cache.UpdateNeighbors(px, py+1, pz); len(nb2.Changes) > 0 || len(nb2.LightChanged) > 0 || len(nb2.Drops) > 0 || len(nb2.EntityPushUps) > 0 {
+							h.srv.ApplyBlockUpdateResult(dim, nb2)
+						}
 						placed = true
 					} else {
 						h.sendUseItemOnRollback(cache, x, y, z, face)
@@ -644,10 +846,25 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 					h.sendUseItemOnRollback(cache, x, y, z, face)
 					return h.sendBlockChangedAck(seq)
 				} else if server.IsBedBlock(state) && h.srv != nil {
-					placed = h.srv.PlaceBedBlock(h.session, px, py, pz, state)
+					if h.srv.PlaceBedBlock(h.session, px, py, pz, state) {
+						state = cache.GetBlock(px, py, pz)
+						if nb1 := cache.UpdateNeighbors(px, py, pz); len(nb1.Changes) > 0 || len(nb1.LightChanged) > 0 || len(nb1.Drops) > 0 || len(nb1.EntityPushUps) > 0 {
+							h.srv.ApplyBlockUpdateResult(dim, nb1)
+						}
+						headDX, headDZ := server.HorizontalFacingOffset(world.BlockProperties(state)["facing"])
+						if headDX != 0 || headDZ != 0 {
+							if nb2 := cache.UpdateNeighbors(px+headDX, py, pz+headDZ); len(nb2.Changes) > 0 || len(nb2.LightChanged) > 0 || len(nb2.Drops) > 0 || len(nb2.EntityPushUps) > 0 {
+								h.srv.ApplyBlockUpdateResult(dim, nb2)
+							}
+						}
+						placed = true
+					}
 				} else if server.IsChestBlock(state) && h.srv != nil && h.session != nil {
 					if finalSt, ok := h.srv.PlaceChestAt(h.session, px, py, pz, state); ok {
 						state = finalSt
+						if nbRes := cache.UpdateNeighbors(px, py, pz); len(nbRes.Changes) > 0 || len(nbRes.LightChanged) > 0 || len(nbRes.Drops) > 0 || len(nbRes.EntityPushUps) > 0 {
+							h.srv.ApplyBlockUpdateResult(dim, nbRes)
+						}
 						placed = true
 					}
 				} else if server.IsDecoratedPotBlock(state) && h.srv != nil {
@@ -665,34 +882,122 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 						state = finalSt
 						placed = true
 					}
+				} else if world.IsPointedDripstoneBlock(state) {
+					preferredDir := "up"
+					switch face {
+					case 0:
+						preferredDir = "down"
+					case 1:
+						preferredDir = "up"
+					default:
+						if cursorY > 0.5 {
+							preferredDir = "down"
+						}
+					}
+					dsSneak := h.session != nil && h.session.IsSneaking()
+					if dsState, dsRes, dsOK := cache.PlacePointedDripstoneAt(px, py, pz, preferredDir, dsSneak); dsOK {
+						state = dsState
+						if h.srv != nil {
+							h.srv.ApplyBlockUpdateResultExcluding(dim, dsRes, world.BlockPos{X: px, Y: py, Z: pz}, 0)
+						} else {
+							h.broadcastBlockChanges(dim, cache, dsRes)
+						}
+						placed = true
+					}
+				} else if world.BlockName(state) == "minecraft:sea_pickle" {
+					if spState, spOK, spRes := cache.PlaceOrStackSeaPickleAt(px, py, pz); spOK {
+						state = spState
+						if h.srv != nil {
+							h.srv.ApplyBlockUpdateResultExcluding(dim, spRes, world.BlockPos{X: px, Y: py, Z: pz}, 0)
+						} else {
+							h.broadcastBlockChanges(dim, cache, spRes)
+						}
+						placed = true
+					}
+				} else if world.BlockName(state) == "minecraft:turtle_egg" && h.srv != nil {
+					if eggState, eggOK := h.srv.PlaceOrStackTurtleEggAt(dim, px, py, pz); eggOK {
+						state = eggState
+						placed = true
+					}
+				} else if world.IsPowderSnowBlock(state) {
+					if psOK, psRes := cache.PlacePowderSnowAt(px, py, pz); psOK {
+						state = cache.GetBlock(px, py, pz)
+						if h.srv != nil {
+							h.srv.ApplyBlockUpdateResultExcluding(dim, psRes, world.BlockPos{X: px, Y: py, Z: pz}, 0)
+						} else {
+							h.broadcastBlockChanges(dim, cache, psRes)
+						}
+						placed = true
+					}
+				} else if world.IsNoteBlock(state) && h.srv != nil {
+					if nbState, nbRes := h.srv.OnNoteBlockPlaced(dim, px, py, pz); nbState != 0 {
+						state = nbState
+						h.srv.ApplyBlockUpdateSideEffects(dim, nbRes, &world.BlockPos{X: px, Y: py, Z: pz}, 0)
+						placed = true
+					}
+				} else if world.IsCommandBlock(state) && h.srv != nil {
+					look3D := "north"
+					if h.session != nil {
+						snap := h.session.Snapshot()
+						look3D = server.LookDirection3D(snap.Yaw, snap.Pitch)
+					}
+					if cbState, _, cbOK := h.srv.PlaceCommandBlock(dim, px, py, pz, world.BlockName(state), look3D); cbOK {
+						state = cbState
+						placed = true
+					}
+				} else if world.IsJigsawBlock(state) && h.srv != nil {
+					look3D := "north"
+					if h.session != nil {
+						snap := h.session.Snapshot()
+						look3D = server.LookDirection3D(snap.Yaw, snap.Pitch)
+					}
+					if jgState, _, jgOK := h.srv.PlaceJigsawBlock(dim, px, py, pz, look3D, playerHorizFacing); jgOK {
+						state = jgState
+						placed = true
+					}
 				} else if world.IsScaffoldingBlock(state) {
 					if scPos, scState, scOK, scRes := cache.PlaceScaffoldingWithContext(x, y, z, server.BlockFaceDirectionName(face), scHorizDir, inside, scSneak); scOK {
 						px, py, pz = scPos.X, scPos.Y, scPos.Z
 						state = scState
-						h.broadcastBlockChanges(dim, cache, scRes)
+						if h.srv != nil {
+							h.srv.ApplyBlockUpdateResultExcluding(dim, scRes, world.BlockPos{X: px, Y: py, Z: pz}, 0)
+						} else {
+							h.broadcastBlockChanges(dim, cache, scRes)
+						}
 						placed = true
 					}
-				} else if world.IsFallingBlock(state) {
-					if valid, fallRes := cache.ApplyBlockWithUpdates(px, py, pz, state); valid {
-						state = cache.GetBlock(px, py, pz)
-						h.broadcastBlockChanges(dim, cache, fallRes)
-						placed = true
+				} else {
+					prevBeforePlace := cache.GetBlock(px, py, pz)
+					if valid, updRes := cache.ApplyBlockWithUpdates(px, py, pz, state); valid {
+						finalSt := cache.GetBlock(px, py, pz)
+						if finalSt == prevBeforePlace && state != prevBeforePlace && len(updRes.Drops) == 0 && !world.IsTNTBlock(state) {
+							// Block immediately failed survival at (px, py, pz) and reverted.
+							placed = false
+						} else {
+							state = finalSt
+							if h.srv != nil {
+								h.srv.ApplyBlockUpdateResultExcluding(dim, updRes, world.BlockPos{X: px, Y: py, Z: pz}, 0)
+							} else {
+								h.broadcastBlockChanges(dim, cache, updRes)
+							}
+							placed = true
+						}
 					}
-				} else if valid, lightChunks := cache.SetBlockWithLight(px, py, pz, state); valid {
-					h.broadcastBlockUpdate(px, py, pz, state, lightChunks)
-					placed = true
 				}
 				if !placed {
 					h.sendUseItemOnRollback(cache, x, y, z, face)
 				}
 				if placed {
 					blockName := world.BlockName(state)
-					if world.IsWaterlogged(state) || blockName == "minecraft:soul_sand" || blockName == "minecraft:magma_block" ||
-						world.IsStairsBlock(state) || world.IsFenceBlock(state) || world.IsPaneOrBarsBlock(state) ||
-						world.IsWallBlock(state) || world.IsFenceGateBlock(state) {
-						if nbRes := cache.UpdateNeighbors(px, py, pz); len(nbRes.Changes) > 0 || len(nbRes.LightChanged) > 0 {
-							h.broadcastBlockChanges(dim, cache, nbRes)
+					if server.IsRailBlockState(state) && h.srv != nil {
+						h.srv.UpdateAdjacentRails(dim, px, py, pz)
+					}
+					if world.IsBeehiveOrBeeNestBlock(state) && h.srv != nil {
+						var hiveMeta string
+						if h.session != nil && placeInvSlot >= 0 {
+							hiveMeta = server.GetSlotItemMeta(h.session, placeInvSlot).CustomName
 						}
+						h.srv.OnBeehivePlaced(dim, px, py, pz, hiveMeta)
 					}
 					if h.srv != nil {
 						h.srv.OnSculkBlockPlaced(dim, px, py, pz, state)

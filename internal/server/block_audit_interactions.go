@@ -37,6 +37,9 @@ func (s *Server) UseShovelOnBlock(
 		dim = world.NormalizeDimension(session.Dimension())
 	}
 	s.broadcastDimensionBlockChanges(dim, cache, res.Changes, res.LightChanged)
+	if len(res.EntityPushUps) > 0 {
+		s.ApplyEntityPushUps(dim, res.EntityPushUps)
+	}
 	if session != nil && slot >= 0 && slot < world.PlayerInventorySlots && session.Snapshot().GameMode != GameModeCreative {
 		s.DamagePlayerItemWithRand(session, slot, 1, rng)
 	}
@@ -72,6 +75,9 @@ func (s *Server) UseAxeOnBlock(
 		dim = world.NormalizeDimension(session.Dimension())
 	}
 	s.broadcastDimensionBlockChanges(dim, cache, res.Changes, res.LightChanged)
+	if len(res.EntityPushUps) > 0 {
+		s.ApplyEntityPushUps(dim, res.EntityPushUps)
+	}
 	if session != nil && slot >= 0 && slot < world.PlayerInventorySlots && session.Snapshot().GameMode != GameModeCreative {
 		s.DamagePlayerItemWithRand(session, slot, 1, rng)
 	}
@@ -99,6 +105,11 @@ func (s *Server) InteractBlockWithToolOrItem(
 		return false, "", res
 	}
 	itemID := held.ResolvedID()
+	if canonicalResourceName(itemID) == "minecraft:potion" {
+		if pot := GetSlotPotionType(session, slot); pot != "" && canonicalResourceName(pot) != PotionWater {
+			return false, "", res
+		}
+	}
 	var replacementItem string
 	var drops []world.ItemStack
 	handled, action, replacementItem, drops, res = cache.InteractBlockWithItemAt(x, y, z, clickedFace, itemID, rng)
@@ -111,6 +122,9 @@ func (s *Server) InteractBlockWithToolOrItem(
 		dim = world.NormalizeDimension(session.Dimension())
 	}
 	s.broadcastDimensionBlockChanges(dim, cache, res.Changes, res.LightChanged)
+	if len(res.EntityPushUps) > 0 {
+		s.ApplyEntityPushUps(dim, res.EntityPushUps)
+	}
 
 	if len(drops) > 0 && s.DoTileDrops() {
 		for _, drop := range drops {
@@ -127,6 +141,9 @@ func (s *Server) InteractBlockWithToolOrItem(
 		} else if replacementItem != "" {
 			if held.Count <= 1 {
 				session.SetInventorySlot(slot, world.NewNamedItemStack(replacementItem, 1))
+				if canonicalResourceName(itemID) == "minecraft:potion" {
+					SetSlotPotionType(session, slot, "")
+				}
 				s.syncPlayerInventorySlot(session, slot)
 			} else {
 				held.Count--

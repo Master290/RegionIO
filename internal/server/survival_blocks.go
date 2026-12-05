@@ -4,6 +4,7 @@ package server
 
 import (
 	"math"
+	"strconv"
 	"strings"
 
 	"regionio/internal/protocol"
@@ -95,6 +96,7 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 			s.broadcastDimensionBlockChanges(dim, cache, twRes.Changes, twRes.LightChanged)
 		}
 		s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+		s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
 		s.OnSculkBlockBroken(dim, x, y, z, prevState)
 		s.EmitPlayerBlockVibration(session, GameEventBlockDestroy, dim, x, y, z, "minecraft:tripwire")
 		if survivalLike {
@@ -111,6 +113,7 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 		shatter := survivalLike && ShouldToolShatterDecoratedPot(heldStack, toolMeta)
 		s.BreakDecoratedPotAt(dim, x, y, z, shatter, survivalLike)
 		s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+		s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
 		s.OnSculkBlockBroken(dim, x, y, z, prevState)
 		s.EmitPlayerBlockVibration(session, GameEventBlockDestroy, dim, x, y, z, "minecraft:decorated_pot")
 		if survivalLike {
@@ -126,6 +129,7 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 	if world.IsFireBlock(prevState) {
 		s.ExtinguishFireAt(dim, x, y, z)
 		s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+		s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
 		s.OnSculkBlockBroken(dim, x, y, z, prevState)
 		s.EmitPlayerBlockVibration(session, GameEventBlockDestroy, dim, x, y, z, world.BlockName(prevState))
 		return true, 0
@@ -134,11 +138,35 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 	if world.IsIceBlock(prevState) {
 		s.BreakIceBlock(dim, x, y, z, heldStack, toolMeta, mode == GameModeCreative)
 		s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+		s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
 		s.OnSculkBlockBroken(dim, x, y, z, prevState)
 		s.EmitPlayerBlockVibration(session, GameEventBlockDestroy, dim, x, y, z, world.BlockName(prevState))
 		if survivalLike {
 			s.RecordBlockBreakExhaustion(session)
 			s.RecordBlockMined(session, world.BlockName(prevState))
+			if session != nil && heldSlot >= 0 && !heldStack.IsEmpty() {
+				s.RecordItemUsed(session, heldStack.ResolvedID(), 1)
+				if wear := toolWearForBlockBreak(heldStack, prevState); wear > 0 {
+					if s.DamagePlayerItem(session, heldSlot, wear) {
+						s.RecordItemBroken(session, heldStack.ResolvedID())
+					}
+				}
+			}
+		}
+		return true, 0
+	}
+
+	if world.IsSpawnerBlock(prevState) {
+		if _, ok := s.BreakSpawnerBlock(dim, x, y, z, !survivalLike || HasSilkTouch(toolMeta), nextServerDurabilityRand()); !ok {
+			return false, 0
+		}
+		s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+		s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
+		s.OnSculkBlockBroken(dim, x, y, z, prevState)
+		s.EmitPlayerBlockVibration(session, GameEventBlockDestroy, dim, x, y, z, "minecraft:spawner")
+		if survivalLike {
+			s.RecordBlockBreakExhaustion(session)
+			s.RecordBlockMined(session, "minecraft:spawner")
 			if session != nil && heldSlot >= 0 && !heldStack.IsEmpty() {
 				s.RecordItemUsed(session, heldStack.ResolvedID(), 1)
 				if wear := toolWearForBlockBreak(heldStack, prevState); wear > 0 {
@@ -163,15 +191,16 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 	if !broken {
 		return false, 0
 	}
-	s.InvalidatePortalPOIs(dim, upd.Changes)
 	if world.IsEndGatewayState(prevState) {
 		s.RemoveEndGatewayAt(dim, x, y, z)
 	}
-	s.broadcastDimensionBlockChanges(dim, cache, upd.Changes, upd.LightChanged)
+	primaryPos := world.BlockPos{X: x, Y: y, Z: z}
+	s.applyBlockUpdateResult(dim, upd, &primaryPos, prevState, true)
 	if world.IsTNTBlock(prevState) {
 		usedShears := canonicalResourceName(heldStack.ResolvedID()) == "minecraft:shears"
 		if mode != GameModeCreative && s.HandleTNTBlockBreak(dim, x, y, z, prevState, usedShears) {
 			s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+			s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
 			s.OnSculkBlockBroken(dim, x, y, z, prevState)
 			s.EmitPlayerBlockVibration(session, GameEventBlockDestroy, dim, x, y, z, "minecraft:tnt")
 			if survivalLike {
@@ -182,6 +211,29 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 		}
 	}
 	s.CheckHangingEntitiesAroundBlock(dim, x, y, z)
+	s.OnBlockBrokenNearShulker(dim, x, y, z, nextServerDurabilityRand())
+	if IsFenceBlockForLeash(world.BlockName(prevState)) {
+		s.OnFenceBlockBrokenForLeash(dim, x, y, z)
+	}
+	isBeehive := IsBeehiveOrNestBlockState(prevState)
+	var beehiveDrops []world.ItemStack
+	var beehiveDropMeta string
+	if isBeehive {
+		if survivalLike {
+			beehiveDrops, beehiveDropMeta = s.OnBeehiveBroken(session, dim, x, y, z, prevState, toolMeta, nextServerDurabilityRand())
+		} else {
+			_, _ = s.OnBeehiveBroken(nil, dim, x, y, z, prevState, ItemMeta{Enchantments: map[string]int{"minecraft:silk_touch": 1}}, nil)
+		}
+	}
+	isCreakingHeart := world.BlockName(prevState) == CreakingHeartBlockID
+	var creakingDrops []world.ItemStack
+	if isCreakingHeart {
+		if survivalLike {
+			_, creakingDrops, _ = s.OnCreakingHeartBroken(dim, x, y, z, session, HasSilkTouch(toolMeta), EnchantmentFortuneLevel(toolMeta), nextServerDurabilityRand())
+		} else {
+			_, _, _ = s.OnCreakingHeartBroken(dim, x, y, z, session, true, 0, nil)
+		}
+	}
 	if y+1 < world.MinY+world.WorldHeight && IsCampfireBlock(cache.GetBlock(x, y+1, z)) {
 		s.UpdateCampfireSignalFire(dim, x, y+1, z)
 	}
@@ -291,6 +343,38 @@ func (s *Server) BreakBlock(session *PlayerSession, x, y, z int, status int32) (
 		}
 		if !s.DoTileDrops() {
 			return true, 0
+		}
+		if isBeehive {
+			var firstDropID int32
+			for _, d := range beehiveDrops {
+				if d.IsEmpty() {
+					continue
+				}
+				dropID, _ := s.SpawnItemEntityInDimension(dim, float64(x)+0.5, float64(y)+0.25, float64(z)+0.5, d)
+				if dropID > 0 && beehiveDropMeta != "" {
+					ft := s.fishingTracker()
+					ft.mu.Lock()
+					ft.droppedMeta[dropID] = ItemMeta{CustomName: beehiveDropMeta}
+					ft.mu.Unlock()
+				}
+				if firstDropID == 0 {
+					firstDropID = dropID
+				}
+			}
+			return true, firstDropID
+		}
+		if isCreakingHeart {
+			var firstDropID int32
+			for _, d := range creakingDrops {
+				if d.IsEmpty() {
+					continue
+				}
+				dropID, _ := s.SpawnItemEntityInDimension(dim, float64(x)+0.5, float64(y)+0.25, float64(z)+0.5, d)
+				if firstDropID == 0 {
+					firstDropID = dropID
+				}
+			}
+			return true, firstDropID
 		}
 		if isShulkerBox {
 			shDrop := world.NewNamedItemStack(world.BlockName(prevState), 1)
@@ -415,6 +499,231 @@ func isFarmingCropBlockName(blockName string) bool {
 	}
 }
 
+// ApplyBlockUpdateResult invalidates affected portal POIs, applies entity
+// push-ups, broadcasts block and light changes, processes falling landings,
+// spawns all item drops from res.Drops, and drops items for any cascaded
+// support-broken blocks recorded in res.Changes.
+func (s *Server) ApplyBlockUpdateResult(dim string, res world.BlockUpdateResult) {
+	s.applyBlockUpdateResult(dim, res, nil, 0, true)
+}
+
+// ApplyBlockUpdateResultExcluding behaves like ApplyBlockUpdateResult while
+// skipping cascaded-change drop generation for excludePos (the primary block
+// directly broken or placed by the caller).
+func (s *Server) ApplyBlockUpdateResultExcluding(dim string, res world.BlockUpdateResult, excludePos world.BlockPos, excludeOldState uint16) {
+	s.applyBlockUpdateResult(dim, res, &excludePos, excludeOldState, true)
+}
+
+// ApplyBlockUpdateSideEffects applies non-broadcast side effects (entity
+// push-ups, falling landings, res.Drops, and cascaded support-break drops)
+// for callers that have already broadcast res.Changes and res.LightChanged.
+func (s *Server) ApplyBlockUpdateSideEffects(dim string, res world.BlockUpdateResult, excludePos *world.BlockPos, excludeOldState uint16) {
+	s.applyBlockUpdateResult(dim, res, excludePos, excludeOldState, false)
+}
+
+func (s *Server) applyBlockUpdateResult(
+	dim string,
+	res world.BlockUpdateResult,
+	excludePos *world.BlockPos,
+	excludeOldState uint16,
+	broadcast bool,
+) {
+	if s == nil {
+		return
+	}
+	normDim := world.NormalizeDimension(dim)
+	cache := s.DimensionChunks(normDim)
+	if len(res.Changes) > 0 {
+		s.InvalidatePortalPOIs(normDim, res.Changes)
+	}
+	if len(res.EntityPushUps) > 0 {
+		s.ApplyEntityPushUps(normDim, res.EntityPushUps)
+	}
+	if broadcast && (len(res.Changes) > 0 || len(res.LightChanged) > 0) {
+		s.broadcastDimensionBlockChanges(normDim, cache, res.Changes, res.LightChanged)
+	}
+
+	var suppressedDrops map[int]bool
+	if len(res.Landings) > 0 {
+		suppressedDrops = s.ProcessFallingBlockLandingsWithDrops(normDim, res.Landings, res.Drops, nil)
+	}
+
+	tileDrops := s.DoTileDrops()
+	var droppedAt map[world.BlockPos]struct{}
+	if len(res.Drops) > 0 {
+		droppedAt = make(map[world.BlockPos]struct{}, len(res.Drops))
+		for i, d := range res.Drops {
+			if suppressedDrops[i] || d.Stack.IsEmpty() {
+				continue
+			}
+			droppedAt[d.Pos] = struct{}{}
+			isEntityDrop := false
+			for _, l := range res.Landings {
+				if l.DroppedItemIndex == i {
+					isEntityDrop = true
+					break
+				}
+			}
+			if !isEntityDrop && !tileDrops {
+				continue
+			}
+			_, _ = s.SpawnItemEntityInDimension(normDim, float64(d.Pos.X)+0.5, float64(d.Pos.Y)+0.5, float64(d.Pos.Z)+0.5, d.Stack)
+		}
+	}
+
+	if !tileDrops || len(res.Changes) == 0 {
+		return
+	}
+	var cascadedPos map[world.BlockPos]struct{}
+	for _, ch := range res.Changes {
+		if excludePos != nil && ch.Pos == *excludePos {
+			continue
+		}
+		if droppedAt != nil {
+			if _, ok := droppedAt[ch.Pos]; ok {
+				continue
+			}
+		}
+		if cascadedPos != nil {
+			if _, ok := cascadedPos[ch.Pos]; ok {
+				continue
+			}
+		}
+		if !isCascadedDestructionTarget(ch.NewState) || isNonDroppingCascadeSource(ch.OldState) {
+			continue
+		}
+		if cache != nil && !isCascadedDestructionTarget(cache.GetBlock(ch.Pos.X, ch.Pos.Y, ch.Pos.Z)) {
+			continue
+		}
+		if excludePos != nil && isMultiBlockPartnerChange(*excludePos, excludeOldState, ch.Pos, ch.OldState) {
+			continue
+		}
+		if cascadedPos == nil {
+			cascadedPos = make(map[world.BlockPos]struct{}, 4)
+		}
+		cascadedPos[ch.Pos] = struct{}{}
+		for _, drop := range cascadedSupportBreakDrops(ch.OldState) {
+			if !drop.IsEmpty() && drop.Count > 0 {
+				_, _ = s.SpawnItemEntityInDimension(normDim, float64(ch.Pos.X)+0.5, float64(ch.Pos.Y)+0.5, float64(ch.Pos.Z)+0.5, drop)
+			}
+		}
+	}
+}
+
+func isCascadedDestructionTarget(state uint16) bool {
+	return state == world.StateAir || state == world.StateWater
+}
+
+func isNonDroppingCascadeSource(state uint16) bool {
+	if state == world.StateAir || state == world.StateWater || state == world.StateLava {
+		return true
+	}
+	name := world.BlockName(state)
+	switch name {
+	case "", "minecraft:air", "minecraft:cave_air", "minecraft:void_air",
+		"minecraft:water", "minecraft:lava", "minecraft:bubble_column",
+		"minecraft:fire", "minecraft:soul_fire", "minecraft:nether_portal",
+		"minecraft:end_portal", "minecraft:end_gateway",
+		"minecraft:piston_head", "minecraft:moving_piston",
+		"minecraft:water_cauldron", "minecraft:lava_cauldron", "minecraft:powder_snow_cauldron":
+		return true
+	}
+	return false
+}
+
+func isMultiBlockPartnerChange(primaryPos world.BlockPos, primaryOldState uint16, chPos world.BlockPos, chOldState uint16) bool {
+	if primaryOldState == 0 || chOldState == 0 {
+		return false
+	}
+	pName := world.BlockName(primaryOldState)
+	cName := world.BlockName(chOldState)
+	if (pName == "minecraft:piston" || pName == "minecraft:sticky_piston") && (cName == "minecraft:piston_head" || cName == "minecraft:moving_piston") {
+		return true
+	}
+	if (pName == "minecraft:piston_head" || pName == "minecraft:moving_piston") && (cName == "minecraft:piston" || cName == "minecraft:sticky_piston") {
+		return true
+	}
+	if pName != cName {
+		return false
+	}
+	dx := chPos.X - primaryPos.X
+	dy := chPos.Y - primaryPos.Y
+	dz := chPos.Z - primaryPos.Z
+	if dx < 0 {
+		dx = -dx
+	}
+	if dy < 0 {
+		dy = -dy
+	}
+	if dz < 0 {
+		dz = -dz
+	}
+	if dx+dy+dz != 1 {
+		return false
+	}
+	if IsDoorBlockState(primaryOldState) || IsBedBlock(primaryOldState) {
+		return true
+	}
+	pHalf := world.BlockProperties(primaryOldState)["half"]
+	cHalf := world.BlockProperties(chOldState)["half"]
+	return (pHalf == "lower" && cHalf == "upper") || (pHalf == "upper" && cHalf == "lower")
+}
+
+func cascadedSupportBreakDrops(oldState uint16) []world.ItemStack {
+	name := world.BlockName(oldState)
+	if name == "" {
+		return nil
+	}
+	if name == "minecraft:redstone_wire" {
+		if st := world.NewNamedItemStack("minecraft:redstone", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	}
+	if standingTorch, ok := standingTorchForWallTorch(name); ok {
+		if st := world.NewNamedItemStack(standingTorch, 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	}
+	if strings.HasSuffix(name, "_wall_sign") {
+		if st := world.NewNamedItemStack(strings.TrimSuffix(name, "_wall_sign")+"_sign", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	}
+	if strings.HasSuffix(name, "_wall_hanging_sign") {
+		if st := world.NewNamedItemStack(strings.TrimSuffix(name, "_wall_hanging_sign")+"_hanging_sign", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	}
+	if strings.HasSuffix(name, "_wall_banner") {
+		if st := world.NewNamedItemStack(strings.TrimSuffix(name, "_wall_banner")+"_banner", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	}
+	switch name {
+	case "minecraft:bamboo_sapling":
+		if st := world.NewNamedItemStack("minecraft:bamboo", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	case "minecraft:tripwire":
+		if st := world.NewNamedItemStack("minecraft:string", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	case "minecraft:kelp_plant":
+		if st := world.NewNamedItemStack("minecraft:kelp", 1); !st.IsEmpty() {
+			return []world.ItemStack{st}
+		}
+		return nil
+	}
+	return world.EvaluateBlockDrops(oldState, "", false, 0, nextServerDurabilityRand())
+}
+
 func (s *Server) broadcastBlockAndLightUpdate(x, y, z int, state uint16, lightChunks []world.ChunkPos) {
 	s.broadcastDimensionBlockChanges(world.DimensionOverworld, s.chunks, []world.BlockChange{{Pos: world.BlockPos{X: x, Y: y, Z: z}, NewState: state}}, lightChunks)
 }
@@ -523,9 +832,22 @@ func BlockFaceDirectionName(face int32) string {
 	}
 }
 
+// LookDirection3D returns the player's primary 3D look direction ("north",
+// "south", "west", "east", "up", "down") from yaw and pitch.
+func LookDirection3D(yaw, pitch float32) string {
+	return oppositeDropperDirection(DispenserPlacementFacing(yaw, pitch))
+}
+
 // ResolvePlacedBlockState resolves orientation/facing properties for directional
 // blocks placed by a player.
 func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint16, clickedFace int32) uint16 {
+	return s.ResolvePlacedBlockStateWithCursor(session, baseState, clickedFace, 0)
+}
+
+// ResolvePlacedBlockStateWithCursor resolves orientation, axis, face, half,
+// facing, and rotation properties for directional blocks placed by a player,
+// taking the hit-face cursorY (0..1) into account for trapdoor top/bottom placement.
+func (s *Server) ResolvePlacedBlockStateWithCursor(session *PlayerSession, baseState uint16, clickedFace int32, cursorY float32) uint16 {
 	if IsDispenserOrDropperBlock(baseState) {
 		return s.ResolveDispenserOrDropperPlacementState(session, baseState)
 	}
@@ -539,6 +861,8 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 	oppHorizFacing := DispenserPlacementFacing(yaw, 0)
 	horizLookDir := oppositeDropperDirection(oppHorizFacing)
 	faceName := BlockFaceDirectionName(clickedFace)
+	blockName := world.BlockName(baseState)
+	props := world.BlockProperties(baseState)
 
 	if IsCrafterBlock(baseState) {
 		orient := CrafterOrientationForPlacement(lookDir, horizLookDir)
@@ -573,7 +897,7 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 	}
 	if IsAnvilBlock(baseState) {
 		anvilFacing := clockwiseHorizontalDirection(horizLookDir)
-		if st := AnvilBlockState(world.BlockName(baseState), anvilFacing); st != 0 {
+		if st := AnvilBlockState(blockName, anvilFacing); st != 0 {
 			return st
 		}
 		return baseState
@@ -594,7 +918,119 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 		}
 		return baseState
 	}
-	switch world.BlockName(baseState) {
+
+	// Rotated pillar / axis blocks: logs, woods, stripped logs/woods, stems,
+	// hyphae, bamboo_block, stripped_bamboo_block, quartz_pillar, purpur_pillar,
+	// deepslate, basalt, polished_basalt, bone_block, hay_block, froglights,
+	// chains (iron_chain / copper chains), muddy_mangrove_roots, creaking_heart.
+	if _, hasAxis := props["axis"]; hasAxis && blockName != "minecraft:nether_portal" {
+		axis := "y"
+		switch faceName {
+		case "east", "west":
+			axis = "x"
+		case "north", "south":
+			axis = "z"
+		}
+		if st, ok := world.WithBlockProperty(baseState, "axis", axis); ok {
+			return st
+		}
+	}
+
+	// Trapdoors (all wooden, iron, and copper variants): facing, half=top/bottom, open=false.
+	if strings.HasSuffix(blockName, "_trapdoor") {
+		tdFacing := oppHorizFacing
+		tdHalf := "bottom"
+		switch faceName {
+		case "north", "south", "west", "east":
+			tdFacing = faceName
+			if cursorY > 0.5 {
+				tdHalf = "top"
+			}
+		case "down":
+			tdHalf = "top"
+		case "up":
+			tdHalf = "bottom"
+		}
+		if st, ok := world.BlockStateIDByProperties(blockName, map[string]string{
+			"facing":      tdFacing,
+			"half":        tdHalf,
+			"open":        "false",
+			"powered":     "false",
+			"waterlogged": "false",
+		}); ok {
+			return st
+		}
+	}
+
+	// Levers and buttons: face=floor/wall/ceiling, facing, powered=false.
+	if blockName == "minecraft:lever" || strings.HasSuffix(blockName, "_button") {
+		attachFace := "wall"
+		btnFacing := faceName
+		switch faceName {
+		case "up":
+			attachFace = "floor"
+			btnFacing = horizLookDir
+		case "down":
+			attachFace = "ceiling"
+			btnFacing = horizLookDir
+		}
+		if st, ok := world.BlockStateIDByProperties(blockName, map[string]string{
+			"face":    attachFace,
+			"facing":  btnFacing,
+			"powered": "false",
+		}); ok {
+			return st
+		}
+	}
+
+	// Standing vs wall signs (and hanging signs): rotation vs facing.
+	if IsSignBlock(baseState) {
+		rot := int(math.Floor(float64((yaw+180.0)*16.0/360.0)+0.5)) & 15
+		if IsHangingSignBlock(baseState) {
+			if faceName == "north" || faceName == "south" || faceName == "west" || faceName == "east" {
+				wallName := blockName
+				if !strings.HasSuffix(wallName, "_wall_hanging_sign") {
+					wallName = strings.TrimSuffix(wallName, "_hanging_sign") + "_wall_hanging_sign"
+				}
+				if st, ok := world.BlockStateIDByProperties(wallName, map[string]string{
+					"facing":      clockwiseHorizontalDirection(faceName),
+					"waterlogged": "false",
+				}); ok {
+					return st
+				}
+			}
+			standName := strings.Replace(blockName, "_wall_hanging_sign", "_hanging_sign", 1)
+			if st, ok := world.BlockStateIDByProperties(standName, map[string]string{
+				"attached":    "false",
+				"rotation":    strconv.Itoa(rot),
+				"waterlogged": "false",
+			}); ok {
+				return st
+			}
+		} else {
+			if faceName == "north" || faceName == "south" || faceName == "west" || faceName == "east" {
+				wallName := blockName
+				if !strings.HasSuffix(wallName, "_wall_sign") {
+					wallName = strings.TrimSuffix(wallName, "_sign") + "_wall_sign"
+				}
+				if st, ok := world.BlockStateIDByProperties(wallName, map[string]string{
+					"facing":      faceName,
+					"waterlogged": "false",
+				}); ok {
+					return st
+				}
+			}
+			standName := strings.Replace(blockName, "_wall_sign", "_sign", 1)
+			if st, ok := world.BlockStateIDByProperties(standName, map[string]string{
+				"rotation":    strconv.Itoa(rot),
+				"waterlogged": "false",
+			}); ok {
+				return st
+			}
+		}
+	}
+
+	switch blockName {
 	case "minecraft:observer":
 		if st, ok := world.WithBlockProperty(baseState, "facing", world.ObserverFacingForPlacement(lookDir)); ok {
 			return st
@@ -604,12 +1040,25 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 			return st
 		}
 	case "minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest",
-		"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker":
+		"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker",
+		"minecraft:repeater", "minecraft:comparator",
+		"minecraft:carved_pumpkin", "minecraft:jack_o_lantern",
+		"minecraft:loom", "minecraft:stonecutter", "minecraft:lectern",
+		"minecraft:beehive", "minecraft:bee_nest":
 		if st, ok := world.WithBlockProperty(baseState, "facing", oppHorizFacing); ok {
 			return st
 		}
-	case "minecraft:lightning_rod":
+	case "minecraft:end_rod", "minecraft:lightning_rod":
 		if st, ok := world.WithBlockProperty(baseState, "facing", faceName); ok {
+			return st
+		}
+	case "minecraft:ladder":
+		ladderFacing := oppHorizFacing
+		switch faceName {
+		case "north", "south", "west", "east":
+			ladderFacing = faceName
+		}
+		if st, ok := world.WithBlockProperty(baseState, "facing", ladderFacing); ok {
 			return st
 		}
 	case "minecraft:tripwire_hook":
@@ -635,7 +1084,17 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 			return st
 		}
 	default:
-		if IsShulkerBoxItemOrBlock(world.BlockName(baseState)) {
+		if strings.HasSuffix(blockName, "_glazed_terracotta") {
+			if st, ok := world.WithBlockProperty(baseState, "facing", oppHorizFacing); ok {
+				return st
+			}
+		}
+		if world.IsAmethystBudOrClusterBlock(baseState) || strings.HasSuffix(blockName, "_lightning_rod") {
+			if st, ok := world.WithBlockProperty(baseState, "facing", faceName); ok {
+				return st
+			}
+		}
+		if IsShulkerBoxItemOrBlock(blockName) {
 			if st, ok := world.WithBlockProperty(baseState, "facing", faceName); ok {
 				return st
 			}
@@ -650,7 +1109,7 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 			if faceName == "down" {
 				half = "top"
 			}
-			if st, ok := world.BlockStateIDByProperties(world.BlockName(baseState), map[string]string{
+			if st, ok := world.BlockStateIDByProperties(blockName, map[string]string{
 				"facing":      horizLookDir,
 				"half":        half,
 				"shape":       "straight",
@@ -673,6 +1132,197 @@ func (s *Server) ResolvePlacedBlockState(session *PlayerSession, baseState uint1
 		}
 	}
 	return baseState
+}
+
+// UpdateAdjacentRails re-evaluates rail shape/curves/slopes for neighboring
+// rails around (x, y, z) in dim after a rail placement, applying and
+// broadcasting any shape transitions.
+func (s *Server) UpdateAdjacentRails(dim string, x, y, z int) {
+	if s == nil {
+		return
+	}
+	normDim := world.NormalizeDimension(dim)
+	cache := s.DimensionChunks(normDim)
+	if cache == nil {
+		return
+	}
+	horizOffsets := [4][2]int{{0, -1}, {0, 1}, {-1, 0}, {1, 0}}
+	for _, off := range horizOffsets {
+		for dy := -1; dy <= 1; dy++ {
+			nx, ny, nz := x+off[0], y+dy, z+off[1]
+			if ny < world.MinY || ny >= world.MinY+world.WorldHeight {
+				continue
+			}
+			cur := cache.GetBlock(nx, ny, nz)
+			if !IsRailBlockState(cur) {
+				continue
+			}
+			fallbackFacing := "south"
+			if sh := world.BlockProperties(cur)["shape"]; sh == "east_west" || sh == "ascending_east" || sh == "ascending_west" {
+				fallbackFacing = "east"
+			}
+			next := ResolveRailPlacementAt(cache, nx, ny, nz, cur, fallbackFacing)
+			if next != cur {
+				if ok, res := cache.ApplyBlockWithUpdates(nx, ny, nz, next); ok {
+					s.ApplyBlockUpdateResultExcluding(normDim, res, world.BlockPos{X: nx, Y: ny, Z: nz}, 0)
+				}
+			}
+		}
+	}
+}
+
+// CanPlaceAndResolveDoorHinge validates floor support and replaceability for a
+// two-block door at (x, y, z)/(x, y+1, z) and computes its vanilla facing and
+// hinge side (matching PlaceDoorBlock) for use with cache.PlaceCopperDoorAt.
+func (s *Server) CanPlaceAndResolveDoorHinge(
+	session *PlayerSession,
+	dim string,
+	x, y, z int,
+	doorBaseState uint16,
+	clickLocalX, clickLocalZ float64,
+) (facing, hinge string, ok bool) {
+	if s == nil || !IsDoorBlockState(doorBaseState) {
+		return "", "", false
+	}
+	if y < world.MinY || y+1 >= world.MinY+world.WorldHeight {
+		return "", "", false
+	}
+	normDim := world.NormalizeDimension(dim)
+	cache := s.DimensionChunks(normDim)
+	if cache == nil {
+		return "", "", false
+	}
+	if y-1 < world.MinY || !hasSturdyTopFace(cache.GetBlock(x, y-1, z)) {
+		return "", "", false
+	}
+	prevLower := cache.GetBlock(x, y, z)
+	prevUpper := cache.GetBlock(x, y+1, z)
+	if !CanReplaceBlockForPlacement(prevLower, doorBaseState, 1, 0, false) ||
+		!CanReplaceBlockForPlacement(prevUpper, doorBaseState, 1, 0, false) {
+		return "", "", false
+	}
+	facing = "north"
+	if session != nil {
+		facing = HorizontalFacingFromYaw(session.Snapshot().Yaw)
+	}
+	ccwDir, cwDir := horizontalFacingCCWAndCW(facing)
+	ccwDX, ccwDZ := HorizontalFacingOffset(ccwDir)
+	cwDX, cwDZ := HorizontalFacingOffset(cwDir)
+
+	ccwLower := cache.GetBlock(x+ccwDX, y, z+ccwDZ)
+	ccwUpper := cache.GetBlock(x+ccwDX, y+1, z+ccwDZ)
+	cwLower := cache.GetBlock(x+cwDX, y, z+cwDZ)
+	cwUpper := cache.GetBlock(x+cwDX, y+1, z+cwDZ)
+
+	score := 0
+	if isFullCollisionBlock(ccwLower) {
+		score--
+	}
+	if isFullCollisionBlock(ccwUpper) {
+		score--
+	}
+	if isFullCollisionBlock(cwLower) {
+		score++
+	}
+	if isFullCollisionBlock(cwUpper) {
+		score++
+	}
+
+	ccwIsDoor := IsDoorBlockState(ccwLower) && world.BlockProperties(ccwLower)["half"] == "lower"
+	cwIsDoor := IsDoorBlockState(cwLower) && world.BlockProperties(cwLower)["half"] == "lower"
+
+	hinge = "left"
+	if (ccwIsDoor && !cwIsDoor) || score > 0 {
+		hinge = "right"
+	} else if (cwIsDoor && !ccwIsDoor) || score < 0 {
+		hinge = "left"
+	} else {
+		stepX, stepZ := HorizontalFacingOffset(facing)
+		if (stepX < 0 && clickLocalZ < 0.5) || (stepX > 0 && clickLocalZ > 0.5) ||
+			(stepZ < 0 && clickLocalX > 0.5) || (stepZ > 0 && clickLocalX < 0.5) {
+			hinge = "right"
+		}
+	}
+	return facing, hinge, true
+}
+
+// UsePowderSnowBucketOnBlock handles collecting powder_snow with an empty
+// bucket (`minecraft:bucket` -> `minecraft:powder_snow_bucket`) and placing
+// powder_snow from `minecraft:powder_snow_bucket` (`-> minecraft:bucket`).
+func (s *Server) UsePowderSnowBucketOnBlock(
+	session *PlayerSession,
+	hand int32,
+	x, y, z int,
+	face int32,
+) (res world.BlockUpdateResult, handled bool) {
+	if s == nil || session == nil || session.IsDead() {
+		return res, false
+	}
+	snap := session.Snapshot()
+	if snap.GameMode == GameModeSpectator {
+		return res, false
+	}
+	invSlot, heldStack := session.handSlotAndStack(hand)
+	if heldStack.IsEmpty() {
+		return res, false
+	}
+	itemID := canonicalItemName(heldStack.ResolvedID())
+	if itemID != "minecraft:bucket" && itemID != "minecraft:powder_snow_bucket" {
+		return res, false
+	}
+	dim := world.NormalizeDimension(snap.Dimension)
+	cache := s.DimensionChunks(dim)
+	if cache == nil {
+		return res, false
+	}
+	if snap.GameMode == GameModeAdventure {
+		if invSlot < 0 || !CanPlaceOnBlockInAdventure(GetSlotItemMeta(session, invSlot), cache.GetBlock(x, y, z)) {
+			return res, false
+		}
+	}
+
+	if itemID == "minecraft:bucket" {
+		tx, ty, tz := x, y, z
+		bucketItem, ok, pickupRes := cache.PickupPowderSnowAt(tx, ty, tz)
+		if !ok && face >= 0 && int(face) < len(bucketFaceOffsets) {
+			off := bucketFaceOffsets[face]
+			tx, ty, tz = x+off[0], y+off[1], z+off[2]
+			bucketItem, ok, pickupRes = cache.PickupPowderSnowAt(tx, ty, tz)
+		}
+		if !ok {
+			return res, false
+		}
+		s.ApplyBlockUpdateResultExcluding(dim, pickupRes, world.BlockPos{X: tx, Y: ty, Z: tz}, world.StatePowderSnow)
+		s.giveOrReplaceFilledBucket(session, invSlot, heldStack, bucketItem)
+		s.BroadcastDimensionChunk(dim, int32(tx>>4), int32(tz>>4), PlaySoundPacketID,
+			EncodeSoundPacket("minecraft:item.bucket.fill_powder_snow", SoundSourceBlocks, float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, 1.0, 1.0, 0))
+		s.EmitPlayerBlockVibration(session, GameEventFluidPickup, dim, tx, ty, tz, bucketItem)
+		return pickupRes, true
+	}
+
+	tx, ty, tz := x, y, z
+	if !world.IsReplaceableBlock(cache.GetBlock(x, y, z)) && face >= 0 && int(face) < len(bucketFaceOffsets) {
+		off := bucketFaceOffsets[face]
+		tx, ty, tz = x+off[0], y+off[1], z+off[2]
+	}
+	placed, placeRes := cache.PlacePowderSnowAt(tx, ty, tz)
+	if !placed {
+		return res, false
+	}
+	s.ApplyBlockUpdateResultExcluding(dim, placeRes, world.BlockPos{X: tx, Y: ty, Z: tz}, 0)
+	s.BroadcastDimensionChunk(dim, int32(tx>>4), int32(tz>>4), PlaySoundPacketID,
+		EncodeSoundPacket("minecraft:item.bucket.empty_powder_snow", SoundSourceBlocks, float64(tx)+0.5, float64(ty)+0.5, float64(tz)+0.5, 1.0, 1.0, 0))
+	s.EmitPlayerBlockVibration(session, GameEventFluidPlace, dim, tx, ty, tz, "minecraft:powder_snow")
+	if snap.GameMode != GameModeCreative && invSlot >= 0 && invSlot < world.PlayerInventorySlots {
+		emptyBucket := world.NewNamedItemStack("minecraft:bucket", 1)
+		session.SetInventorySlot(invSlot, emptyBucket)
+		SetSlotItemMeta(session, invSlot, ItemMeta{})
+		syncRemotePlayerInventorySlot(s, session, invSlot)
+		if session.send != nil {
+			_ = session.send(protocol.PlayContainerSetSlot, EncodePlayerSlotSetPacket(session, invSlot))
+		}
+	}
+	return placeRes, true
 }
 
 func clockwiseHorizontalDirection(dir string) string {
