@@ -3,6 +3,7 @@ package server
 import (
 	"math"
 	"strings"
+	"sync"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
@@ -91,10 +92,31 @@ func (s *Server) chunksForDimension(dim string) *world.Cache {
 	if s == nil {
 		return nil
 	}
-	if c := s.DimensionChunks(dim); c != nil {
+	if (dim == "" || dim == world.DimensionOverworld) && s.chunks != nil {
+		return s.chunks
+	}
+	norm := world.NormalizeDimension(dim)
+	if norm == world.DimensionOverworld && s.chunks != nil {
+		return s.chunks
+	}
+	if c := s.DimensionChunks(norm); c != nil {
 		return c
 	}
 	return s.chunks
+}
+
+func (s *Server) appendOnlinePlayers(dst []*PlayerSession) []*PlayerSession {
+	if s == nil {
+		return dst[:0]
+	}
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p != nil && p.IsJoined() {
+			dst = append(dst, p)
+		}
+	}
+	s.playersMu.RUnlock()
+	return dst
 }
 
 func (s *Server) onlinePlayersSnapshot() []*PlayerSession {
@@ -110,6 +132,16 @@ func (s *Server) onlinePlayersSnapshot() []*PlayerSession {
 	}
 	s.playersMu.RUnlock()
 	return out
+}
+
+func isFilledMapStack(st world.ItemStack) bool {
+	if st.Count <= 0 {
+		return false
+	}
+	if st.ID == FilledMapItemID {
+		return true
+	}
+	return st.ResolvedID() == FilledMapItemID
 }
 
 // --- Banner Markers on Maps ---
@@ -259,6 +291,12 @@ func (s *Server) checkMapBannersAt(cache *world.Cache, data *MapItemSavedData, w
 	if blocksPerPixel < 1 {
 		blocksPerPixel = 1
 	}
+	data.mu.RLock()
+	hasBanners := len(data.Banners) > 0
+	data.mu.RUnlock()
+	if !hasBanners {
+		return
+	}
 	data.mu.Lock()
 	defer data.mu.Unlock()
 	for key, b := range data.Banners {
@@ -349,12 +387,84 @@ func directionTo2DMapRotationDegrees(direction int) int {
 
 // --- Ticking Maps & Synchronizing MapItemData Packets ---
 
+type framedMapRef struct {
+	dim   string
+	mapID int32
+}
+
+type mapTickScratch struct {
+	players    []*PlayerSession
+	framedMaps []framedMapRef
+}
+
+var mapTickScratchPool = sync.Pool{
+	New: func() any {
+		return &mapTickScratch{}
+	},
+}
+
+func acquireMapTickScratch() *mapTickScratch {
+	sc := mapTickScratchPool.Get().(*mapTickScratch)
+	sc.players = sc.players[:0]
+	sc.framedMaps = sc.framedMaps[:0]
+	return sc
+}
+
+func releaseMapTickScratch(sc *mapTickScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.players)
+	sc.players = sc.players[:0]
+	sc.framedMaps = sc.framedMaps[:0]
+	mapTickScratchPool.Put(sc)
+}
+
+type smallMapIDSet struct {
+	arr      [8]int32
+	n        int
+	overflow map[int32]bool
+}
+
+func (s *smallMapIDSet) has(id int32) bool {
+	for i := 0; i < s.n; i++ {
+		if s.arr[i] == id {
+			return true
+		}
+	}
+	if s.overflow != nil {
+		return s.overflow[id]
+	}
+	return false
+}
+
+func (s *smallMapIDSet) add(id int32) {
+	if s.n < len(s.arr) {
+		s.arr[s.n] = id
+		s.n++
+		return
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[int32]bool, 8)
+	}
+	s.overflow[id] = true
+}
+
 func (s *Server) refreshMapDecorations(data *MapItemSavedData) {
 	if s == nil || data == nil {
 		return
 	}
+	sc := acquireMapTickScratch()
+	defer releaseMapTickScratch(sc)
+	sc.players = s.appendOnlinePlayers(sc.players[:0])
+	s.refreshMapDecorationsWithPlayers(data, sc.players)
+}
+
+func (s *Server) refreshMapDecorationsWithPlayers(data *MapItemSavedData, players []*PlayerSession) {
+	if s == nil || data == nil {
+		return
+	}
 	_, gameTime := s.WorldTime()
-	players := s.onlinePlayersSnapshot()
 
 	data.mu.Lock()
 	defer data.mu.Unlock()
@@ -387,18 +497,24 @@ func (s *Server) refreshMapDecorations(data *MapItemSavedData) {
 
 	// Add player decorations for players who are carrying this map (when TrackingPosition is true).
 	if data.TrackingPosition {
+		mapDim := world.NormalizeDimension(data.Dimension)
 		for _, p := range players {
 			if p == nil || p.IsDead() {
 				continue
 			}
-			ps := p.Snapshot()
-			if ps.GameMode == GameModeSpectator || world.NormalizeDimension(ps.Dimension) != world.NormalizeDimension(data.Dimension) {
+			if !playerCarriesMapID(p, data.MapID) {
 				continue
 			}
-			if !playerCarriesMapID(p, data.MapID) || hasMapInvisibilityHeadgear(p) {
+			p.mu.RLock()
+			gm := p.gameMode
+			px := p.position[0]
+			pz := p.position[2]
+			pyaw := p.yaw
+			p.mu.RUnlock()
+			if gm == GameModeSpectator || p.Dimension() != mapDim || hasMapInvisibilityHeadgear(p) {
 				continue
 			}
-			data.addDecorationLocked(MapDecorationPlayer, ps.Profile.Name, ps.X, ps.Z, float64(ps.Yaw), "", gameTime)
+			data.addDecorationLocked(MapDecorationPlayer, p.Profile.Name, px, pz, float64(pyaw), "", gameTime)
 		}
 	}
 }
@@ -407,18 +523,30 @@ func playerCarriesMapID(session *PlayerSession, mapID int32) bool {
 	if session == nil {
 		return false
 	}
-	inv := session.Inventory()
+	v, ok := playerMapMetas.Load(session)
+	if !ok {
+		return false
+	}
+	tr := v.(*sessionMapMetaTracker)
+	tr.mu.Lock()
+	var matchSlots [world.PlayerInventorySlots]int
+	matchCount := 0
 	for slot := 0; slot < world.PlayerInventorySlots; slot++ {
-		if inv[slot].ResolvedID() == FilledMapItemID {
-			if id, ok := GetSlotMapID(session, slot); ok && id == mapID {
-				return true
-			}
+		if tr.hasSlotMap[slot] && tr.slotMapID[slot] == mapID {
+			matchSlots[matchCount] = slot
+			matchCount++
 		}
 	}
-	if session.CarriedItem().ResolvedID() == FilledMapItemID {
-		if id, ok := GetCarriedMapID(session); ok && id == mapID {
+	carriedMatch := tr.hasCarried && tr.carriedMapID == mapID
+	tr.mu.Unlock()
+
+	for i := 0; i < matchCount; i++ {
+		if isFilledMapStack(session.InventorySlot(matchSlots[i])) {
 			return true
 		}
+	}
+	if carriedMatch && isFilledMapStack(session.CarriedItem()) {
+		return true
 	}
 	return false
 }
@@ -428,13 +556,13 @@ func playerHoldsMapInHands(session *PlayerSession, mapID int32) bool {
 		return false
 	}
 	mainSlot, mainStack := session.handSlotAndStack(HandMain)
-	if mainStack.ResolvedID() == FilledMapItemID {
+	if isFilledMapStack(mainStack) {
 		if id, ok := GetSlotMapID(session, mainSlot); ok && id == mapID {
 			return true
 		}
 	}
 	offSlot, offStack := session.handSlotAndStack(HandOffHand)
-	if offStack.ResolvedID() == FilledMapItemID {
+	if isFilledMapStack(offStack) {
 		if id, ok := GetSlotMapID(session, offSlot); ok && id == mapID {
 			return true
 		}
@@ -449,7 +577,7 @@ func hasMapInvisibilityHeadgear(session *PlayerSession) bool {
 		return false
 	}
 	head := session.InventorySlot(5)
-	if head.IsEmpty() {
+	if head.Count <= 0 {
 		return false
 	}
 	id := head.ResolvedID()
@@ -463,24 +591,35 @@ func (s *Server) TickMaps() {
 	if s == nil {
 		return
 	}
-	players := s.onlinePlayersSnapshot()
-	if len(players) == 0 {
+	// O(1) idle fast skip: if no maps exist on this server, no player or item frame
+	// can resolve a MapItemSavedData.
+	stRaw, hasStore := serverMapsRegistry.Load(s)
+	if !hasStore {
+		return
+	}
+	st := stRaw.(*serverMapStore)
+	st.mu.RLock()
+	hasMaps := len(st.maps) > 0
+	st.mu.RUnlock()
+	if !hasMaps {
 		return
 	}
 
-	// Collect map IDs currently displayed in item frames by dimension.
-	var framedMaps []struct {
-		dim   string
-		mapID int32
+	sc := acquireMapTickScratch()
+	defer releaseMapTickScratch(sc)
+
+	sc.players = s.appendOnlinePlayers(sc.players[:0])
+	if len(sc.players) == 0 {
+		return
 	}
-	if dt := s.decorationTracker(); dt != nil {
+
+	// Collect map IDs currently displayed in item frames by dimension (only if decorations exist).
+	if dtRaw, hasDec := serverDecorationTrackers.Load(s); hasDec {
+		dt := dtRaw.(*decorationTracker)
 		dt.mu.RLock()
 		for _, fst := range dt.itemFrames {
 			if fst != nil && fst.HasMapID && !fst.Item.IsEmpty() {
-				framedMaps = append(framedMaps, struct {
-					dim   string
-					mapID int32
-				}{
+				sc.framedMaps = append(sc.framedMaps, framedMapRef{
 					dim:   world.NormalizeDimension(fst.Dimension),
 					mapID: fst.MapID,
 				})
@@ -489,71 +628,91 @@ func (s *Server) TickMaps() {
 		dt.mu.RUnlock()
 	}
 
-	st := s.mapStore()
-	for _, p := range players {
+	hasFramedMaps := len(sc.framedMaps) > 0
+
+	for _, p := range sc.players {
 		if p == nil || p.IsDead() {
 			continue
 		}
-		// Check both hands first (updates terrain colors + sends packet).
-		seen := make(map[int32]bool)
-		for _, hand := range []int32{HandMain, HandOffHand} {
-			slot, stack := p.handSlotAndStack(hand)
-			if stack.ResolvedID() != FilledMapItemID {
-				continue
+		var seen smallMapIDSet
+
+		// Fast path: only inspect inventory/hand/cursor slots that have an associated mapID
+		// in playerMapMetas (avoids copying the 46-slot inventory and calling ResolvedID 46x
+		// for players without maps).
+		if metaRaw, hasMeta := playerMapMetas.Load(p); hasMeta {
+			tr := metaRaw.(*sessionMapMetaTracker)
+			tr.mu.Lock()
+			hasSlotMap := tr.hasSlotMap
+			slotMapID := tr.slotMapID
+			hasCarried := tr.hasCarried
+			carriedMapID := tr.carriedMapID
+			tr.mu.Unlock()
+
+			// Check both hands first (updates terrain colors + sends packet).
+			for _, hand := range [2]int32{HandMain, HandOffHand} {
+				slot, stack := p.handSlotAndStack(hand)
+				if slot < 0 || slot >= world.PlayerInventorySlots || !hasSlotMap[slot] {
+					continue
+				}
+				mapID := slotMapID[slot]
+				if seen.has(mapID) || !isFilledMapStack(stack) {
+					continue
+				}
+				seen.add(mapID)
+				data, exists := s.GetMapData(mapID)
+				if !exists || data == nil {
+					continue
+				}
+				patch := s.UpdateMapTerrainForPlayer(p, data)
+				s.refreshMapDecorationsWithPlayers(data, sc.players)
+				s.sendMapUpdateToPlayer(st, p, data, patch)
 			}
-			mapID, ok := GetSlotMapID(p, slot)
-			if !ok || seen[mapID] {
-				continue
+
+			// Also sync any filled_map in other inventory slots (vanilla MapItem.inventoryTick).
+			for slot := 0; slot < world.PlayerInventorySlots; slot++ {
+				if !hasSlotMap[slot] {
+					continue
+				}
+				mapID := slotMapID[slot]
+				if seen.has(mapID) {
+					continue
+				}
+				if !isFilledMapStack(p.InventorySlot(slot)) {
+					continue
+				}
+				seen.add(mapID)
+				data, exists := s.GetMapData(mapID)
+				if !exists || data == nil {
+					continue
+				}
+				s.refreshMapDecorationsWithPlayers(data, sc.players)
+				s.sendMapUpdateToPlayer(st, p, data, nil)
 			}
-			seen[mapID] = true
-			data, exists := s.GetMapData(mapID)
-			if !exists || data == nil {
-				continue
-			}
-			patch := s.UpdateMapTerrainForPlayer(p, data)
-			s.refreshMapDecorations(data)
-			s.sendMapUpdateToPlayer(st, p, data, patch)
-		}
-		// Also sync any filled_map in other inventory slots or cursor (vanilla MapItem.inventoryTick).
-		inv := p.Inventory()
-		for slot := 0; slot < world.PlayerInventorySlots; slot++ {
-			if inv[slot].ResolvedID() != FilledMapItemID {
-				continue
-			}
-			mapID, ok := GetSlotMapID(p, slot)
-			if !ok || seen[mapID] {
-				continue
-			}
-			seen[mapID] = true
-			data, exists := s.GetMapData(mapID)
-			if !exists || data == nil {
-				continue
-			}
-			s.refreshMapDecorations(data)
-			s.sendMapUpdateToPlayer(st, p, data, nil)
-		}
-		if p.CarriedItem().ResolvedID() == FilledMapItemID {
-			if mapID, ok := GetCarriedMapID(p); ok && !seen[mapID] {
-				seen[mapID] = true
-				if data, exists := s.GetMapData(mapID); exists && data != nil {
-					s.refreshMapDecorations(data)
+
+			if hasCarried && !seen.has(carriedMapID) && isFilledMapStack(p.CarriedItem()) {
+				seen.add(carriedMapID)
+				if data, exists := s.GetMapData(carriedMapID); exists && data != nil {
+					s.refreshMapDecorationsWithPlayers(data, sc.players)
 					s.sendMapUpdateToPlayer(st, p, data, nil)
 				}
 			}
 		}
+
 		// Also sync maps displayed in item frames in the player's dimension.
-		pDim := world.NormalizeDimension(p.Snapshot().Dimension)
-		for _, fm := range framedMaps {
-			if fm.dim != pDim || seen[fm.mapID] {
-				continue
+		if hasFramedMaps {
+			pDim := p.Dimension()
+			for _, fm := range sc.framedMaps {
+				if fm.dim != pDim || seen.has(fm.mapID) {
+					continue
+				}
+				seen.add(fm.mapID)
+				data, exists := s.GetMapData(fm.mapID)
+				if !exists || data == nil {
+					continue
+				}
+				s.refreshMapDecorationsWithPlayers(data, sc.players)
+				s.sendMapUpdateToPlayer(st, p, data, nil)
 			}
-			seen[fm.mapID] = true
-			data, exists := s.GetMapData(fm.mapID)
-			if !exists || data == nil {
-				continue
-			}
-			s.refreshMapDecorations(data)
-			s.sendMapUpdateToPlayer(st, p, data, nil)
 		}
 	}
 }

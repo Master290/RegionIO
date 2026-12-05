@@ -2,6 +2,7 @@ package server
 
 import (
 	"math"
+	"math/bits"
 	"strings"
 	"sync"
 
@@ -200,27 +201,29 @@ func CalculateMapARGB(packed byte) uint32 {
 }
 
 var (
-	stateMapColorCache [65536]uint8 // 0 = uninitialized, 1..62 = colorID + 1
-	stateMapColorMu    sync.RWMutex
+	stateMapColorOnce  sync.Once
+	stateMapColorTable [65536]byte
 )
+
+func initStateMapColorTable() {
+	for st := 1; st < len(stateMapColorTable); st++ {
+		if name := world.BlockName(uint16(st)); name != "" {
+			stateMapColorTable[st] = BlockNameMapColor(name)
+		}
+	}
+}
+
+func isColoredMapBlockState(state uint16) bool {
+	return stateMapColorTable[state] != MapColorNone
+}
 
 // BlockStateMapColor returns the vanilla 26.1.2 base MapColor ID (0..61) for a block state.
 func BlockStateMapColor(state uint16) byte {
 	if state == world.StateAir {
 		return MapColorNone
 	}
-	stateMapColorMu.RLock()
-	cached := stateMapColorCache[state]
-	stateMapColorMu.RUnlock()
-	if cached != 0 {
-		return cached - 1
-	}
-
-	color := BlockNameMapColor(world.BlockName(state))
-	stateMapColorMu.Lock()
-	stateMapColorCache[state] = color + 1
-	stateMapColorMu.Unlock()
-	return color
+	stateMapColorOnce.Do(initStateMapColorTable)
+	return stateMapColorTable[state]
 }
 
 // BlockNameMapColor resolves a canonical block identifier to its vanilla 26.1.2 MapColor ID (0..61).
@@ -507,6 +510,121 @@ func BlockNameMapColor(name string) byte {
 
 // --- Updating Map Colors from World Blocks (Vanilla MapItem.update) ---
 
+type mapChunkSurface struct {
+	cx, cz     int32
+	loaded     bool
+	topY       [256]int16
+	topColor   [256]byte
+	waterDepth [256]uint16
+}
+
+type mapRenderScratch struct {
+	stripCX    int32
+	hasStrip   bool
+	strip      map[int32]*mapChunkSurface
+	chunkBufs  []mapChunkSurface
+	chunkUsed  int
+	colors     [MapPixelCount]byte
+	written    [MapPixelCount / 64]uint64
+	anyWritten bool
+}
+
+var mapRenderScratchPool = sync.Pool{
+	New: func() any {
+		return &mapRenderScratch{
+			strip:     make(map[int32]*mapChunkSurface, 12),
+			chunkBufs: make([]mapChunkSurface, 12),
+		}
+	},
+}
+
+func acquireMapRenderScratch() *mapRenderScratch {
+	sc := mapRenderScratchPool.Get().(*mapRenderScratch)
+	sc.hasStrip = false
+	sc.chunkUsed = 0
+	clear(sc.strip)
+	if sc.anyWritten {
+		clear(sc.written[:])
+		sc.anyWritten = false
+	}
+	return sc
+}
+
+func releaseMapRenderScratch(sc *mapRenderScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.strip)
+	sc.hasStrip = false
+	sc.chunkUsed = 0
+	if sc.anyWritten {
+		clear(sc.written[:])
+		sc.anyWritten = false
+	}
+	mapRenderScratchPool.Put(sc)
+}
+
+func (sc *mapRenderScratch) getChunkSurface(cache *world.Cache, cx, cz int32) *mapChunkSurface {
+	if !sc.hasStrip || sc.stripCX != cx {
+		clear(sc.strip)
+		sc.chunkUsed = 0
+		sc.stripCX = cx
+		sc.hasStrip = true
+	}
+	if surf, ok := sc.strip[cz]; ok {
+		return surf
+	}
+	if sc.chunkUsed >= len(sc.chunkBufs) {
+		sc.chunkBufs = append(sc.chunkBufs, mapChunkSurface{})
+	}
+	surf := &sc.chunkBufs[sc.chunkUsed]
+	sc.chunkUsed++
+	sampleChunkMapSurface(cache, cx, cz, surf)
+	sc.strip[cz] = surf
+	return surf
+}
+
+// sampleChunkMapSurface computes topY, topColor, and waterDepth for all 256
+// columns in loaded chunk (cx, cz) in a single bottom-to-top pass over non-empty
+// sections, matching sampleColumnMapColorAndHeight column-for-column.
+func sampleChunkMapSurface(cache *world.Cache, cx, cz int32, dst *mapChunkSurface) {
+	dst.cx = cx
+	dst.cz = cz
+	if !cache.IsChunkLoaded(cx, cz) {
+		dst.loaded = false
+		return
+	}
+	dst.loaded = true
+	for i := 0; i < 256; i++ {
+		dst.topY[i] = int16(world.MinY)
+		dst.topColor[i] = MapColorStone
+		dst.waterDepth[i] = 0
+	}
+	var lastY [256]int16
+	var hasLast [256]bool
+	matches := cache.LoadedChunkMatchingBlocks(cx, cz, isColoredMapBlockState)
+	for _, m := range matches {
+		lx := m[0] & 15
+		lz := m[2] & 15
+		ci := lx + lz*16
+		y := int16(m[1])
+		c := stateMapColorTable[uint16(m[3])]
+		if c == MapColorWater {
+			if hasLast[ci] && dst.topColor[ci] == MapColorWater && y == lastY[ci]+1 {
+				dst.waterDepth[ci]++
+			} else {
+				dst.waterDepth[ci] = 0
+			}
+		} else {
+			dst.waterDepth[ci] = 0
+		}
+		dst.topY[ci] = y + 1
+		dst.topColor[ci] = c
+		lastY[ci] = y
+		hasLast[ci] = true
+	}
+}
+
 // UpdateMapTerrainForPlayer scans the loaded world blocks around session and updates
 // data.Colors using the vanilla 26.1.2 MapItem.update algorithm (height difference
 // shading relative to the block to the north, water depth shading, and dithered circular edge).
@@ -515,8 +633,11 @@ func (s *Server) UpdateMapTerrainForPlayer(session *PlayerSession, data *MapItem
 	if s == nil || session == nil || data == nil {
 		return nil
 	}
-	snap := session.Snapshot()
-	return s.UpdateMapTerrainAt(snap.Dimension, snap.X, snap.Z, data)
+	dim := session.Dimension()
+	session.mu.RLock()
+	x, z := session.position[0], session.position[2]
+	session.mu.RUnlock()
+	return s.UpdateMapTerrainAt(dim, x, z, data)
 }
 
 // UpdateMapTerrainAt scans world blocks in dimension around (entityX, entityZ) and
@@ -531,6 +652,7 @@ func (s *Server) UpdateMapTerrainAt(dimension string, entityX, entityZ float64, 
 	scale := data.Scale
 	centerX := int(data.CenterX)
 	centerZ := int(data.CenterZ)
+	hasBanners := len(data.Banners) > 0
 	data.mu.RUnlock()
 
 	if locked || world.NormalizeDimension(dimension) != mapDim {
@@ -541,76 +663,138 @@ func (s *Server) UpdateMapTerrainAt(dimension string, entityX, entityZ float64, 
 		return nil
 	}
 
+	isNether := mapDim == world.DimensionNether
 	entBlockX := int(math.Floor(entityX))
 	entBlockZ := int(math.Floor(entityZ))
-	if mapDim != world.DimensionNether && !cache.IsChunkLoaded(int32(entBlockX>>4), int32(entBlockZ>>4)) {
+	if !isNether && !cache.IsChunkLoaded(int32(entBlockX>>4), int32(entBlockZ>>4)) {
 		_ = cache.GetBlock(entBlockX, world.MinY, entBlockZ)
 	}
 
+	stateMapColorOnce.Do(initStateMapColorTable)
+
 	blocksPerPixel := 1 << scale
+	cellArea := blocksPerPixel * blocksPerPixel
+	invCellArea := 1.0 / float64(cellArea)
+	heightScale := 4.0 / float64(blocksPerPixel+4)
+	baseCellX := centerX / blocksPerPixel
+	baseCellZ := centerZ / blocksPerPixel
 	playerPixelX := int(math.Floor(entityX-float64(centerX)))/blocksPerPixel + MapHalfSize
 	playerPixelZ := int(math.Floor(entityZ-float64(centerZ)))/blocksPerPixel + MapHalfSize
 	radius := 128 / blocksPerPixel
-	if mapDim == world.DimensionNether {
+	if isNether {
 		radius /= 2
 	}
 	if radius < 1 {
 		radius = 1
 	}
+	radiusSq := radius * radius
+	outerRingSq := (radius - 2) * (radius - 2)
 
-	minDirtyX, minDirtyY := MapWidth, MapHeight
-	maxDirtyX, maxDirtyY := -1, -1
+	sc := acquireMapRenderScratch()
+	defer releaseMapRenderScratch(sc)
 
-	for px := playerPixelX - radius + 1; px < playerPixelX+radius; px++ {
-		if px < 0 || px >= MapWidth {
-			continue
-		}
+	startPX := playerPixelX - radius + 1
+	if startPX < 0 {
+		startPX = 0
+	}
+	endPX := playerPixelX + radius
+	if endPX > MapWidth {
+		endPX = MapWidth
+	}
+	startPZ := playerPixelZ - radius - 1
+	if startPZ < -1 {
+		startPZ = -1
+	}
+	endPZ := playerPixelZ + radius
+	if endPZ > MapHeight {
+		endPZ = MapHeight
+	}
+
+	for px := startPX; px < endPX; px++ {
 		prevAvgY := 0.0
-		for pz := playerPixelZ - radius - 1; pz < playerPixelZ+radius; pz++ {
-			if pz < -1 || pz >= MapHeight {
-				continue
-			}
-			dx := px - playerPixelX
+		dx := px - playerPixelX
+		dxSq := dx * dx
+		worldBaseX := (baseCellX + px - MapHalfSize) * blocksPerPixel
+		cx := int32(worldBaseX >> 4)
+
+		for pz := startPZ; pz < endPZ; pz++ {
 			dz := pz - playerPixelZ
-			distSq := dx*dx + dz*dz
-			if distSq > radius*radius {
+			distSq := dxSq + dz*dz
+			if distSq > radiusSq {
 				continue
 			}
-			isOuterRing := distSq > (radius-2)*(radius-2)
+			isOuterRing := distSq > outerRingSq
 
-			worldBaseX := (centerX/blocksPerPixel + px - MapHalfSize) * blocksPerPixel
-			worldBaseZ := (centerZ/blocksPerPixel + pz - MapHalfSize) * blocksPerPixel
-			if mapDim != world.DimensionNether && !cache.IsChunkLoaded(int32(worldBaseX>>4), int32(worldBaseZ>>4)) {
-				continue
-			}
+			worldBaseZ := (baseCellZ + pz - MapHalfSize) * blocksPerPixel
 
-			var colorCounts [64]int
-			waterDepthTotal := 0
-			avgY := 0.0
+			var dominantColor byte
+			var waterDepth int
+			var avgY float64
 
-			for ox := 0; ox < blocksPerPixel; ox++ {
-				wx := worldBaseX + ox
-				for oz := 0; oz < blocksPerPixel; oz++ {
-					wz := worldBaseZ + oz
-					topY, topColor, wDepth := sampleColumnMapColorAndHeight(cache, mapDim, wx, wz)
-					waterDepthTotal += wDepth
-					avgY += float64(topY) / float64(blocksPerPixel*blocksPerPixel)
-					colorCounts[topColor]++
+			if isNether {
+				if blocksPerPixel == 1 {
+					topY, topColor, wDepth := sampleNetherColumn(worldBaseX, worldBaseZ)
+					dominantColor = topColor
+					waterDepth = wDepth
+					avgY = float64(topY)
+				} else {
+					var colorCounts [64]int
+					waterDepthTotal := 0
+					bestCount := 0
+					for ox := 0; ox < blocksPerPixel; ox++ {
+						wx := worldBaseX + ox
+						for oz := 0; oz < blocksPerPixel; oz++ {
+							wz := worldBaseZ + oz
+							topY, topColor, wDepth := sampleNetherColumn(wx, wz)
+							waterDepthTotal += wDepth
+							avgY += float64(topY) * invCellArea
+							if topColor >= 1 && topColor <= 61 {
+								colorCounts[topColor]++
+								cnt := colorCounts[topColor]
+								if cnt > bestCount || (cnt == bestCount && topColor < dominantColor) {
+									bestCount = cnt
+									dominantColor = topColor
+								}
+							}
+						}
+					}
+					waterDepth = waterDepthTotal / cellArea
 				}
-			}
-
-			// Check if any tracked banners inside this pixel's block cell were removed.
-			s.checkMapBannersAt(cache, data, worldBaseX, worldBaseZ, blocksPerPixel)
-
-			waterDepth := waterDepthTotal / (blocksPerPixel * blocksPerPixel)
-
-			// Pick the most frequent non-NONE MapColor in this blocksPerPixel x blocksPerPixel cell.
-			dominantColor := MapColorNone
-			bestCount := 0
-			for c := byte(1); c <= 61; c++ {
-				if colorCounts[c] > bestCount {
-					bestCount = colorCounts[c]
-					dominantColor = c
+			} else {
+				cz := int32(worldBaseZ >> 4)
+				surf := sc.getChunkSurface(cache, cx, cz)
+				if !surf.loaded {
+					continue
+				}
+				if blocksPerPixel == 1 {
+					ci := (worldBaseX & 15) + (worldBaseZ&15)*16
+					dominantColor = surf.topColor[ci]
+					waterDepth = int(surf.waterDepth[ci])
+					avgY = float64(surf.topY[ci])
+				} else {
+					var colorCounts [64]int
+					waterDepthTotal := 0
+					bestCount := 0
+					lx0 := worldBaseX & 15
+					lz0 := worldBaseZ & 15
+					for ox := 0; ox < blocksPerPixel; ox++ {
+						lx := lx0 + ox
+						for oz := 0; oz < blocksPerPixel; oz++ {
+							ci := lx + (lz0+oz)*16
+							topColor := surf.topColor[ci]
+							waterDepthTotal += int(surf.waterDepth[ci])
+							avgY += float64(surf.topY[ci]) * invCellArea
+							if topColor >= 1 && topColor <= 61 {
+								colorCounts[topColor]++
+								cnt := colorCounts[topColor]
+								if cnt > bestCount || (cnt == bestCount && topColor < dominantColor) {
+									bestCount = cnt
+									dominantColor = topColor
+								}
+							}
+						}
+					}
+					waterDepth = waterDepthTotal / cellArea
 				}
 			}
 
@@ -625,7 +809,7 @@ func (s *Server) UpdateMapTerrainAt(dimension string, entityX, entityZ float64, 
 					brightness = MapBrightnessNormal
 				}
 			} else {
-				diff := (avgY-prevAvgY)*4.0/float64(blocksPerPixel+4) + (float64((px+pz)&1)-0.5)*0.4
+				diff := (avgY-prevAvgY)*heightScale + (float64((px+pz)&1)-0.5)*0.4
 				if diff > 0.6 {
 					brightness = MapBrightnessHigh
 				} else if diff < -0.6 {
@@ -644,8 +828,41 @@ func (s *Server) UpdateMapTerrainAt(dimension string, entityX, entityZ float64, 
 				continue
 			}
 
-			packed := PackMapColor(dominantColor, brightness)
-			if data.UpdateColor(px, pz, packed) {
+			idx := px + pz*MapWidth
+			sc.colors[idx] = PackMapColor(dominantColor, brightness)
+			sc.written[idx>>6] |= uint64(1) << uint(idx&63)
+			sc.anyWritten = true
+		}
+	}
+
+	// Check tracked banners inside visited cells once (instead of locking data.mu 16,384 times).
+	if hasBanners {
+		s.checkVisitedMapBanners(cache, data, isNether, scale, baseCellX, baseCellZ, playerPixelX, playerPixelZ, startPX, endPX, startPZ, endPZ, radiusSq)
+	}
+
+	if !sc.anyWritten {
+		return nil
+	}
+
+	minDirtyX, minDirtyY := MapWidth, MapHeight
+	maxDirtyX, maxDirtyY := -1, -1
+
+	data.mu.Lock()
+	if data.Locked {
+		data.mu.Unlock()
+		return nil
+	}
+	for wordIdx, mask := range sc.written {
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			idx := (wordIdx << 6) | bit
+			c := sc.colors[idx]
+			if data.Colors[idx] != c {
+				data.Colors[idx] = c
+				data.Dirty = true
+				px := idx & (MapWidth - 1)
+				pz := idx >> 7
 				if px < minDirtyX {
 					minDirtyX = px
 				}
@@ -661,34 +878,87 @@ func (s *Server) UpdateMapTerrainAt(dimension string, entityX, entityZ float64, 
 			}
 		}
 	}
-
 	if maxDirtyX < minDirtyX || maxDirtyY < minDirtyY {
+		data.mu.Unlock()
 		return nil
 	}
-	return data.SubPatch(minDirtyX, minDirtyY, maxDirtyX, maxDirtyY)
+	w := maxDirtyX - minDirtyX + 1
+	h := maxDirtyY - minDirtyY + 1
+	buf := make([]byte, w*h)
+	for y := 0; y < h; y++ {
+		srcStart := minDirtyX + (minDirtyY+y)*MapWidth
+		copy(buf[y*w:(y+1)*w], data.Colors[srcStart:srcStart+w])
+	}
+	data.mu.Unlock()
+	return &MapColorPatch{
+		StartX: minDirtyX,
+		StartY: minDirtyY,
+		Width:  w,
+		Height: h,
+		Colors: buf,
+	}
+}
+
+func (s *Server) checkVisitedMapBanners(
+	cache *world.Cache,
+	data *MapItemSavedData,
+	isNether bool,
+	scale byte,
+	baseCellX, baseCellZ int,
+	playerPixelX, playerPixelZ int,
+	startPX, endPX, startPZ, endPZ int,
+	radiusSq int,
+) {
+	data.mu.Lock()
+	defer data.mu.Unlock()
+	for key, b := range data.Banners {
+		bpx := (b.X >> scale) - baseCellX + MapHalfSize
+		bpz := (b.Z >> scale) - baseCellZ + MapHalfSize
+		if bpx < startPX || bpx >= endPX || bpz < startPZ || bpz >= endPZ {
+			continue
+		}
+		dx := bpx - playerPixelX
+		dz := bpz - playerPixelZ
+		if dx*dx+dz*dz > radiusSq {
+			continue
+		}
+		if !isNether && !cache.IsChunkLoaded(int32(b.X>>4), int32(b.Z>>4)) {
+			continue
+		}
+		st := cache.GetBlock(b.X, b.Y, b.Z)
+		if color, ok := BannerBlockColor(st); !ok || color != b.Color {
+			delete(data.Banners, key)
+			delete(data.Decorations, key)
+			data.Dirty = true
+		}
+	}
+}
+
+func sampleNetherColumn(x, z int) (topY int, color byte, waterDepth int) {
+	i := x + z*231871
+	i = i*i*31287121 + i*11
+	if ((i >> 20) & 1) == 0 {
+		return 64, MapColorDirt, 0
+	}
+	return 100, MapColorStone, 0
 }
 
 func sampleColumnMapColorAndHeight(cache *world.Cache, dimension string, x, z int) (topY int, color byte, waterDepth int) {
 	if dimension == world.DimensionNether {
-		// In ceiling dimensions (Nether), vanilla uses a deterministic pattern based on world X/Z.
-		i := x + z*231871
-		i = i*i*31287121 + i*11
-		if ((i >> 20) & 1) == 0 {
-			return 64, MapColorDirt, 0
-		}
-		return 100, MapColorStone, 0
+		return sampleNetherColumn(x, z)
 	}
 	if cache == nil || !cache.IsChunkLoaded(int32(x>>4), int32(z>>4)) {
 		return world.SeaLevel, MapColorNone, 0
 	}
 
+	stateMapColorOnce.Do(initStateMapColorTable)
 	maxY := world.MinY + world.WorldHeight - 1
 	for y := maxY; y >= world.MinY; y-- {
 		st := cache.GetBlock(x, y, z)
 		if st == world.StateAir {
 			continue
 		}
-		c := BlockStateMapColor(st)
+		c := stateMapColorTable[st]
 		if c == MapColorNone {
 			continue
 		}
@@ -697,7 +967,7 @@ func sampleColumnMapColorAndHeight(cache *world.Cache, dimension string, x, z in
 		if c == MapColorWater {
 			for wy := y - 1; wy >= world.MinY; wy-- {
 				wst := cache.GetBlock(x, wy, z)
-				if wst == world.StateWater || BlockStateMapColor(wst) == MapColorWater {
+				if wst == world.StateWater || stateMapColorTable[wst] == MapColorWater {
 					waterDepth++
 				} else {
 					break
