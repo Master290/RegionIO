@@ -163,5 +163,3 @@ func TestTemplateEntitiesAndBlockNBT(t *testing.T) {
 		t.Fatalf("expected vault block to retain parsed NBT")
 	}
 }
-
-

@@ -13,9 +13,9 @@ import (
 
 // Wither boss, Wither Skeleton, and Wither Skull constants for Minecraft 26.1.2 (protocol 775).
 const (
-	MobTypeWither          = "minecraft:wither"
-	MobTypeWitherSkeleton  = "minecraft:wither_skeleton"
-	EntityTypeWitherSkull  = "minecraft:wither_skull"
+	MobTypeWither         = "minecraft:wither"
+	MobTypeWitherSkeleton = "minecraft:wither_skeleton"
+	EntityTypeWitherSkull = "minecraft:wither_skull"
 
 	// Vanilla 26.1.2 BuiltInRegistries.ENTITY_TYPE numeric network IDs (protocol 775).
 	EntityTypeWitherID         int = 145
@@ -30,33 +30,33 @@ const (
 	WitherInvulnerableTicks        int32   = 220   // 11.0s charging phase at 20 TPS
 
 	// Wither combat, explosion, and regeneration parameters.
-	WitherSpawnExplosionRadius       float64 = 7.0
-	WitherSkullExplosionRadius       float64 = 1.0
-	WitherSkullSpeed                 float64 = 0.95
-	WitherSkullDirectDamage          float32 = 8.0
-	WitherSkullHitHealAmount         float32 = 5.0
-	WitherPassiveRegenIntervalTicks  int     = 20
-	WitherPassiveRegenAmount         float32 = 1.0
-	WitherBlockBreakTicks            int     = 20
-	WitherMainHeadShootCooldown      int     = 40
-	WitherSideHeadShootCooldown      int     = 25
-	WitherSkullMaxAgeTicks           int     = 200
-	WitherAggroRange                 float64 = 40.0
-	WitherBossBarRange               float64 = 64.0
-	WitherHoverHeightOffset          float64 = 5.0
-	WitherHorizontalFlySpeed         float64 = 0.30
-	WitherVerticalFlySpeed           float64 = 0.25
-	WitherEffectDurationNormal       int32   = 200 // 10s Wither II on Normal
-	WitherEffectDurationHard         int32   = 800 // 40s Wither II on Hard
-	WitherEffectAmplifier            int32   = 1   // Wither II (amplifier 1)
-	WitherDeathXP                    int32   = 50
+	WitherSpawnExplosionRadius      float64 = 7.0
+	WitherSkullExplosionRadius      float64 = 1.0
+	WitherSkullSpeed                float64 = 0.95
+	WitherSkullDirectDamage         float32 = 8.0
+	WitherSkullHitHealAmount        float32 = 5.0
+	WitherPassiveRegenIntervalTicks int     = 20
+	WitherPassiveRegenAmount        float32 = 1.0
+	WitherBlockBreakTicks           int     = 20
+	WitherMainHeadShootCooldown     int     = 40
+	WitherSideHeadShootCooldown     int     = 25
+	WitherSkullMaxAgeTicks          int     = 200
+	WitherAggroRange                float64 = 40.0
+	WitherBossBarRange              float64 = 64.0
+	WitherHoverHeightOffset         float64 = 5.0
+	WitherHorizontalFlySpeed        float64 = 0.30
+	WitherVerticalFlySpeed          float64 = 0.25
+	WitherEffectDurationNormal      int32   = 200 // 10s Wither II on Normal
+	WitherEffectDurationHard        int32   = 800 // 40s Wither II on Hard
+	WitherEffectAmplifier           int32   = 1   // Wither II (amplifier 1)
+	WitherDeathXP                   int32   = 50
 
 	// Canonical item and block IDs for Wither summoning and loot.
-	NetherStarItemID                = "minecraft:nether_star"
-	WitherSkeletonSkullBlockID      = "minecraft:wither_skeleton_skull"
-	WitherSkeletonWallSkullBlockID  = "minecraft:wither_skeleton_wall_skull"
-	SoulSandBlockID                 = "minecraft:soul_sand"
-	SoulSoilBlockID                 = "minecraft:soul_soil"
+	NetherStarItemID               = "minecraft:nether_star"
+	WitherSkeletonSkullBlockID     = "minecraft:wither_skeleton_skull"
+	WitherSkeletonWallSkullBlockID = "minecraft:wither_skeleton_wall_skull"
+	SoulSandBlockID                = "minecraft:soul_sand"
+	SoulSoilBlockID                = "minecraft:soul_soil"
 
 	// SynchedEntityData indices for LivingEntity, WitherBoss, and WitherSkull in 26.1.2 (protocol 775).
 	EntityDataLivingHealthID         byte = 9  // LivingEntity.DATA_HEALTH_ID (FLOAT serializer = 3)
@@ -1072,7 +1072,7 @@ func (s *Server) tickSingleWither(entityID int32, rng *rand.Rand) {
 	nextYaw := st.Yaw
 
 	type scheduledSkullShot struct {
-		headIndex int
+		headIndex  int
 		tx, ty, tz float64
 		dangerous  bool
 	}

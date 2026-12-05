@@ -53,27 +53,27 @@ const (
 	FrogspawnItemID            = "minecraft:frogspawn"
 
 	// Frogspawn hatching constants (in ticks at 20 TPS).
-	FrogspawnMinHatchTicks    = 3600  // 3 minutes
-	FrogspawnMaxHatchTicks    = 12000 // 10 minutes
-	FrogspawnMinTadpoles      = 2
-	FrogspawnMaxTadpoles      = 5
+	FrogspawnMinHatchTicks = 3600  // 3 minutes
+	FrogspawnMaxHatchTicks = 12000 // 10 minutes
+	FrogspawnMinTadpoles   = 2
+	FrogspawnMaxTadpoles   = 5
 
 	// SynchedEntityData indices and serializers for Frog in Minecraft 26.1.2 (protocol 775).
 	// Frog extends Animal -> AgeableMob (16) -> PathfinderMob (15) -> Mob -> LivingEntity -> Entity.
-	EntityDataFrogVariantID               byte  = 17 // Frog.DATA_VARIANT_ID (FROG_VARIANT serializer = 22)
-	EntityDataFrogTongueTargetID          byte  = 18 // Frog.DATA_TONGUE_TARGET_ID (OPTIONAL_UNSIGNED_INT serializer = 20)
-	EntityDataSerializerOptionalUnsigned  int32 = 20
-	EntityDataSerializerFrogVariant       int32 = 22
+	EntityDataFrogVariantID              byte  = 17 // Frog.DATA_VARIANT_ID (FROG_VARIANT serializer = 22)
+	EntityDataFrogTongueTargetID         byte  = 18 // Frog.DATA_TONGUE_TARGET_ID (OPTIONAL_UNSIGNED_INT serializer = 20)
+	EntityDataSerializerOptionalUnsigned int32 = 20
+	EntityDataSerializerFrogVariant      int32 = 22
 
 	// Canonical Frog sounds.
-	SoundFrogAmbient  = "minecraft:entity.frog.ambient"
-	SoundFrogEat      = "minecraft:entity.frog.eat"
-	SoundFrogHurt     = "minecraft:entity.frog.hurt"
-	SoundFrogDeath    = "minecraft:entity.frog.death"
-	SoundFrogLongJump = "minecraft:entity.frog.long_jump"
-	SoundFrogStep     = "minecraft:entity.frog.step"
-	SoundFrogTongue   = "minecraft:entity.frog.tongue"
-	SoundFrogLaySpawn = "minecraft:entity.frog.lay_spawn"
+	SoundFrogAmbient    = "minecraft:entity.frog.ambient"
+	SoundFrogEat        = "minecraft:entity.frog.eat"
+	SoundFrogHurt       = "minecraft:entity.frog.hurt"
+	SoundFrogDeath      = "minecraft:entity.frog.death"
+	SoundFrogLongJump   = "minecraft:entity.frog.long_jump"
+	SoundFrogStep       = "minecraft:entity.frog.step"
+	SoundFrogTongue     = "minecraft:entity.frog.tongue"
+	SoundFrogLaySpawn   = "minecraft:entity.frog.lay_spawn"
 	SoundFrogspawnHatch = "minecraft:block.frogspawn.hatch"
 )
 

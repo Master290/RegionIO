@@ -1544,5 +1544,3 @@ func (c *Cache) SetBiome(x, y, z int, biomeID uint16) bool {
 	}
 	return true
 }
-
-

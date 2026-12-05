@@ -514,4 +514,3 @@ func logOreDifferences(t *testing.T, label string, counts map[uint16]*oreDiffere
 		t.Logf("%s %s: extra=%d missing=%d", label, stateLabel(state), entry.extra, entry.missing)
 	}
 }
-

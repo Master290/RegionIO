@@ -305,7 +305,6 @@ func LoadEndFinalDensity(seed int64) (*OverworldDensity, error) {
 	})
 }
 
-
 func parseClimateAxisRange(raw json.RawMessage) (ClimateRange, error) {
 	if len(raw) == 0 {
 		return ClimateRange{}, nil

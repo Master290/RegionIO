@@ -723,12 +723,12 @@ func SaveBannedIPsFile(path string, entries []BanEntry) error {
 }
 
 type playerCommonNetState struct {
-	mu               sync.RWMutex
-	cookies          map[string][]byte
-	lastPackID       [16]byte
-	lastPackAction   int32
-	hasPackStatus    bool
-	requiredPackIDs  map[[16]byte]bool
+	mu              sync.RWMutex
+	cookies         map[string][]byte
+	lastPackID      [16]byte
+	lastPackAction  int32
+	hasPackStatus   bool
+	requiredPackIDs map[[16]byte]bool
 }
 
 var playerCommonNetStates sync.Map // map[*PlayerSession]*playerCommonNetState
@@ -882,4 +882,3 @@ func (s *Server) PlayerCookie(session *PlayerSession, key string) ([]byte, bool)
 	}
 	return append([]byte(nil), val...), true
 }
-

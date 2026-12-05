@@ -35,8 +35,8 @@ const (
 	WindChargeVerticalKnockback   float64 = 0.65
 
 	// Canonical Wind Charge sounds.
-	SoundWindChargeThrow      = "minecraft:entity.wind_charge.throw"
-	SoundWindChargeWindBurst  = "minecraft:entity.wind_charge.wind_burst"
+	SoundWindChargeThrow       = "minecraft:entity.wind_charge.throw"
+	SoundWindChargeWindBurst   = "minecraft:entity.wind_charge.wind_burst"
 	SoundBreezeWindChargeBurst = "minecraft:entity.breeze.wind_burst"
 )
 
@@ -57,10 +57,10 @@ type WindChargeProjectileState struct {
 }
 
 type serverWindChargeManager struct {
-	mu               sync.RWMutex
-	charges          map[int32]*WindChargeProjectileState
-	playerCooldowns  map[[16]byte]int64 // player UUID -> gameTime when cooldown expires
-	redstoneHook     WindChargeRedstoneHookFunc
+	mu              sync.RWMutex
+	charges         map[int32]*WindChargeProjectileState
+	playerCooldowns map[[16]byte]int64 // player UUID -> gameTime when cooldown expires
+	redstoneHook    WindChargeRedstoneHookFunc
 }
 
 var windChargeManagers sync.Map // map[*Server]*serverWindChargeManager
@@ -476,6 +476,7 @@ func (s *Server) DetonateWindCharge(entityID int32, directHitEntityID int32) (kn
 //   - Levers (`pull` toggle)
 //   - Bells (`attemptToRing`)
 //   - Lit candles and candle cakes (`AbstractCandleBlock`: `LIT -> extinguish`)
+//
 // Rays respect `#minecraft:blocks_wind_charge_explosions` (`barrier`, `bedrock`).
 func (s *Server) InteractWindChargeWithBlocks(dimension string, cx, cy, cz, radius float64) [][3]int {
 	if s == nil {

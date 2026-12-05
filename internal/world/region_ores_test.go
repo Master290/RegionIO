@@ -114,5 +114,3 @@ func TestScheduledRegionOreReplayIsDeterministic(t *testing.T) {
 		}
 	}
 }
-
-

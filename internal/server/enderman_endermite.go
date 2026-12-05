@@ -62,9 +62,9 @@ const (
 	//   - Index 16: DATA_CARRY_STATE (OPTIONAL_BLOCK_STATE serializer = 15, VarInt blockStateID; 0 = empty)
 	//   - Index 17: DATA_CREEPY (BOOLEAN serializer = 8)
 	//   - Index 18: DATA_STARED_AT (BOOLEAN serializer = 8)
-	EntityDataEndermanCarryStateID   byte  = 16
-	EntityDataEndermanCreepyID       byte  = 17
-	EntityDataEndermanStaredAtID     byte  = 18
+	EntityDataEndermanCarryStateID    byte  = 16
+	EntityDataEndermanCreepyID        byte  = 17
+	EntityDataEndermanStaredAtID      byte  = 18
 	EntityDataSerializerOptBlockState int32 = 15
 
 	// Sound events (vanilla 26.1.2).

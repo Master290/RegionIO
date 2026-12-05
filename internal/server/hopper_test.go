@@ -959,5 +959,3 @@ func TestBarrelOpenStateAndEnderChestPerPlayerPersistenceAndBedBreak(t *testing.
 		t.Fatalf("expected breaking bed head at (230,64,229) to break foot partner at (230,64,230), got state %d (%s)", got, world.BlockName(got))
 	}
 }
-
-

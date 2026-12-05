@@ -311,8 +311,8 @@ func (c *Cache) ResolveChorusPlantStateAt(x, y, z int) uint16 {
 // CanChorusPlantSurviveAt implements `ChorusPlantBlock.canSurvive(state, level, pos)`:
 //   - Let `hasVerticalNeighbors = !isAir(above) && !isAir(below)`.
 //   - For each horizontal neighbor `(nx, y, nz)` that is `minecraft:chorus_plant`:
-//     - If `hasVerticalNeighbors` is true, returns `false`.
-//     - If `(nx, y-1, nz)` is `minecraft:chorus_plant` or `minecraft:end_stone`, returns `true`.
+//   - If `hasVerticalNeighbors` is true, returns `false`.
+//   - If `(nx, y-1, nz)` is `minecraft:chorus_plant` or `minecraft:end_stone`, returns `true`.
 //   - Otherwise returns whether `(x, y-1, z)` is `minecraft:chorus_plant` or `minecraft:end_stone`.
 func (c *Cache) CanChorusPlantSurviveAt(x, y, z int) bool {
 	if c == nil || y <= c.minY() || y >= c.maxY() {

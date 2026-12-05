@@ -29,9 +29,9 @@ const (
 	RCONTypeAuth          int32 = 3
 
 	RCONAuthFailedID           int32 = -1
-	RCONMinFrameLength         int32 = 10                                        // 4 (RequestID) + 4 (Type) + 2 (NUL padding)
-	RCONMaxFrameLength         int32 = 1460                                      // Vanilla RconClient max incoming frame size
-	RCONMaxResponseChunk       int   = 4096                                      // Vanilla max payload per response packet
+	RCONMinFrameLength         int32 = 10   // 4 (RequestID) + 4 (Type) + 2 (NUL padding)
+	RCONMaxFrameLength         int32 = 1460 // Vanilla RconClient max incoming frame size
+	RCONMaxResponseChunk       int   = 4096 // Vanilla max payload per response packet
 	RCONMaxResponseFrameLength int32 = int32(RCONMaxResponseChunk) + RCONMinFrameLength
 
 	rconReadTimeout  = 30 * time.Second

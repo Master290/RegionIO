@@ -750,5 +750,3 @@ func JukeboxComparatorOutputForDisc(itemName string) (int, bool) {
 	sig, ok := worldJukeboxDiscComparatorOutputs[name]
 	return sig, ok
 }
-
-

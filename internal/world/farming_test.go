@@ -1108,4 +1108,3 @@ func TestCarvePumpkinBeehiveHoneyBlockAndComposter2612(t *testing.T) {
 		t.Fatalf("expected composter level to reset to 0 after extraction, got %d", lvl)
 	}
 }
-

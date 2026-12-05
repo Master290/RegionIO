@@ -227,4 +227,3 @@ func TestPlayerDataAbilitiesAndSlotItemMetas(t *testing.T) {
 		t.Fatalf("decoded Damage = %d, want 42", dmg)
 	}
 }
-

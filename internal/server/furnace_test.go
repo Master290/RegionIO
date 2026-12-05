@@ -519,4 +519,3 @@ func TestFurnaceExperienceAwardOnTakeAndBreakLightComparatorAndHoppers(t *testin
 		t.Fatal("expected ExperienceOrb to be spawned at broken blast_furnace with stored RecipesUsed")
 	}
 }
-

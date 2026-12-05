@@ -762,16 +762,16 @@ func IsMobFoodItem2612(mobType, itemID string) bool {
 
 // MobTamingBreedingResult2612 describes the outcome of feeding `itemID` to a mob.
 type MobTamingBreedingResult2612 struct {
-	ConsumedItem     bool
-	TameAttempted    bool
-	TameSucceeded    bool
-	NewMaxHealth     float32
-	EnteredLoveMode  bool
-	LoveTicks        int
-	BreedCooldown    int
-	SpawnedEggBlock  string
-	PoisonedParrot   bool
-	TrustingFoxBaby  bool
+	ConsumedItem    bool
+	TameAttempted   bool
+	TameSucceeded   bool
+	NewMaxHealth    float32
+	EnteredLoveMode bool
+	LoveTicks       int
+	BreedCooldown   int
+	SpawnedEggBlock string
+	PoisonedParrot  bool
+	TrustingFoxBaby bool
 }
 
 // EvaluateMobTamingOrBreeding2612 evaluates taming or breeding interaction when
@@ -1336,16 +1336,16 @@ func DecodeMobPersistentNBT2612(raw []byte) (MobPersistentNBTData2612, error) {
 // MobItemInteractionResult2612 describes the result of right-clicking a mob
 // with a tool or container item in vanilla 26.1.2.
 type MobItemInteractionResult2612 struct {
-	Handled             bool
-	ConsumedHeldItem    bool
-	ReplacementItemID   string
-	DroppedItems        []world.ItemStack
-	ToolDurabilityCost  int
-	EquippedSaddle      bool
-	RemovedSaddle       bool
-	ConvertedToMobType  string
-	ScoopedMobIntoItem  bool
-	PersistenceGranted  bool
+	Handled            bool
+	ConsumedHeldItem   bool
+	ReplacementItemID  string
+	DroppedItems       []world.ItemStack
+	ToolDurabilityCost int
+	EquippedSaddle     bool
+	RemovedSaddle      bool
+	ConvertedToMobType string
+	ScoopedMobIntoItem bool
+	PersistenceGranted bool
 }
 
 // InteractItemWithMob2612 evaluates item interactions on `mobType` in 26.1.2:

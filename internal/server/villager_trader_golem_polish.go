@@ -99,11 +99,11 @@ type villagerPolishEntry struct {
 }
 
 type golemPolishEntry struct {
-	AngryAtPlayer    [16]byte
-	HasAngryPlayer   bool
-	AngerTicks       int
-	OfferPoppyTicks  int
-	OfferTargetID    int32
+	AngryAtPlayer   [16]byte
+	HasAngryPlayer  bool
+	AngerTicks      int
+	OfferPoppyTicks int
+	OfferTargetID   int32
 }
 
 type villagerPolishTracker struct {

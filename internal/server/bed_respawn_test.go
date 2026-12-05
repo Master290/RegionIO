@@ -430,4 +430,3 @@ func TestWorldSpawnPersistence(t *testing.T) {
 		t.Fatalf("expected persisted WorldSpawn (120, 70, -45, 90.0), got (%d, %d, %d, %.1f)", wx, wy, wz, wyaw)
 	}
 }
-

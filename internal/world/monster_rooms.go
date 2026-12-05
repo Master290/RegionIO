@@ -68,7 +68,7 @@ func initMonsterRoomTables() {
 			})
 		}
 		monsterAirIDs = map[uint16]bool{
-			mustMonsterAir("minecraft:air"):     true,
+			mustMonsterAir("minecraft:air"):      true,
 			mustMonsterAir("minecraft:cave_air"): true,
 		}
 	})
@@ -514,4 +514,3 @@ func (r *decorationRegion) placeFossilTemplate(
 		r.setBlockGlobal(worldPos[0], worldPos[1], worldPos[2], stateToPlace)
 	}
 }
-

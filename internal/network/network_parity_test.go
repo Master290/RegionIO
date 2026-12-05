@@ -959,4 +959,3 @@ func TestAdminAndWorldCommandsParitySuite(t *testing.T) {
 		t.Fatal("expected BadActor to be banned")
 	}
 }
-

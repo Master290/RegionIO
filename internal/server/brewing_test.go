@@ -1014,7 +1014,3 @@ func TestPotionContentsComponentCodecAndTippedArrowCraftingPlayPath(t *testing.T
 	}
 	_ = lastContentBody
 }
-
-
-
-

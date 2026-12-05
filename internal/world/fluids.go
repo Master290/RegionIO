@@ -540,7 +540,7 @@ func (c *Cache) PlaceFluidAt(x, y, z int, kind FluidKind) (placed bool, evaporat
 			return false, false, res
 		}
 	}
-	if ! isAirState(cur) {
+	if !isAirState(cur) {
 		c.propagateMultiBlockPartnerBreak(x, y, z, cur, &res)
 	}
 	ok, applyRes := c.ApplyBlockWithUpdates(x, y, z, targetFluidState)
@@ -729,11 +729,11 @@ func (c *Cache) UpdateBubbleColumnFrom(x, startY, z int, res *BlockUpdateResult)
 // entity or player inside a `minecraft:bubble_column`, matching Vanilla 26.1.2
 // `BubbleColumnBlock.entityInside` / `onAboveBubbleColumn`:
 //   - If `onSurface` is true (the block above is air):
-//     - `dragDown == false` (upward): `vy = min(1.8, vy + 0.1)`
-//     - `dragDown == true` (whirlpool): `vy = max(-0.9, vy - 0.03)`
+//   - `dragDown == false` (upward): `vy = min(1.8, vy + 0.1)`
+//   - `dragDown == true` (whirlpool): `vy = max(-0.9, vy - 0.03)`
 //   - If submerged (`onSurface == false`):
-//     - `dragDown == false` (upward): `vy = min(0.7, vy + 0.06)`
-//     - `dragDown == true` (whirlpool): `vy = max(-0.3, vy - 0.03)`
+//   - `dragDown == false` (upward): `vy = min(0.7, vy + 0.06)`
+//   - `dragDown == true` (whirlpool): `vy = max(-0.3, vy - 0.03)`
 func ApplyBubbleColumnVelocity(vx, vy, vz float64, dragDown, onSurface bool) (float64, float64, float64) {
 	if onSurface {
 		if dragDown {

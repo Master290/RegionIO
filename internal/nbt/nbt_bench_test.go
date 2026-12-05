@@ -187,13 +187,13 @@ func TestMUTF8DecodeUnpairedSurrogatesAndRawNul(t *testing.T) {
 	}
 
 	unitCases := [][]uint16{
-		{0xD800},                       // lone high surrogate at EOF
-		{0xDC00},                       // lone low surrogate
-		{0xD800, 'A'},                  // high surrogate followed by ASCII
-		{0xD800, 0xD83D, 0xDE00},       // lone high surrogate then valid emoji pair
-		{0xD83D, 0xDE00, 0xDFFF},       // valid emoji pair then lone low surrogate
+		{0xD800},                        // lone high surrogate at EOF
+		{0xDC00},                        // lone low surrogate
+		{0xD800, 'A'},                   // high surrogate followed by ASCII
+		{0xD800, 0xD83D, 0xDE00},        // lone high surrogate then valid emoji pair
+		{0xD83D, 0xDE00, 0xDFFF},        // valid emoji pair then lone low surrogate
 		{'p', 'r', 'e', 0xD83D, 0xDE00}, // ASCII prefix + surrogate pair
-		{0xDC00, 0xD800},               // reversed surrogate pair
+		{0xDC00, 0xD800},                // reversed surrogate pair
 	}
 	for _, units := range unitCases {
 		raw := encodeUnits(units...)

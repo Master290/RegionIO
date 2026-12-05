@@ -394,4 +394,3 @@ func (r *decorationRegion) placeBonusChest(random worldgen.RandomSource, origin 
 	}
 	return false
 }
-

@@ -172,4 +172,3 @@ func (od *OverworldDensity) MinSurfaceLevelAt(blockX, blockZ, surfaceDepth int) 
 	fz := float64(float32(blockZ&15) / 16)
 	return int(math.Floor(lerp2(fx, fz, c00, c10, c01, c11))) + surfaceDepth - 8
 }
-

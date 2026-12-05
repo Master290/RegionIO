@@ -228,4 +228,3 @@ func TestBlockBlobYStepNegatesDraw(t *testing.T) {
 		t.Fatalf("unexpected mossy_cobblestone at (8,69,8) when Y-step draws are 0")
 	}
 }
-

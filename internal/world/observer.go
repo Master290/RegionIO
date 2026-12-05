@@ -340,4 +340,3 @@ func DecodeObserverRuntimeNBT(list nbt.List) []ObserverRuntimeSnapshot {
 	}
 	return out
 }
-

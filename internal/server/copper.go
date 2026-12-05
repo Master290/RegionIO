@@ -950,4 +950,3 @@ func (s *Server) LoadChunkCopperBlockEntitiesNBT(dim string, list []*nbt.Compoun
 	st.mu.Unlock()
 	return count
 }
-

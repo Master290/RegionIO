@@ -97,10 +97,10 @@ func runBaseTerrainParity(t *testing.T, fixturePath string) {
 	// deepslate iron ores are exempt — the noise-router OreVeinifier owns
 	// those, and the veins belong to base terrain.
 	veinOres := map[string]bool{
-		"minecraft:copper_ore":          true,
+		"minecraft:copper_ore":           true,
 		"minecraft:deepslate_copper_ore": true,
-		"minecraft:iron_ore":            true,
-		"minecraft:deepslate_iron_ore":  true,
+		"minecraft:iron_ore":             true,
+		"minecraft:deepslate_iron_ore":   true,
 	}
 	for _, chunk := range chunks {
 		for _, state := range chunk.blocks {

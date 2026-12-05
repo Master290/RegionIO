@@ -362,7 +362,7 @@ func TestTeleportPolishAndExecuteCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.SetPlayerTransform(alice, 0, 70, 0, 0, 0, true)   // facing south (+Z)
+	srv.SetPlayerTransform(alice, 0, 70, 0, 0, 0, true)  // facing south (+Z)
 	srv.SetPlayerTransform(bob, 20, 70, 0, -90, 0, true) // at +X
 
 	// 1. Local ^left ^up ^forwards coordinates: facing south (yaw=0, pitch=0),
@@ -704,9 +704,6 @@ func TestCommandsBatch2(t *testing.T) {
 		t.Fatalf("/kick = %q", got)
 	}
 }
-
-
-
 
 func TestCommandSuggestionsProtocol775(t *testing.T) {
 	cfg := server.DefaultConfig()
@@ -1695,6 +1692,3 @@ func TestCommandTreeDispatchAndSuggestionsSync(t *testing.T) {
 		}
 	}
 }
-
-
-

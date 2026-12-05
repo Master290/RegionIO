@@ -99,4 +99,3 @@ func TestFreezeTopLayerStage10(t *testing.T) {
 		t.Errorf("grass column (8,63,8) = %d, want %d (minecraft:grass_block[snowy=true])", got, snowyGrassID)
 	}
 }
-

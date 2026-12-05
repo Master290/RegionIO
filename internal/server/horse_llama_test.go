@@ -534,4 +534,3 @@ func TestExplosionTNTFireAndProjectileMechanismHooks(t *testing.T) {
 		t.Fatalf("expected pig in soul_fire to take 2.0 damage: before=%v got=%v", beforeHP, got)
 	}
 }
-

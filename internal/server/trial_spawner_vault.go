@@ -54,10 +54,10 @@ const (
 	VaultMaxRewardedPlayers     = 128
 
 	// Vault key item IDs and default loot tables.
-	ItemTrialKey                  = "minecraft:trial_key"
-	ItemOminousTrialKey           = "minecraft:ominous_trial_key"
-	DefaultVaultNormalLootTable   = "minecraft:chests/trial_chambers/reward"
-	DefaultVaultOminousLootTable  = "minecraft:chests/trial_chambers/reward_ominous"
+	ItemTrialKey                 = "minecraft:trial_key"
+	ItemOminousTrialKey          = "minecraft:ominous_trial_key"
+	DefaultVaultNormalLootTable  = "minecraft:chests/trial_chambers/reward"
+	DefaultVaultOminousLootTable = "minecraft:chests/trial_chambers/reward_ominous"
 
 	// Sound events for trial_spawner and vault.
 	SoundTrialSpawnerDetectPlayer = "minecraft:block.trial_spawner.detect_player"
@@ -120,20 +120,20 @@ type TrialSpawnerBlockEntity struct {
 
 // VaultBlockEntity holds the runtime and persistent state of a `minecraft:vault` block.
 type VaultBlockEntity struct {
-	Dimension       string                    `json:"dimension"`
-	X               int                       `json:"x"`
-	Y               int                       `json:"y"`
-	Z               int                       `json:"z"`
-	Facing          string                    `json:"facing"`
-	Ominous         bool                      `json:"ominous"`
-	State           string                    `json:"state"`
-	LootTable       string                    `json:"loot_table,omitempty"`
-	KeyItem         string                    `json:"key_item,omitempty"`
-	LootTableSeed   int64                     `json:"loot_table_seed,omitempty"`
-	RewardedPlayers []string                  `json:"rewarded_players,omitempty"`
-	ItemsToEject    []worldgen.LootItemStack  `json:"items_to_eject,omitempty"`
-	StepTimerTicks  int                       `json:"step_timer_ticks"`
-	DisplayItem     string                    `json:"display_item,omitempty"`
+	Dimension       string                   `json:"dimension"`
+	X               int                      `json:"x"`
+	Y               int                      `json:"y"`
+	Z               int                      `json:"z"`
+	Facing          string                   `json:"facing"`
+	Ominous         bool                     `json:"ominous"`
+	State           string                   `json:"state"`
+	LootTable       string                   `json:"loot_table,omitempty"`
+	KeyItem         string                   `json:"key_item,omitempty"`
+	LootTableSeed   int64                    `json:"loot_table_seed,omitempty"`
+	RewardedPlayers []string                 `json:"rewarded_players,omitempty"`
+	ItemsToEject    []worldgen.LootItemStack `json:"items_to_eject,omitempty"`
+	StepTimerTicks  int                      `json:"step_timer_ticks"`
+	DisplayItem     string                   `json:"display_item,omitempty"`
 }
 
 type serverTrialVaultState struct {

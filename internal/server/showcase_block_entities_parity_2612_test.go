@@ -333,8 +333,8 @@ func TestShowcaseBlockEntitiesMCANBTSchemaZeroExtraKeys2612(t *testing.T) {
 	beaconBlock, _ := world.BlockStateIDByProperties("minecraft:beacon", nil)
 	cache.SetBlock(1, y, 2, beaconBlock)
 	srv.SetBeaconState(BeaconBlockEntity{
-		Dimension:       world.DimensionOverworld,
-		X:               1, Y: y, Z: 2,
+		Dimension: world.DimensionOverworld,
+		X:         1, Y: y, Z: 2,
 		Levels:          4,
 		PrimaryEffect:   "minecraft:speed",
 		SecondaryEffect: "minecraft:regeneration",
@@ -348,8 +348,8 @@ func TestShowcaseBlockEntitiesMCANBTSchemaZeroExtraKeys2612(t *testing.T) {
 	cache.SetBlock(3, y, 2, conduitBlock)
 	targetUUID := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	srv.SetConduitState(ConduitBlockEntity{
-		Dimension:  world.DimensionOverworld,
-		X:          2, Y: y, Z: 2,
+		Dimension: world.DimensionOverworld,
+		X:         2, Y: y, Z: 2,
 		Active:     true,
 		Hunting:    true,
 		FrameCount: 42,
@@ -762,7 +762,7 @@ func TestShowcaseBlockEntitiesVanillaFixtureLoadAndReloadGameplay2612(t *testing
 			Set("LootTableSeed", nbt.Long(424242)),
 		nbt.NewCompound().
 			Set("id", nbt.String("minecraft:beacon")).
-			Set("x", nbt.Int(3)).Set("y", nbt.Int(int32(y + 4))).Set("z", nbt.Int(10)).
+			Set("x", nbt.Int(3)).Set("y", nbt.Int(int32(y+4))).Set("z", nbt.Int(10)).
 			Set("keepPacked", nbt.Byte(0)).
 			Set("Levels", nbt.Int(1)).
 			Set("primary_effect", nbt.String("minecraft:haste")).
@@ -770,14 +770,14 @@ func TestShowcaseBlockEntitiesVanillaFixtureLoadAndReloadGameplay2612(t *testing
 			Set("lock", nbt.NewCompound().Set("items", nbt.String("minecraft:emerald"))),
 		nbt.NewCompound().
 			Set("id", nbt.String("minecraft:beacon")).
-			Set("x", nbt.Int(13)).Set("y", nbt.Int(int32(y + 4))).Set("z", nbt.Int(10)).
+			Set("x", nbt.Int(13)).Set("y", nbt.Int(int32(y+4))).Set("z", nbt.Int(10)).
 			Set("keepPacked", nbt.Byte(0)).
 			Set("Levels", nbt.Int(1)).
 			Set("Primary", nbt.Int(1)).
 			Set("primary_effect", nbt.Int(3)),
 		nbt.NewCompound().
 			Set("id", nbt.String("minecraft:conduit")).
-			Set("x", nbt.Int(11)).Set("y", nbt.Int(int32(y + 4))).Set("z", nbt.Int(11)).
+			Set("x", nbt.Int(11)).Set("y", nbt.Int(int32(y+4))).Set("z", nbt.Int(11)).
 			Set("keepPacked", nbt.Byte(0)),
 	}
 
@@ -1067,15 +1067,15 @@ func TestShowcaseBlockEntitiesLevelChunkWithLightAndBlockEntityData2612(t *testi
 	})
 	srv.SetDecoratedPotItem(world.DimensionOverworld, 7, y, 1, world.NewNamedItemStack("minecraft:gold_ingot", 4), ItemMeta{})
 	srv.SetBeaconState(BeaconBlockEntity{
-		Dimension:     world.DimensionOverworld,
-		X:             8, Y: y, Z: 1,
+		Dimension: world.DimensionOverworld,
+		X:         8, Y: y, Z: 1,
 		Levels:        2,
 		PrimaryEffect: "minecraft:speed",
 	})
 	targetUUID := [16]byte{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160}
 	srv.SetConduitState(ConduitBlockEntity{
-		Dimension:  world.DimensionOverworld,
-		X:          9, Y: y, Z: 1,
+		Dimension: world.DimensionOverworld,
+		X:         9, Y: y, Z: 1,
 		Active:     true,
 		TargetUUID: targetUUID,
 		HasTarget:  true,

@@ -223,4 +223,3 @@ func TestStrongholdAllPieceKindsGeneratedAndPlaced(t *testing.T) {
 		}
 	}
 }
-

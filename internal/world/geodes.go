@@ -633,30 +633,29 @@ func (r *decorationRegion) smoothIceberg(origin worldgen.FeaturePosition, width,
 			for yOff := 0; yOff <= height; yOff++ {
 				px, py, pz := origin.X+x, origin.Y+yOff, origin.Z+z
 				cur := r.getBlock(px, py, pz)
-					if isIcebergBlockState(cur) || blockNameEquals(cur, "minecraft:snow") {
-						if isAirState(r.getBlock(px, py-1, pz)) {
-							r.setBlock(px, py, pz, StateAir)
-							r.setBlock(px, py+1, pz, StateAir)
-						} else if isIcebergBlockState(cur) {
-							sides := [4]uint16{
-								r.getBlock(px-1, py, pz),
-								r.getBlock(px+1, py, pz),
-								r.getBlock(px, py, pz-1),
-								r.getBlock(px, py, pz+1),
-							}
-							counter := 0
-							for _, s := range sides {
-								if !isIcebergBlockState(s) {
-									counter++
-								}
-							}
-							if counter >= 3 {
-								r.setBlock(px, py, pz, StateAir)
+				if isIcebergBlockState(cur) || blockNameEquals(cur, "minecraft:snow") {
+					if isAirState(r.getBlock(px, py-1, pz)) {
+						r.setBlock(px, py, pz, StateAir)
+						r.setBlock(px, py+1, pz, StateAir)
+					} else if isIcebergBlockState(cur) {
+						sides := [4]uint16{
+							r.getBlock(px-1, py, pz),
+							r.getBlock(px+1, py, pz),
+							r.getBlock(px, py, pz-1),
+							r.getBlock(px, py, pz+1),
+						}
+						counter := 0
+						for _, s := range sides {
+							if !isIcebergBlockState(s) {
+								counter++
 							}
 						}
+						if counter >= 3 {
+							r.setBlock(px, py, pz, StateAir)
+						}
 					}
+				}
 			}
 		}
 	}
 }
-

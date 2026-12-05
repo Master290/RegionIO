@@ -559,21 +559,21 @@ func msStairsAddChildren(piece *msPiece, builder *msBuilder, random *worldgen.Le
 var (
 	msStatesOnce sync.Once
 
-	msCaveAir      uint16
-	msCobweb       uint16
-	msSpawner      uint16
-	msIronChain    uint16
-	msRailNS       uint16
-	msRailEW       uint16
-	msTorchSouth   uint16
-	msTorchNorth   uint16
-	msTorchEast    uint16
-	msTorchWest    uint16
-	msPlanks       [2]uint16 // normal, mesa
-	msLog          [2]uint16
-	msFence        [2]uint16
-	msFenceWest    [2]uint16
-	msFenceEast    [2]uint16
+	msCaveAir    uint16
+	msCobweb     uint16
+	msSpawner    uint16
+	msIronChain  uint16
+	msRailNS     uint16
+	msRailEW     uint16
+	msTorchSouth uint16
+	msTorchNorth uint16
+	msTorchEast  uint16
+	msTorchWest  uint16
+	msPlanks     [2]uint16 // normal, mesa
+	msLog        [2]uint16
+	msFence      [2]uint16
+	msFenceWest  [2]uint16
+	msFenceEast  [2]uint16
 )
 
 func msTypeIndex(mesa bool) int {
@@ -1454,4 +1454,3 @@ func (c *msContext) hasSturdyNeighbours(p *msPiece, x, y, z, required int) bool 
 	}
 	return false
 }
-

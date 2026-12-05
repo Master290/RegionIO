@@ -809,7 +809,3 @@ func TestEndGatewayPacketsWorldgenHooksAndPostEndRespawn(t *testing.T) {
 		t.Fatalf("expected post-credits RespawnPlayer to preserve inventory dragon_egg, got %+v", got)
 	}
 }
-
-
-
-

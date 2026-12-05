@@ -538,7 +538,7 @@ func TestShulkerTeleportWaterLavaSelfBulletDuplicationAndNBTParity2612(t *testin
 	// 4. Full binary `*nbt.Compound` save/load roundtrip for both `Shulker` (`AttachFace`, `Peek`, `Color`)
 	//    and `ShulkerBullet` (`Steps`, `TXD`, `TYD`, `TZD`, `Dir`, `Target`)!
 	endStoneNBT, _ := world.BlockStateIDByProperties("minecraft:end_stone", nil)
-	endCache.SetBlock(3, 64, 2, endStoneNBT) // Sturdy East wall at (3,64,2) for ShulkerFaceEast (5) at (2,64,2)
+	endCache.SetBlock(3, 64, 2, endStoneNBT)                                                                     // Sturdy East wall at (3,64,2) for ShulkerFaceEast (5) at (2,64,2)
 	nbtShulkerID, _ := srv.SpawnShulkerWithFaceAndColor(world.DimensionEnd, 2.5, 64.0, 2.5, ShulkerFaceEast, 11) // Blue (11)
 	srv.SetShulkerPeek(nbtShulkerID, ShulkerPeekPeeking)
 	sComp, okSaveS := srv.SaveShulkerEntityNBT(nbtShulkerID)

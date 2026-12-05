@@ -61,19 +61,19 @@ const (
 	EntityDataSerializerArmadilloState int32 = 36 // EntityDataSerializers.ARMADILLO_STATE in 26.1.2
 
 	// Canonical Armadillo sounds.
-	SoundArmadilloAmbient    = "minecraft:entity.armadillo.ambient"
-	SoundArmadilloHurt       = "minecraft:entity.armadillo.hurt"
-	SoundArmadilloHurtReduced = "minecraft:entity.armadillo.hurt_reduced"
-	SoundArmadilloDeath      = "minecraft:entity.armadillo.death"
-	SoundArmadilloStep       = "minecraft:entity.armadillo.step"
-	SoundArmadilloEat        = "minecraft:entity.armadillo.eat"
-	SoundArmadilloRoll       = "minecraft:entity.armadillo.roll"
-	SoundArmadilloLand       = "minecraft:entity.armadillo.land"
-	SoundArmadilloUnrollStart = "minecraft:entity.armadillo.unroll_start"
+	SoundArmadilloAmbient      = "minecraft:entity.armadillo.ambient"
+	SoundArmadilloHurt         = "minecraft:entity.armadillo.hurt"
+	SoundArmadilloHurtReduced  = "minecraft:entity.armadillo.hurt_reduced"
+	SoundArmadilloDeath        = "minecraft:entity.armadillo.death"
+	SoundArmadilloStep         = "minecraft:entity.armadillo.step"
+	SoundArmadilloEat          = "minecraft:entity.armadillo.eat"
+	SoundArmadilloRoll         = "minecraft:entity.armadillo.roll"
+	SoundArmadilloLand         = "minecraft:entity.armadillo.land"
+	SoundArmadilloUnrollStart  = "minecraft:entity.armadillo.unroll_start"
 	SoundArmadilloUnrollFinish = "minecraft:entity.armadillo.unroll_finish"
-	SoundArmadilloPeek       = "minecraft:entity.armadillo.peek"
-	SoundArmadilloScuteDrop  = "minecraft:entity.armadillo.scute_drop"
-	SoundArmadilloBrush      = "minecraft:entity.armadillo.brush"
+	SoundArmadilloPeek         = "minecraft:entity.armadillo.peek"
+	SoundArmadilloScuteDrop    = "minecraft:entity.armadillo.scute_drop"
+	SoundArmadilloBrush        = "minecraft:entity.armadillo.brush"
 )
 
 // ArmadilloState represents net.minecraft.world.entity.animal.armadillo.Armadillo$ArmadilloState ordinals.

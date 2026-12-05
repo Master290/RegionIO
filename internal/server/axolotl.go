@@ -16,19 +16,19 @@ const (
 	MobTypeAxolotl      = "minecraft:axolotl"
 	EntityTypeAxolotlID = 7
 
-	DefaultAxolotlMaxHealth           float32 = 14.0
-	AxolotlAttackDamage               float32 = 2.0
-	AxolotlSwimSpeed                  float64 = 0.12
-	AxolotlHuntRange                  float64 = 12.0
-	AxolotlMeleeReach                 float64 = 1.8
-	AxolotlAttackCooldownTicks        int     = 20
-	AxolotlPlayDeadDurationTicks      int     = 200  // 10 seconds (200 ticks) playing dead + Regeneration I
-	AxolotlPassiveHuntCooldownTicks   int     = 2400 // 2 minutes (2400 ticks) cooldown after killing passive prey
-	AxolotlPlayerSupportRange         float64 = 20.0
-	AxolotlPlayerRegenBaseTicks       int32   = 100  // +5s (100 ticks) Regeneration I per assisted kill
-	AxolotlPlayerRegenMaxTicks        int32   = 2400 // Capped at 2 minutes (2400 ticks)
-	AxolotlMaxOutOfWaterTicks         int     = 6000 // 5 minutes out of water before drying out
-	AxolotlRareBlueBreedingDenominator int    = 1200 // 1/1200 chance for rare blue variant on breeding
+	DefaultAxolotlMaxHealth            float32 = 14.0
+	AxolotlAttackDamage                float32 = 2.0
+	AxolotlSwimSpeed                   float64 = 0.12
+	AxolotlHuntRange                   float64 = 12.0
+	AxolotlMeleeReach                  float64 = 1.8
+	AxolotlAttackCooldownTicks         int     = 20
+	AxolotlPlayDeadDurationTicks       int     = 200  // 10 seconds (200 ticks) playing dead + Regeneration I
+	AxolotlPassiveHuntCooldownTicks    int     = 2400 // 2 minutes (2400 ticks) cooldown after killing passive prey
+	AxolotlPlayerSupportRange          float64 = 20.0
+	AxolotlPlayerRegenBaseTicks        int32   = 100  // +5s (100 ticks) Regeneration I per assisted kill
+	AxolotlPlayerRegenMaxTicks         int32   = 2400 // Capped at 2 minutes (2400 ticks)
+	AxolotlMaxOutOfWaterTicks          int     = 6000 // 5 minutes out of water before drying out
+	AxolotlRareBlueBreedingDenominator int     = 1200 // 1/1200 chance for rare blue variant on breeding
 
 	// Axolotl variant IDs (Axolotl.Variant ordinals 0..4).
 	AxolotlVariantLucy int32 = 0 // Leucistic (Pink)
@@ -61,15 +61,15 @@ const (
 // AxolotlBehaviorState holds the server-side AI, variant, play-dead, aquatic
 // hunting, and bucket state for a `minecraft:axolotl` entity.
 type AxolotlBehaviorState struct {
-	EntityID                int32
-	Variant                 int32
-	PlayingDead             bool
-	PlayingDeadTicks        int
-	FromBucket              bool
-	PassiveHuntCooldown     int
-	AttackCooldown          int
-	LastTargetedMobID       int32
-	OutOfWaterTicks         int
+	EntityID            int32
+	Variant             int32
+	PlayingDead         bool
+	PlayingDeadTicks    int
+	FromBucket          bool
+	PassiveHuntCooldown int
+	AttackCooldown      int
+	LastTargetedMobID   int32
+	OutOfWaterTicks     int
 }
 
 type bucketedAxolotlInfo struct {

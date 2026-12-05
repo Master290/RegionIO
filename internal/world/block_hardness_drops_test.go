@@ -69,7 +69,7 @@ func TestBlockHardnessToolsTiersAndDestroyProgressParity(t *testing.T) {
 	}
 
 	// 5. Underwater without Aqua Affinity and airborne penalties (each *0.2):
-	dirtTicksNormal := BlockTicksToBreak(StateDirt, "", 0, 0, 0, false, true) // 0.5 * 30 = 15 ticks
+	dirtTicksNormal := BlockTicksToBreak(StateDirt, "", 0, 0, 0, false, true)            // 0.5 * 30 = 15 ticks
 	dirtTicksSubmergedAirborne := BlockTicksToBreak(StateDirt, "", 0, 0, 0, true, false) // *25 = 375 ticks
 	if dirtTicksNormal != 15 || dirtTicksSubmergedAirborne != 375 {
 		t.Fatalf("dirt ticks normal=%d submerged+airborne=%d, want 15 and 375", dirtTicksNormal, dirtTicksSubmergedAirborne)

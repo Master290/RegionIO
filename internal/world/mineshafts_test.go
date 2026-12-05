@@ -124,4 +124,3 @@ func TestBuildAndPlaceMineshaftNormalAndMesa(t *testing.T) {
 		}
 	})
 }
-

@@ -145,4 +145,3 @@ func TestAquiferDeepDarkFlatCacheQuartAlignment(t *testing.T) {
 		t.Errorf("isDeepDarkRegion(53,-40,51) = true, want false outside 5x5 quart FlatCache window")
 	}
 }
-

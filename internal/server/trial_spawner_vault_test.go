@@ -354,4 +354,3 @@ func TestTrialSpawnerLineOfSightOminousBottleAndAutoDiscovery(t *testing.T) {
 		t.Fatalf("expected Trial Omen duration %d, got %+v (ok=%v)", TrialOmenBaseDurationTicks*3, trialOmen, hasTrialOmen)
 	}
 }
-

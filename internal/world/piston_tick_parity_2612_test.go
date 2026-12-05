@@ -220,8 +220,8 @@ func TestPistonPoweringFiveFacesQuasiConnectivityAndHeldPowerNoRetract2612(t *te
 
 	// Held QC power prevents retraction when direct power is removed:
 	c.ApplyBlockWithUpdates(60, y, 0, pistonEast)
-	c.ApplyBlockWithUpdates(59, y, 0, redstoneBlock)   // direct west power
-	c.SetBlock(60, y+2, 0, redstoneBlock)              // overhead QC power
+	c.ApplyBlockWithUpdates(59, y, 0, redstoneBlock) // direct west power
+	c.SetBlock(60, y+2, 0, redstoneBlock)            // overhead QC power
 	c.StepBlockUpdates(PistonTickDelay)
 	if !hasProp(c.GetBlock(60, y, 0), "extended", "true") {
 		t.Fatal("expected piston at 60 to extend")

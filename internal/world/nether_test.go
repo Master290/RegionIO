@@ -630,6 +630,3 @@ func TestNetherFeatureSchedulerPath(t *testing.T) {
 		t.Fatal("expected Nether feature_scheduler path to place Nether ores/glowstone in center chunk")
 	}
 }
-
-
-

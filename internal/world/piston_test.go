@@ -533,4 +533,3 @@ func TestImmovableBlocksAndFallingBlocksAnvilAndDragonEgg(t *testing.T) {
 		t.Fatalf("old dragon_egg pos y+5 = %s, want air", stateLabel(got))
 	}
 }
-

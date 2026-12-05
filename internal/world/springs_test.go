@@ -215,5 +215,3 @@ func TestPlacedSpringsAreDeterministic(t *testing.T) {
 		}
 	}
 }
-
-

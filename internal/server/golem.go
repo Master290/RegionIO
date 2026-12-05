@@ -47,8 +47,8 @@ const (
 	EntityEventIronGolemOfferPoppy byte = 11
 
 	// SynchedEntityData index for IronGolem.DATA_FLAGS_ID in 26.1.2 (index 16, BYTE: 0x01 playerCreated).
-	EntityDataIronGolemFlagsID  byte = 16
-	IronGolemFlagPlayerCreated  byte = 0x01
+	EntityDataIronGolemFlagsID byte = 16
+	IronGolemFlagPlayerCreated byte = 0x01
 )
 
 // IronGolemState tracks per-golem attributes (PlayerCreated flag, active target,
@@ -105,9 +105,9 @@ func (m SnowGolemPatternMatch) Blocks() [3]world.BlockPos {
 }
 
 type golemManager struct {
-	mu                     sync.RWMutex
-	golems                 map[int32]*IronGolemState
-	lastVillageSpawnTick   int64
+	mu                   sync.RWMutex
+	golems               map[int32]*IronGolemState
+	lastVillageSpawnTick int64
 }
 
 var (

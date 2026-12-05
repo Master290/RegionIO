@@ -226,16 +226,16 @@ func TestMobEnvironmentalDamagePotionEffectsMetadataNBTPersistenceAndItemInterac
 		t.Fatalf("flags = 0x%02x", flags)
 	}
 	orig := MobPersistentNBTData2612{
-		ID:           MobTypeWolf,
-		Health:       40.0,
-		Air:          300,
-		Age:          0,
-		OwnerUUID:    "00112233-4455-6677-8899-aabbccddeeff",
-		Sitting:      true,
-		CollarColor:  14,
-		Glowing:      true,
-		Invisible:    false,
-		Team:         "red_team",
+		ID:          MobTypeWolf,
+		Health:      40.0,
+		Air:         300,
+		Age:         0,
+		OwnerUUID:   "00112233-4455-6677-8899-aabbccddeeff",
+		Sitting:     true,
+		CollarColor: 14,
+		Glowing:     true,
+		Invisible:   false,
+		Team:        "red_team",
 	}
 	if !ApplyNameTagToMob2612(&orig, "Ghost") || !orig.PersistenceRequired || orig.CustomName != "Ghost" {
 		t.Fatalf("ApplyNameTagToMob2612 failed: %+v", orig)

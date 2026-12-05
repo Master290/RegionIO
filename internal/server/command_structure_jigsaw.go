@@ -18,7 +18,7 @@ type mobSpawnerRuntimeStore struct {
 }
 
 var (
-	serverMobSpawnerStores      sync.Map // map[*Server]*mobSpawnerRuntimeStore
+	serverMobSpawnerStores       sync.Map // map[*Server]*mobSpawnerRuntimeStore
 	serverCustomCmdBlockHandlers sync.Map // map[*Server]func(dim string, x, y, z int, cmd string) (int, string, bool)
 )
 

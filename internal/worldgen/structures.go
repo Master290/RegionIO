@@ -152,9 +152,9 @@ type StructureDef struct {
 	TerrainAdaptation string                            `json:"terrain_adaptation"`
 	SpawnOverrides    map[string]StructureSpawnOverride `json:"spawn_overrides"`
 	// BiomeTemp is the ocean-ruin variant discriminator: "cold" | "warm".
-	BiomeTemp          string              `json:"biome_temp"`
-	LargeProbability   float32             `json:"large_probability"`
-	ClusterProbability float32             `json:"cluster_probability"`
+	BiomeTemp          string  `json:"biome_temp"`
+	LargeProbability   float32 `json:"large_probability"`
+	ClusterProbability float32 `json:"cluster_probability"`
 	// MineshaftType is the mineshaft variant discriminator: "normal" | "mesa".
 	MineshaftType string              `json:"mineshaft_type"`
 	IsBeached     bool                `json:"is_beached"`
@@ -288,12 +288,12 @@ type StructureSet struct {
 
 // StructureSets is the parsed, immutable structure datapack.
 type StructureSets struct {
-	Sets            map[string]*StructureSet        // set name -> set
-	Structures      map[string]*StructureDef        // structure name -> def
-	BiomeTags       map[string][]string             // biome tag name -> member names, flattened
-	BiomeTagSets    map[string]map[string]bool      // biome tag name -> member lookup set
-	setOrder        []string                        // deterministic iteration order
-	structuresBySet map[string][]*StructureDef      // expanded weighted entries per set
+	Sets            map[string]*StructureSet   // set name -> set
+	Structures      map[string]*StructureDef   // structure name -> def
+	BiomeTags       map[string][]string        // biome tag name -> member names, flattened
+	BiomeTagSets    map[string]map[string]bool // biome tag name -> member lookup set
+	setOrder        []string                   // deterministic iteration order
+	structuresBySet map[string][]*StructureDef // expanded weighted entries per set
 }
 
 var (
@@ -730,7 +730,6 @@ func baseName(path string) string {
 	}
 	return path
 }
-
 
 // StructureIndexInStep returns a structure's position in the alphabetically
 // ordered list of structures sharing its generation step - the counter

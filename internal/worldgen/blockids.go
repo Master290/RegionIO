@@ -67,4 +67,3 @@ func surfaceBlockID(name string, props map[string]string) (uint16, bool) {
 	id, ok := defaultBlockIDs[name]
 	return id, ok
 }
-

@@ -567,4 +567,3 @@ func (c *Cache) ExtractComposterAt(x, y, z int) (boneMeal ItemStack, ok bool, re
 	}
 	return NewNamedItemStack("minecraft:bone_meal", 1), true, upd
 }
-

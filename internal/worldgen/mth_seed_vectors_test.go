@@ -9,9 +9,9 @@ import "testing"
 // structure-piece integrity; the values must never drift.
 func TestMthGetSeedVectors(t *testing.T) {
 	cells := []struct {
-		x, y, z    int
-		wantSeed   int64
-		wantFloat  float32
+		x, y, z   int
+		wantSeed  int64
+		wantFloat float32
 	}{
 		{113, 50, 78, -66286647121043, 0.49097437},
 		{117, 51, 78, 25551621541277, 0.7825327},

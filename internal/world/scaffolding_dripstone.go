@@ -429,9 +429,9 @@ func (c *Cache) needsScaffoldingTickAt(x, y, z int, state uint16) bool {
 // stepScaffoldingTick mirrors Vanilla 26.1.2 `ScaffoldingBlock.tick`:
 //   - Computes `newDist = getDistance(level, pos)` and `updated = state.setValue(DISTANCE, newDist).setValue(BOTTOM, isBottom(...))`.
 //   - When `newDist == 7`:
-//     - If `state.getValue(DISTANCE) == 7`: `FallingBlockEntity.fall(level, pos, updated)`!
-//     - Else (`state.getValue(DISTANCE) < 7`): `level.destroyBlock(pos, true)` (breaks into air/water,
-//       drops `1x minecraft:scaffolding`, and triggers neighbor 1-tick cascade)!
+//   - If `state.getValue(DISTANCE) == 7`: `FallingBlockEntity.fall(level, pos, updated)`!
+//   - Else (`state.getValue(DISTANCE) < 7`): `level.destroyBlock(pos, true)` (breaks into air/water,
+//     drops `1x minecraft:scaffolding`, and triggers neighbor 1-tick cascade)!
 //   - Otherwise, if `updated != state`, updates the block state at `(x, y, z)`.
 func (c *Cache) stepScaffoldingTick(x, y, z int, state uint16, res *BlockUpdateResult) {
 	if !IsScaffoldingBlock(state) {
@@ -1103,9 +1103,9 @@ func canCauldronReceiveStalactiteDrip(state uint16, fluid string) bool {
 // `PointedDripstoneBlock.maybeTransferFluid(state, level, pos, roll)` at `startPos`:
 //   - Requires `IsStalactiteStartPos(x, y, z)` and stalactite length <= 10 (`findRootBlock` / `findTip` with 11).
 //   - Water (`roll < 0.17578125 = 45/256`) or non-ultrawarm `minecraft:mud` directly above the ceiling block:
-//     - If `mud`: immediately converts `(x, rootY+1, z)` to `minecraft:clay` and pushes entities up (`14/16 -> 16/16`).
-//     - Otherwise: finds a fillable `cauldron` / `water_cauldron` within `<= 10` drip-through blocks below `tip`
-//       and schedules a cauldron block tick with delay `50 + (tipY - cauldronY)`.
+//   - If `mud`: immediately converts `(x, rootY+1, z)` to `minecraft:clay` and pushes entities up (`14/16 -> 16/16`).
+//   - Otherwise: finds a fillable `cauldron` / `water_cauldron` within `<= 10` drip-through blocks below `tip`
+//     and schedules a cauldron block tick with delay `50 + (tipY - cauldronY)`.
 //   - Lava (`roll < 0.05859375 = 15/256`): finds an empty `cauldron` within `<= 10` drip-through blocks below `tip`
 //     and schedules a cauldron block tick with delay `50 + (tipY - cauldronY)`.
 func (c *Cache) MaybeTransferFluidFromStalactiteAt(x, y, z int, roll float32, res *BlockUpdateResult) bool {

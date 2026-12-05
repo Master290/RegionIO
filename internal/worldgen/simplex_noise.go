@@ -229,4 +229,3 @@ func FrozenTemperatureNoise(x, z float64) float64 {
 func BiomeInfoNoise(x, z float64) float64 {
 	return biomeInfoNoise.GetValue(x, z, false)
 }
-

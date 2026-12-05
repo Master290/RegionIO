@@ -392,4 +392,3 @@ func TestServerPistonSlimeBounceVsHoneyNoBounceAndBlockEventParity2612(t *testin
 		t.Fatalf("expected honey_block to impart ZERO bounce impulse, got vel=(%v,%v) VelocityY=%d", vel, ok, honeyEnt.VelocityY)
 	}
 }
-

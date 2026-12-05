@@ -538,4 +538,3 @@ func TestCauldronOffhandAndTickChunkPrecipitation(t *testing.T) {
 		t.Fatalf("expected powder_snow_cauldron[level=1], got kind=%q lvl=%d", kind, lvl)
 	}
 }
-

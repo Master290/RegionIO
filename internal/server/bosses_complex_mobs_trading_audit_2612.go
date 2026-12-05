@@ -318,19 +318,19 @@ func EvaluateBossOrComplexMobAdvancement2612(eventKind, mobOrItemID string) stri
 // BossAndComplexMobNBT2612 holds the species-specific persistent NBT fields for
 // `ender_dragon`, `wither`, `warden`, `creaking`, and `villager` in `26.1.2.jar`.
 type BossAndComplexMobNBT2612 struct {
-	EntityID            string
-	DragonPhase         int32
-	WitherInvul         int32
-	WardenSuspectUUID   string
-	WardenSuspectAnger  int32
-	CreakingHomeX       int32
-	CreakingHomeY       int32
-	CreakingHomeZ       int32
-	HasCreakingHome     bool
-	VillagerProfession  string
-	VillagerType        string
-	VillagerLevel       int32
-	VillagerXp          int32
+	EntityID           string
+	DragonPhase        int32
+	WitherInvul        int32
+	WardenSuspectUUID  string
+	WardenSuspectAnger int32
+	CreakingHomeX      int32
+	CreakingHomeY      int32
+	CreakingHomeZ      int32
+	HasCreakingHome    bool
+	VillagerProfession string
+	VillagerType       string
+	VillagerLevel      int32
+	VillagerXp         int32
 }
 
 // EncodeBossAndComplexMobNBT2612 encodes `BossAndComplexMobNBT2612` to an NBT compound blob.

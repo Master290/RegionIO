@@ -19,18 +19,18 @@ const (
 
 	DefaultAllayMaxHealth float32 = 20.0
 	AllayFlySpeed         float64 = 0.14
-	AllayRegenInterval    int     = 10  // +1.0 HP every 10 ticks (+2.0 HP/s natural regeneration)
+	AllayRegenInterval    int     = 10 // +1.0 HP every 10 ticks (+2.0 HP/s natural regeneration)
 	AllayRegenAmount      float32 = 1.0
 
-	AllayPickupRange               float64 = 32.0
-	AllayFollowPlayerRange         float64 = 64.0
-	AllayDeliveryStopDist          float64 = 3.0  // GoAndGiveItemsToTarget.CLOSE_ENOUGH_DISTANCE_TO_TARGET = 3
-	AllayNoteBlockRange            float64 = 16.0
-	AllayNoteBlockListenTicks      int     = 600  // 30 seconds (600 ticks) bound to a played note_block
-	AllayJukeboxDanceRange         float64 = 10.0 // 10 blocks around an active jukebox
-	AllayDuplicationCooldownTicks  int     = 6000 // 5 minutes (6000 ticks) between amethyst_shard duplications
-	AllayInventoryMaxStack         int32   = 64
-	AllayThrowCollectDelayTicks    int     = 60   // GoAndGiveItemsToTarget: ITEM_PICKUP_COOLDOWN_TICKS = 60 (3s)
+	AllayPickupRange              float64 = 32.0
+	AllayFollowPlayerRange        float64 = 64.0
+	AllayDeliveryStopDist         float64 = 3.0 // GoAndGiveItemsToTarget.CLOSE_ENOUGH_DISTANCE_TO_TARGET = 3
+	AllayNoteBlockRange           float64 = 16.0
+	AllayNoteBlockListenTicks     int     = 600  // 30 seconds (600 ticks) bound to a played note_block
+	AllayJukeboxDanceRange        float64 = 10.0 // 10 blocks around an active jukebox
+	AllayDuplicationCooldownTicks int     = 6000 // 5 minutes (6000 ticks) between amethyst_shard duplications
+	AllayInventoryMaxStack        int32   = 64
+	AllayThrowCollectDelayTicks   int     = 60 // GoAndGiveItemsToTarget: ITEM_PICKUP_COOLDOWN_TICKS = 60 (3s)
 
 	AmethystShardItemID = "minecraft:amethyst_shard"
 	NoteBlockName       = "minecraft:note_block"

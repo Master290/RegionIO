@@ -604,7 +604,6 @@ func (s *Server) LoadChunkJukeboxBlockEntitiesNBT(dim string, list []*nbt.Compou
 	return count
 }
 
-
 // GetJukeboxAt returns a copy of the JukeboxBlockEntity at (dimension, x, y, z), if present.
 func (s *Server) GetJukeboxAt(dimension string, x, y, z int) (*JukeboxBlockEntity, bool) {
 	if s == nil {

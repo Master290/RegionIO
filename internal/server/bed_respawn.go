@@ -28,10 +28,10 @@ const (
 )
 
 type worldSpawnConfig struct {
-	mu     sync.RWMutex
-	custom bool
+	mu      sync.RWMutex
+	custom  bool
 	x, y, z int
-	yaw    float32
+	yaw     float32
 }
 
 type bedOccupancyEntry struct {

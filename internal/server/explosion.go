@@ -26,17 +26,17 @@ const LevelEventParticlesExplosion int32 = 2008
 
 // ExplosionOptions configures a server-side explosion detonation.
 type ExplosionOptions struct {
-	Dimension        string
-	X, Y, Z          float64
-	Radius           float64
-	Category         ExplosionSourceCategory
-	DamageCause      string
-	SourceEntityID   int32
-	SourceMobType    string
-	Activator        *PlayerSession
-	CausesFire       bool
-	BreakBlocks      *bool // nil = automatic (true for TNT/Block, s.MobGriefing() for Mob)
-	Rng              *rand.Rand
+	Dimension      string
+	X, Y, Z        float64
+	Radius         float64
+	Category       ExplosionSourceCategory
+	DamageCause    string
+	SourceEntityID int32
+	SourceMobType  string
+	Activator      *PlayerSession
+	CausesFire     bool
+	BreakBlocks    *bool // nil = automatic (true for TNT/Block, s.MobGriefing() for Mob)
+	Rng            *rand.Rand
 }
 
 // ExplosionResult summarizes the effects of a detonated explosion.

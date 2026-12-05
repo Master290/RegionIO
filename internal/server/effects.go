@@ -832,8 +832,8 @@ func (s *Server) TickPlayerEffects(session *PlayerSession) {
 	sort.Strings(keys)
 
 	var (
-		toFire   []StatusEffectInstance
-		expired  []string
+		toFire  []StatusEffectInstance
+		expired []string
 	)
 	for _, id := range keys {
 		inst := tr.effects[id]

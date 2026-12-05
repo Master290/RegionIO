@@ -1012,10 +1012,10 @@ func DecodeSystemChatPacket(r *protocol.Reader) (content ChatComponent, overlay 
 // Wire layout:
 //   - Message (NBT Tag)
 //   - ChatType.Bound:
-//     - ChatType Holder (VarInt: registryIndex + 1 for registry reference)
-//     - Name (NBT Tag)
-//     - HasTargetName (Bool)
-//     - [TargetName (NBT Tag) if HasTargetName]
+//   - ChatType Holder (VarInt: registryIndex + 1 for registry reference)
+//   - Name (NBT Tag)
+//   - HasTargetName (Bool)
+//   - [TargetName (NBT Tag) if HasTargetName]
 func EncodeDisguisedChatPacket(message ChatComponent, chatTypeIndex int32, senderName ChatComponent, targetName *ChatComponent) []byte {
 	w := protocol.NewWriter(64)
 	w.Raw(message.MarshalNBT())

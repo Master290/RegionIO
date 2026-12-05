@@ -29,19 +29,19 @@ const (
 	MaxCamelPassengers = 2
 
 	// Camel Dash parameters (vanilla 26.1.2: 55 ticks = 2.75s cooldown).
-	CamelDashCooldownTicks    = 55
-	CamelDashDurationTicks    = 12
-	CamelDashMinHorizImpulse  = 0.65
-	CamelDashMaxHorizImpulse  = 2.15
-	CamelDashVerticalImpulse  = 0.4285
+	CamelDashCooldownTicks   = 55
+	CamelDashDurationTicks   = 12
+	CamelDashMinHorizImpulse = 0.65
+	CamelDashMaxHorizImpulse = 2.15
+	CamelDashVerticalImpulse = 0.4285
 
 	// Camel dimensions, step height, and rider melee protection height.
-	CamelStandingHeight   float64 = 2.375
-	CamelSittingHeight    float64 = 1.425
-	CamelBabyHeight       float64 = 1.1875
-	CamelWidth            float64 = 1.70
-	CamelRiderEyeOffsetY  float64 = 1.90
-	CamelMaxStepUpHeight  float64 = 1.50 // Camels step over 1.5-block fences/walls and 1-block gaps
+	CamelStandingHeight  float64 = 2.375
+	CamelSittingHeight   float64 = 1.425
+	CamelBabyHeight      float64 = 1.1875
+	CamelWidth           float64 = 1.70
+	CamelRiderEyeOffsetY float64 = 1.90
+	CamelMaxStepUpHeight float64 = 1.50 // Camels step over 1.5-block fences/walls and 1-block gaps
 
 	// Camel sitting/standing animation durations and idle timers.
 	CamelSitDownAnimationTicks = 40 // 2.0s sit-down transition
@@ -58,31 +58,31 @@ const (
 	EntityDataSerializerLong            int32 = 2
 
 	// Canonical Camel sounds.
-	SoundCamelAmbient        = "minecraft:entity.camel.ambient"
-	SoundCamelDash           = "minecraft:entity.camel.dash"
-	SoundCamelDashReady      = "minecraft:entity.camel.dash_ready"
-	SoundCamelDeath          = "minecraft:entity.camel.death"
-	SoundCamelEat            = "minecraft:entity.camel.eat"
-	SoundCamelHurt           = "minecraft:entity.camel.hurt"
-	SoundCamelSaddle         = "minecraft:entity.camel.saddle"
-	SoundCamelSit            = "minecraft:entity.camel.sit"
-	SoundCamelStand          = "minecraft:entity.camel.stand"
-	SoundCamelStep           = "minecraft:entity.camel.step"
-	SoundCamelStepSand       = "minecraft:entity.camel.step_sand"
+	SoundCamelAmbient   = "minecraft:entity.camel.ambient"
+	SoundCamelDash      = "minecraft:entity.camel.dash"
+	SoundCamelDashReady = "minecraft:entity.camel.dash_ready"
+	SoundCamelDeath     = "minecraft:entity.camel.death"
+	SoundCamelEat       = "minecraft:entity.camel.eat"
+	SoundCamelHurt      = "minecraft:entity.camel.hurt"
+	SoundCamelSaddle    = "minecraft:entity.camel.saddle"
+	SoundCamelSit       = "minecraft:entity.camel.sit"
+	SoundCamelStand     = "minecraft:entity.camel.stand"
+	SoundCamelStep      = "minecraft:entity.camel.step"
+	SoundCamelStepSand  = "minecraft:entity.camel.step_sand"
 )
 
 // CamelBehaviorState holds the server-side state for a Camel entity.
 type CamelBehaviorState struct {
-	EntityID           int32
-	Saddled            bool
-	Sitting            bool
-	Dashing            bool
-	DashTicksRemaining int
-	DashCooldownTicks  int
+	EntityID            int32
+	Saddled             bool
+	Sitting             bool
+	Dashing             bool
+	DashTicksRemaining  int
+	DashCooldownTicks   int
 	PoseTransitionTicks int
-	IdleSitTimer       int
-	LastPoseChangeTick int64
-	Passengers         []int32 // Up to 2 entity IDs: index 0 = driver, index 1 = back rider
+	IdleSitTimer        int
+	LastPoseChangeTick  int64
+	Passengers          []int32 // Up to 2 entity IDs: index 0 = driver, index 1 = back rider
 }
 
 type serverCamelManager struct {

@@ -468,4 +468,3 @@ func TestStreamerWaitForBatchSlotCancelsAndWakesOnSwitch(t *testing.T) {
 		t.Fatalf("unacknowledgedBatches after switchDimension = %d, want 0", unacked)
 	}
 }
-

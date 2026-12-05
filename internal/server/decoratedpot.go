@@ -1284,5 +1284,3 @@ func (s *Server) HydrateChunkDecoratedPots(dim string, cx, cz int32) int {
 	}
 	return len(hydrated)
 }
-
-

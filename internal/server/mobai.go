@@ -57,35 +57,35 @@ type PathNode struct {
 }
 
 type mobMemory struct {
-	state           mobBehaviorState
-	stateTicks      int
-	goalX           float64
-	goalY           float64
-	goalZ           float64
-	waypoints       []PathNode
-	waypointIdx     int
-	repathCooldown  int
-	attackCooldown  int
-	leapCooldown    int
-	creeperFuseTicks int
-	creeperSwellDir int8
-	creeperIgnited  bool
+	state                  mobBehaviorState
+	stateTicks             int
+	goalX                  float64
+	goalY                  float64
+	goalZ                  float64
+	waypoints              []PathNode
+	waypointIdx            int
+	repathCooldown         int
+	attackCooldown         int
+	leapCooldown           int
+	creeperFuseTicks       int
+	creeperSwellDir        int8
+	creeperIgnited         bool
 	creeperMaxSwell        int
 	creeperExplosionRadius int
 	creeperCustomRadiusSet bool
-	provoked        bool
-	panicTicks      int
-	inLoveTicks      int
-	breedCooldown    int
-	ageTicks         int
-	loveCause        *PlayerSession
-	eggTimer         int
-	sheared          bool
-	woolRegrowTimer  int
-	seenTick         uint64
-	healthInit       bool
-	health           float32
-	lastHealth       float32
+	provoked               bool
+	panicTicks             int
+	inLoveTicks            int
+	breedCooldown          int
+	ageTicks               int
+	loveCause              *PlayerSession
+	eggTimer               int
+	sheared                bool
+	woolRegrowTimer        int
+	seenTick               uint64
+	healthInit             bool
+	health                 float32
+	lastHealth             float32
 }
 
 type playerTarget struct {

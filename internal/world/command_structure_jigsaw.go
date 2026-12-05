@@ -35,9 +35,9 @@ const (
 	StructureCornerSearchDist = 80
 
 	// StructureBlockEntity rotation and mirror constants.
-	StructureRotationNone              = "NONE"
-	StructureRotationClockwise90       = "CLOCKWISE_90"
-	StructureRotationClockwise180      = "CLOCKWISE_180"
+	StructureRotationNone               = "NONE"
+	StructureRotationClockwise90        = "CLOCKWISE_90"
+	StructureRotationClockwise180       = "CLOCKWISE_180"
 	StructureRotationCounterClockwise90 = "COUNTERCLOCKWISE_90"
 
 	StructureMirrorNone      = "NONE"

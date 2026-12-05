@@ -295,5 +295,3 @@ func EndBiomeAt(erosion DensityFunction, quartX, quartY, quartZ int) string {
 	}
 	return "minecraft:end_barrens"
 }
-
-

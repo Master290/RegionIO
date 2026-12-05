@@ -453,4 +453,3 @@ func TestMultiBiomeChunkGenerationAndDecorationParitySeed12345(t *testing.T) {
 		t.Fatalf("unexpected NotReplayed features across multi-biome decoration: %v", nr)
 	}
 }
-

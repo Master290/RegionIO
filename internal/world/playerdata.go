@@ -18,10 +18,10 @@ import (
 
 // Player inventory container layout constants (container ID 0).
 const (
-	PlayerInventorySlots   = 46
-	PlayerEnderChestSlots  = 27
-	HotbarSlotCount        = 9
-	HotbarContainerOffset  = 36
+	PlayerInventorySlots  = 46
+	PlayerEnderChestSlots = 27
+	HotbarSlotCount       = 9
+	HotbarContainerOffset = 36
 
 	DefaultPlayerHealth     float32 = 20.0
 	DefaultPlayerFoodLevel  int32   = 20
@@ -262,39 +262,39 @@ func DefaultPlayerAbilities(gameMode uint8) PlayerAbilities {
 
 // PlayerData holds the persistent state of a player stored in playerdata/<uuid>.dat.
 type PlayerData struct {
-	Dimension          string
-	Pos                [3]float64
-	Yaw                float32
-	Pitch              float32
-	OnGround           bool
-	GameMode           uint8
-	Health             float32
-	FoodLevel          int32
-	FoodSaturation     float32
-	FoodExhaustion     float32
-	FoodTickTimer      int32
-	XpLevel            int32
-	XpTotal            int32
-	XpP                float32
-	XpSeed             int32
-	SelectedSlot       int32
-	Inventory          [PlayerInventorySlots]ItemStack
-	EnderItems         [PlayerEnderChestSlots]ItemStack
-	SpawnX             int32
-	SpawnY             int32
-	SpawnZ             int32
-	SpawnYaw           float32
-	SpawnPitch         float32
-	SpawnForced        bool
-	SpawnDimension     string
-	HasSpawn           bool
-	Advancements       *nbt.Compound
-	RecipeBook         *nbt.Compound
-	ActiveEffects      *nbt.List
-	AbsorptionAmount   float32
-	SlotPotions        *nbt.List
-	SlotMaps           *nbt.List
-	SlotArmorTrims     *nbt.List
+	Dimension             string
+	Pos                   [3]float64
+	Yaw                   float32
+	Pitch                 float32
+	OnGround              bool
+	GameMode              uint8
+	Health                float32
+	FoodLevel             int32
+	FoodSaturation        float32
+	FoodExhaustion        float32
+	FoodTickTimer         int32
+	XpLevel               int32
+	XpTotal               int32
+	XpP                   float32
+	XpSeed                int32
+	SelectedSlot          int32
+	Inventory             [PlayerInventorySlots]ItemStack
+	EnderItems            [PlayerEnderChestSlots]ItemStack
+	SpawnX                int32
+	SpawnY                int32
+	SpawnZ                int32
+	SpawnYaw              float32
+	SpawnPitch            float32
+	SpawnForced           bool
+	SpawnDimension        string
+	HasSpawn              bool
+	Advancements          *nbt.Compound
+	RecipeBook            *nbt.Compound
+	ActiveEffects         *nbt.List
+	AbsorptionAmount      float32
+	SlotPotions           *nbt.List
+	SlotMaps              *nbt.List
+	SlotArmorTrims        *nbt.List
 	SlotFireworks         *nbt.List
 	SlotFireworkStars     *nbt.List
 	SlotLodestoneTrackers *nbt.List

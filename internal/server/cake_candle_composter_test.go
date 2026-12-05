@@ -276,4 +276,3 @@ func TestFlowerPotServerInteractAndStat(t *testing.T) {
 		t.Fatalf("extracted item in hand = %+v, want 1x minecraft:blue_orchid", gotSlot)
 	}
 }
-

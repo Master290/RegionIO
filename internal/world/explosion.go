@@ -16,14 +16,14 @@ const (
 	ExplosionStepAttenuation = 0.225
 
 	// Standard vanilla explosion radii.
-	TNTExplosionRadius           = 4.0
-	CreeperExplosionRadius       = 3.0
+	TNTExplosionRadius            = 4.0
+	CreeperExplosionRadius        = 3.0
 	ChargedCreeperExplosionRadius = 6.0
-	EndCrystalExplosionRadius    = 6.0
-	BedRespawnExplosionRadius    = 5.0
-	GhastFireballExplosionRadius = 1.0
-	WitherSpawnExplosionRadius   = 7.0
-	WitherSkullExplosionRadius   = 1.0
+	EndCrystalExplosionRadius     = 6.0
+	BedRespawnExplosionRadius     = 5.0
+	GhastFireballExplosionRadius  = 1.0
+	WitherSpawnExplosionRadius    = 7.0
+	WitherSkullExplosionRadius    = 1.0
 
 	// UnbreakableBlastResistance is the blast resistance of bedrock, barriers, and portal frames.
 	UnbreakableBlastResistance = 3600000.0

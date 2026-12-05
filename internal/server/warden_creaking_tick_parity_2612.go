@@ -602,9 +602,9 @@ func IsPlayerLookingAtCreakingSamplePoints2612(
 	lookZ := math.Cos(yawRad) * cosPitch
 
 	sampleYs := [3]float64{
-		creakingY + CreakingEyeHeight2612,          // getEyeY() = Y + 2.3
-		creakingY + 0.5,                            // getY() + 0.5 * scale
-		creakingY + (CreakingEyeHeight2612*0.5),    // (getEyeY() + getY()) / 2.0 = Y + 1.15
+		creakingY + CreakingEyeHeight2612,         // getEyeY() = Y + 2.3
+		creakingY + 0.5,                           // getY() + 0.5 * scale
+		creakingY + (CreakingEyeHeight2612 * 0.5), // (getEyeY() + getY()) / 2.0 = Y + 1.15
 	}
 	for _, targetY := range sampleYs {
 		dx := creakingX - eyeX

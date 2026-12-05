@@ -1338,14 +1338,14 @@ func isDoubleHeightPlantName(name string) bool {
 //   - Returns 0 if `hasSilkTouch` is true.
 //   - Returns 0 if `RequiresCorrectToolForDrops(state)` and `!CanHarvestBlockWithTool(state, toolItemID)`.
 //   - Otherwise rolls the exact vanilla 26.1.2 XP range:
-//     * `coal_ore` / `deepslate_coal_ore`: 0..2
-//     * `nether_gold_ore`: 0..1
-//     * `diamond_ore` / `deepslate_diamond_ore`, `emerald_ore` / `deepslate_emerald_ore`: 3..7
-//     * `lapis_ore` / `deepslate_lapis_ore`, `nether_quartz_ore`: 2..5
-//     * `redstone_ore` / `deepslate_redstone_ore`: 1..5
-//     * `spawner`: 15..43 (`15 + rand(15) + rand(15)`)
-//     * `sculk`: 1
-//     * `sculk_sensor`, `calibrated_sculk_sensor`, `sculk_catalyst`, `sculk_shrieker`: 5
+//   - `coal_ore` / `deepslate_coal_ore`: 0..2
+//   - `nether_gold_ore`: 0..1
+//   - `diamond_ore` / `deepslate_diamond_ore`, `emerald_ore` / `deepslate_emerald_ore`: 3..7
+//   - `lapis_ore` / `deepslate_lapis_ore`, `nether_quartz_ore`: 2..5
+//   - `redstone_ore` / `deepslate_redstone_ore`: 1..5
+//   - `spawner`: 15..43 (`15 + rand(15) + rand(15)`)
+//   - `sculk`: 1
+//   - `sculk_sensor`, `calibrated_sculk_sensor`, `sculk_catalyst`, `sculk_shrieker`: 5
 func BlockBreakExperience(state uint16, toolItemID string, hasSilkTouch bool, rng *rand.Rand) int {
 	if hasSilkTouch {
 		return 0
@@ -1621,8 +1621,8 @@ func ShouldTurtleEggCrackOnRandomTick(dayTime int64, rng *rand.Rand) bool {
 // at (x, y, z) given `dayTime`:
 //   - Requires `#minecraft:sand` at `(x, y-1, z)`.
 //   - When `ShouldTurtleEggCrackOnRandomTick(dayTime, rng)` succeeds:
-//     * If `hatch < 2`, increments `hatch` (`0 -> 1` or `1 -> 2`).
-//     * If `hatch == 2`, breaks the block to air and returns `hatchedEggs = eggs` (`1..4`).
+//   - If `hatch < 2`, increments `hatch` (`0 -> 1` or `1 -> 2`).
+//   - If `hatch == 2`, breaks the block to air and returns `hatchedEggs = eggs` (`1..4`).
 func (c *Cache) RandomTickTurtleEggAt(x, y, z int, dayTime int64, rng *rand.Rand) (newHatch int, hatchedEggs int, changed bool, res BlockUpdateResult) {
 	if c == nil || y <= c.minY() || y >= c.maxY() {
 		return 0, 0, false, res

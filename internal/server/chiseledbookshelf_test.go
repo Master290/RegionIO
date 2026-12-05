@@ -226,4 +226,3 @@ func TestChiseledBookshelfWritableWrittenBookSyncAndOffhand(t *testing.T) {
 		t.Fatalf("expected restored WrittenBookContent in slot 37, got ok=%v wrb=%+v", ok, wrbRestored)
 	}
 }
-

@@ -24,10 +24,10 @@ const (
 	DefaultSnowAccumulationHeight = 1
 
 	// Slipperiness / friction constants (`BlockBehaviour.Properties.friction`).
-	DefaultBlockSlipperiness  float32 = 0.6
-	SlimeBlockSlipperiness    float32 = 0.8
-	StandardIceSlipperiness   float32 = 0.98
-	BlueIceBlockSlipperiness  float32 = 0.989
+	DefaultBlockSlipperiness float32 = 0.6
+	SlimeBlockSlipperiness   float32 = 0.8
+	StandardIceSlipperiness  float32 = 0.98
+	BlueIceBlockSlipperiness float32 = 0.989
 
 	// MaxFrostedIceAge is the maximum age (3) of `minecraft:frosted_ice` before it melts into water.
 	MaxFrostedIceAge = 3

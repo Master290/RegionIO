@@ -682,4 +682,3 @@ func TestTreeMinimumSizeDefaultsAndDefaultBelowTrunkProvider(t *testing.T) {
 		}
 	}
 }
-

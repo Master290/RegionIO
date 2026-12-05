@@ -667,12 +667,12 @@ func ClearSlotChargedProjectiles(session *PlayerSession, slot int) {
 //   - Produces 1x minecraft:firework_star with the resulting FireworkExplosion
 func MatchFireworkStarRecipe(ingredients []world.ItemStack) (world.ItemStack, FireworkExplosion, bool) {
 	var (
-		hasGunpowder  bool
-		hasShapeMod   bool
-		hasTrail      bool
-		hasTwinkle    bool
-		shape         = FireworkShapeSmallBall
-		colors        []int32
+		hasGunpowder bool
+		hasShapeMod  bool
+		hasTrail     bool
+		hasTwinkle   bool
+		shape        = FireworkShapeSmallBall
+		colors       []int32
 	)
 	for _, ing := range ingredients {
 		if ing.IsEmpty() {

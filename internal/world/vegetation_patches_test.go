@@ -296,6 +296,3 @@ func TestClearPreStageGlowLichenAndDoublePlantWaterlogged(t *testing.T) {
 		t.Fatalf("upper half state = %+v, want small_dripleaf[half=upper,waterlogged=false]", upperSt)
 	}
 }
-
-
-

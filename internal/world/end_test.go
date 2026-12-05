@@ -803,6 +803,3 @@ func TestBiomeIDsAndChunkBlockHashesParitySeed12345(t *testing.T) {
 		}
 	})
 }
-
-
-

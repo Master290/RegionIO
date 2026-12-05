@@ -120,4 +120,3 @@ func (od *OverworldDensity) FindSpawnTarget() (x, z int, fitness int64) {
 	radialSearch(512.0, 32.0)
 	return bestX, bestZ, bestFit
 }
-

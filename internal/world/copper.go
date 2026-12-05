@@ -50,10 +50,10 @@ const (
 	CopperExposedOrWeatheredOxidationModifier = 1.0
 
 	// Lightning deoxidation random-walk parameters (LightningBolt.clearCopperOnLightningStrike).
-	LightningCopperMinWalks      = 3
-	LightningCopperMaxWalks      = 5
-	LightningCopperMaxWalkSteps  = 8
-	LightningCopperStepAttempts  = 10
+	LightningCopperMinWalks     = 3
+	LightningCopperMaxWalks     = 5
+	LightningCopperMaxWalkSteps = 8
+	LightningCopperStepAttempts = 10
 )
 
 // CopperAxeAction classifies the result of using an axe on a copper block.

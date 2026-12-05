@@ -279,4 +279,3 @@ func TestSleepAllPlayersSkipsToMorningAndClearsWeather(t *testing.T) {
 		t.Fatal("expected all players to wake up after skipping to morning")
 	}
 }
-

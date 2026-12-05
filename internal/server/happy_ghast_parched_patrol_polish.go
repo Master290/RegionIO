@@ -20,25 +20,25 @@ const (
 	MobTypeHappyGhast      = "minecraft:happy_ghast"
 	EntityTypeHappyGhastID = 58
 
-	DefaultHappyGhastMaxHealth              float32 = 20.0
-	HappyGhastFlyingSpeed                   float64 = 0.05
-	HappyGhastMovementSpeed                 float64 = 0.05
-	HappyGhastTemptRange                    float64 = 16.0
-	HappyGhastFollowRange                   float64 = 16.0
-	HappyGhastCameraDistance                float64 = 8.0
-	HappyGhastBabyScale                     float32 = 0.2375
-	HappyGhastAdultWidth                    float64 = 4.0
-	HappyGhastAdultHeight                   float64 = 4.0
-	HappyGhastMaxPassengers                 int     = 4
-	HappyGhastFastHealingTicks              int     = 20
-	HappyGhastSlowHealingTicks              int     = 600
-	HappyGhastSmallRestrictionRadius        int     = 32
-	HappyGhastLargeRestrictionRadius        int     = 64
-	HappyGhastMaxStillTimeout               int     = 10
-	HappyGhastSpeedMultiplierWhenPanicking  float64 = 2.0
-	HappyGhastRiddenSpeedMultiplier         float64 = 3.9
-	HappyGhastCloudsMinY                    float64 = 192.0
-	HappyGhastCloudsMaxY                    float64 = 196.0
+	DefaultHappyGhastMaxHealth             float32 = 20.0
+	HappyGhastFlyingSpeed                  float64 = 0.05
+	HappyGhastMovementSpeed                float64 = 0.05
+	HappyGhastTemptRange                   float64 = 16.0
+	HappyGhastFollowRange                  float64 = 16.0
+	HappyGhastCameraDistance               float64 = 8.0
+	HappyGhastBabyScale                    float32 = 0.2375
+	HappyGhastAdultWidth                   float64 = 4.0
+	HappyGhastAdultHeight                  float64 = 4.0
+	HappyGhastMaxPassengers                int     = 4
+	HappyGhastFastHealingTicks             int     = 20
+	HappyGhastSlowHealingTicks             int     = 600
+	HappyGhastSmallRestrictionRadius       int     = 32
+	HappyGhastLargeRestrictionRadius       int     = 64
+	HappyGhastMaxStillTimeout              int     = 10
+	HappyGhastSpeedMultiplierWhenPanicking float64 = 2.0
+	HappyGhastRiddenSpeedMultiplier        float64 = 3.9
+	HappyGhastCloudsMinY                   float64 = 192.0
+	HappyGhastCloudsMaxY                   float64 = 196.0
 
 	// SynchedEntityData indices for HappyGhast (AgeableMob = 16, HappyGhast = 17, 18).
 	EntityDataHappyGhastBabyID          byte = 16 // AgeableMob.DATA_BABY_ID (BOOLEAN serializer = 8)
@@ -218,10 +218,10 @@ type CamelHuskBehaviorState struct {
 
 // ParchedBehaviorState holds the server-side state for a `minecraft:parched`.
 type ParchedBehaviorState struct {
-	EntityID          int32
-	AttackCooldown    int
-	MainHandItem      string
-	RidingVehicleID   int32
+	EntityID        int32
+	AttackCooldown  int
+	MainHandItem    string
+	RidingVehicleID int32
 }
 
 // PatrolSpawnerState holds the server-side state for `PatrolSpawner`.
@@ -237,12 +237,12 @@ type WanderingTraderSpawnerState struct {
 }
 
 type happyGhastParchedPolishManager struct {
-	mu              sync.RWMutex
-	happyGhasts     map[int32]*HappyGhastBehaviorState
-	camelHusks      map[int32]*CamelHuskBehaviorState
-	parcheds        map[int32]*ParchedBehaviorState
-	patrolSpawner   PatrolSpawnerState
-	traderSpawner   WanderingTraderSpawnerState
+	mu            sync.RWMutex
+	happyGhasts   map[int32]*HappyGhastBehaviorState
+	camelHusks    map[int32]*CamelHuskBehaviorState
+	parcheds      map[int32]*ParchedBehaviorState
+	patrolSpawner PatrolSpawnerState
+	traderSpawner WanderingTraderSpawnerState
 }
 
 var happyGhastParchedManagers sync.Map // map[*Server]*happyGhastParchedPolishManager
@@ -534,13 +534,13 @@ func directionFacingYaw(facing string) float32 {
 //     accelerates growth by 10% of remaining baby ticks; grows into an adult at >= 0.
 //   - Adult Happy Ghast:
 //     1. Holding a harness (`#minecraft:harnesses`) when unharnessed equips the
-//        harness (`SoundHappyGhastEquip`, action `"equip_harness"`).
+//     harness (`SoundHappyGhastEquip`, action `"equip_harness"`).
 //     2. Holding `minecraft:shears` when harnessed and unmounted (`len(Passengers) == 0`)
-//        shears off the harness (`SoundHappyGhastUnequip`, action `"shear_harness"`).
+//     shears off the harness (`SoundHappyGhastUnequip`, action `"shear_harness"`).
 //     3. Interacting when harnessed and `len(Passengers) < 4` mounts the player
-//        onto the Happy Ghast (`HappyGhastMaxPassengers = 4`, playing
-//        `SoundHappyGhastHarnessGogglesDown` when the first passenger mounts,
-//        action `"mount"`).
+//     onto the Happy Ghast (`HappyGhastMaxPassengers = 4`, playing
+//     `SoundHappyGhastHarnessGogglesDown` when the first passenger mounts,
+//     action `"mount"`).
 func (s *Server) InteractWithHappyGhast(session *PlayerSession, entityID int32) (handled bool, action string) {
 	if s == nil || s.entities == nil || session == nil || session.IsDead() {
 		return false, ""
@@ -1212,8 +1212,8 @@ func (s *Server) InteractWithCamelHusk(session *PlayerSession, entityID int32) (
 // desert jockey trio:
 //   - On natural spawn, with a 10% (`0.10`) chance (or always when `force == true`),
 //     spawns a saddled `minecraft:camel_husk` ridden by:
-//     - Seat 0 (driver): `minecraft:husk` armed with `minecraft:iron_spear`
-//     - Seat 1 (back passenger): `minecraft:parched` armed with `minecraft:bow`
+//   - Seat 0 (driver): `minecraft:husk` armed with `minecraft:iron_spear`
+//   - Seat 1 (back passenger): `minecraft:parched` armed with `minecraft:bow`
 func (s *Server) TrySpawnHuskCamelJockeyTrio2612(
 	dimension string,
 	x, y, z float64,

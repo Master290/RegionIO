@@ -350,7 +350,7 @@ var hostileNetherMobSpecs2612 = map[string]MobHitboxAndAttributes2612{
 		EyeHeight:     0.325,
 		MaxHealth:     16.0, // Size 4 default (size^2)
 		MovementSpeed: 0.2,
-		AttackDamage:  6.0,  // size + 2
+		AttackDamage:  6.0, // size + 2
 		FollowRange:   16.0,
 		Armor:         12.0, // 3 * size
 		StepHeight:    0.6,

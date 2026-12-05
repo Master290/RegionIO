@@ -1017,9 +1017,6 @@ func TestServerPersistenceHooksAndFurnaceCustomName(t *testing.T) {
 	}
 }
 
-
-
-
 func TestProtocol775ServerboundHandlers_SwingPingChangeGameModeSetGameRuleSpectateEntity(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.WorldDir = ""
@@ -1851,11 +1848,11 @@ func TestBrushSuspiciousSandAndGravelLootWearAndSalvageSherd(t *testing.T) {
 	// Step 4 completes excavation, converts to sand, pops item, wears brush by 1, and grants salvage_sherd if sherd.
 	// Seed a deterministic pottery sherd in the StructureBlockEntity for the final brush step.
 	cache.AddStructureBlockEntity(world.StructureBlockEntity{
-		ID:        "minecraft:brushable_block",
-		X:         bx,
-		Y:         by,
-		Z:         bz,
-		LootTable: world.ArchaeologyLootDesertWell,
+		ID:            "minecraft:brushable_block",
+		X:             bx,
+		Y:             by,
+		Z:             bz,
+		LootTable:     world.ArchaeologyLootDesertWell,
 		LootTableSeed: 1, // deterministic roll
 	})
 	_, completed, popped, handled := srv.UsePlayerBrushOnBlock(session, HandMain, bx, by, bz, 1)
@@ -2286,8 +2283,3 @@ func TestIssue30RespawnHungerEnchantmentsAndPlayerDataPersistence(t *testing.T) 
 		t.Fatalf("reloaded PotionType = %q, want minecraft:swiftness", pot)
 	}
 }
-
-
-
-
-

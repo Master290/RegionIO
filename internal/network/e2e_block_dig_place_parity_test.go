@@ -1107,7 +1107,7 @@ func TestIssue77E2EBlockDigAndPlaceParity(t *testing.T) {
 
 	// 2g. Two-half Doors (facing, hinge left vs right, breaking upper removes both halves & drops 1x oak_door):
 	sendDigMovePosRot(t, minerConn, 6.5, float64(surfaceY), 10.5, 180, 0, true) // facing north
-	sendDigSetCarriedItem(t, minerConn, 3)                                       // inv 39: 4x oak_door
+	sendDigSetCarriedItem(t, minerConn, 3)                                      // inv 39: 4x oak_door
 	miner.drain(40 * time.Millisecond)
 
 	// Door 1 (kept for restart check) at (3, surfaceY, 12), cursorX=0.2 -> hinge=left:

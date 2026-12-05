@@ -192,4 +192,3 @@ func mustHardnessTestBlockState(t *testing.T, name string) uint16 {
 	}
 	return st
 }
-

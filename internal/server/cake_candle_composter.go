@@ -466,4 +466,3 @@ func (s *Server) InteractWithFlowerPot(
 	}
 	return "", world.ItemStack{}, false
 }
-

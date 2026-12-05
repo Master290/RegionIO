@@ -458,9 +458,9 @@ func (r *RuntimeBossBar) Flags() byte {
 
 type serverBossBarStore struct {
 	mu          sync.RWMutex
-	customBars  map[string]*CustomBossBar     // normalized ID -> *CustomBossBar
-	runtimeBars map[[16]byte]*RuntimeBossBar  // UUID -> *RuntimeBossBar
-	entityBars  map[int32][16]byte            // entityID -> runtime bar UUID
+	customBars  map[string]*CustomBossBar    // normalized ID -> *CustomBossBar
+	runtimeBars map[[16]byte]*RuntimeBossBar // UUID -> *RuntimeBossBar
+	entityBars  map[int32][16]byte           // entityID -> runtime bar UUID
 	nextRuntime uint64
 }
 

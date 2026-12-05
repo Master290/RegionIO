@@ -180,5 +180,3 @@ func ShouldSnowAt(biome string, x, y, z, seaLevel int) bool {
 func ShouldMeltFrozenOceanIcebergSlightly(biome string, x, z, seaLevel int) bool {
 	return TemperatureAt(biome, x, seaLevel, z, seaLevel) > 0.1
 }
-
-

@@ -575,4 +575,3 @@ func TestHeroOfTheVillageTradeExecutionAndAutomaticVillagerGifts(t *testing.T) {
 		t.Fatal("expected active raid to stop when disableRaids=true")
 	}
 }
-

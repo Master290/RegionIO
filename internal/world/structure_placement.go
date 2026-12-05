@@ -354,7 +354,7 @@ func evaluateStructureGenerationPoint(od *worldgen.OverworldDensity, sets *world
 		if start == nil || len(start.Pieces) == 0 {
 			return [3]int{}, false
 		}
-		return [3]int{int(cx)*16 + 8, start.Pieces[0].box.minY, int(cz)*16}, true
+		return [3]int{int(cx)*16 + 8, start.Pieces[0].box.minY, int(cz) * 16}, true
 
 	case "minecraft:buried_treasure":
 		stubX := int(cx)*16 + 8
@@ -476,4 +476,3 @@ func evaluateStructureGenerationPoint(od *worldgen.OverworldDensity, sets *world
 		return [3]int{stubX, stubY, stubZ}, true
 	}
 }
-

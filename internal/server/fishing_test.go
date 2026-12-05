@@ -546,5 +546,3 @@ func TestFishingStatsParticlesSubmergedPlantsAndRodBreak(t *testing.T) {
 		t.Fatal("expected fishing rod slot to be empty after breaking at max durability")
 	}
 }
-
-

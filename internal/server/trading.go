@@ -233,16 +233,16 @@ func (e *VillagerTradeEntry) Instantiate(rng *rand.Rand) (MerchantOffer, bool) {
 	}
 
 	return MerchantOffer{
-		Name:            e.Name,
-		BaseCostA:       costA,
-		CostB:           costB,
-		Result:          result,
-		Uses:            0,
-		MaxUses:         maxUses,
-		XP:              xp,
+		Name:             e.Name,
+		BaseCostA:        costA,
+		CostB:            costB,
+		Result:           result,
+		Uses:             0,
+		MaxUses:          maxUses,
+		XP:               xp,
 		SpecialPriceDiff: 0,
-		PriceMultiplier: mult,
-		Demand:          0,
+		PriceMultiplier:  mult,
+		Demand:           0,
 	}, true
 }
 

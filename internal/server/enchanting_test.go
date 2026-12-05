@@ -192,17 +192,17 @@ func TestEnchantmentRegistryAndEffects(t *testing.T) {
 
 func TestToolAndArmorDurability(t *testing.T) {
 	cases := map[string]int32{
-		"minecraft:wooden_pickaxe":       59,
-		"minecraft:stone_pickaxe":        131,
-		"minecraft:iron_pickaxe":         250,
-		"minecraft:golden_pickaxe":       32,
-		"minecraft:diamond_pickaxe":      1561,
-		"minecraft:netherite_pickaxe":    2031,
-		"minecraft:leather_helmet":       55,
-		"minecraft:iron_chestplate":      240,
-		"minecraft:diamond_leggings":     495,
-		"minecraft:netherite_boots":      481,
-		"minecraft:turtle_helmet":        275,
+		"minecraft:wooden_pickaxe":    59,
+		"minecraft:stone_pickaxe":     131,
+		"minecraft:iron_pickaxe":      250,
+		"minecraft:golden_pickaxe":    32,
+		"minecraft:diamond_pickaxe":   1561,
+		"minecraft:netherite_pickaxe": 2031,
+		"minecraft:leather_helmet":    55,
+		"minecraft:iron_chestplate":   240,
+		"minecraft:diamond_leggings":  495,
+		"minecraft:netherite_boots":   481,
+		"minecraft:turtle_helmet":     275,
 	}
 	for name, want := range cases {
 		if got := MaxItemDurability(name); got != want {
@@ -841,4 +841,3 @@ func TestEnchantingAnvilGrindstoneSmithingFullPlayPathWireAndPersistence(t *test
 			session2.InventorySlot(36), restoredMeta, restoredTrim, okRestoredTrim)
 	}
 }
-

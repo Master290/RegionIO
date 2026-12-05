@@ -9,7 +9,7 @@ func TestImprovedNoiseVectors(t *testing.T) {
 	n := NewImprovedNoise(NewXoroshiro(42))
 
 	for _, c := range []struct {
-		name     string
+		name      string
 		got, want float64
 	}{
 		{"xo", n.Xo, 190.83062484342904},

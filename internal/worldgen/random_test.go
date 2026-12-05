@@ -242,4 +242,3 @@ func TestEndIslandFarCoordsInt32OverflowParity(t *testing.T) {
 		t.Fatalf("EndIslandDF at (1_000_000, 1_000_000) = %v, want finite value", vFinite)
 	}
 }
-

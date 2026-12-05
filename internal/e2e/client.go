@@ -211,29 +211,29 @@ type Client struct {
 	UpdatedTagsBytes int
 
 	// Play-phase state populated from serverbound/clientbound traffic.
-	EntityID       int32
-	GameMode       uint8
-	X, Y, Z        float64
-	Yaw, Pitch     float32
-	OnGround       bool
-	TeleportID     int32
-	HasSpawnPos    bool
-	CenterX        int32
-	CenterZ        int32
-	HasCenter      bool
-	DefaultSpawnX  int
-	DefaultSpawnY  int
-	DefaultSpawnZ  int
-	AbilityFlags   byte
-	HeldSlot       int32
-	Health         float32
-	Food           int32
-	Saturation     float32
-	GameTime       int64
-	DayTime        int64
-	HasTime        bool
-	CommandsBytes  int
-	LastAckedSeq   int32
+	EntityID      int32
+	GameMode      uint8
+	X, Y, Z       float64
+	Yaw, Pitch    float32
+	OnGround      bool
+	TeleportID    int32
+	HasSpawnPos   bool
+	CenterX       int32
+	CenterZ       int32
+	HasCenter     bool
+	DefaultSpawnX int
+	DefaultSpawnY int
+	DefaultSpawnZ int
+	AbilityFlags  byte
+	HeldSlot      int32
+	Health        float32
+	Food          int32
+	Saturation    float32
+	GameTime      int64
+	DayTime       int64
+	HasTime       bool
+	CommandsBytes int
+	LastAckedSeq  int32
 
 	LoadedChunks map[[2]int32]int
 	BlockUpdates []BlockUpdateEvent
@@ -414,13 +414,13 @@ func (c *Client) CompleteConfiguration(viewDistance int, timeout time.Duration) 
 	ci := protocol.NewWriter(32)
 	ci.String("en_us")
 	ci.Byte(byte(viewDistance))
-	ci.VarInt(0)    // chat mode: enabled
-	ci.Bool(true)   // chat colors
-	ci.Byte(0x7F)   // displayed skin parts
-	ci.VarInt(1)    // main hand: right
-	ci.Bool(false)  // enable text filtering
-	ci.Bool(true)   // allow server listings
-	ci.VarInt(0)    // particle status: all
+	ci.VarInt(0)   // chat mode: enabled
+	ci.Bool(true)  // chat colors
+	ci.Byte(0x7F)  // displayed skin parts
+	ci.VarInt(1)   // main hand: right
+	ci.Bool(false) // enable text filtering
+	ci.Bool(true)  // allow server listings
+	ci.VarInt(0)   // particle status: all
 	if err := c.SendWriter(protocol.ConfigClientInformation, ci); err != nil {
 		return fmt.Errorf("e2e: send client_information: %w", err)
 	}
@@ -915,8 +915,8 @@ func (c *Client) PlaceBlockAgainst(targetX, targetY, targetZ int, face int32, se
 	w.Position(targetX, targetY, targetZ)
 	w.VarInt(face)
 	w.Float32(0.5).Float32(0.5).Float32(0.5) // cursor XYZ
-	w.Bool(false)                           // insideBlock
-	w.Bool(false)                           // worldBorderHit
+	w.Bool(false)                            // insideBlock
+	w.Bool(false)                            // worldBorderHit
 	w.VarInt(seq)
 	return c.SendWriter(protocol.PlayUseItemOn, w)
 }

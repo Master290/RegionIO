@@ -461,15 +461,15 @@ func removeStringFromSlice(slice []string, target string) []string {
 //   - TeamName (String)
 //   - Method (Byte: 0 = ADD, 1 = REMOVE, 2 = CHANGE, 3 = JOIN, 4 = LEAVE)
 //   - If Method == 0 || Method == 2 (Parameters):
-//     - DisplayName (NBT Tag)
-//     - Options (Byte: 0x01 = allowFriendlyFire, 0x02 = seeFriendlyInvisibles)
-//     - NameTagVisibility (VarInt: 0=always, 1=never, 2=hideForOtherTeams, 3=hideForOwnTeam)
-//     - CollisionRule (VarInt: 0=always, 1=never, 2=pushOtherTeams, 3=pushOwnTeam)
-//     - Color (VarInt: 0..15 or 21=reset)
-//     - PlayerPrefix (NBT Tag)
-//     - PlayerSuffix (NBT Tag)
+//   - DisplayName (NBT Tag)
+//   - Options (Byte: 0x01 = allowFriendlyFire, 0x02 = seeFriendlyInvisibles)
+//   - NameTagVisibility (VarInt: 0=always, 1=never, 2=hideForOtherTeams, 3=hideForOwnTeam)
+//   - CollisionRule (VarInt: 0=always, 1=never, 2=pushOtherTeams, 3=pushOwnTeam)
+//   - Color (VarInt: 0..15 or 21=reset)
+//   - PlayerPrefix (NBT Tag)
+//   - PlayerSuffix (NBT Tag)
 //   - If Method == 0 || Method == 3 || Method == 4:
-//     - Players (VarInt count + String per member)
+//   - Players (VarInt count + String per member)
 func EncodeSetPlayerTeamPacket(method byte, team *ScoreboardTeam, players []string) []byte {
 	w := protocol.NewWriter(128)
 	name := ""

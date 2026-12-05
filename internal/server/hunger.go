@@ -46,19 +46,19 @@ const (
 	FoodSaturationMax          float32 = 1.0
 	FoodSaturationSupernatural float32 = 1.2
 
-	ExhaustionHeal            float32 = 6.0
-	ExhaustionJump            float32 = 0.05
-	ExhaustionSprintJump      float32 = 0.2
-	ExhaustionMine            float32 = 0.005
-	ExhaustionAttack          float32 = 0.1
-	ExhaustionDamage          float32 = 0.1
-	ExhaustionWalkPerMeter    float32 = 0.0
-	ExhaustionCrouchPerMeter  float32 = 0.0
-	ExhaustionSprintPerMeter  float32 = 0.1
-	ExhaustionSwimPerMeter    float32 = 0.01
-	DefaultConsumeTicks       int     = 32 // 1.6s at 20 TPS
-	DriedKelpConsumeTicks     int     = 16 // 0.8s at 20 TPS
-	HoneyBottleConsumeTicks   int     = 40 // 2.0s at 20 TPS
+	ExhaustionHeal           float32 = 6.0
+	ExhaustionJump           float32 = 0.05
+	ExhaustionSprintJump     float32 = 0.2
+	ExhaustionMine           float32 = 0.005
+	ExhaustionAttack         float32 = 0.1
+	ExhaustionDamage         float32 = 0.1
+	ExhaustionWalkPerMeter   float32 = 0.0
+	ExhaustionCrouchPerMeter float32 = 0.0
+	ExhaustionSprintPerMeter float32 = 0.1
+	ExhaustionSwimPerMeter   float32 = 0.01
+	DefaultConsumeTicks      int     = 32 // 1.6s at 20 TPS
+	DriedKelpConsumeTicks    int     = 16 // 0.8s at 20 TPS
+	HoneyBottleConsumeTicks  int     = 40 // 2.0s at 20 TPS
 
 	HandMain             int32 = 0
 	HandOffHand          int32 = 1

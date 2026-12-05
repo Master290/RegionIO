@@ -417,11 +417,11 @@ func checkNeighborHazards2612(cache *world.Cache, x, y, z int, base PathType) Pa
 }
 
 type astarNode2612 struct {
-	pos   PathNode
-	g     float32
-	f     float32
+	pos    PathNode
+	g      float32
+	f      float32
 	parent int
-	index int
+	index  int
 }
 
 type astarQueue2612 []*astarNode2612
@@ -794,9 +794,9 @@ const DefaultSensorScanRateTicks = 20
 // ExpirableMemory stores a Brain memory value with an optional TTL in ticks
 // (`ExpirableValue<T>` in vanilla 26.1.2).
 type ExpirableMemory struct {
-	Value       any
-	HasExpiry   bool
-	TimeToLive  int64
+	Value      any
+	HasExpiry  bool
+	TimeToLive int64
 }
 
 // BrainSensor2612 represents a periodic Brain Sensor (`Sensor<E>`).

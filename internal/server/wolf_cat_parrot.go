@@ -76,16 +76,16 @@ const (
 	ParrotVariantGray       int32 = 4
 
 	// Canonical sounds for Wolf Armor, Cats, and Parrots.
-	SoundWolfArmorEquip  = "minecraft:item.armor.equip_wolf"
+	SoundWolfArmorEquip   = "minecraft:item.armor.equip_wolf"
 	SoundWolfArmorUnequip = "minecraft:item.armor.unequip_wolf"
-	SoundWolfArmorCrack  = "minecraft:item.wolf_armor.crack"
-	SoundWolfArmorDamage = "minecraft:item.wolf_armor.damage"
-	SoundWolfArmorBreak  = "minecraft:item.wolf_armor.break"
-	SoundWolfArmorRepair = "minecraft:item.wolf_armor.repair"
-	SoundCatHiss         = "minecraft:entity.cat.hiss"
-	SoundCatPurr         = "minecraft:entity.cat.purr"
-	SoundCatBegForFood   = "minecraft:entity.cat.beg_for_food"
-	SoundParrotEat       = "minecraft:entity.parrot.eat"
+	SoundWolfArmorCrack   = "minecraft:item.wolf_armor.crack"
+	SoundWolfArmorDamage  = "minecraft:item.wolf_armor.damage"
+	SoundWolfArmorBreak   = "minecraft:item.wolf_armor.break"
+	SoundWolfArmorRepair  = "minecraft:item.wolf_armor.repair"
+	SoundCatHiss          = "minecraft:entity.cat.hiss"
+	SoundCatPurr          = "minecraft:entity.cat.purr"
+	SoundCatBegForFood    = "minecraft:entity.cat.beg_for_food"
+	SoundParrotEat        = "minecraft:entity.parrot.eat"
 )
 
 var allWolfVariants = []string{

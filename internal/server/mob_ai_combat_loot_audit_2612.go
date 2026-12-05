@@ -23,9 +23,9 @@ type MobGoalEntry2612 struct {
 // ThreatAvoidanceRule2612 describes an `AvoidEntityGoal` rule in 26.1.2
 // (e.g. Creeper avoiding Ocelot/Cat within 6.0 blocks, Skeleton avoiding Wolf within 6.0 blocks).
 type ThreatAvoidanceRule2612 struct {
-	ThreatMobType string
-	MaxDist       float64
-	WalkSpeedMod  float64
+	ThreatMobType  string
+	MaxDist        float64
+	WalkSpeedMod   float64
 	SprintSpeedMod float64
 }
 

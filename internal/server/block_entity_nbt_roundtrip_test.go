@@ -749,7 +749,7 @@ func TestFurnaceRecipesUsedExperienceAfterChunkReload(t *testing.T) {
 			world.NewNamedItemStack("minecraft:gold_ingot", 5),
 		},
 		RecipesUsed: map[string]int32{
-			"minecraft:gold_ingot": 5, // 5 * 1.0 = 5 XP
+			"minecraft:gold_ingot": 5,  // 5 * 1.0 = 5 XP
 			"minecraft:iron_ingot": 10, // 10 * 0.7 = 7 XP
 		},
 	})

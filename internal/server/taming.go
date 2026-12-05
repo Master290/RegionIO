@@ -65,17 +65,17 @@ const (
 
 	// SynchedEntityData indices for TamableAnimal, Wolf, Cat, and AbstractHorse in 26.1.2 (protocol 775).
 	// AgeableMob defines 16 (DATA_BABY_ID) and 17 (AGE_LOCKED); TamableAnimal defines 18 (DATA_FLAGS_ID) and 19 (DATA_OWNERUUID_ID).
-	EntityDataTamableFlagsID      byte = 18 // TamableAnimal.DATA_FLAGS_ID (BYTE serializer 0: 0x01 sitting, 0x04 tamed)
-	EntityDataWolfBeggingID       byte = 20 // Wolf.DATA_INTERESTED_ID (BOOLEAN serializer 8)
-	EntityDataWolfCollarColorID   byte = 21 // Wolf.DATA_COLLAR_COLOR (INT serializer 1)
-	EntityDataWolfAngerTimeID     byte = 22 // Wolf.DATA_ANGER_END_TIME (LONG serializer 2)
-	EntityDataCatCollarColorID    byte = 23 // Cat.DATA_COLLAR_COLOR (INT serializer 1)
-	EntityDataAbstractHorseFlags  byte = 17 // AbstractHorse.DATA_ID_FLAGS (BYTE serializer 0: 0x02 tamed, 0x04 saddled)
-	TamableFlagSitting            byte = 0x01
-	TamableFlagTamed              byte = 0x04
-	AbstractHorseFlagTamed        byte = 0x02
-	AbstractHorseFlagSaddled      byte = 0x04
-	AbstractHorseFlagStanding     byte = 0x20
+	EntityDataTamableFlagsID     byte = 18 // TamableAnimal.DATA_FLAGS_ID (BYTE serializer 0: 0x01 sitting, 0x04 tamed)
+	EntityDataWolfBeggingID      byte = 20 // Wolf.DATA_INTERESTED_ID (BOOLEAN serializer 8)
+	EntityDataWolfCollarColorID  byte = 21 // Wolf.DATA_COLLAR_COLOR (INT serializer 1)
+	EntityDataWolfAngerTimeID    byte = 22 // Wolf.DATA_ANGER_END_TIME (LONG serializer 2)
+	EntityDataCatCollarColorID   byte = 23 // Cat.DATA_COLLAR_COLOR (INT serializer 1)
+	EntityDataAbstractHorseFlags byte = 17 // AbstractHorse.DATA_ID_FLAGS (BYTE serializer 0: 0x02 tamed, 0x04 saddled)
+	TamableFlagSitting           byte = 0x01
+	TamableFlagTamed             byte = 0x04
+	AbstractHorseFlagTamed       byte = 0x02
+	AbstractHorseFlagSaddled     byte = 0x04
+	AbstractHorseFlagStanding    byte = 0x20
 )
 
 // TamedMobState stores ownership, sitting/following, collar color, temper, and

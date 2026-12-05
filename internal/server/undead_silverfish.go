@@ -67,8 +67,8 @@ const (
 	ZombieReinforcementMaxDist       int     = 40
 
 	// SynchedEntityData indices for Zombie and AbstractSkeleton in 26.1.2 (protocol 775).
-	EntityDataZombieBabyID              byte = 16 // Zombie.DATA_BABY_ID (BOOLEAN serializer = 8)
-	EntityDataZombieDrownedConvertingID byte = 18 // Zombie.DATA_DROWNED_CONVERSION_ID (BOOLEAN serializer = 8)
+	EntityDataZombieBabyID               byte = 16 // Zombie.DATA_BABY_ID (BOOLEAN serializer = 8)
+	EntityDataZombieDrownedConvertingID  byte = 18 // Zombie.DATA_DROWNED_CONVERSION_ID (BOOLEAN serializer = 8)
 	EntityDataSkeletonFreezeConvertingID byte = 16 // Skeleton.DATA_STRAY_CONVERSION_ID (BOOLEAN serializer = 8)
 
 	// Equipment slot indices for ClientboundSetEquipmentPacket (0x66).

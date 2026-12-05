@@ -921,4 +921,3 @@ func (s *Server) LoadChunkChiseledBookshelfBlockEntitiesNBT(dim string, list []*
 	}
 	return len(loaded)
 }
-

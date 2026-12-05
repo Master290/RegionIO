@@ -508,7 +508,8 @@ type SkeletonArrowShot2612 struct {
 }
 
 // BowPowerForPullTicks implements vanilla `BowItem.getPowerForTime(int)`:
-//   `f = (float)ticks / 20.0F; f = (f * f + f * 2.0F) / 3.0F; if (f > 1.0F) f = 1.0F;`
+//
+//	`f = (float)ticks / 20.0F; f = (f * f + f * 2.0F) / 3.0F; if (f > 1.0F) f = 1.0F;`
 func BowPowerForPullTicks(pullTicks int) float32 {
 	f := float32(pullTicks) / 20.0
 	f = (f*f + f*2.0) / 3.0
@@ -529,7 +530,9 @@ func SkeletonArrowInaccuracyForDifficulty(difficulty Difficulty) float32 {
 }
 
 // ComputeMobArrowBaseDamage2612 implements vanilla `AbstractArrow.setBaseDamageFromMob(float power)`:
-//   `setBaseDamage((double)(power * 2.0F) + random.triangle((double)difficulty.getId() * 0.11D, 0.57425D))`
+//
+//	`setBaseDamage((double)(power * 2.0F) + random.triangle((double)difficulty.getId() * 0.11D, 0.57425D))`
+//
 // where `random.triangle(mode, spread) = mode + spread * (rng.Float64() - rng.Float64())`.
 func ComputeMobArrowBaseDamage2612(power float32, difficulty Difficulty, rng *rand.Rand) float64 {
 	mode := float64(difficulty) * AbstractArrowMobDifficultyBonusScale
@@ -581,39 +584,39 @@ func (s *Server) IsSkeletonHoldingBow(entityID int32) bool {
 // sun burning with/without helmet (`Mob.isSunBurnTick` / `Mob.burnUndead`), and
 // `Skeleton -> Stray` powder snow conversion (`Skeleton.tick`).
 type SkeletonTickSim2612 struct {
-	MobType           string
-	Difficulty        Difficulty
-	X, Y, Z           float64
-	Yaw               float32
-	MainHandItem      string
-	OffHandItem       string
-	HelmetItem        string
-	HelmetDamage      int32
-	HelmetMaxDamage   int32
+	MobType            string
+	Difficulty         Difficulty
+	X, Y, Z            float64
+	Yaw                float32
+	MainHandItem       string
+	OffHandItem        string
+	HelmetItem         string
+	HelmetDamage       int32
+	HelmetMaxDamage    int32
 	RemainingFireTicks int32
 
 	// Weapon goal state (AbstractSkeleton.reassessWeaponGoal + RangedBowAttackGoal)
-	ActiveGoal        SkeletonAttackGoalKind
-	AttackIntervalMin int
-	AttackRadiusSqr   float64
-	AttackTime        int
-	SeeTime           int
-	StrafingClockwise bool
-	StrafingBackwards bool
-	StrafingTime      int
-	UsingBow          bool
-	TicksUsingItem    int
-	StrafeForwards    float32
-	StrafeRight       float32
+	ActiveGoal         SkeletonAttackGoalKind
+	AttackIntervalMin  int
+	AttackRadiusSqr    float64
+	AttackTime         int
+	SeeTime            int
+	StrafingClockwise  bool
+	StrafingBackwards  bool
+	StrafingTime       int
+	UsingBow           bool
+	TicksUsingItem     int
+	StrafeForwards     float32
+	StrafeRight        float32
 	NavigatingToTarget bool
-	MeleeAttackTicks  int
-	MeleeHits         int
+	MeleeAttackTicks   int
+	MeleeHits          int
 
 	// Powder snow conversion state (Skeleton.tick)
-	InPowderSnowTime   int
+	InPowderSnowTime     int
 	FreezeConversionTime int
-	FreezeConverting   bool
-	ConvertedToStray   bool
+	FreezeConverting     bool
+	ConvertedToStray     bool
 
 	// History of arrows fired
 	ShotsFired []SkeletonArrowShot2612
@@ -624,16 +627,16 @@ type SkeletonTickSim2612 struct {
 // holding `minecraft:bow` and evaluates `ReassessWeaponGoal()`.
 func NewSkeletonTickSim2612(mobType string, difficulty Difficulty, x, y, z float64) *SkeletonTickSim2612 {
 	sim := &SkeletonTickSim2612{
-		MobType:            canonicalResourceName(mobType),
-		Difficulty:         difficulty,
-		X:                  x,
-		Y:                  y,
-		Z:                  z,
-		MainHandItem:       "minecraft:bow",
-		AttackRadiusSqr:    RangedBowAttackRadiusSqr,
-		AttackTime:         -1,
-		StrafingTime:       -1,
-		InPowderSnowTime:   -1,
+		MobType:          canonicalResourceName(mobType),
+		Difficulty:       difficulty,
+		X:                x,
+		Y:                y,
+		Z:                z,
+		MainHandItem:     "minecraft:bow",
+		AttackRadiusSqr:  RangedBowAttackRadiusSqr,
+		AttackTime:       -1,
+		StrafingTime:     -1,
+		InPowderSnowTime: -1,
 	}
 	sim.ReassessWeaponGoal()
 	return sim
@@ -724,11 +727,11 @@ func (sim *SkeletonTickSim2612) StepSunBurnTick(inDaylightAndOpenSky, inWaterOrP
 // conversion in 26.1.2:
 //   - Only `minecraft:skeleton` converts to `minecraft:stray` in powder snow.
 //   - When `inPowderSnow == true`:
-//     - If `FreezeConverting`: `--FreezeConversionTime`; if `< 0` (after 300 ticks),
-//       converts to `minecraft:stray` (`ConvertedToStray = true`, `MobType = "minecraft:stray"`).
-//     - Else: `++InPowderSnowTime`; if `>= 140`, starts conversion (`FreezeConverting = true`, `FreezeConversionTime = 300`).
+//   - If `FreezeConverting`: `--FreezeConversionTime`; if `< 0` (after 300 ticks),
+//     converts to `minecraft:stray` (`ConvertedToStray = true`, `MobType = "minecraft:stray"`).
+//   - Else: `++InPowderSnowTime`; if `>= 140`, starts conversion (`FreezeConverting = true`, `FreezeConversionTime = 300`).
 //   - When `inPowderSnow == false`:
-//     - Immediately resets `InPowderSnowTime = -1` and `FreezeConverting = false` (`FreezeConversionTime = 0`).
+//   - Immediately resets `InPowderSnowTime = -1` and `FreezeConverting = false` (`FreezeConversionTime = 0`).
 func (sim *SkeletonTickSim2612) StepPowderSnowConversionTick(inPowderSnow bool) (converted bool) {
 	if sim == nil || sim.MobType != MobTypeSkeleton || sim.ConvertedToStray {
 		return false

@@ -359,4 +359,3 @@ func (c *Cache) checkBellsAround(x, y, z int, res *BlockUpdateResult) {
 		}
 	}
 }
-

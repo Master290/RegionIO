@@ -507,5 +507,3 @@ func (s *Server) CarvePumpkinWithShears(session *PlayerSession, x, y, z int, fac
 	s.EmitPlayerBlockVibration(session, GameEventShear, dim, x, y, z, "minecraft:carved_pumpkin")
 	return true
 }
-
-

@@ -1012,5 +1012,3 @@ func TestRedstonePolishTargetTorchComparatorSubtractButtonProjectileAndTripwireE
 			stateLabel(c.GetBlock(203, y, 200)), stateLabel(c.GetBlock(202, y, 200)))
 	}
 }
-
-

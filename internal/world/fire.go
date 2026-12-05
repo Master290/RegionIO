@@ -823,11 +823,11 @@ func (c *Cache) tryBurnOutNeighbor(x, y, z int, bound int, sourceFireAge int, rn
 // RandomTickLavaAt executes one vanilla LavaFluid.randomTick at (x, y, z):
 //   - Requires gamerule doFireTick == true and a lava block at (x, y, z).
 //   - Picks n = rng.Intn(3):
-//     - If n > 0: steps n times by (rng.Intn(3)-1, +1, rng.Intn(3)-1), stopping
-//       early if blocked by a solid/motion-blocking block, and igniting air if
-//       any of its 6 neighbors is flammable.
-//     - If n == 0: makes 3 attempts at (x+dx, y, z+dz) in [-1..1]x[-1..1] to
-//       ignite the air cell directly above a flammable block at y.
+//   - If n > 0: steps n times by (rng.Intn(3)-1, +1, rng.Intn(3)-1), stopping
+//     early if blocked by a solid/motion-blocking block, and igniting air if
+//     any of its 6 neighbors is flammable.
+//   - If n == 0: makes 3 attempts at (x+dx, y, z+dz) in [-1..1]x[-1..1] to
+//     ignite the air cell directly above a flammable block at y.
 func (c *Cache) RandomTickLavaAt(x, y, z int, rng *rand.Rand) (ignited bool, res BlockUpdateResult) {
 	if c == nil || !c.inYBounds(y) || !c.DoFireTick() {
 		return false, res

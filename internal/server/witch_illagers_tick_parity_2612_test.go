@@ -506,7 +506,7 @@ func TestEvokerSpellTimingsFangsVexWololoAndAvoidPlayer2612(t *testing.T) {
 	//    + `EvokerFangs` damage ONLY at `lifeTicks == 14` (tick 8 after warmup) + no friendly fire on allied illagers/vexes!
 	cache := s.DimensionChunks(world.DimensionOverworld)
 	slabBottom, _ := world.BlockStateByName("minecraft:stone_slab", map[string]string{"type": "bottom", "waterlogged": "false"})
-	cache.SetBlock(3, 65, 0, slabBottom) // fang at X~3.0 should snap to Y = 65.5!
+	cache.SetBlock(3, 65, 0, slabBottom)     // fang at X~3.0 should snap to Y = 65.5!
 	cache.SetBlock(6, 64, 0, world.StateAir) // chasm at X=6 -> no sturdy support in [minY-1..maxY] -> skipped!
 
 	evokerID, err := s.SpawnMobInDimension(world.DimensionOverworld, 0.5, 65.0, 0.5, MobTypeEvoker)

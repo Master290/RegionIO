@@ -31,28 +31,28 @@ const (
 	RavagerStrongKnockbackVert2612  float64 = 0.2
 
 	// Wither & WitherSkull (`WitherBoss.java`, `WitherSkull.java`, `AbstractHurtingProjectile.java`)
-	WitherHitboxWidth2612             float64 = 0.9
-	WitherHitboxHeight2612            float64 = 3.5
-	WitherEyeHeight2612               float64 = 2.975 // 3.5 * 0.85
-	WitherSkullHitboxSize2612         float64 = 0.3125
-	WitherSkullInitialSpeed2612       float64 = 0.1
-	WitherSkullAccelerationPower2612  float64 = 0.1
-	WitherSkullBlackInertia2612       float64 = 0.95
-	WitherSkullBlueInertia2612        float64 = 0.73
-	WitherSkullWaterInertia2612       float64 = 0.80
-	WitherCenterBlueSkullChance2612   float32 = 0.001 // 0.1% on head 0 in WitherBoss.performRangedAttack
-	WitherSkullOwnerlessMagicDmg2612  float32 = 5.0
-	WitherSideHeadMaxRangeSq2612      float64 = 900.0 // 30.0^2
+	WitherHitboxWidth2612            float64 = 0.9
+	WitherHitboxHeight2612           float64 = 3.5
+	WitherEyeHeight2612              float64 = 2.975 // 3.5 * 0.85
+	WitherSkullHitboxSize2612        float64 = 0.3125
+	WitherSkullInitialSpeed2612      float64 = 0.1
+	WitherSkullAccelerationPower2612 float64 = 0.1
+	WitherSkullBlackInertia2612      float64 = 0.95
+	WitherSkullBlueInertia2612       float64 = 0.73
+	WitherSkullWaterInertia2612      float64 = 0.80
+	WitherCenterBlueSkullChance2612  float32 = 0.001 // 0.1% on head 0 in WitherBoss.performRangedAttack
+	WitherSkullOwnerlessMagicDmg2612 float32 = 5.0
+	WitherSideHeadMaxRangeSq2612     float64 = 900.0 // 30.0^2
 
 	// WitherSkeleton & Silverfish (`WitherSkeleton.java`, `Silverfish.java`, `EntityType`)
-	WitherSkeletonWidth2612           float64 = 0.7
-	WitherSkeletonHeight2612          float64 = 2.4
-	WitherSkeletonEyeHeight2612       float64 = 2.1
-	WitherSkeletonBowFireTicks2612    int     = 100 // Arrow ignited 100s -> ignites hit entity for 5s (100 ticks)
-	SilverfishWidth2612               float64 = 0.4
-	SilverfishHeight2612              float64 = 0.3
-	SilverfishEyeHeight2612           float64 = 0.13
-	SilverfishMergeRandomDenom2612    int     = 10 // SilverfishMergeWithStoneGoal: random.nextInt(10) == 0
+	WitherSkeletonWidth2612        float64 = 0.7
+	WitherSkeletonHeight2612       float64 = 2.4
+	WitherSkeletonEyeHeight2612    float64 = 2.1
+	WitherSkeletonBowFireTicks2612 int     = 100 // Arrow ignited 100s -> ignites hit entity for 5s (100 ticks)
+	SilverfishWidth2612            float64 = 0.4
+	SilverfishHeight2612           float64 = 0.3
+	SilverfishEyeHeight2612        float64 = 0.13
+	SilverfishMergeRandomDenom2612 int     = 10 // SilverfishMergeWithStoneGoal: random.nextInt(10) == 0
 )
 
 // ComputeRavagerStrongKnockback2612 implements `Ravager.strongKnockback(Entity)`

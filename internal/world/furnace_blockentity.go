@@ -1248,4 +1248,3 @@ func (c *Cache) LoadedChunkMatchingBlocks(cx, cz int32, match func(state uint16)
 	ch.mu.RUnlock()
 	return out
 }
-

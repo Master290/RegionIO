@@ -39,8 +39,8 @@ func TestPlayContainerClickDragAndStateSyncProtocol775(t *testing.T) {
 		w.Uint16(uint16(slot))
 		w.Byte(byte(button))
 		w.VarInt(mode)
-		w.VarInt(0)     // 0 changed slots
-		w.Bool(false)   // empty carried hashed stack
+		w.VarInt(0)   // 0 changed slots
+		w.Bool(false) // empty carried hashed stack
 		pkt := protocol.Packet{ID: protocol.PlayContainerClick, Data: w.Bytes()}
 		if err := h.handleContainerClick(pkt); err != nil {
 			t.Fatalf("handleContainerClick(slot=%d, btn=%d, mode=%d): %v", slot, button, mode, err)

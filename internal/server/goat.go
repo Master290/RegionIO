@@ -17,16 +17,16 @@ const (
 	MobTypeGoat      = "minecraft:goat"
 	EntityTypeGoatID = 62
 
-	DefaultGoatMaxHealth      float32 = 10.0
-	GoatWanderSpeed           float64 = 0.08
-	GoatRamChargeSpeed        float64 = 0.35
-	GoatRamMinDist            float64 = 4.0
-	GoatRamMaxDist            float64 = 16.0
-	GoatRamDamage             float32 = 5.0
-	GoatBabyRamDamage         float32 = 1.0
-	GoatRamKnockback          float64 = 2.5
-	GoatFallDamageReduction   float32 = 10.0 // Goats take 10 HP less fall damage
-	ScreamingGoatSpawnChance  float32 = 0.02 // 2% chance for a natural Goat to be a Screaming Goat
+	DefaultGoatMaxHealth     float32 = 10.0
+	GoatWanderSpeed          float64 = 0.08
+	GoatRamChargeSpeed       float64 = 0.35
+	GoatRamMinDist           float64 = 4.0
+	GoatRamMaxDist           float64 = 16.0
+	GoatRamDamage            float32 = 5.0
+	GoatBabyRamDamage        float32 = 1.0
+	GoatRamKnockback         float64 = 2.5
+	GoatFallDamageReduction  float32 = 10.0 // Goats take 10 HP less fall damage
+	ScreamingGoatSpawnChance float32 = 0.02 // 2% chance for a natural Goat to be a Screaming Goat
 
 	// Ramming & Long Jump cooldowns (in ticks at 20 TPS).
 	GoatNormalRamMinCooldownTicks    = 600  // 30s
@@ -39,12 +39,12 @@ const (
 	GoatLongJumpHorizontalImpulse    = 0.55 // Up to 5 blocks across
 
 	// Goat Horn item & cooldown.
-	GoatHornItemID            = "minecraft:goat_horn"
-	GoatHornCooldownTicks     = 140 // 7.0 seconds (140 ticks)
-	WheatItemID               = "minecraft:wheat"
-	GoatBreedingFoodItemID    = WheatItemID
-	MilkBucketItemID          = "minecraft:milk_bucket"
-	PlayCooldownCB            = 0x16 // ClientboundCooldownPacket (protocol 775)
+	GoatHornItemID         = "minecraft:goat_horn"
+	GoatHornCooldownTicks  = 140 // 7.0 seconds (140 ticks)
+	WheatItemID            = "minecraft:wheat"
+	GoatBreedingFoodItemID = WheatItemID
+	MilkBucketItemID       = "minecraft:milk_bucket"
+	PlayCooldownCB         = 0x16 // ClientboundCooldownPacket (protocol 775)
 
 	// Goat Horn instruments (`minecraft:instrument` registry).
 	InstrumentPonderGoatHorn = "minecraft:ponder_goat_horn"
@@ -63,22 +63,22 @@ const (
 	EntityDataGoatHasRightHornID byte = 19 // Goat.DATA_HAS_RIGHT_HORN (BOOLEAN serializer = 8)
 
 	// Canonical Goat & Goat Horn sounds.
-	SoundGoatAmbient              = "minecraft:entity.goat.ambient"
-	SoundGoatDeath                = "minecraft:entity.goat.death"
-	SoundGoatEat                  = "minecraft:entity.goat.eat"
-	SoundGoatHurt                 = "minecraft:entity.goat.hurt"
-	SoundGoatLongJump             = "minecraft:entity.goat.long_jump"
-	SoundGoatMilk                 = "minecraft:entity.goat.milk"
-	SoundGoatPrepareRam           = "minecraft:entity.goat.prepare_ram"
-	SoundGoatRamImpact            = "minecraft:entity.goat.ram_impact"
-	SoundGoatHornBreak            = "minecraft:entity.goat.horn_break"
-	SoundGoatScreamingAmbient     = "minecraft:entity.goat.screaming.ambient"
-	SoundGoatScreamingDeath       = "minecraft:entity.goat.screaming.death"
-	SoundGoatScreamingHurt        = "minecraft:entity.goat.screaming.hurt"
-	SoundGoatScreamingLongJump    = "minecraft:entity.goat.screaming.long_jump"
-	SoundGoatScreamingMilk        = "minecraft:entity.goat.screaming.milk"
-	SoundGoatScreamingPrepareRam  = "minecraft:entity.goat.screaming.prepare_ram"
-	SoundGoatScreamingRamImpact   = "minecraft:entity.goat.screaming.ram_impact"
+	SoundGoatAmbient             = "minecraft:entity.goat.ambient"
+	SoundGoatDeath               = "minecraft:entity.goat.death"
+	SoundGoatEat                 = "minecraft:entity.goat.eat"
+	SoundGoatHurt                = "minecraft:entity.goat.hurt"
+	SoundGoatLongJump            = "minecraft:entity.goat.long_jump"
+	SoundGoatMilk                = "minecraft:entity.goat.milk"
+	SoundGoatPrepareRam          = "minecraft:entity.goat.prepare_ram"
+	SoundGoatRamImpact           = "minecraft:entity.goat.ram_impact"
+	SoundGoatHornBreak           = "minecraft:entity.goat.horn_break"
+	SoundGoatScreamingAmbient    = "minecraft:entity.goat.screaming.ambient"
+	SoundGoatScreamingDeath      = "minecraft:entity.goat.screaming.death"
+	SoundGoatScreamingHurt       = "minecraft:entity.goat.screaming.hurt"
+	SoundGoatScreamingLongJump   = "minecraft:entity.goat.screaming.long_jump"
+	SoundGoatScreamingMilk       = "minecraft:entity.goat.screaming.milk"
+	SoundGoatScreamingPrepareRam = "minecraft:entity.goat.screaming.prepare_ram"
+	SoundGoatScreamingRamImpact  = "minecraft:entity.goat.screaming.ram_impact"
 )
 
 // NormalGoatHornInstruments returns the 4 instruments dropped by normal Goats.
@@ -192,10 +192,10 @@ type GoatBehaviorState struct {
 }
 
 type serverGoatManager struct {
-	mu               sync.RWMutex
-	goats            map[int32]*GoatBehaviorState
-	hornInstrument   map[int32]string // dropped item entityID -> instrument
-	playerHornTick   map[*PlayerSession]int64
+	mu             sync.RWMutex
+	goats          map[int32]*GoatBehaviorState
+	hornInstrument map[int32]string // dropped item entityID -> instrument
+	playerHornTick map[*PlayerSession]int64
 }
 
 var goatManagers sync.Map // map[*Server]*serverGoatManager

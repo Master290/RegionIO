@@ -302,7 +302,7 @@ func (s *Server) SpawnMonumentElderGuardiansAt(dimension string, centerX, center
 		return nil, errors.New("server: nil entity manager")
 	}
 	offsets := [3][3]float64{
-		{0.0, 14.0, 0.0},   // Penthouse top room
+		{0.0, 14.0, 0.0},    // Penthouse top room
 		{-16.0, 0.0, -14.0}, // Left wing
 		{17.0, 0.0, -14.0},  // Right wing
 	}
@@ -378,9 +378,9 @@ func rollGuardianRareFish(rng *rand.Rand) string {
 // RollGuardianDeathLoot rolls vanilla 26.1.2 `minecraft:guardian` death loot:
 //   - Pool 1: `0..2` `minecraft:prismarine_shard` (+ `0..lootingLevel`)
 //   - Pool 2 (`weight 2:2:1`):
-//     - 40% `1` `minecraft:cod` (`minecraft:cooked_cod` if `onFire`) (+ `0..lootingLevel`)
-//     - 40% `1` `minecraft:prismarine_crystals` (+ `0..lootingLevel`)
-//     - 20% empty
+//   - 40% `1` `minecraft:cod` (`minecraft:cooked_cod` if `onFire`) (+ `0..lootingLevel`)
+//   - 40% `1` `minecraft:prismarine_crystals` (+ `0..lootingLevel`)
+//   - 20% empty
 //   - Pool 3 (when `killedByPlayer`): `2.5% + 1% * lootingLevel` rare fish drop.
 func RollGuardianDeathLoot(rng *rand.Rand, lootingLevel int, onFire, killedByPlayer bool) []world.ItemStack {
 	if lootingLevel < 0 {
@@ -950,8 +950,8 @@ func (s *Server) DyeShulker(session *PlayerSession, entityID int32, dyeItemID st
 
 // ScaleShulkerDamage evaluates incoming damage against a `minecraft:shulker`:
 //   - When the Shulker's shell is closed (`Peek == 0`):
-//     - Projectiles (`isProjectile == true`) are completely deflected (`scaledDamage = 0`, `deflected = true`).
-//     - Melee/other attacks are reduced by +20 armor (`scaledDamage = rawDamage * 0.20`).
+//   - Projectiles (`isProjectile == true`) are completely deflected (`scaledDamage = 0`, `deflected = true`).
+//   - Melee/other attacks are reduced by +20 armor (`scaledDamage = rawDamage * 0.20`).
 //   - When peeking or open (`Peek > 0`), takes full `rawDamage`.
 func (s *Server) ScaleShulkerDamage(entityID int32, rawDamage float32, isProjectile bool) (scaledDamage float32, deflected bool) {
 	if s == nil || rawDamage <= 0 {

@@ -667,5 +667,3 @@ func TestBoatWithGoatAdvancementBubbleColumnAndRailPlacement(t *testing.T) {
 		t.Fatalf("ResolveRailPlacementAt slope shape = %q, want ascending_east", sh)
 	}
 }
-
-

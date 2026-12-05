@@ -366,4 +366,3 @@ func TestBiomeTemperatureAndPrecipitationParity(t *testing.T) {
 		t.Error("frozen_ocean warm patch at y=138 should cool below 0.15 and be cold enough to snow")
 	}
 }
-

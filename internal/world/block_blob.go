@@ -47,7 +47,7 @@ func (r *decorationRegion) placeBlockBlob(set *worldgen.FeatureSet, random world
 		for dx := -a; dx <= a; dx++ {
 			for dy := -b; dy <= b; dy++ {
 				for dz := -c; dz <= c; dz++ {
-					distance := float64(dx*dx+dy*dy+dz*dz)
+					distance := float64(dx*dx + dy*dy + dz*dz)
 					if distance > limit {
 						continue
 					}

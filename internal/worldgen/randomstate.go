@@ -88,4 +88,3 @@ func (rs *RandomState) BlendedNoise(xzScale, yScale, xzFactor, yFactor, smear fl
 	}
 	return NewBlendedNoise(rs.factory.FromHashOf("minecraft:terrain"), xzScale, yScale, xzFactor, yFactor, smear)
 }
-

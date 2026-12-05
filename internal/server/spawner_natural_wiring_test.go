@@ -289,13 +289,13 @@ func TestNaturalSpawnerNetherBiomesAndPotentialBudget(t *testing.T) {
 		srv.TickNaturalMobSpawning(rng)
 	}
 	allowedNetherWastes := map[string]bool{
-		MobTypeGhast:            true,
-		MobTypeZombifiedPiglin:  true,
-		MobTypeMagmaCube:        true,
-		MobTypeEnderman:         true,
-		MobTypePiglin:           true,
-		MobTypeStrider:          true,
-		MobTypeChicken:          true, // optional baby zombified_piglin chicken jockey mount
+		MobTypeGhast:           true,
+		MobTypeZombifiedPiglin: true,
+		MobTypeMagmaCube:       true,
+		MobTypeEnderman:        true,
+		MobTypePiglin:          true,
+		MobTypeStrider:         true,
+		MobTypeChicken:         true, // optional baby zombified_piglin chicken jockey mount
 	}
 	for _, ent := range srv.Entities().All() {
 		if ent.EffectiveDimension() != world.DimensionNether {

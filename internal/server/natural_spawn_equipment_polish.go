@@ -780,12 +780,12 @@ func PopulateNaturalSpawnEquipment2612(mobType string, difficulty Difficulty, sp
 // NaturalJockeySpawnResult2612 describes any baby/jockey rider or mount rolled
 // during natural mob spawning in 26.1.2.
 type NaturalJockeySpawnResult2612 struct {
-	IsBaby         bool
-	MountType      string
-	RiderType      string
-	CoRiderType    string
-	RiderMainHand  string
-	CoRiderWeapon  string
+	IsBaby        bool
+	MountType     string
+	RiderType     string
+	CoRiderType   string
+	RiderMainHand string
+	CoRiderWeapon string
 }
 
 // RollNaturalJockeyVariant2612 evaluates natural spawn baby/jockey probabilities

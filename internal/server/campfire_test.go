@@ -335,4 +335,3 @@ func TestCampfireWaterSplashWaterBucketDowseOffhandAndSmokeSignal(t *testing.T) 
 		t.Fatal("expected cooking slot 0 to be emptied when waterlogged by water_bucket")
 	}
 }
-

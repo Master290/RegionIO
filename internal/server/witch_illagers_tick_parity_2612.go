@@ -41,73 +41,73 @@ const (
 
 const (
 	// Witch (`Witch.java`) constants in 26.1.2.
-	WitchBaseMovementSpeed2612            float64 = 0.25
-	WitchDrinkingSpeedModifier2612        float64 = -0.25 // SPEED_MODIFIER_DRINKING (-0.25 ADD_VALUE)
-	WitchEyeHeight2612                    float64 = 1.62
-	WitchSelfDrinkWaterBreathChance2612   float32 = 0.15
-	WitchSelfDrinkFireResistChance2612    float32 = 0.15
-	WitchSelfDrinkHealingChance2612       float32 = 0.05
-	WitchSelfDrinkSwiftnessChance2612     float32 = 0.50
-	WitchSwiftnessMinDistSq2612           float64 = 121.0 // > 11.0 blocks
-	WitchWeaknessSplashChance2612         float32 = 0.25
-	WitchRaiderHealingThresholdHP2612     float32 = 4.0
-	WitchHealRaidersCooldownTicks2612     int     = 100 // Goal.reducedTickDelay(200)
-	WitchSplashAimEyeOffset2612           float64 = 1.100000023841858
-	WitchSplashParabolaFactor2612         float64 = 0.2
-	WitchSplashCloseVelocity2612          float64 = 0.45 // horizDist <= 2.0
-	WitchSplashNormalVelocity2612         float64 = 0.75 // horizDist > 2.0
-	WitchSplashInaccuracy2612             float64 = 8.0
-	WitchSplashGravity2612                float64 = 0.05
-	WitchSplashAirDrag2612                float64 = 0.99
+	WitchBaseMovementSpeed2612          float64 = 0.25
+	WitchDrinkingSpeedModifier2612      float64 = -0.25 // SPEED_MODIFIER_DRINKING (-0.25 ADD_VALUE)
+	WitchEyeHeight2612                  float64 = 1.62
+	WitchSelfDrinkWaterBreathChance2612 float32 = 0.15
+	WitchSelfDrinkFireResistChance2612  float32 = 0.15
+	WitchSelfDrinkHealingChance2612     float32 = 0.05
+	WitchSelfDrinkSwiftnessChance2612   float32 = 0.50
+	WitchSwiftnessMinDistSq2612         float64 = 121.0 // > 11.0 blocks
+	WitchWeaknessSplashChance2612       float32 = 0.25
+	WitchRaiderHealingThresholdHP2612   float32 = 4.0
+	WitchHealRaidersCooldownTicks2612   int     = 100 // Goal.reducedTickDelay(200)
+	WitchSplashAimEyeOffset2612         float64 = 1.100000023841858
+	WitchSplashParabolaFactor2612       float64 = 0.2
+	WitchSplashCloseVelocity2612        float64 = 0.45 // horizDist <= 2.0
+	WitchSplashNormalVelocity2612       float64 = 0.75 // horizDist > 2.0
+	WitchSplashInaccuracy2612           float64 = 8.0
+	WitchSplashGravity2612              float64 = 0.05
+	WitchSplashAirDrag2612              float64 = 0.99
 
 	// Pillager (`Pillager.java` + `RangedCrossbowAttackGoal.java` + `Items.CROSSBOW`) constants in 26.1.2.
-	PillagerMovementSpeed2612             float64 = 0.35
-	PillagerFollowRange2612               float64 = 32.0
-	PillagerCrossbowAttackRadius2612      float64 = 8.0
-	PillagerCrossbowAttackRadiusSq2612    float64 = 64.0
-	PillagerCrossbowMinSeeTime2612        int     = 5
-	PillagerCrossbowAttackDelayMin2612    int     = 20
-	PillagerCrossbowAttackDelayRange2612  int     = 20 // 20 + nextInt(20) -> 20..39
-	PillagerCrossbowMaxDurability2612     int32   = 465
+	PillagerMovementSpeed2612            float64 = 0.35
+	PillagerFollowRange2612              float64 = 32.0
+	PillagerCrossbowAttackRadius2612     float64 = 8.0
+	PillagerCrossbowAttackRadiusSq2612   float64 = 64.0
+	PillagerCrossbowMinSeeTime2612       int     = 5
+	PillagerCrossbowAttackDelayMin2612   int     = 20
+	PillagerCrossbowAttackDelayRange2612 int     = 20 // 20 + nextInt(20) -> 20..39
+	PillagerCrossbowMaxDurability2612    int32   = 465
 
 	// Vindicator (`Vindicator.java` + `BreakDoorGoal.java`) constants in 26.1.2.
-	VindicatorMovementSpeed2612           float64 = 0.35
-	VindicatorFollowRange2612             float64 = 12.0
-	VindicatorMeleeIntervalTicks2612      int     = 20
-	VindicatorMeleeBaseDamage2612         float32 = 13.0 // 5.0 base + iron_axe (+8) -> scaled by difficulty
-	VindicatorDoorBreakTicks2612          int     = 240  // BreakDoorGoal: Math.max(240, 6)
+	VindicatorMovementSpeed2612      float64 = 0.35
+	VindicatorFollowRange2612        float64 = 12.0
+	VindicatorMeleeIntervalTicks2612 int     = 20
+	VindicatorMeleeBaseDamage2612    float32 = 13.0 // 5.0 base + iron_axe (+8) -> scaled by difficulty
+	VindicatorDoorBreakTicks2612     int     = 240  // BreakDoorGoal: Math.max(240, 6)
 
 	// Evoker & EvokerFangs & Vex (`Evoker.java`, `SpellcasterIllager.java`, `EvokerFangs.java`, `Vex.java`) constants in 26.1.2.
-	EvokerMovementSpeed2612               float64 = 0.50
-	EvokerFollowRange2612                 float64 = 12.0
-	EvokerAvoidPlayerMaxDist2612          float64 = 8.0
-	EvokerAvoidPlayerWalkMod2612          float64 = 0.60
-	EvokerAvoidPlayerSprintMod2612        float64 = 1.00
-	EvokerAvoidSprintDistSq2612           float64 = 49.0
+	EvokerMovementSpeed2612        float64 = 0.50
+	EvokerFollowRange2612          float64 = 12.0
+	EvokerAvoidPlayerMaxDist2612   float64 = 8.0
+	EvokerAvoidPlayerWalkMod2612   float64 = 0.60
+	EvokerAvoidPlayerSprintMod2612 float64 = 1.00
+	EvokerAvoidSprintDistSq2612    float64 = 49.0
 
-	EvokerFangsSpellWarmupTicks2612       int = 20
-	EvokerFangsSpellCastTicks2612         int = 40
-	EvokerFangsSpellIntervalTicks2612     int = 100
+	EvokerFangsSpellWarmupTicks2612   int = 20
+	EvokerFangsSpellCastTicks2612     int = 40
+	EvokerFangsSpellIntervalTicks2612 int = 100
 
-	EvokerSummonVexSpellWarmupTicks2612   int = 20
-	EvokerSummonVexSpellCastTicks2612     int = 100
-	EvokerSummonVexSpellIntervalTicks2612 int = 340
+	EvokerSummonVexSpellWarmupTicks2612   int     = 20
+	EvokerSummonVexSpellCastTicks2612     int     = 100
+	EvokerSummonVexSpellIntervalTicks2612 int     = 340
 	EvokerSummonVexCheckRange2612         float64 = 16.0
 	EvokerSummonVexMaxNearby2612          int     = 8
 
-	EvokerWololoSpellWarmupTicks2612      int = 40
-	EvokerWololoSpellCastTicks2612        int = 60
-	EvokerWololoSpellIntervalTicks2612    int = 140
-	EvokerWololoVertRange2612             float64 = 4.0
+	EvokerWololoSpellWarmupTicks2612   int     = 40
+	EvokerWololoSpellCastTicks2612     int     = 60
+	EvokerWololoSpellIntervalTicks2612 int     = 140
+	EvokerWololoVertRange2612          float64 = 4.0
 
-	EvokerFangsLineCount2612              int     = 16
-	EvokerFangsCloseDistSq2612            float64 = 9.0 // distanceToSqr < 9.0 -> 5 inner + 8 outer rings
-	EvokerFangsInitialLifeTicks2612       int     = 22
-	EvokerFangsDamageLifeTick2612         int     = 14 // lifeTicks == 14 (warmupDelayTicks == -8)
+	EvokerFangsLineCount2612        int     = 16
+	EvokerFangsCloseDistSq2612      float64 = 9.0 // distanceToSqr < 9.0 -> 5 inner + 8 outer rings
+	EvokerFangsInitialLifeTicks2612 int     = 22
+	EvokerFangsDamageLifeTick2612   int     = 14 // lifeTicks == 14 (warmupDelayTicks == -8)
 
-	VexLimitedLifeMinSec2612              int = 30
-	VexLimitedLifeRandSec2612             int = 90 // 20 * (30 + nextInt(90)) -> 600..2380 ticks
-	VexStarveDamageIntervalTicks2612      int = 20
+	VexLimitedLifeMinSec2612         int = 30
+	VexLimitedLifeRandSec2612        int = 90 // 20 * (30 + nextInt(90)) -> 600..2380 ticks
+	VexStarveDamageIntervalTicks2612 int = 20
 )
 
 // WitchThrownSplashPotionState2612 tracks an in-flight `minecraft:splash_potion`

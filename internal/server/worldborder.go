@@ -1419,4 +1419,3 @@ func (s *Server) LoadWorldBorderFile() error {
 	s.WorldBorder().ApplySettings(settings)
 	return nil
 }
-

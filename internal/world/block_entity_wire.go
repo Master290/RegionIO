@@ -232,7 +232,7 @@ func (c *Chunk) collectWireBlockEntities() []chunkWireBEEntry {
 	baseX := int(c.X) * 16
 	baseZ := int(c.Z) * 16
 	inThisChunk := func(x, z int) bool {
-		return (x >> 4) == int(c.X) && (z >> 4) == int(c.Z)
+		return (x>>4) == int(c.X) && (z>>4) == int(c.Z)
 	}
 
 	rawByPos := make(map[[3]int]*nbt.Compound, len(c.rawBlockEntities))

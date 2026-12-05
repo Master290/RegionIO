@@ -45,12 +45,12 @@ const (
 
 	// Vanilla 26.1.2 fishing loot category base weights and qualities
 	// (from data/minecraft/loot_table/gameplay/fishing.json).
-	FishingWeightJunk     = 10
-	FishingQualityJunk    = -2
-	FishingWeightTreasure = 5
+	FishingWeightJunk      = 10
+	FishingQualityJunk     = -2
+	FishingWeightTreasure  = 5
 	FishingQualityTreasure = 2
-	FishingWeightFish     = 85
-	FishingQualityFish    = -1
+	FishingWeightFish      = 85
+	FishingQualityFish     = -1
 )
 
 // FishHookState represents the state machine of an active fishing bobber.
@@ -402,7 +402,7 @@ func (s *Server) UseFishingRodWithRand(session *PlayerSession, hand int32, rng *
 	ft.mu.Unlock()
 
 	if existing != nil {
-		dmg := s. retrieveFishingBobber(session, slot, stack, rng)
+		dmg := s.retrieveFishingBobber(session, slot, stack, rng)
 		return false, dmg
 	}
 
@@ -1163,17 +1163,17 @@ func (s *Server) tickSingleFishingBobber(entityID int32, rng *rand.Rand) {
 	inWater := s.isWaterBlockInDim(dim, bx, by, bz)
 
 	var (
-		nextX             = ent.X
-		nextY             = ent.Y
-		nextZ             = ent.Z
-		nextOnGround      = ent.OnGround
-		broadcastData     bool
-		broadcastBiteEvt  bool
-		enteredWater      bool
-		approachParticle  bool
+		nextX               = ent.X
+		nextY               = ent.Y
+		nextZ               = ent.Z
+		nextOnGround        = ent.OnGround
+		broadcastData       bool
+		broadcastBiteEvt    bool
+		enteredWater        bool
+		approachParticle    bool
 		wakeX, wakeY, wakeZ float64
-		newHookedEntityID = st.HookedEntityID
-		newBiting         = st.Biting
+		newHookedEntityID   = st.HookedEntityID
+		newBiting           = st.Biting
 	)
 
 	switch st.State {

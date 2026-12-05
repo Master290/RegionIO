@@ -275,4 +275,3 @@ func TestHugeMushroomsAndFallenTree(t *testing.T) {
 		t.Fatalf("fallen_birch_tree placed %d horizontal log blocks, want at least 3", horizontalLogs)
 	}
 }
-

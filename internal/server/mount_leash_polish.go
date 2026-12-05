@@ -13,8 +13,8 @@ import (
 
 // Mounts & Leash constants for Minecraft 26.1.2 (protocol 775).
 const (
-	LeadItemID          = "minecraft:lead"
-	EntityTypeLeashKnot = "minecraft:leash_knot"
+	LeadItemID            = "minecraft:lead"
+	EntityTypeLeashKnot   = "minecraft:leash_knot"
 	EntityTypeLeashKnotID = 76
 
 	// Vanilla 26.1.2 leash distance thresholds (`Leashable`).

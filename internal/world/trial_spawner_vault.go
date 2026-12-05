@@ -365,4 +365,3 @@ func (c *Cache) AddChunkStructureBlockEntity(be StructureBlockEntity) bool {
 	c.markDirty(cx, cz)
 	return true
 }
-

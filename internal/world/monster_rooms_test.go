@@ -40,8 +40,8 @@ func TestMonsterRoomCarvesShell(t *testing.T) {
 	}
 
 	// Open one column on the +x wall: two adjacent air cells at y=0 and y=1.
-	region.setBlock(8 + 4, 10, 8, StateAir)
-	region.setBlock(8 + 4, 11, 8, StateAir)
+	region.setBlock(8+4, 10, 8, StateAir)
+	region.setBlock(8+4, 11, 8, StateAir)
 	if !placeMonsterRoom(region, random, 8, 10, 8) {
 		t.Fatal("room rejected despite an open side column")
 	}
@@ -125,5 +125,3 @@ func TestMonsterRoomReplayMatchesDirectPass(t *testing.T) {
 		}
 	}
 }
-
-

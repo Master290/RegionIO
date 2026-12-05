@@ -117,7 +117,6 @@ func (w *wrappedGoRng) NextBoolean() bool {
 	return res
 }
 
-
 func TestFindClayPlacer(t *testing.T) {
 	requireDiagnostic(t, "REGIONIO_CLAY_TRACE")
 	seed := int64(12345)
@@ -872,7 +871,7 @@ func TestTraceCandidatesDetail(t *testing.T) {
 			// height_range uniform -64..256 (range 321):
 			ry := int(random.NextIntN(321)) - 64
 			p := worldgen.FeaturePosition{X: (int(r.sourceX) << 4) + rx, Y: ry, Z: (int(r.sourceZ) << 4) + rz}
-			
+
 			// Test environment scan:
 			startBlock := r.getBlock(p.X, p.Y, p.Z)
 			allowedStart := isAirState(startBlock)
@@ -1639,7 +1638,7 @@ func TestTracePatchAtMinusSeven(t *testing.T) {
 					}
 					config, _ := set.VegetationPatch(placed.Feature)
 					pIdx := 0
-					
+
 					for c := 0; c < 125; c++ {
 						beforeDraws := 0 // if tracked
 						_ = beforeDraws
@@ -1647,7 +1646,7 @@ func TestTracePatchAtMinusSeven(t *testing.T) {
 						rz := int(random.NextIntN(16))
 						ry := int(random.NextIntN(321)) - 64
 						candPos := worldgen.FeaturePosition{X: origin.X + rx, Y: ry, Z: origin.Z + rz}
-						
+
 						// EnvironmentScan down 12:
 						scanPos := candPos
 						matched := false
@@ -1843,7 +1842,3 @@ func TestInspectFixtureBlocks(t *testing.T) {
 		t.Logf("  y=%d: Go=%s, Fixture=%s", y, stateLabel(c00Go.GetBlock(5, y, 3)), stateLabel(c00Fix[5][yIdx][3]))
 	}
 }
-
-
-
-

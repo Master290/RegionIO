@@ -291,5 +291,3 @@ func TestServerCarvePumpkinWithShears(t *testing.T) {
 		t.Fatalf("expected shears damage = 1 after carving pumpkin, got %d", dmg)
 	}
 }
-
-

@@ -48,18 +48,18 @@ const (
 	// `Drowned`:
 	//   - `DrownedTridentAttackGoal(this, 1.0D, 40, 10.0F)`
 	//   - `performRangedAttack`: `velocity = 1.6F`, `inaccuracy = 14 - difficulty.getId() * 4`
-	ItemFishingRod                         = "minecraft:fishing_rod"
-	DrownedTridentAttackIntervalTicks2612  = 40
-	DrownedTridentAttackRadius2612         = 10.0
-	DrownedTridentMinRangedDist2612        = 2.0
-	DrownedTridentProjectileSpeed2612      = 1.6
-	DrownedTurtleEggDestroyThreshold2612   = 60 // `RemoveBlockGoal`: breaks when `ticksSinceReachedGoal > 60`
-	SoundZombieDestroyEgg2612              = "minecraft:entity.zombie.destroy_egg"
-	SoundTurtleEggBreak2612                = "minecraft:block.turtle_egg.break"
-	SoundDrownedAmbientWater2612           = "minecraft:entity.drowned.ambient_water"
-	SoundDrownedHurtWater2612              = "minecraft:entity.drowned.hurt_water"
-	SoundDrownedDeathWater2612             = "minecraft:entity.drowned.death_water"
-	SoundDrownedStep2612                   = "minecraft:entity.drowned.step"
+	ItemFishingRod                        = "minecraft:fishing_rod"
+	DrownedTridentAttackIntervalTicks2612 = 40
+	DrownedTridentAttackRadius2612        = 10.0
+	DrownedTridentMinRangedDist2612       = 2.0
+	DrownedTridentProjectileSpeed2612     = 1.6
+	DrownedTurtleEggDestroyThreshold2612  = 60 // `RemoveBlockGoal`: breaks when `ticksSinceReachedGoal > 60`
+	SoundZombieDestroyEgg2612             = "minecraft:entity.zombie.destroy_egg"
+	SoundTurtleEggBreak2612               = "minecraft:block.turtle_egg.break"
+	SoundDrownedAmbientWater2612          = "minecraft:entity.drowned.ambient_water"
+	SoundDrownedHurtWater2612             = "minecraft:entity.drowned.hurt_water"
+	SoundDrownedDeathWater2612            = "minecraft:entity.drowned.death_water"
+	SoundDrownedStep2612                  = "minecraft:entity.drowned.step"
 
 	// `Strider`:
 	//   - `Attributes.MOVEMENT_SPEED = 0.175D`
@@ -497,15 +497,15 @@ func (s *Server) LoadPhantomEntityNBT(entityID int32, c *nbt.Compound) bool {
 // DrownedThrownTridentState2612 tracks an in-flight or grounded `ThrownTrident`
 // (`minecraft:trident`) projectile thrown by a `minecraft:drowned` (`Pickup.DISALLOWED`).
 type DrownedThrownTridentState2612 struct {
-	EntityID       int32
-	ShooterID      int32
-	Dimension      string
-	X, Y, Z        float64
-	VX, VY, VZ     float64
-	Grounded       bool
-	GroundedTicks  int
-	FlightTicks    int
-	DealtDamage    bool
+	EntityID      int32
+	ShooterID     int32
+	Dimension     string
+	X, Y, Z       float64
+	VX, VY, VZ    float64
+	Grounded      bool
+	GroundedTicks int
+	FlightTicks   int
+	DealtDamage   bool
 }
 
 // IsDrownedThrownTrident2612 reports whether `entityID` is a Drowned-thrown `ThrownTrident`

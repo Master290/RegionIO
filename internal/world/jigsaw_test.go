@@ -184,4 +184,3 @@ func TestVillageGenerationPointOnSeed12345(t *testing.T) {
 			found.StructureName, found.ChunkX, found.ChunkZ, len(found.Pieces))
 	}
 }
-

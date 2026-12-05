@@ -97,14 +97,14 @@ type Chunk struct {
 	biome          uint16 // fallback uniform biome when biomes[si] is nil
 
 	// Custom dimension vertical bounds (when customBounds is true, e.g. Nether/End 0..256).
-	customBounds       bool
-	dimMinY            int
-	dimHeight          int
-	noSkylight         bool
-	blockEntities      []StructureBlockEntity
-	rawBlockEntities   []*nbt.Compound
-	entities           []StructureEntity
-	structureStarts    []StructureStartRecord
+	customBounds           bool
+	dimMinY                int
+	dimHeight              int
+	noSkylight             bool
+	blockEntities          []StructureBlockEntity
+	rawBlockEntities       []*nbt.Compound
+	entities               []StructureEntity
+	structureStarts        []StructureStartRecord
 	intersectingStarts     []StructureStartRecord
 	structureRefs          map[string][][2]int32
 	persistedTicks         []ScheduledBlockTickEntry

@@ -16,10 +16,10 @@ const (
 	MobTypeTadpole      = "minecraft:tadpole"
 	EntityTypeTadpoleID = 130
 
-	DefaultTadpoleMaxHealth    float32 = 6.0
-	TadpoleSwimSpeed           float64 = 0.08
-	TadpoleGrowthTicks         int     = -24000 // 20 minutes (-24000 ticks) until growing into an adult Frog
-	TadpoleMaxOutOfWaterTicks  int     = 200    // 10 seconds out of water before taking dry-out damage
+	DefaultTadpoleMaxHealth   float32 = 6.0
+	TadpoleSwimSpeed          float64 = 0.08
+	TadpoleGrowthTicks        int     = -24000 // 20 minutes (-24000 ticks) until growing into an adult Frog
+	TadpoleMaxOutOfWaterTicks int     = 200    // 10 seconds out of water before taking dry-out damage
 
 	TadpoleBucketItemID = "minecraft:tadpole_bucket"
 	WaterBucketItemID   = "minecraft:water_bucket"

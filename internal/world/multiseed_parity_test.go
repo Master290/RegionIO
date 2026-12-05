@@ -135,15 +135,15 @@ func verifyNewlyPortedFeaturesForSeed(t *testing.T, set *worldgen.FeatureSet, se
 	rng := worldgen.NewLegacy(seed)
 
 	treeFeatures := []string{
-		"minecraft:acacia",                 // forking_trunk_placer + acacia_foliage_placer
-		"minecraft:mega_jungle_tree",       // mega_jungle_trunk_placer + jungle_foliage_placer + leave_vine + cocoa
-		"minecraft:jungle_bush",            // bush_foliage_placer
-		"minecraft:cherry",                 // cherry_trunk_placer + cherry_foliage_placer
-		"minecraft:cherry_bees_005",        // beehive decorator + minecraft:beehive block entity
-		"minecraft:azalea_tree",            // bending_trunk_placer + random_spread_foliage_placer
-		"minecraft:mangrove",               // upwards_branching_trunk_placer + mangrove_root_placer + attached_to_leaves + leave_vine
-		"minecraft:tall_mangrove",          // tall mangrove
-		"minecraft:pale_oak_creaking",      // creaking_heart + pale_moss decorators
+		"minecraft:acacia",            // forking_trunk_placer + acacia_foliage_placer
+		"minecraft:mega_jungle_tree",  // mega_jungle_trunk_placer + jungle_foliage_placer + leave_vine + cocoa
+		"minecraft:jungle_bush",       // bush_foliage_placer
+		"minecraft:cherry",            // cherry_trunk_placer + cherry_foliage_placer
+		"minecraft:cherry_bees_005",   // beehive decorator + minecraft:beehive block entity
+		"minecraft:azalea_tree",       // bending_trunk_placer + random_spread_foliage_placer
+		"minecraft:mangrove",          // upwards_branching_trunk_placer + mangrove_root_placer + attached_to_leaves + leave_vine
+		"minecraft:tall_mangrove",     // tall mangrove
+		"minecraft:pale_oak_creaking", // creaking_heart + pale_moss decorators
 	}
 	grassID, _ := nameToStateID("minecraft:grass_block", map[string]string{"snowy": "false"})
 	mudID, _ := nameToStateID("minecraft:mud", nil)
@@ -782,7 +782,6 @@ func TestWorldgenFollowupParityAndBoundaries(t *testing.T) {
 		t.Errorf("no basalt_deltas chunk found in [-32..32]")
 	}
 }
-
 
 // TestLiveVanillaMultiSeedSweep runs the official 26.1.2 server.jar across multiple
 // seeds and compares Overworld, Nether, and End chunks (blocks, biomes, heightmaps,

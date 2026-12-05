@@ -227,9 +227,9 @@ const (
 )
 
 type redstoneTorchTracker struct {
-	mu          sync.Mutex
-	toggles     map[BlockPos][]uint64
-	burnoutEnd  map[BlockPos]uint64
+	mu         sync.Mutex
+	toggles    map[BlockPos][]uint64
+	burnoutEnd map[BlockPos]uint64
 }
 
 var cacheTorchTrackers sync.Map // map[*Cache]*redstoneTorchTracker

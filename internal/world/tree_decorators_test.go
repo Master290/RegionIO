@@ -718,4 +718,3 @@ func TestPaleOakCreakingAndPaleMossDecoratorsGolden(t *testing.T) {
 			foundHeart, foundMossBlock, foundMossCarpet, foundHangingBody, foundHangingTip)
 	}
 }
-
