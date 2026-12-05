@@ -86,8 +86,8 @@ const (
 	WardenDarknessEffectDurationTicks int32   = 260 // 13.0s Darkness duration
 
 	// SynchedEntityData indices and serializers in Minecraft 26.1.2 (protocol 775).
-	EntityDataPoseID              byte  = 6  // Entity.DATA_POSE (POSE serializer = 21)
-	EntityDataSerializerPose      int32 = 21 // EntityDataSerializers.POSE
+	EntityDataPoseID              byte  = 6  // Entity.DATA_POSE (POSE serializer = 20)
+	EntityDataSerializerPose      int32 = 20 // EntityDataSerializers.POSE
 	EntityDataWardenClientAngerID byte  = 16 // Warden.CLIENT_ANGER_LEVEL (INT serializer = 1)
 
 	// net.minecraft.world.entity.Pose enum ordinals in Minecraft 26.1.2.

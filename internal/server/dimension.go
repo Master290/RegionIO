@@ -128,7 +128,7 @@ func (s *Server) DimensionChunks(dim string) *world.Cache {
 			ds.mu.Unlock()
 			return s.chunks
 		}
-		gen, batchGen = world.NewVanillaRegionGenerators(s.cfg.WorldSeed)
+		gen, batchGen = world.NewVanillaLiveGenerators(s.cfg.WorldSeed)
 		dt = world.OverworldDimensionType
 	}
 

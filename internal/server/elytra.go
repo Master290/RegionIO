@@ -286,7 +286,7 @@ func EncodePlayerSharedFlagsDataPacket(entityID int32, flags byte) []byte {
 
 // EncodePlayerSharedFlagsAndPoseDataPacket encodes a clientbound PlaySetEntityData
 // (0x61) packet setting both Entity.DATA_SHARED_FLAGS_ID (index 0, BYTE serializer 0)
-// and Entity.DATA_POSE (index 6, POSE serializer 21) for entityID.
+// and Entity.DATA_POSE (index 6, POSE serializer 20) for entityID.
 func EncodePlayerSharedFlagsAndPoseDataPacket(entityID int32, flags, pose byte) []byte {
 	w := protocol.NewWriter(16)
 	w.VarInt(entityID)

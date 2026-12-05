@@ -62,9 +62,9 @@ const (
 
 	// SynchedEntityData indices for EnderDragon and EndCrystal in 26.1.2 (protocol 775).
 	EntityDataEnderDragonPhaseID     byte  = 16 // EnderDragon.DATA_PHASE (INT serializer = 1)
-	EntityDataEndCrystalBeamTargetID byte  = 8  // EndCrystal.DATA_BEAM_TARGET (OPTIONAL_BLOCK_POS serializer = 15)
+	EntityDataEndCrystalBeamTargetID byte  = 8  // EndCrystal.DATA_BEAM_TARGET (OPTIONAL_BLOCK_POS serializer = 11)
 	EntityDataEndCrystalShowBottomID byte  = 9  // EndCrystal.DATA_SHOW_BOTTOM (BOOLEAN serializer = 8)
-	EntityDataSerializerOptBlockPos  int32 = 15 // EntityDataSerializers.OPTIONAL_BLOCK_POS
+	EntityDataSerializerOptBlockPos  int32 = 11 // EntityDataSerializers.OPTIONAL_BLOCK_POS
 )
 
 // EnderDragonPhase represents the 11 phase IDs in EnderDragonPhase (0..10).

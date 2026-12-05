@@ -60,10 +60,10 @@ const (
 
 	// SynchedEntityData indices and serializers for Frog in Minecraft 26.1.2 (protocol 775).
 	// Frog extends Animal -> AgeableMob (16) -> PathfinderMob (15) -> Mob -> LivingEntity -> Entity.
-	EntityDataFrogVariantID              byte  = 17 // Frog.DATA_VARIANT_ID (FROG_VARIANT serializer = 22)
-	EntityDataFrogTongueTargetID         byte  = 18 // Frog.DATA_TONGUE_TARGET_ID (OPTIONAL_UNSIGNED_INT serializer = 20)
-	EntityDataSerializerOptionalUnsigned int32 = 20
-	EntityDataSerializerFrogVariant      int32 = 22
+	EntityDataFrogVariantID              byte  = 17 // Frog.DATA_VARIANT_ID (FROG_VARIANT serializer = 27)
+	EntityDataFrogTongueTargetID         byte  = 18 // Frog.DATA_TONGUE_TARGET_ID (OPTIONAL_UNSIGNED_INT serializer = 19)
+	EntityDataSerializerOptionalUnsigned int32 = 19
+	EntityDataSerializerFrogVariant      int32 = 27
 
 	// Canonical Frog sounds.
 	SoundFrogAmbient    = "minecraft:entity.frog.ambient"

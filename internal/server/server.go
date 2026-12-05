@@ -221,7 +221,7 @@ func New(cfg Config) (*Server, error) {
 		batchGen world.BatchGenerator
 	)
 	if world.IsNormalOverworldPreset(cfg.LevelType) {
-		gen, batchGen = world.NewVanillaRegionGenerators(cfg.WorldSeed)
+		gen, batchGen = world.NewVanillaLiveGenerators(cfg.WorldSeed)
 	} else {
 		gen = world.NewOverworldGeneratorForPreset(cfg.WorldSeed, cfg.LevelType, cfg.GeneratorSettings)
 	}

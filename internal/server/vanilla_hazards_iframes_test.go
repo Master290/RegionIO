@@ -625,6 +625,74 @@ func TestSwimmingStateAndMetadataSync(t *testing.T) {
 	}
 }
 
+// TestEntityDataSerializers2612TableAndSwimmingPose pins the exact Minecraft
+// Java 26.1.2 (protocol 775) EntityDataSerializers IDs so clientbound
+// PlaySetEntityData packets (e.g. swimming Pose = serializer 20, NOT 21 =
+// CAT_VARIANT) never trigger a client Network Protocol Error.
+func TestEntityDataSerializers2612TableAndSwimmingPose(t *testing.T) {
+	checks := []struct {
+		name string
+		got  int32
+		want int32
+	}{
+		{"BYTE", EntityDataSerializerByte, 0},
+		{"INT", EntityDataSerializerInt, 1},
+		{"LONG", EntityDataSerializerLong, 2},
+		{"FLOAT", EntityDataSerializerFloat, 3},
+		{"OPTIONAL_COMPONENT", EntityDataSerializerOptComp, 6},
+		{"ITEM_STACK", EntityDataSerializerItemStack, 7},
+		{"BOOLEAN", EntityDataSerializerBool, 8},
+		{"ROTATIONS", EntityDataSerializerRotations, 9},
+		{"OPTIONAL_BLOCK_POS (dragon)", EntityDataSerializerOptBlockPos, 11},
+		{"OPTIONAL_BLOCK_POS (creaking)", EntityDataSerializerOptionalBPos, 11},
+		{"DIRECTION", EntityDataSerializerDirection, 12},
+		{"OPTIONAL_LIVING_ENTITY_REFERENCE", EntityDataSerializerOptionalLivingEntityRef, 13},
+		{"OPTIONAL_BLOCK_STATE", EntityDataSerializerOptBlockState, 15},
+		{"VILLAGER_DATA", EntityDataSerializerVillagerData, 18},
+		{"OPTIONAL_UNSIGNED_INT (firework)", EntityDataSerializerOptionalUnsignedInt, 19},
+		{"OPTIONAL_UNSIGNED_INT (frog)", EntityDataSerializerOptionalUnsigned, 19},
+		{"POSE", EntityDataSerializerPose, 20},
+		{"CAT_VARIANT", EntityDataSerializerCatVariant, 21},
+		{"CAT_SOUND_VARIANT", EntityDataSerializerCatSoundVariant2612, 22},
+		{"WOLF_VARIANT", EntityDataSerializerWolfVariant, 25},
+		{"WOLF_SOUND_VARIANT", EntityDataSerializerWolfSoundVariant2612, 26},
+		{"FROG_VARIANT", EntityDataSerializerFrogVariant, 27},
+		{"ZOMBIE_NAUTILUS_VARIANT", EntityDataSerializerZombieNautilusVar, 32},
+		{"PAINTING_VARIANT", EntityDataSerializerPaintingVariant, 34},
+		{"SNIFFER_STATE", EntityDataSerializerSnifferState, 35},
+		{"ARMADILLO_STATE", EntityDataSerializerArmadilloState, 36},
+		{"COPPER_GOLEM_STATE", EntityDataSerializerCopperGolemState, 37},
+		{"WEATHERING_COPPER_STATE", EntityDataSerializerWeatheringCopperState, 38},
+		{"HUMANOID_ARM", EntityDataSerializerHumanoidArm, 42},
+	}
+	for _, tc := range checks {
+		if tc.got != tc.want {
+			t.Errorf("EntityDataSerializers.%s = %d, want %d (MC 26.1.2 protocol 775)", tc.name, tc.got, tc.want)
+		}
+	}
+
+	// Verify exact wire bytes for swimming pose update.
+	pkt := EncodePlayerSharedFlagsAndPoseDataPacket(42, EntitySharedFlagSprinting|EntitySharedFlagSwimming, PoseSwimming)
+	r := protocol.NewReader(pkt)
+	eid, err := r.VarInt()
+	if err != nil || eid != 42 {
+		t.Fatalf("eid=%d err=%v, want 42", eid, err)
+	}
+	idx0, _ := r.ReadByte()
+	ser0, _ := r.VarInt()
+	flags, _ := r.ReadByte()
+	if idx0 != 0 || ser0 != 0 || flags != (EntitySharedFlagSprinting|EntitySharedFlagSwimming) {
+		t.Fatalf("entry0=(idx=%d ser=%d flags=0x%02x), want (0, 0, 0x18)", idx0, ser0, flags)
+	}
+	idx1, _ := r.ReadByte()
+	ser1, _ := r.VarInt()
+	pose, _ := r.VarInt()
+	term, _ := r.ReadByte()
+	if idx1 != 6 || ser1 != 20 || pose != 3 || term != 0xFF {
+		t.Fatalf("entry1=(idx=%d ser=%d pose=%d term=0x%02x), want (6, 20, 3, 0xFF)", idx1, ser1, pose, term)
+	}
+}
+
 func TestHandlePlayerFallBlockMitigations(t *testing.T) {
 	srv, sess, _ := newHazardTestServerAndPlayer(t, "FallTester")
 	cache := srv.Chunks()

@@ -74,9 +74,9 @@ const (
 	SnifferEggMossBoostedTotalTicks = 12000 // 3 stages * 4000 ticks
 
 	// SynchedEntityData indices and serializers for Sniffer in 26.1.2 (protocol 775).
-	EntityDataSnifferStateID          byte  = 17 // Sniffer.DATA_STATE (SNIFFER_STATE serializer = 26)
+	EntityDataSnifferStateID          byte  = 17 // Sniffer.DATA_STATE (SNIFFER_STATE serializer = 35)
 	EntityDataSnifferDropSeedAtTickID byte  = 18 // Sniffer.DATA_DROP_SEED_AT_TICK (INT serializer = 1)
-	EntityDataSerializerSnifferState  int32 = 26
+	EntityDataSerializerSnifferState  int32 = 35
 
 	// Canonical Sniffer & Sniffer Egg sounds.
 	SoundSnifferIdle         = "minecraft:entity.sniffer.idle"

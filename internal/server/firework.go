@@ -33,11 +33,11 @@ const (
 
 	// FireworkRocketEntity SynchedEntityData accessor IDs in 26.1.2.
 	EntityDataFireworkItemID           byte = 8  // ITEM_STACK serializer (7)
-	EntityDataFireworkAttachedTargetID byte = 9  // OPTIONAL_UNSIGNED_INT serializer (20)
+	EntityDataFireworkAttachedTargetID byte = 9  // OPTIONAL_UNSIGNED_INT serializer (19)
 	EntityDataFireworkShotAtAngleID    byte = 10 // BOOLEAN serializer (8)
 
 	// EntityDataSerializers IDs in 26.1.2.
-	EntityDataSerializerOptionalUnsignedInt int32 = 20
+	EntityDataSerializerOptionalUnsignedInt int32 = 19
 
 	// EntityEvent.FIREWORKS_EXPLODE (17) carried by ClientboundEntityEventPacket (0x22).
 	EntityEventFireworkExplode byte = 17
