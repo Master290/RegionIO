@@ -5,8 +5,9 @@ import (
 	"errors"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
@@ -56,10 +57,257 @@ type playerXPState struct {
 }
 
 type serverXPOrbState struct {
-	mu     sync.Mutex
-	values map[int32]int32 // entityID -> single-orb XP denomination value
-	counts map[int32]int32 // entityID -> stacked merge count (>= 1)
-	health map[int32]int32 // entityID -> orb health (default 5)
+	mu          sync.Mutex
+	activeCount atomic.Int32
+	values      map[int32]int32 // entityID -> single-orb XP denomination value
+	counts      map[int32]int32 // entityID -> stacked merge count (>= 1)
+	health      map[int32]int32 // entityID -> orb health (default 5)
+}
+
+const (
+	xpBlockPassableOrWater uint8 = 1 << 0
+	xpBlockBubble          uint8 = 1 << 1
+	xpBlockFluid           uint8 = 1 << 2
+)
+
+var (
+	xpBlockClassOnce  sync.Once
+	xpBlockClassTable [65536]uint8
+)
+
+func initXPBlockClassTable() {
+	xpBlockClassOnce.Do(func() {
+		for id := 0; id < 65536; id++ {
+			st := uint16(id)
+			var flags uint8
+			if isPassableBlock(st) || st == world.StateWater {
+				flags |= xpBlockPassableOrWater
+			}
+			if _, ok := world.IsBubbleColumnDrag(st); ok {
+				flags |= xpBlockBubble
+			}
+			if _, _, _, _, amount, ok := world.ClassifyFluidState(st); ok && amount > 0 {
+				flags |= xpBlockFluid
+			}
+			xpBlockClassTable[st] = flags
+		}
+	})
+}
+
+type xpPlayerSnap struct {
+	session       *PlayerSession
+	dim           string
+	x, y, z       float64
+	pcx, pcz      int32
+	viewDist      int32
+	joined        bool
+	livingNonSpec bool
+}
+
+type xpTickScratch struct {
+	all           []world.Entity
+	sessions      []*PlayerSession
+	players       []xpPlayerSnap
+	pickupPlayers []*PlayerSession
+	mergeDims     []string
+	mergeVals     []int32
+	mergeRemoved  []bool
+	pktBuf        []byte
+}
+
+var xpTickScratchPool = sync.Pool{
+	New: func() any {
+		return &xpTickScratch{
+			all:           make([]world.Entity, 0, 64),
+			sessions:      make([]*PlayerSession, 0, 16),
+			players:       make([]xpPlayerSnap, 0, 16),
+			pickupPlayers: make([]*PlayerSession, 0, 8),
+			mergeDims:     make([]string, 0, 4),
+			mergeVals:     make([]int32, 0, 64),
+			mergeRemoved:  make([]bool, 0, 64),
+			pktBuf:        make([]byte, 0, 32),
+		}
+	},
+}
+
+func acquireXPTickScratch() *xpTickScratch {
+	return xpTickScratchPool.Get().(*xpTickScratch)
+}
+
+func releaseXPTickScratch(sc *xpTickScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.sessions)
+	sc.sessions = sc.sessions[:0]
+	clear(sc.players)
+	sc.players = sc.players[:0]
+	clear(sc.pickupPlayers)
+	sc.pickupPlayers = sc.pickupPlayers[:0]
+	clear(sc.mergeDims)
+	sc.mergeDims = sc.mergeDims[:0]
+	if cap(sc.all) > 4096 {
+		sc.all = make([]world.Entity, 0, 64)
+	} else {
+		sc.all = sc.all[:0]
+	}
+	if cap(sc.mergeVals) > 4096 {
+		sc.mergeVals = make([]int32, 0, 64)
+	} else {
+		sc.mergeVals = sc.mergeVals[:0]
+	}
+	if cap(sc.mergeRemoved) > 4096 {
+		sc.mergeRemoved = make([]bool, 0, 64)
+	} else {
+		sc.mergeRemoved = sc.mergeRemoved[:0]
+	}
+	if cap(sc.pktBuf) > 1024 {
+		sc.pktBuf = make([]byte, 0, 32)
+	} else {
+		sc.pktBuf = sc.pktBuf[:0]
+	}
+	xpTickScratchPool.Put(sc)
+}
+
+func (s *Server) snapshotXPPlayers(sc *xpTickScratch) []xpPlayerSnap {
+	s.playersMu.RLock()
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return sc.players[:0]
+	}
+	sessions := sc.sessions[:0]
+	for _, p := range s.players {
+		if p != nil {
+			sessions = append(sessions, p)
+		}
+	}
+	s.playersMu.RUnlock()
+	sc.sessions = sessions
+
+	out := sc.players[:0]
+	for _, p := range sessions {
+		dim := fastNormalizeDim(p.Dimension())
+		joined := p.IsJoined()
+		p.mu.RLock()
+		x, y, z := p.position[0], p.position[1], p.position[2]
+		viewDist := int32(p.viewDist)
+		gm := p.gameMode
+		hp := p.health
+		p.mu.RUnlock()
+		out = append(out, xpPlayerSnap{
+			session:       p,
+			dim:           dim,
+			x:             x,
+			y:             y,
+			z:             z,
+			pcx:           int32(int64(math.Floor(x)) >> 4),
+			pcz:           int32(int64(math.Floor(z)) >> 4),
+			viewDist:      viewDist,
+			joined:        joined,
+			livingNonSpec: hp > 0 && gm != GameModeSpectator,
+		})
+	}
+	sc.players = out
+	return out
+}
+
+const (
+	xpLPVec3MaxValue = 17179869183.0
+	xpLPVec3MinValue = 1.0 / 32766.0
+)
+
+func sanitizeXPLPVec3(v float64) float64 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v < -xpLPVec3MaxValue {
+		return -xpLPVec3MaxValue
+	}
+	if v > xpLPVec3MaxValue {
+		return xpLPVec3MaxValue
+	}
+	return v
+}
+
+func packXPLPVec3Axis(value, fScale float64) uint64 {
+	normalized := value / fScale
+	return uint64(math.Floor((normalized*0.5+0.5)*32766.0 + 0.5))
+}
+
+func appendSetEntityMotionPacket(dst []byte, entityID int32, vx, vy, vz float64) []byte {
+	dst = protocol.AppendVarInt(dst, entityID)
+	x := sanitizeXPLPVec3(vx)
+	y := sanitizeXPLPVec3(vy)
+	z := sanitizeXPLPVec3(vz)
+	maxAbs := math.Abs(x)
+	if ay := math.Abs(y); ay > maxAbs {
+		maxAbs = ay
+	}
+	if az := math.Abs(z); az > maxAbs {
+		maxAbs = az
+	}
+	if maxAbs < xpLPVec3MinValue {
+		return append(dst, 0)
+	}
+	scale := uint64(math.Ceil(maxAbs))
+	header := scale
+	continuation := scale > 3
+	if continuation {
+		header = scale&3 | 4
+	}
+	fScale := float64(scale)
+	packed := header | packXPLPVec3Axis(x, fScale)<<3 | packXPLPVec3Axis(y, fScale)<<18 | packXPLPVec3Axis(z, fScale)<<33
+	dst = append(dst,
+		byte(packed),
+		byte(packed>>8),
+		byte(packed>>40),
+		byte(packed>>32),
+		byte(packed>>24),
+		byte(packed>>16),
+	)
+	if continuation {
+		dst = protocol.AppendVarInt(dst, int32(scale>>2))
+	}
+	return dst
+}
+
+func broadcastXPChunkMotion(players []xpPlayerSnap, sc *xpTickScratch, dim string, cx, cz, entityID int32, vx, vy, vz float64) {
+	var body []byte
+	for i := range players {
+		p := &players[i]
+		if !p.joined || p.session.send == nil || p.dim != dim {
+			continue
+		}
+		if chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = appendSetEntityMotionPacket(sc.pktBuf[:0], entityID, vx, vy, vz)
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlaySetEntityMotion, body)
+	}
+}
+
+func broadcastXPChunkRemove(players []xpPlayerSnap, sc *xpTickScratch, dim string, cx, cz, entityID int32) {
+	var body []byte
+	var ids [1]int32
+	ids[0] = entityID
+	for i := range players {
+		p := &players[i]
+		if !p.joined || p.session.send == nil || p.dim != dim {
+			continue
+		}
+		if chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = encodeRemoveEntitiesPacket(sc.pktBuf[:0], ids[:])
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlayRemoveEntities, body)
+	}
 }
 
 var (
@@ -541,11 +789,21 @@ func (s *Server) TryMergeExperienceOrb(dim string, x, y, z float64, value int32)
 	if s == nil || s.entities == nil || value <= 0 {
 		return 0, false
 	}
-	normDim := world.NormalizeDimension(dim)
-	orbs := s.xpOrbState()
+	v, ok := serverXPOrbs.Load(s)
+	if !ok {
+		return 0, false
+	}
+	orbs := v.(*serverXPOrbState)
+	if orbs.activeCount.Load() == 0 {
+		return 0, false
+	}
+	normDim := fastNormalizeDim(dim)
 	cx := int32(int64(math.Floor(x)) >> 4)
 	cz := int32(int64(math.Floor(z)) >> 4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
+	sc := acquireXPTickScratch()
+	defer releaseXPTickScratch(sc)
+	nearby := s.entities.AppendInChunkRange(sc.all[:0], cx, cz, 1)
+	sc.all = nearby
 	maxDistSq := ExperienceOrbMergeRadius * ExperienceOrbMergeRadius
 
 	for i := range nearby {
@@ -585,43 +843,93 @@ func (s *Server) MergeNearbyExperienceOrbsInDimension(dim string) int {
 	if s == nil || s.entities == nil {
 		return 0
 	}
-	normDim := world.NormalizeDimension(dim)
-	orbs := s.xpOrbState()
-	all := s.entities.AppendAll(nil)
-	var dimOrbs []world.Entity
-	for i := range all {
-		if all[i].TypeName == ExperienceOrbEntityTypeName && all[i].EffectiveDimension() == normDim {
-			dimOrbs = append(dimOrbs, all[i])
-		}
-	}
-	if len(dimOrbs) < 2 {
+	v, ok := serverXPOrbs.Load(s)
+	if !ok {
 		return 0
 	}
-	sort.Slice(dimOrbs, func(i, j int) bool {
-		return dimOrbs[i].ID < dimOrbs[j].ID
+	orbs := v.(*serverXPOrbState)
+	if orbs.activeCount.Load() < 2 {
+		return 0
+	}
+	sc := acquireXPTickScratch()
+	defer releaseXPTickScratch(sc)
+	return s.mergeNearbyExperienceOrbsWithScratch(fastNormalizeDim(dim), orbs, sc, nil, false)
+}
+
+func (s *Server) mergeNearbyExperienceOrbsWithScratch(
+	normDim string,
+	orbs *serverXPOrbState,
+	sc *xpTickScratch,
+	viewers []xpPlayerSnap,
+	hasViewers bool,
+) int {
+	all := s.entities.AppendAll(sc.all[:0])
+	n := 0
+	for i := range all {
+		if all[i].TypeName == ExperienceOrbEntityTypeName && all[i].EffectiveDimension() == normDim {
+			if n != i {
+				all[n] = all[i]
+			}
+			n++
+		}
+	}
+	sc.all = all
+	if n < 2 {
+		return 0
+	}
+	dimOrbs := all[:n]
+	slices.SortFunc(dimOrbs, func(a, b world.Entity) int {
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
 	})
 
-	maxDistSq := ExperienceOrbMergeRadius * ExperienceOrbMergeRadius
-	removed := make(map[int32]bool)
-	mergedCount := 0
+	vals := sc.mergeVals[:0]
+	if cap(vals) < n {
+		vals = make([]int32, n)
+	} else {
+		vals = vals[:n]
+	}
+	sc.mergeVals = vals
 
-	for i := 0; i < len(dimOrbs); i++ {
-		a := &dimOrbs[i]
-		if removed[a.ID] {
+	removed := sc.mergeRemoved[:0]
+	if cap(removed) < n {
+		removed = make([]bool, n)
+	} else {
+		removed = removed[:n]
+		clear(removed)
+	}
+	sc.mergeRemoved = removed
+
+	orbs.mu.Lock()
+	for i := 0; i < n; i++ {
+		vals[i] = orbs.values[dimOrbs[i].ID]
+	}
+	orbs.mu.Unlock()
+
+	maxDistSq := ExperienceOrbMergeRadius * ExperienceOrbMergeRadius
+	mergedCount := 0
+	var removeIDs [1]int32
+
+	for i := 0; i < n; i++ {
+		if removed[i] {
 			continue
 		}
-		orbs.mu.Lock()
-		valA := orbs.values[a.ID]
-		orbs.mu.Unlock()
+		valA := vals[i]
 		if valA <= 0 {
 			continue
 		}
+		a := &dimOrbs[i]
 
-		for j := i + 1; j < len(dimOrbs); j++ {
-			b := &dimOrbs[j]
-			if removed[b.ID] {
+		for j := i + 1; j < n; j++ {
+			if removed[j] || vals[j] != valA {
 				continue
 			}
+			b := &dimOrbs[j]
 			dx := a.X - b.X
 			dy := a.Y - b.Y
 			dz := a.Z - b.Z
@@ -629,8 +937,7 @@ func (s *Server) MergeNearbyExperienceOrbsInDimension(dim string) int {
 				continue
 			}
 			orbs.mu.Lock()
-			valB := orbs.values[b.ID]
-			if valB == valA {
+			if orbs.values[a.ID] == valA && orbs.values[b.ID] == valA {
 				cntA := orbs.counts[a.ID]
 				if cntA <= 0 {
 					cntA = 1
@@ -643,19 +950,26 @@ func (s *Server) MergeNearbyExperienceOrbsInDimension(dim string) int {
 				delete(orbs.values, b.ID)
 				delete(orbs.counts, b.ID)
 				delete(orbs.health, b.ID)
+				orbs.activeCount.Store(int32(len(orbs.values)))
 				orbs.mu.Unlock()
 
-				removed[b.ID] = true
+				removed[j] = true
 				mergedCount++
 				s.entities.Remove(b.ID)
+				bAge := b.Age
 				s.entities.Update(a.ID, func(e *world.Entity) {
-					if b.Age < e.Age {
-						e.Age = b.Age
+					if bAge < e.Age {
+						e.Age = bAge
 					}
 				})
 				pos := b.ChunkPos()
-				s.BroadcastDimensionChunk(normDim, pos.X, pos.Z, protocol.PlayRemoveEntities,
-					encodeRemoveEntitiesPacket(nil, []int32{b.ID}))
+				if hasViewers {
+					broadcastXPChunkRemove(viewers, sc, normDim, pos.X, pos.Z, b.ID)
+				} else {
+					removeIDs[0] = b.ID
+					sc.pktBuf = encodeRemoveEntitiesPacket(sc.pktBuf[:0], removeIDs[:])
+					s.BroadcastDimensionChunk(normDim, pos.X, pos.Z, protocol.PlayRemoveEntities, sc.pktBuf)
+				}
 			} else {
 				orbs.mu.Unlock()
 			}
@@ -697,6 +1011,7 @@ func (s *Server) SpawnExperienceOrbInDimension(dim string, x, y, z float64, valu
 	orbs.values[id] = value
 	orbs.counts[id] = 1
 	orbs.health[id] = ExperienceOrbDefaultHealth
+	orbs.activeCount.Store(int32(len(orbs.values)))
 	orbs.mu.Unlock()
 
 	saved := s.entities.Get(id)
@@ -804,31 +1119,57 @@ func (s *Server) TickExperienceOrbs() {
 	if s == nil || s.entities == nil {
 		return
 	}
-	all := s.entities.AppendAll(nil)
-	var orbEnts []world.Entity
-	for i := range all {
-		if all[i].TypeName == ExperienceOrbEntityTypeName {
-			orbEnts = append(orbEnts, all[i])
-		}
+	v, ok := serverXPOrbs.Load(s)
+	if !ok {
+		return
 	}
-	if len(orbEnts) == 0 {
+	orbs := v.(*serverXPOrbState)
+	if orbs.activeCount.Load() == 0 {
 		return
 	}
 
-	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
-	for _, p := range s.players {
-		if p != nil && !p.IsDead() {
-			players = append(players, p)
+	initXPBlockClassTable()
+	sc := acquireXPTickScratch()
+	defer releaseXPTickScratch(sc)
+
+	all := s.entities.AppendAll(sc.all[:0])
+	nOrbs := 0
+	for i := range all {
+		if all[i].TypeName == ExperienceOrbEntityTypeName {
+			if nOrbs != i {
+				all[nOrbs] = all[i]
+			}
+			nOrbs++
 		}
 	}
-	s.playersMu.RUnlock()
+	sc.all = all
+	if nOrbs == 0 {
+		orbs.mu.Lock()
+		if len(orbs.values) > 0 {
+			clear(orbs.values)
+			clear(orbs.counts)
+			clear(orbs.health)
+			orbs.activeCount.Store(0)
+		}
+		orbs.mu.Unlock()
+		return
+	}
+	orbEnts := all[:nOrbs]
 
-	orbs := s.xpOrbState()
-	attractMaxSq := ExperienceOrbAttractRadius * ExperienceOrbAttractRadius
-	pickupMaxSq := ExperienceOrbPickupRadius * ExperienceOrbPickupRadius
-	dimsToMerge := make(map[string]bool)
-	playersToPickup := make(map[*PlayerSession]bool)
+	players := s.snapshotXPPlayers(sc)
+	const (
+		attractMaxSq = ExperienceOrbAttractRadius * ExperienceOrbAttractRadius
+		pickupMaxSq  = ExperienceOrbPickupRadius * ExperienceOrbPickupRadius
+	)
+	mergeDims := sc.mergeDims[:0]
+	pickupPlayers := sc.pickupPlayers[:0]
+
+	var (
+		lastDim   string
+		lastCache *world.Cache
+		lastMinY  int
+		lastMaxY  int
+	)
 
 	for i := range orbEnts {
 		snap := &orbEnts[i]
@@ -840,14 +1181,23 @@ func (s *Server) TickExperienceOrbs() {
 			delete(orbs.values, snap.ID)
 			delete(orbs.counts, snap.ID)
 			delete(orbs.health, snap.ID)
+			orbs.activeCount.Store(int32(len(orbs.values)))
 			orbs.mu.Unlock()
 			pos := snap.ChunkPos()
-			s.BroadcastDimensionChunk(dim, pos.X, pos.Z, protocol.PlayRemoveEntities,
-				encodeRemoveEntitiesPacket(nil, []int32{snap.ID}))
+			broadcastXPChunkRemove(players, sc, dim, pos.X, pos.Z, snap.ID)
 			continue
 		}
-		if newAge%ExperienceOrbScanIntervalTicks == 0 {
-			dimsToMerge[dim] = true
+		if newAge%ExperienceOrbScanIntervalTicks == 0 && nOrbs >= 2 {
+			found := false
+			for _, md := range mergeDims {
+				if md == dim {
+					found = true
+					break
+				}
+			}
+			if !found {
+				mergeDims = append(mergeDims, dim)
+			}
 		}
 
 		vx := float64(snap.VelocityX) / 8000.0
@@ -856,49 +1206,68 @@ func (s *Server) TickExperienceOrbs() {
 		nextX, nextY, nextZ := snap.X, snap.Y, snap.Z
 		onGround := snap.OnGround
 
-		cache := s.DimensionChunks(dim)
+		if dim != lastDim {
+			lastDim = dim
+			lastCache = s.fastDimensionChunks(dim)
+			if lastCache != nil {
+				lastMinY = lastCache.MinY()
+				lastMaxY = lastCache.MaxY()
+			}
+		}
+		cache := lastCache
+
 		bx, by, bz := int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))
 		inBubble := false
-		if cache != nil {
-			if nvx, nvy, nvz, ok := cache.BubbleColumnVelocityAt(bx, by, bz, vx, vy, vz); ok {
-				vx, vy, vz = nvx, nvy, nvz
-				inBubble = true
-				onGround = false
-			} else if cache.FluidHeightAt(bx, by, bz) > 0 {
-				// Vanilla ExperienceOrb.setUnderwaterMovement: float gently upward.
-				vy += 0.005
-				if vy > 0.06 {
-					vy = 0.06
+		inFluid := false
+		var blockAt uint16
+		hasBlockAt := false
+		if cache != nil && by >= lastMinY && by < lastMaxY {
+			blockAt = cache.GetBlock(bx, by, bz)
+			hasBlockAt = true
+			if blockAt != world.StateAir {
+				cls := xpBlockClassTable[blockAt]
+				if cls&xpBlockBubble != 0 {
+					if nvx, nvy, nvz, ok := cache.BubbleColumnVelocityAt(bx, by, bz, vx, vy, vz); ok {
+						vx, vy, vz = nvx, nvy, nvz
+						inBubble = true
+						onGround = false
+					}
+				} else if cls&xpBlockFluid != 0 {
+					inFluid = true
+					// Vanilla ExperienceOrb.setUnderwaterMovement: float gently upward.
+					vy += 0.005
+					if vy > 0.06 {
+						vy = 0.06
+					}
+					vx *= 0.99
+					vz *= 0.99
+					onGround = false
 				}
-				vx *= 0.99
-				vz *= 0.99
-				onGround = false
 			}
 		}
 
 		// Find nearest living non-Spectator player within 8.0 blocks in the same dimension.
-		var nearestPlayer *PlayerSession
+		nearestIdx := -1
 		bestDistSq := attractMaxSq
 		var bestDX, bestDY, bestDZ float64
-		for _, p := range players {
-			pSnap := p.Snapshot()
-			if pSnap.GameMode == GameModeSpectator || pSnap.Health <= 0 ||
-				world.NormalizeDimension(pSnap.Dimension) != dim {
+		for pi := range players {
+			p := &players[pi]
+			if !p.livingNonSpec || p.dim != dim {
 				continue
 			}
-			dx := pSnap.X - nextX
-			dy := (pSnap.Y + 0.81) - nextY
-			dz := pSnap.Z - nextZ
+			dx := p.x - nextX
+			dy := (p.y + 0.81) - nextY
+			dz := p.z - nextZ
 			distSq := dx*dx + dy*dy + dz*dz
 			if distSq < bestDistSq {
 				bestDistSq = distSq
-				nearestPlayer = p
+				nearestIdx = pi
 				bestDX, bestDY, bestDZ = dx, dy, dz
 			}
 		}
 
 		attracted := false
-		if nearestPlayer != nil && bestDistSq > 1e-8 {
+		if nearestIdx >= 0 && bestDistSq > 1e-8 {
 			dist := math.Sqrt(bestDistSq)
 			d1 := 1.0 - dist/ExperienceOrbAttractRadius
 			if d1 > 0 {
@@ -911,12 +1280,23 @@ func (s *Server) TickExperienceOrbs() {
 			}
 		}
 
+		hasBlockBelow1 := false
+		var bb1Y int
+		var bb1State uint16
 		if !inBubble && !attracted && cache != nil {
 			yBelow := int(math.Floor(nextY - 0.1))
-			blockBelow := cache.GetBlock(bx, yBelow, bz)
-			if isPassableBlock(blockBelow) || blockBelow == world.StateWater {
+			var blockBelow uint16
+			if hasBlockAt && yBelow == by {
+				blockBelow = blockAt
+			} else {
+				blockBelow = cache.GetBlock(bx, yBelow, bz)
+			}
+			hasBlockBelow1 = true
+			bb1Y = yBelow
+			bb1State = blockBelow
+			if xpBlockClassTable[blockBelow]&xpBlockPassableOrWater != 0 {
 				onGround = false
-				if cache.FluidHeightAt(bx, by, bz) <= 0 {
+				if !inFluid {
 					vy -= 0.03
 					if vy < -0.5 {
 						vy = -0.5
@@ -935,9 +1315,22 @@ func (s *Server) TickExperienceOrbs() {
 		nextY += vy
 		nextZ += vz
 		if cache != nil {
+			nxBX := int(math.Floor(nextX))
 			yBelow := int(math.Floor(nextY - 0.05))
-			blockBelow := cache.GetBlock(int(math.Floor(nextX)), yBelow, int(math.Floor(nextZ)))
-			if !isPassableBlock(blockBelow) && blockBelow != world.StateWater && nextY < float64(yBelow+1) {
+			nxBZ := int(math.Floor(nextZ))
+			var blockBelow uint16
+			if nxBX == bx && nxBZ == bz {
+				if hasBlockBelow1 && yBelow == bb1Y {
+					blockBelow = bb1State
+				} else if hasBlockAt && yBelow == by {
+					blockBelow = blockAt
+				} else {
+					blockBelow = cache.GetBlock(nxBX, yBelow, nxBZ)
+				}
+			} else {
+				blockBelow = cache.GetBlock(nxBX, yBelow, nxBZ)
+			}
+			if xpBlockClassTable[blockBelow]&xpBlockPassableOrWater == 0 && nextY < float64(yBelow+1) {
 				nextY = float64(yBelow + 1)
 				if vy < 0 {
 					vy = 0
@@ -967,7 +1360,10 @@ func (s *Server) TickExperienceOrbs() {
 		vyShort := clampVelocityShort(vy)
 		vzShort := clampVelocityShort(vz)
 		moved := math.Abs(nextX-snap.X) > 1e-4 || math.Abs(nextY-snap.Y) > 1e-4 || math.Abs(nextZ-snap.Z) > 1e-4
-		var newPickupDelay int
+		newPickupDelay := snap.PickupDelay
+		if newPickupDelay > 0 {
+			newPickupDelay--
+		}
 		s.entities.Update(snap.ID, func(e *world.Entity) {
 			e.X, e.Y, e.Z = nextX, nextY, nextZ
 			e.VelocityX, e.VelocityY, e.VelocityZ = vxShort, vyShort, vzShort
@@ -982,25 +1378,38 @@ func (s *Server) TickExperienceOrbs() {
 		if moved && attracted {
 			cpX := int32(int64(math.Floor(nextX)) >> 4)
 			cpZ := int32(int64(math.Floor(nextZ)) >> 4)
-			s.BroadcastDimensionChunk(dim, cpX, cpZ, protocol.PlaySetEntityMotion,
-				EncodeSetEntityMotionPacket(snap.ID, vx, vy, vz))
+			broadcastXPChunkMotion(players, sc, dim, cpX, cpZ, snap.ID, vx, vy, vz)
 		}
 
-		if nearestPlayer != nil && newPickupDelay <= 0 {
-			pSnap := nearestPlayer.Snapshot()
-			dx := nextX - pSnap.X
-			dy := nextY - pSnap.Y
-			dz := nextZ - pSnap.Z
+		if nearestIdx >= 0 && newPickupDelay <= 0 {
+			pTarget := &players[nearestIdx]
+			dx := nextX - pTarget.x
+			dy := nextY - pTarget.y
+			dz := nextZ - pTarget.z
 			if dx*dx+dz*dz <= pickupMaxSq && math.Abs(dy) <= ExperienceOrbPickupRadius {
-				playersToPickup[nearestPlayer] = true
+				seen := false
+				for _, pp := range pickupPlayers {
+					if pp == pTarget.session {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					pickupPlayers = append(pickupPlayers, pTarget.session)
+				}
 			}
 		}
 	}
 
-	for dim := range dimsToMerge {
-		s.MergeNearbyExperienceOrbsInDimension(dim)
+	sc.mergeDims = mergeDims
+	sc.pickupPlayers = pickupPlayers
+
+	if len(mergeDims) > 0 && orbs.activeCount.Load() >= 2 {
+		for _, dim := range mergeDims {
+			s.mergeNearbyExperienceOrbsWithScratch(dim, orbs, sc, players, true)
+		}
 	}
-	for p := range playersToPickup {
+	for _, p := range pickupPlayers {
 		s.PickupNearbyExperienceOrbs(p)
 	}
 }
@@ -1013,19 +1422,30 @@ func (s *Server) PickupNearbyExperienceOrbs(session *PlayerSession) int32 {
 	if s == nil || s.entities == nil || session == nil || session.IsDead() {
 		return 0
 	}
+	v, ok := serverXPOrbs.Load(s)
+	if !ok {
+		return 0
+	}
+	orbs := v.(*serverXPOrbState)
+	if orbs.activeCount.Load() == 0 {
+		return 0
+	}
 	snap := session.Snapshot()
 	if snap.GameMode == GameModeSpectator {
 		return 0
 	}
-	dim := world.NormalizeDimension(snap.Dimension)
-	orbs := s.xpOrbState()
+	dim := fastNormalizeDim(snap.Dimension)
 
 	cx := int32(int64(math.Floor(snap.X)) >> 4)
 	cz := int32(int64(math.Floor(snap.Z)) >> 4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
+	sc := acquireXPTickScratch()
+	defer releaseXPTickScratch(sc)
+	nearby := s.entities.AppendInChunkRange(sc.all[:0], cx, cz, 1)
+	sc.all = nearby
 
 	var collectedTotal int32
 	var pickedUpAny bool
+	var removeIDs [1]int32
 	for i := range nearby {
 		ent := &nearby[i]
 		if ent.TypeName != ExperienceOrbEntityTypeName {
@@ -1056,6 +1476,7 @@ func (s *Server) PickupNearbyExperienceOrbs(session *PlayerSession) int32 {
 		delete(orbs.values, live.ID)
 		delete(orbs.counts, live.ID)
 		delete(orbs.health, live.ID)
+		orbs.activeCount.Store(int32(len(orbs.values)))
 		orbs.mu.Unlock()
 		if val <= 0 {
 			val = 1
@@ -1068,7 +1489,9 @@ func (s *Server) PickupNearbyExperienceOrbs(session *PlayerSession) int32 {
 
 		pos := live.ChunkPos()
 		s.BroadcastDimensionChunk(dim, pos.X, pos.Z, protocol.PlayTakeItemEntity, EncodeTakeItemEntity(live.ID, session.EntityID, 1))
-		s.BroadcastDimensionChunk(dim, pos.X, pos.Z, protocol.PlayRemoveEntities, encodeRemoveEntitiesPacket(nil, []int32{live.ID}))
+		removeIDs[0] = live.ID
+		sc.pktBuf = encodeRemoveEntitiesPacket(sc.pktBuf[:0], removeIDs[:])
+		s.BroadcastDimensionChunk(dim, pos.X, pos.Z, protocol.PlayRemoveEntities, sc.pktBuf)
 	}
 
 	if pickedUpAny {

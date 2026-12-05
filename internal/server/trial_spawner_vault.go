@@ -136,16 +136,299 @@ type VaultBlockEntity struct {
 	DisplayItem     string                   `json:"display_item,omitempty"`
 }
 
+type tvPlayerScanEntry struct {
+	entityID     int32
+	rawName      string
+	normKey      string
+	dim          string
+	px, py, pz   int
+	nextScanTick uint64
+	seenTick     uint64
+}
+
+const trialVaultVolumeRescanInterval uint64 = 20
+
 type serverTrialVaultState struct {
 	mu             sync.Mutex
 	loadedDisk     bool
+	tickSeq        uint64
 	rng            *rand.Rand
 	nextSynthID    int32
 	spawners       map[brewingKey]*TrialSpawnerBlockEntity
 	vaults         map[brewingKey]*VaultBlockEntity
+	playerScans    []tvPlayerScanEntry
 	mobSpawnHook   TrialSpawnerMobSpawnHookFunc
 	mobAliveHook   TrialSpawnerMobAlivePredicateFunc
 	mobDespawnHook TrialSpawnerMobDespawnHookFunc
+}
+
+const (
+	tvMetaKindMask    uint8 = 0x03
+	tvMetaKindSpawner uint8 = 1
+	tvMetaKindVault   uint8 = 2
+)
+
+var (
+	tvBlockTablesOnce   sync.Once
+	tvBlockMetaTable    [65536]uint8
+	tvSpawnerStateLUT   [6][2]uint16
+	tvVaultStateLUT     [4][4][2]uint16
+	tvSpawnerStateNames = [6]string{
+		TrialSpawnerStateInactive,
+		TrialSpawnerStateWaitingForPlayers,
+		TrialSpawnerStateActive,
+		TrialSpawnerStateWaitingForRewardEjection,
+		TrialSpawnerStateEjectingReward,
+		TrialSpawnerStateCooldown,
+	}
+	tvVaultStateNames = [4]string{
+		VaultStateInactive,
+		VaultStateActive,
+		VaultStateUnlocking,
+		VaultStateEjecting,
+	}
+	tvVaultFacingNames = [4]string{"north", "south", "west", "east"}
+)
+
+func tvSpawnerStateIndex(spawnerState string) int {
+	switch spawnerState {
+	case TrialSpawnerStateInactive:
+		return 0
+	case TrialSpawnerStateWaitingForPlayers:
+		return 1
+	case TrialSpawnerStateActive:
+		return 2
+	case TrialSpawnerStateWaitingForRewardEjection:
+		return 3
+	case TrialSpawnerStateEjectingReward:
+		return 4
+	case TrialSpawnerStateCooldown:
+		return 5
+	default:
+		return 1 // TrialSpawnerStateWaitingForPlayers (matches world.MakeTrialSpawnerBlockState)
+	}
+}
+
+func tvVaultStateIndex(vaultState string) int {
+	switch vaultState {
+	case VaultStateInactive:
+		return 0
+	case VaultStateActive:
+		return 1
+	case VaultStateUnlocking:
+		return 2
+	case VaultStateEjecting:
+		return 3
+	default:
+		return 0 // VaultStateInactive (matches world.MakeVaultBlockState)
+	}
+}
+
+func tvVaultFacingIndex(facing string) int {
+	switch facing {
+	case "north":
+		return 0
+	case "south":
+		return 1
+	case "west":
+		return 2
+	case "east":
+		return 3
+	}
+	switch strings.ToLower(strings.TrimSpace(facing)) {
+	case "north":
+		return 0
+	case "south":
+		return 1
+	case "west":
+		return 2
+	case "east":
+		return 3
+	default:
+		return 0 // north (matches world.MakeVaultBlockState)
+	}
+}
+
+func initTrialVaultBlockTables() {
+	tvBlockTablesOnce.Do(func() {
+		for sIdx, sName := range tvSpawnerStateNames {
+			for omIdx := 0; omIdx < 2; omIdx++ {
+				om := omIdx == 1
+				st := world.MakeTrialSpawnerBlockState(sName, om)
+				tvSpawnerStateLUT[sIdx][omIdx] = st
+			}
+		}
+		for sIdx, sName := range tvVaultStateNames {
+			for fIdx, fName := range tvVaultFacingNames {
+				for omIdx := 0; omIdx < 2; omIdx++ {
+					om := omIdx == 1
+					st := world.MakeVaultBlockState(sName, fName, om)
+					tvVaultStateLUT[sIdx][fIdx][omIdx] = st
+				}
+			}
+		}
+		for id := 0; id < 65536; id++ {
+			st := uint16(id)
+			if spState, om, ok := world.ParseTrialSpawnerBlockState(st); ok {
+				sIdx := tvSpawnerStateIndex(spState)
+				meta := tvMetaKindSpawner | uint8(sIdx<<2)
+				if om {
+					meta |= 1 << 5
+				}
+				tvBlockMetaTable[st] = meta
+			} else if vState, facing, om, ok := world.ParseVaultBlockState(st); ok {
+				sIdx := tvVaultStateIndex(vState)
+				fIdx := tvVaultFacingIndex(facing)
+				meta := tvMetaKindVault | uint8(sIdx<<2) | uint8(fIdx<<4)
+				if om {
+					meta |= 1 << 6
+				}
+				tvBlockMetaTable[st] = meta
+			}
+		}
+	})
+}
+
+type cachedTrialSpawnerConfig struct {
+	totalMobs       float32
+	addedPerPlayer  float32
+	simulMobs       float32
+	simulAdded      float32
+	ticksBetween    int
+	primaryEntityID string
+	equipTable      string
+	lootTable       string
+}
+
+var (
+	tvSpawnerConfigOnce sync.Once
+	tvSpawnerConfigLUT  map[string]cachedTrialSpawnerConfig
+)
+
+func initTrialSpawnerConfigLUT() {
+	tvSpawnerConfigOnce.Do(func() {
+		reg, err := worldgen.LoadLootAndSpawnerRegistry()
+		if err != nil || reg == nil {
+			return
+		}
+		lut := make(map[string]cachedTrialSpawnerConfig, len(reg.TrialSpawners)*2)
+		for key, cfg := range reg.TrialSpawners {
+			if cfg == nil {
+				continue
+			}
+			entry := cachedTrialSpawnerConfig{
+				totalMobs:       cfg.TotalMobs,
+				addedPerPlayer:  cfg.TotalMobsAddedPerPlayer,
+				simulMobs:       cfg.SimultaneousMobs,
+				simulAdded:      cfg.SimultaneousMobsAddedPerPlayer,
+				ticksBetween:    cfg.TicksBetweenSpawn,
+				primaryEntityID: cfg.PrimaryEntityID(),
+				equipTable:      cfg.EquipmentLootTable(),
+			}
+			if len(cfg.LootTablesToEject) > 0 && cfg.LootTablesToEject[0].Data != "" {
+				entry.lootTable = cfg.LootTablesToEject[0].Data
+			}
+			lut[key] = entry
+			if trimmed, ok := strings.CutPrefix(key, "minecraft:"); ok {
+				lut[trimmed] = entry
+			}
+		}
+		tvSpawnerConfigLUT = lut
+	})
+}
+
+type tvDimChunk struct {
+	dim string
+	cx  int32
+	cz  int32
+}
+
+type tvPlayerSnap struct {
+	session      *PlayerSession
+	entityID     int32
+	dim          string
+	key          string
+	x, y, z      float64
+	gameMode     uint8
+	checkedOmen  bool
+	hasBadOmen   bool
+	badOmenAmp   int32
+	hasTrialOmen bool
+}
+
+type tvTickScratch struct {
+	sessions       []*PlayerSession
+	players        []tvPlayerSnap
+	seenChunks     []tvDimChunk
+	spawnerKeys    []brewingKey
+	vaultKeys      []brewingKey
+	nearbyIdx      []int
+	pendingScanIdx []int
+}
+
+var tvTickScratchPool = sync.Pool{
+	New: func() any {
+		return &tvTickScratch{
+			sessions:       make([]*PlayerSession, 0, 16),
+			players:        make([]tvPlayerSnap, 0, 16),
+			seenChunks:     make([]tvDimChunk, 0, 36),
+			spawnerKeys:    make([]brewingKey, 0, 32),
+			vaultKeys:      make([]brewingKey, 0, 32),
+			nearbyIdx:      make([]int, 0, 8),
+			pendingScanIdx: make([]int, 0, 16),
+		}
+	},
+}
+
+func acquireTVTickScratch() *tvTickScratch {
+	return tvTickScratchPool.Get().(*tvTickScratch)
+}
+
+func releaseTVTickScratch(sc *tvTickScratch) {
+	if sc == nil {
+		return
+	}
+	clear(sc.sessions)
+	sc.sessions = sc.sessions[:0]
+	clear(sc.players)
+	sc.players = sc.players[:0]
+	clear(sc.seenChunks)
+	sc.seenChunks = sc.seenChunks[:0]
+	clear(sc.spawnerKeys)
+	sc.spawnerKeys = sc.spawnerKeys[:0]
+	clear(sc.vaultKeys)
+	sc.vaultKeys = sc.vaultKeys[:0]
+	sc.nearbyIdx = sc.nearbyIdx[:0]
+	sc.pendingScanIdx = sc.pendingScanIdx[:0]
+	tvTickScratchPool.Put(sc)
+}
+
+func cloneTrialSpawnerSnapshot(be *TrialSpawnerBlockEntity) *TrialSpawnerBlockEntity {
+	if be == nil {
+		return nil
+	}
+	cp := *be
+	if len(be.DetectedPlayers) > 0 {
+		cp.DetectedPlayers = append([]string(nil), be.DetectedPlayers...)
+	}
+	if len(be.CurrentMobs) > 0 {
+		cp.CurrentMobs = append([]int32(nil), be.CurrentMobs...)
+	}
+	return &cp
+}
+
+func cloneVaultSnapshot(be *VaultBlockEntity) *VaultBlockEntity {
+	if be == nil {
+		return nil
+	}
+	cp := *be
+	if len(be.RewardedPlayers) > 0 {
+		cp.RewardedPlayers = append([]string(nil), be.RewardedPlayers...)
+	}
+	if len(be.ItemsToEject) > 0 {
+		cp.ItemsToEject = append([]worldgen.LootItemStack(nil), be.ItemsToEject...)
+	}
+	return &cp
 }
 
 var serverTrialVaultStates sync.Map // map[*Server]*serverTrialVaultState
@@ -204,38 +487,60 @@ func (s *Server) SetTrialSpawnerMobDespawnHook(fn TrialSpawnerMobDespawnHookFunc
 
 // IsTrialSpawnerBlock reports whether state is `minecraft:trial_spawner`.
 func IsTrialSpawnerBlock(state uint16) bool {
-	return world.IsTrialSpawnerBlock(state)
+	initTrialVaultBlockTables()
+	return tvBlockMetaTable[state]&tvMetaKindMask == tvMetaKindSpawner
 }
 
 // ParseTrialSpawnerBlockState extracts `trial_spawner_state` and `ominous` from state.
 func ParseTrialSpawnerBlockState(state uint16) (spawnerState string, ominous bool, ok bool) {
-	return world.ParseTrialSpawnerBlockState(state)
+	initTrialVaultBlockTables()
+	meta := tvBlockMetaTable[state]
+	if meta&tvMetaKindMask != tvMetaKindSpawner {
+		return "", false, false
+	}
+	return tvSpawnerStateNames[(meta>>2)&0x07], (meta & (1 << 5)) != 0, true
 }
 
 // MakeTrialSpawnerBlockState constructs the state ID for `minecraft:trial_spawner`.
 func MakeTrialSpawnerBlockState(spawnerState string, ominous bool) uint16 {
-	return world.MakeTrialSpawnerBlockState(spawnerState, ominous)
+	initTrialVaultBlockTables()
+	omIdx := 0
+	if ominous {
+		omIdx = 1
+	}
+	return tvSpawnerStateLUT[tvSpawnerStateIndex(spawnerState)][omIdx]
 }
 
 // ResolveTrialSpawnerPlacementState returns the initial block state for a placed
 // `minecraft:trial_spawner`.
 func ResolveTrialSpawnerPlacementState(ominous bool) uint16 {
-	return world.ResolveTrialSpawnerPlacementState(ominous)
+	return MakeTrialSpawnerBlockState(TrialSpawnerStateInactive, ominous)
 }
 
 // IsVaultBlock reports whether state is `minecraft:vault`.
 func IsVaultBlock(state uint16) bool {
-	return world.IsVaultBlock(state)
+	initTrialVaultBlockTables()
+	return tvBlockMetaTable[state]&tvMetaKindMask == tvMetaKindVault
 }
 
 // ParseVaultBlockState extracts `vault_state`, `facing`, and `ominous` from state.
 func ParseVaultBlockState(state uint16) (vaultState string, facing string, ominous bool, ok bool) {
-	return world.ParseVaultBlockState(state)
+	initTrialVaultBlockTables()
+	meta := tvBlockMetaTable[state]
+	if meta&tvMetaKindMask != tvMetaKindVault {
+		return "", "", false, false
+	}
+	return tvVaultStateNames[(meta>>2)&0x03], tvVaultFacingNames[(meta>>4)&0x03], (meta & (1 << 6)) != 0, true
 }
 
 // MakeVaultBlockState constructs the state ID for `minecraft:vault`.
 func MakeVaultBlockState(vaultState, facing string, ominous bool) uint16 {
-	return world.MakeVaultBlockState(vaultState, facing, ominous)
+	initTrialVaultBlockTables()
+	omIdx := 0
+	if ominous {
+		omIdx = 1
+	}
+	return tvVaultStateLUT[tvVaultStateIndex(vaultState)][tvVaultFacingIndex(facing)][omIdx]
 }
 
 // ResolveVaultPlacementState returns the initial block state for a player-placed
@@ -286,8 +591,8 @@ func (s *Server) EnsureTrialSpawnerAt(dim string, x, y, z int) *TrialSpawnerBloc
 	if s == nil {
 		return nil
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.fastDimensionChunks(normDim)
 	if cache == nil {
 		return nil
 	}
@@ -315,9 +620,9 @@ func (s *Server) EnsureTrialSpawnerAt(dim string, x, y, z int) *TrialSpawnerBloc
 		}
 		tv.spawners[key] = be
 	}
-	cp := *be
+	cp := cloneTrialSpawnerSnapshot(be)
 	tv.mu.Unlock()
-	return &cp
+	return cp
 }
 
 // EnsureVaultAt returns or initializes the VaultBlockEntity at (dim, x, y, z).
@@ -325,8 +630,8 @@ func (s *Server) EnsureVaultAt(dim string, x, y, z int) *VaultBlockEntity {
 	if s == nil {
 		return nil
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.fastDimensionChunks(normDim)
 	if cache == nil {
 		return nil
 	}
@@ -366,9 +671,63 @@ func (s *Server) EnsureVaultAt(dim string, x, y, z int) *VaultBlockEntity {
 		}
 		tv.vaults[key] = be
 	}
-	cp := *be
+	cp := cloneVaultSnapshot(be)
 	tv.mu.Unlock()
-	return &cp
+	return cp
+}
+
+func (s *Server) ensureTrialSpawnerRegisteredFromBlock(tv *serverTrialVaultState, normDim string, x, y, z int, blockState uint16) {
+	stState, ominous, ok := ParseTrialSpawnerBlockState(blockState)
+	if !ok {
+		return
+	}
+	key := makeBrewingKey(normDim, x, y, z)
+	tv.mu.Lock()
+	s.ensureTrialVaultLoadedLocked(tv)
+	if tv.spawners[key] == nil {
+		if stState == TrialSpawnerStateInactive {
+			stState = TrialSpawnerStateWaitingForPlayers
+		}
+		tv.spawners[key] = &TrialSpawnerBlockEntity{
+			Dimension: normDim,
+			X:         x,
+			Y:         y,
+			Z:         z,
+			State:     stState,
+			Ominous:   ominous,
+		}
+	}
+	tv.mu.Unlock()
+}
+
+func (s *Server) ensureVaultRegisteredFromBlock(tv *serverTrialVaultState, normDim string, x, y, z int, blockState uint16) {
+	vs, facing, ominous, ok := ParseVaultBlockState(blockState)
+	if !ok {
+		return
+	}
+	key := makeBrewingKey(normDim, x, y, z)
+	tv.mu.Lock()
+	s.ensureTrialVaultLoadedLocked(tv)
+	if tv.vaults[key] == nil {
+		keyItem := ItemTrialKey
+		lootTable := DefaultVaultNormalLootTable
+		if ominous {
+			keyItem = ItemOminousTrialKey
+			lootTable = DefaultVaultOminousLootTable
+		}
+		tv.vaults[key] = &VaultBlockEntity{
+			Dimension: normDim,
+			X:         x,
+			Y:         y,
+			Z:         z,
+			Facing:    facing,
+			Ominous:   ominous,
+			State:     vs,
+			KeyItem:   keyItem,
+			LootTable: lootTable,
+		}
+	}
+	tv.mu.Unlock()
 }
 
 // ApplyTrialOrVaultStructureBlockEntity hydrates a `minecraft:trial_spawner` or
@@ -416,22 +775,58 @@ func (s *Server) HydrateChunkTrialSpawnersAndVaults(dim string, cx, cz int32) in
 	if s == nil {
 		return 0
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.fastDimensionChunks(normDim)
 	if cache == nil {
 		return 0
 	}
+	return s.hydrateChunkTrialSpawnersAndVaultsWithCache(s.trialVaultState(), normDim, cache, cx, cz)
+}
+
+func (s *Server) hydrateChunkTrialSpawnersAndVaultsWithCache(tv *serverTrialVaultState, normDim string, cache *world.Cache, cx, cz int32) int {
 	sbes := cache.LoadedChunkStructureBlockEntities(cx, cz)
 	if len(sbes) == 0 {
 		return 0
 	}
 	count := 0
-	for _, sbe := range sbes {
-		if sbe.ID != "minecraft:trial_spawner" && sbe.ID != "minecraft:vault" {
-			continue
-		}
-		if s.ApplyTrialOrVaultStructureBlockEntity(normDim, sbe) {
-			count++
+	for i := range sbes {
+		sbe := &sbes[i]
+		switch sbe.ID {
+		case "minecraft:trial_spawner":
+			key := makeBrewingKey(normDim, sbe.X, sbe.Y, sbe.Z)
+			tv.mu.Lock()
+			s.ensureTrialVaultLoadedLocked(tv)
+			be := tv.spawners[key]
+			alreadyHydrated := be != nil &&
+				(sbe.NormalConfig == "" || be.NormalConfig == sbe.NormalConfig) &&
+				(sbe.OminousConfig == "" || be.OminousConfig == sbe.OminousConfig) &&
+				(sbe.SpawnerEntityID == "" || be.SpawnerEntityID == sbe.SpawnerEntityID)
+			tv.mu.Unlock()
+			if alreadyHydrated {
+				count++
+				continue
+			}
+			if s.ApplyTrialOrVaultStructureBlockEntity(normDim, *sbe) {
+				count++
+			}
+		case "minecraft:vault":
+			key := makeBrewingKey(normDim, sbe.X, sbe.Y, sbe.Z)
+			tv.mu.Lock()
+			s.ensureTrialVaultLoadedLocked(tv)
+			be := tv.vaults[key]
+			alreadyHydrated := be != nil &&
+				(sbe.LootTable == "" || be.LootTable == sbe.LootTable) &&
+				(sbe.KeyItem == "" || be.KeyItem == sbe.KeyItem) &&
+				(sbe.LootTableSeed == 0 || be.LootTableSeed == sbe.LootTableSeed) &&
+				(len(sbe.Items) == 0 || be.DisplayItem != "")
+			tv.mu.Unlock()
+			if alreadyHydrated {
+				count++
+				continue
+			}
+			if s.ApplyTrialOrVaultStructureBlockEntity(normDim, *sbe) {
+				count++
+			}
 		}
 	}
 	return count
@@ -558,8 +953,8 @@ func (s *Server) InteractWithVault(
 	if s == nil || session == nil || session.IsDead() {
 		return "", false
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.fastDimensionChunks(normDim)
 	if cache == nil {
 		return "", false
 	}
@@ -691,29 +1086,49 @@ func (s *Server) TickTrialSpawnersAndVaults() {
 	if s == nil {
 		return
 	}
-	s.discoverNearbyTrialSpawnersAndVaults()
-
+	initTrialVaultBlockTables()
 	tv := s.trialVaultState()
+	sc := acquireTVTickScratch()
+	defer releaseTVTickScratch(sc)
+
+	// Snapshot living non-spectator players once per tick without copying 46-slot inventories.
+	players := s.snapshotTVPlayers(sc)
+	if len(players) > 0 {
+		s.discoverNearbyTrialSpawnersAndVaultsFast(tv, sc, players)
+	}
+
 	tv.mu.Lock()
 	s.ensureTrialVaultLoadedLocked(tv)
-	spawnerKeys := make([]brewingKey, 0, len(tv.spawners))
+	nSpawners := len(tv.spawners)
+	nVaults := len(tv.vaults)
+	if nSpawners == 0 && nVaults == 0 {
+		tv.mu.Unlock()
+		return
+	}
+	spawnerKeys := sc.spawnerKeys[:0]
 	for k := range tv.spawners {
 		spawnerKeys = append(spawnerKeys, k)
 	}
-	vaultKeys := make([]brewingKey, 0, len(tv.vaults))
+	vaultKeys := sc.vaultKeys[:0]
 	for k := range tv.vaults {
 		vaultKeys = append(vaultKeys, k)
 	}
 	tv.mu.Unlock()
+	sc.spawnerKeys = spawnerKeys
+	sc.vaultKeys = vaultKeys
 
-	dirty := false
+	var (
+		lastDim   string
+		lastCache *world.Cache
+		dirty     bool
+	)
 	for _, k := range spawnerKeys {
-		if s.tickSingleTrialSpawner(k) {
+		if s.tickSingleTrialSpawnerFast(k, tv, sc, players, &lastDim, &lastCache) {
 			dirty = true
 		}
 	}
 	for _, k := range vaultKeys {
-		if s.tickSingleVault(k) {
+		if s.tickSingleVaultFast(k, tv, sc, players, &lastDim, &lastCache) {
 			dirty = true
 		}
 	}
@@ -722,123 +1137,235 @@ func (s *Server) TickTrialSpawnersAndVaults() {
 	}
 }
 
-func (s *Server) discoverNearbyTrialSpawnersAndVaults() {
+func (s *Server) snapshotTVPlayers(sc *tvTickScratch) []tvPlayerSnap {
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
+	if len(s.players) == 0 {
+		s.playersMu.RUnlock()
+		return sc.players[:0]
+	}
+	sessions := sc.sessions[:0]
 	for _, p := range s.players {
-		if p != nil && !p.IsDead() {
-			players = append(players, p)
+		if p != nil {
+			sessions = append(sessions, p)
 		}
 	}
 	s.playersMu.RUnlock()
-	if len(players) == 0 {
-		return
-	}
+	sc.sessions = sessions
 
-	type dimChunk struct {
-		dim string
-		cx  int32
-		cz  int32
+	out := sc.players[:0]
+	for _, p := range sessions {
+		p.mu.RLock()
+		hp := p.health
+		gm := p.gameMode
+		x, y, z := p.position[0], p.position[1], p.position[2]
+		p.mu.RUnlock()
+		if hp <= 0 || gm == GameModeSpectator {
+			continue
+		}
+		out = append(out, tvPlayerSnap{
+			session:  p,
+			entityID: p.EntityID,
+			dim:      fastNormalizeDim(p.Dimension()),
+			x:        x,
+			y:        y,
+			z:        z,
+			gameMode: gm,
+		})
 	}
-	seenChunks := make(map[dimChunk]bool, len(players)*9)
-
-	for _, p := range players {
-		snap := p.Snapshot()
-		if snap.GameMode == GameModeSpectator {
-			continue
-		}
-		dim := world.NormalizeDimension(p.Dimension())
-		cache := s.DimensionChunks(dim)
-		if cache == nil {
-			continue
-		}
-		pcx := int32(int(math.Floor(snap.X)) >> 4)
-		pcz := int32(int(math.Floor(snap.Z)) >> 4)
-		for dz := int32(-1); dz <= 1; dz++ {
-			for dx := int32(-1); dx <= 1; dx++ {
-				dc := dimChunk{dim: dim, cx: pcx + dx, cz: pcz + dz}
-				if seenChunks[dc] {
-					continue
-				}
-				seenChunks[dc] = true
-				s.HydrateChunkTrialSpawnersAndVaults(dim, dc.cx, dc.cz)
-			}
-		}
-		// Also auto-discover any player-placed vault or trial_spawner within 4 blocks.
-		px, py, pz := int(math.Floor(snap.X)), int(math.Floor(snap.Y)), int(math.Floor(snap.Z))
-		for dy := -2; dy <= 3; dy++ {
-			y := py + dy
-			if y < world.MinY || y >= world.MinY+world.WorldHeight {
-				continue
-			}
-			for dz := -4; dz <= 4; dz++ {
-				for dx := -4; dx <= 4; dx++ {
-					x, z := px+dx, pz+dz
-					if !cache.IsChunkLoaded(int32(x>>4), int32(z>>4)) {
-						continue
-					}
-					st := cache.GetBlock(x, y, z)
-					if IsTrialSpawnerBlock(st) {
-						_ = s.EnsureTrialSpawnerAt(dim, x, y, z)
-					} else if IsVaultBlock(st) {
-						_ = s.EnsureVaultAt(dim, x, y, z)
-					}
-				}
-			}
-		}
-	}
-}
-
-func (s *Server) playersWithinSphereInDim(dim string, cx, cy, cz, radius float64, survivalOnly bool) []*PlayerSession {
-	s.playersMu.RLock()
-	all := make([]*PlayerSession, 0, len(s.players))
-	for _, p := range s.players {
-		all = append(all, p)
-	}
-	s.playersMu.RUnlock()
-
-	r2 := radius * radius
-	var out []*PlayerSession
-	for _, p := range all {
-		if p == nil || p.IsDead() || world.NormalizeDimension(p.Dimension()) != dim {
-			continue
-		}
-		snap := p.Snapshot()
-		if snap.GameMode == GameModeSpectator {
-			continue
-		}
-		if survivalOnly && snap.GameMode == GameModeCreative {
-			continue
-		}
-		dx := snap.X - cx
-		dy := snap.Y - cy
-		dz := snap.Z - cz
-		if dx*dx+dy*dy+dz*dz <= r2 {
-			out = append(out, p)
-		}
-	}
+	sc.players = out
 	return out
 }
 
-func (s *Server) checkPlayersForTrialOminousUpgrade(players []*PlayerSession) bool {
-	ominous := false
-	for _, p := range players {
-		if p == nil {
-			continue
-		}
-		if badOmen, hasBad := p.PlayerEffect(EffectBadOmen); hasBad {
-			lvl := int32(badOmen.Amplifier) + 1
-			if lvl < 1 {
-				lvl = 1
+func (s *Server) discoverNearbyTrialSpawnersAndVaultsFast(tv *serverTrialVaultState, sc *tvTickScratch, players []tvPlayerSnap) {
+	pendingScanIdx := sc.pendingScanIdx[:0]
+
+	tv.mu.Lock()
+	s.ensureTrialVaultLoadedLocked(tv)
+	tv.tickSeq++
+	curTick := tv.tickSeq
+	scans := tv.playerScans
+
+	for i := range players {
+		p := &players[i]
+		px, py, pz := int(math.Floor(p.x)), int(math.Floor(p.y)), int(math.Floor(p.z))
+		rawName := p.session.Profile.Name
+		foundIdx := -1
+		for j := range scans {
+			if scans[j].entityID == p.entityID {
+				foundIdx = j
+				break
 			}
-			s.RemovePlayerEffect(p, EffectBadOmen)
-			s.ApplyPlayerEffect(p, NewStatusEffectInstance(EffectTrialOmen, TrialOmenBaseDurationTicks*lvl, 0))
-			ominous = true
-		} else if p.HasPlayerEffect(EffectTrialOmen) {
-			ominous = true
+		}
+		if foundIdx >= 0 {
+			entry := &scans[foundIdx]
+			if entry.rawName != rawName {
+				entry.rawName = rawName
+				entry.normKey = normalizePlayerTrialKey(p.session)
+			}
+			p.key = entry.normKey
+			entry.seenTick = curTick
+			if entry.dim != p.dim || entry.px != px || entry.py != py || entry.pz != pz || curTick >= entry.nextScanTick {
+				entry.dim = p.dim
+				entry.px, entry.py, entry.pz = px, py, pz
+				entry.nextScanTick = curTick + trialVaultVolumeRescanInterval
+				pendingScanIdx = append(pendingScanIdx, i)
+			}
+		} else {
+			nk := normalizePlayerTrialKey(p.session)
+			p.key = nk
+			scans = append(scans, tvPlayerScanEntry{
+				entityID:     p.entityID,
+				rawName:      rawName,
+				normKey:      nk,
+				dim:          p.dim,
+				px:           px,
+				py:           py,
+				pz:           pz,
+				nextScanTick: curTick + trialVaultVolumeRescanInterval,
+				seenTick:     curTick,
+			})
+			pendingScanIdx = append(pendingScanIdx, i)
 		}
 	}
-	return ominous
+	// Prune disconnected players so tv.playerScans never retains stale entries.
+	nKeep := 0
+	for j := range scans {
+		if scans[j].seenTick == curTick {
+			if nKeep != j {
+				scans[nKeep] = scans[j]
+			}
+			nKeep++
+		}
+	}
+	if nKeep < len(scans) {
+		clear(scans[nKeep:])
+		scans = scans[:nKeep]
+	}
+	tv.playerScans = scans
+	tv.mu.Unlock()
+	sc.pendingScanIdx = pendingScanIdx
+
+	seenChunks := sc.seenChunks[:0]
+	var (
+		lastDim   string
+		lastCache *world.Cache
+	)
+	for i := range players {
+		p := &players[i]
+		if p.dim != lastDim {
+			lastDim = p.dim
+			lastCache = s.fastDimensionChunks(p.dim)
+		}
+		cache := lastCache
+		if cache == nil {
+			continue
+		}
+		pcx := int32(int(math.Floor(p.x)) >> 4)
+		pcz := int32(int(math.Floor(p.z)) >> 4)
+		for dz := int32(-1); dz <= 1; dz++ {
+			for dx := int32(-1); dx <= 1; dx++ {
+				dc := tvDimChunk{dim: p.dim, cx: pcx + dx, cz: pcz + dz}
+				dup := false
+				for _, existing := range seenChunks {
+					if existing == dc {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				seenChunks = append(seenChunks, dc)
+				s.hydrateChunkTrialSpawnersAndVaultsWithCache(tv, p.dim, cache, dc.cx, dc.cz)
+			}
+		}
+	}
+	sc.seenChunks = seenChunks
+
+	// Also auto-discover any player-placed vault or trial_spawner within 4 blocks
+	// whenever a player is newly seen, moves to a new block, or reaches the 20-tick rescan interval.
+	for _, pi := range pendingScanIdx {
+		p := &players[pi]
+		if p.dim != lastDim {
+			lastDim = p.dim
+			lastCache = s.fastDimensionChunks(p.dim)
+		}
+		cache := lastCache
+		if cache == nil {
+			continue
+		}
+		px, py, pz := int(math.Floor(p.x)), int(math.Floor(p.y)), int(math.Floor(p.z))
+		minCX, maxCX := int32((px-4)>>4), int32((px+4)>>4)
+		minCZ, maxCZ := int32((pz-4)>>4), int32((pz+4)>>4)
+		var loaded [2][2]bool
+		anyLoaded := false
+		for cz := minCZ; cz <= maxCZ; cz++ {
+			for cx := minCX; cx <= maxCX; cx++ {
+				if cache.IsChunkLoaded(cx, cz) {
+					loaded[cz-minCZ][cx-minCX] = true
+					anyLoaded = true
+				}
+			}
+		}
+		if !anyLoaded {
+			continue
+		}
+		yMin := py - 2
+		if yMin < world.MinY {
+			yMin = world.MinY
+		}
+		yMax := py + 3
+		if top := world.MinY + world.WorldHeight - 1; yMax > top {
+			yMax = top
+		}
+		for y := yMin; y <= yMax; y++ {
+			for dz := -4; dz <= 4; dz++ {
+				z := pz + dz
+				czIdx := int32(z>>4) - minCZ
+				for dx := -4; dx <= 4; dx++ {
+					x := px + dx
+					cxIdx := int32(x>>4) - minCX
+					if !loaded[czIdx][cxIdx] {
+						continue
+					}
+					st := cache.GetBlock(x, y, z)
+					if st == world.StateAir {
+						continue
+					}
+					kind := tvBlockMetaTable[st] & tvMetaKindMask
+					if kind == tvMetaKindSpawner {
+						s.ensureTrialSpawnerRegisteredFromBlock(tv, p.dim, x, y, z, st)
+					} else if kind == tvMetaKindVault {
+						s.ensureVaultRegisteredFromBlock(tv, p.dim, x, y, z, st)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) checkPlayerOmenFast(p *tvPlayerSnap) bool {
+	if !p.checkedOmen {
+		p.checkedOmen = true
+		if badOmen, hasBad := p.session.PlayerEffect(EffectBadOmen); hasBad {
+			p.hasBadOmen = true
+			p.badOmenAmp = int32(badOmen.Amplifier)
+		} else if p.session.HasPlayerEffect(EffectTrialOmen) {
+			p.hasTrialOmen = true
+		}
+	}
+	if p.hasBadOmen {
+		lvl := p.badOmenAmp + 1
+		if lvl < 1 {
+			lvl = 1
+		}
+		s.RemovePlayerEffect(p.session, EffectBadOmen)
+		s.ApplyPlayerEffect(p.session, NewStatusEffectInstance(EffectTrialOmen, TrialOmenBaseDurationTicks*lvl, 0))
+		p.hasBadOmen = false
+		p.hasTrialOmen = true
+		return true
+	}
+	return p.hasTrialOmen
 }
 
 func resolveTrialSpawnerParams(be *TrialSpawnerBlockEntity) (
@@ -871,44 +1398,53 @@ func resolveTrialSpawnerParams(be *TrialSpawnerBlockEntity) (
 		cfgName = be.OminousConfig
 	}
 	if cfgName != "" {
-		if reg, err := worldgen.LoadLootAndSpawnerRegistry(); err == nil && reg != nil {
-			if cfg := reg.GetTrialSpawnerConfig(cfgName); cfg != nil {
-				if cfg.TotalMobs > 0 {
-					totalMobs = cfg.TotalMobs
-				}
-				if cfg.TotalMobsAddedPerPlayer > 0 {
-					addedPerPlayer = cfg.TotalMobsAddedPerPlayer
-				}
-				if cfg.SimultaneousMobs > 0 {
-					simulMobs = cfg.SimultaneousMobs
-				}
-				if cfg.SimultaneousMobsAddedPerPlayer > 0 {
-					simulAdded = cfg.SimultaneousMobsAddedPerPlayer
-				}
-				if cfg.TicksBetweenSpawn > 0 {
-					ticksBetween = cfg.TicksBetweenSpawn
-				}
-				if pID := cfg.PrimaryEntityID(); pID != "" {
-					entityID = pID
-				}
-				equipTable = cfg.EquipmentLootTable()
-				if len(cfg.LootTablesToEject) > 0 && cfg.LootTablesToEject[0].Data != "" {
-					lootTable = cfg.LootTablesToEject[0].Data
-				}
+		initTrialSpawnerConfigLUT()
+		if cfg, ok := tvSpawnerConfigLUT[cfgName]; ok {
+			if cfg.totalMobs > 0 {
+				totalMobs = cfg.totalMobs
+			}
+			if cfg.addedPerPlayer > 0 {
+				addedPerPlayer = cfg.addedPerPlayer
+			}
+			if cfg.simulMobs > 0 {
+				simulMobs = cfg.simulMobs
+			}
+			if cfg.simulAdded > 0 {
+				simulAdded = cfg.simulAdded
+			}
+			if cfg.ticksBetween > 0 {
+				ticksBetween = cfg.ticksBetween
+			}
+			if cfg.primaryEntityID != "" {
+				entityID = cfg.primaryEntityID
+			}
+			equipTable = cfg.equipTable
+			if cfg.lootTable != "" {
+				lootTable = cfg.lootTable
 			}
 		}
 	}
 	return
 }
 
-func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
-	cache := s.DimensionChunks(k.dim)
+func (s *Server) tickSingleTrialSpawnerFast(
+	k brewingKey,
+	tv *serverTrialVaultState,
+	sc *tvTickScratch,
+	players []tvPlayerSnap,
+	lastDim *string,
+	lastCache **world.Cache,
+) bool {
+	if k.dim != *lastDim {
+		*lastDim = k.dim
+		*lastCache = s.fastDimensionChunks(k.dim)
+	}
+	cache := *lastCache
 	if cache == nil {
 		return false
 	}
 	blockState := cache.GetBlock(k.x, k.y, k.z)
-	if !IsTrialSpawnerBlock(blockState) {
-		tv := s.trialVaultState()
+	if tvBlockMetaTable[blockState]&tvMetaKindMask != tvMetaKindSpawner {
 		tv.mu.Lock()
 		delete(tv.spawners, k)
 		tv.mu.Unlock()
@@ -916,17 +1452,30 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 	}
 
 	sx, sy, sz := float64(k.x)+0.5, float64(k.y)+0.5, float64(k.z)+0.5
-	rawPlayers := s.playersWithinSphereInDim(k.dim, sx, sy, sz, TrialSpawnerRequiredPlayerRange, true)
-	var nearbyPlayers []*PlayerSession
-	for _, p := range rawPlayers {
-		snap := p.Snapshot()
-		if cache.HasTrialSpawnerLineOfSight(sx, sy, sz, snap.X, snap.Y, snap.Z) {
-			nearbyPlayers = append(nearbyPlayers, p)
+	const r2 = TrialSpawnerRequiredPlayerRange * TrialSpawnerRequiredPlayerRange
+	nearbyIdx := sc.nearbyIdx[:0]
+	wantsOminous := false
+	for i := range players {
+		p := &players[i]
+		if p.dim != k.dim || p.gameMode == GameModeCreative {
+			continue
+		}
+		dx := p.x - sx
+		dy := p.y - sy
+		dz := p.z - sz
+		if dx*dx+dy*dy+dz*dz > r2 {
+			continue
+		}
+		if !cache.HasTrialSpawnerLineOfSight(sx, sy, sz, p.x, p.y, p.z) {
+			continue
+		}
+		nearbyIdx = append(nearbyIdx, i)
+		if s.checkPlayerOmenFast(p) {
+			wantsOminous = true
 		}
 	}
-	wantsOminous := s.checkPlayersForTrialOminousUpgrade(nearbyPlayers)
+	sc.nearbyIdx = nearbyIdx
 
-	tv := s.trialVaultState()
 	tv.mu.Lock()
 	be := tv.spawners[k]
 	if be == nil {
@@ -985,6 +1534,11 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 		s.BroadcastDimensionChunk(k.dim, cx, cz, PlaySoundPacketID,
 			EncodeSoundPacket(SoundTrialSpawnerOminous, SoundSourceBlocks, sx, sy, sz, 1.0, 1.0, 0))
 		tv.mu.Lock()
+		be = tv.spawners[k]
+		if be == nil {
+			tv.mu.Unlock()
+			return changed
+		}
 	}
 
 	switch be.State {
@@ -993,9 +1547,9 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 		changed = true
 
 	case TrialSpawnerStateWaitingForPlayers:
-		if len(nearbyPlayers) > 0 {
-			for _, p := range nearbyPlayers {
-				pk := normalizePlayerTrialKey(p)
+		if len(nearbyIdx) > 0 {
+			for _, pi := range nearbyIdx {
+				pk := players[pi].key
 				if !containsStringKey(be.DetectedPlayers, pk) {
 					be.DetectedPlayers = append(be.DetectedPlayers, pk)
 				}
@@ -1009,8 +1563,8 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 		}
 
 	case TrialSpawnerStateActive:
-		for _, p := range nearbyPlayers {
-			pk := normalizePlayerTrialKey(p)
+		for _, pi := range nearbyIdx {
+			pk := players[pi].key
 			if !containsStringKey(be.DetectedPlayers, pk) {
 				be.DetectedPlayers = append(be.DetectedPlayers, pk)
 				changed = true
@@ -1053,9 +1607,15 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 				var spawnedID int32
 				var spawnedOK bool
 				if spawnHook != nil {
+					isOminous := be.Ominous
 					tv.mu.Unlock()
-					spawnedID, spawnedOK = spawnHook(k.dim, k.x, k.y, k.z, entityID, equipTable, be.Ominous, spawnX, spawnY, spawnZ)
+					spawnedID, spawnedOK = spawnHook(k.dim, k.x, k.y, k.z, entityID, equipTable, isOminous, spawnX, spawnY, spawnZ)
 					tv.mu.Lock()
+					be = tv.spawners[k]
+					if be == nil {
+						tv.mu.Unlock()
+						return changed
+					}
 				} else {
 					tv.nextSynthID++
 					spawnedID = tv.nextSynthID
@@ -1104,6 +1664,11 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 			s.BroadcastDimensionChunk(k.dim, cx, cz, PlaySoundPacketID,
 				EncodeSoundPacket(SoundTrialSpawnerEjectItem, SoundSourceBlocks, sx, sy, sz, 1.0, 1.0, 0))
 			tv.mu.Lock()
+			be = tv.spawners[k]
+			if be == nil {
+				tv.mu.Unlock()
+				return changed
+			}
 		}
 		if be.RewardsRemaining <= 0 {
 			be.State = TrialSpawnerStateCooldown
@@ -1131,19 +1696,31 @@ func (s *Server) tickSingleTrialSpawner(k brewingKey) bool {
 	targetBlockState := MakeTrialSpawnerBlockState(be.State, be.Ominous)
 	tv.mu.Unlock()
 
-	s.setTrialOrVaultBlockState(k.dim, cache, k.x, k.y, k.z, targetBlockState)
+	if targetBlockState != blockState {
+		s.setTrialOrVaultBlockState(k.dim, cache, k.x, k.y, k.z, targetBlockState)
+	}
 	return changed
 }
 
-func (s *Server) tickSingleVault(k brewingKey) bool {
-	cache := s.DimensionChunks(k.dim)
+func (s *Server) tickSingleVaultFast(
+	k brewingKey,
+	tv *serverTrialVaultState,
+	sc *tvTickScratch,
+	players []tvPlayerSnap,
+	lastDim *string,
+	lastCache **world.Cache,
+) bool {
+	if k.dim != *lastDim {
+		*lastDim = k.dim
+		*lastCache = s.fastDimensionChunks(k.dim)
+	}
+	cache := *lastCache
 	if cache == nil {
 		return false
 	}
 	blockState := cache.GetBlock(k.x, k.y, k.z)
 	_, facing, ominous, isVault := ParseVaultBlockState(blockState)
 	if !isVault {
-		tv := s.trialVaultState()
 		tv.mu.Lock()
 		delete(tv.vaults, k)
 		tv.mu.Unlock()
@@ -1151,9 +1728,22 @@ func (s *Server) tickSingleVault(k brewingKey) bool {
 	}
 
 	vx, vy, vz := float64(k.x)+0.5, float64(k.y)+0.5, float64(k.z)+0.5
-	nearbyPlayers := s.playersWithinSphereInDim(k.dim, vx, vy, vz, VaultActivationRange, false)
+	const r2 = VaultActivationRange * VaultActivationRange
+	nearbyIdx := sc.nearbyIdx[:0]
+	for i := range players {
+		p := &players[i]
+		if p.dim != k.dim {
+			continue
+		}
+		dx := p.x - vx
+		dy := p.y - vy
+		dz := p.z - vz
+		if dx*dx+dy*dy+dz*dz <= r2 {
+			nearbyIdx = append(nearbyIdx, i)
+		}
+	}
+	sc.nearbyIdx = nearbyIdx
 
-	tv := s.trialVaultState()
 	tv.mu.Lock()
 	be := tv.vaults[k]
 	if be == nil {
@@ -1168,8 +1758,8 @@ func (s *Server) tickSingleVault(k brewingKey) bool {
 	switch be.State {
 	case VaultStateInactive, VaultStateActive:
 		hasUnrewardedNearby := false
-		for _, p := range nearbyPlayers {
-			if !containsStringKey(be.RewardedPlayers, normalizePlayerTrialKey(p)) {
+		for _, pi := range nearbyIdx {
+			if !containsStringKey(be.RewardedPlayers, players[pi].key) {
 				hasUnrewardedNearby = true
 				break
 			}
@@ -1222,11 +1812,16 @@ func (s *Server) tickSingleVault(k brewingKey) bool {
 			s.BroadcastDimensionChunk(k.dim, cx, cz, PlaySoundPacketID,
 				EncodeSoundPacket(SoundVaultEjectItem, SoundSourceBlocks, vx, vy, vz, 1.0, 1.0, 0))
 			tv.mu.Lock()
+			be = tv.vaults[k]
+			if be == nil {
+				tv.mu.Unlock()
+				return changed
+			}
 		}
 		if len(be.ItemsToEject) == 0 {
 			hasUnrewardedNearby := false
-			for _, p := range nearbyPlayers {
-				if !containsStringKey(be.RewardedPlayers, normalizePlayerTrialKey(p)) {
+			for _, pi := range nearbyIdx {
+				if !containsStringKey(be.RewardedPlayers, players[pi].key) {
 					hasUnrewardedNearby = true
 					break
 				}
@@ -1245,7 +1840,9 @@ func (s *Server) tickSingleVault(k brewingKey) bool {
 	targetBlockState := MakeVaultBlockState(be.State, be.Facing, be.Ominous)
 	tv.mu.Unlock()
 
-	s.setTrialOrVaultBlockState(k.dim, cache, k.x, k.y, k.z, targetBlockState)
+	if targetBlockState != blockState {
+		s.setTrialOrVaultBlockState(k.dim, cache, k.x, k.y, k.z, targetBlockState)
+	}
 	return changed
 }
 
@@ -1311,12 +1908,10 @@ func (s *Server) SaveTrialSpawnersAndVaults() error {
 	s.ensureTrialVaultLoadedLocked(tv)
 	var snap trialVaultDiskSnapshot
 	for _, sp := range tv.spawners {
-		cp := *sp
-		snap.Spawners = append(snap.Spawners, &cp)
+		snap.Spawners = append(snap.Spawners, cloneTrialSpawnerSnapshot(sp))
 	}
 	for _, v := range tv.vaults {
-		cp := *v
-		snap.Vaults = append(snap.Vaults, &cp)
+		snap.Vaults = append(snap.Vaults, cloneVaultSnapshot(v))
 	}
 	tv.mu.Unlock()
 
