@@ -162,7 +162,27 @@ var vanillaFoods = map[string]FoodProperties{
 	"minecraft:tropical_fish":          makeFood(1, FoodSaturationPoor, false, DefaultConsumeTicks, "", 0),
 }
 
+var playerSessionSlicePool = sync.Pool{
+	New: func() any {
+		s := make([]*PlayerSession, 0, 32)
+		return &s
+	},
+}
+
 func normalizeFoodItemID(name string) string {
+	if len(name) > 10 && name[:10] == "minecraft:" {
+		clean := true
+		for i := 10; i < len(name); i++ {
+			c := name[i]
+			if (c >= 'A' && c <= 'Z') || c <= ' ' || c >= 0x80 {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return name
+		}
+	}
 	name = strings.TrimSpace(strings.ToLower(name))
 	if name == "" {
 		return ""
@@ -198,9 +218,20 @@ func IsFoodItem(itemName string) bool {
 type serverHungerRules struct {
 	difficultyPlusOne atomic.Uint32 // 0 = default (DifficultyNormal), otherwise Difficulty+1
 	naturalRegenOff   atomic.Bool   // false = naturalRegeneration enabled (default)
+	activeDiggers     atomic.Int32  // count of players on this server currently digging a block
 }
 
 var serverHungerRulesMap sync.Map // map[*Server]*serverHungerRules
+
+func (s *Server) peekHungerRules() *serverHungerRules {
+	if s == nil {
+		return nil
+	}
+	if v, ok := serverHungerRulesMap.Load(s); ok {
+		return v.(*serverHungerRules)
+	}
+	return nil
+}
 
 func (s *Server) hungerRules() *serverHungerRules {
 	if v, ok := serverHungerRulesMap.Load(s); ok {
@@ -215,7 +246,11 @@ func (s *Server) Difficulty() Difficulty {
 	if s == nil {
 		return DifficultyNormal
 	}
-	raw := s.hungerRules().difficultyPlusOne.Load()
+	rules := s.peekHungerRules()
+	if rules == nil {
+		return DifficultyNormal
+	}
+	raw := rules.difficultyPlusOne.Load()
 	if raw == 0 {
 		return DifficultyNormal
 	}
@@ -242,7 +277,11 @@ func (s *Server) NaturalRegeneration() bool {
 	if s == nil {
 		return true
 	}
-	return !s.hungerRules().naturalRegenOff.Load()
+	rules := s.peekHungerRules()
+	if rules == nil {
+		return true
+	}
+	return !rules.naturalRegenOff.Load()
 }
 
 // SetNaturalRegeneration enables or disables natural health regeneration from food.
@@ -260,6 +299,7 @@ type playerHungerState struct {
 	peacefulTick        int32
 	sprinting           bool
 	usingItem           bool
+	usingItemAtomic     atomic.Bool
 	usingHand           int32
 	usingSlot           int
 	usingItemName       string
@@ -268,6 +308,16 @@ type playerHungerState struct {
 }
 
 var playerHungerStates sync.Map // map[*PlayerSession]*playerHungerState
+
+func peekHungerState(session *PlayerSession) *playerHungerState {
+	if session == nil {
+		return nil
+	}
+	if v, ok := playerHungerStates.Load(session); ok {
+		return v.(*playerHungerState)
+	}
+	return nil
+}
 
 func getHungerState(session *PlayerSession) *playerHungerState {
 	if session == nil {
@@ -638,11 +688,23 @@ func HasActiveHungerOrHealthEffects(session *PlayerSession) bool {
 	if session == nil {
 		return false
 	}
-	return session.HasPlayerEffect(EffectHunger) ||
-		session.HasPlayerEffect(EffectSaturation) ||
-		session.HasPlayerEffect(EffectRegeneration) ||
-		session.HasPlayerEffect(EffectPoison) ||
-		session.HasPlayerEffect(EffectWither)
+	tr := peekPlayerEffectTracker(session)
+	if tr == nil || tr.effectCount.Load() == 0 {
+		return false
+	}
+	tr.mu.Lock()
+	has := false
+	for i := range tr.entries {
+		switch tr.entries[i].ID {
+		case EffectHunger, EffectSaturation, EffectRegeneration, EffectPoison, EffectWither:
+			has = true
+		}
+		if has {
+			break
+		}
+	}
+	tr.mu.Unlock()
+	return has
 }
 
 // ActiveHungerExhaustionPerTick returns the exhaustion added per tick by an
@@ -666,42 +728,73 @@ func (s *Server) TickPlayerHunger(session *PlayerSession) {
 	if s == nil || session == nil {
 		return
 	}
+	s.tickPlayerHungerWithRules(session, s.Difficulty(), s.NaturalRegeneration())
+}
+
+func (s *Server) tickPlayerHungerWithRules(session *PlayerSession, diff Difficulty, naturalRegen bool) (gm uint8, camID int32) {
+	if s == nil || session == nil {
+		return 0, 0
+	}
 	s.tickPlayerCombatCooldown(session)
-	if session.IsDead() {
+
+	session.mu.RLock()
+	gm = session.gameMode
+	health := session.health
+	food := session.foodLevel
+	sat := session.foodSaturation
+	camID = session.cameraEntityID
+	session.mu.RUnlock()
+
+	if health <= 0 {
 		s.CancelEating(session)
-		s.ClearPlayerEffects(session)
-		return
+		if tr := peekPlayerEffectTracker(session); tr != nil {
+			s.ClearPlayerEffects(session)
+		}
+		return gm, camID
 	}
 
+	st := peekHungerState(session)
+	needRefresh := false
+
 	// Advance active item consumption first.
-	s.tickPlayerEating(session)
+	if st != nil && st.usingItemAtomic.Load() {
+		s.tickPlayerEating(session)
+		needRefresh = true
+	}
 
 	// Delegate periodic status effect ticking (hunger, saturation, regeneration,
 	// poison, wither, and duration countdown) to TickPlayerEffects so logic is
 	// never duplicated.
-	if HasActiveHungerOrHealthEffects(session) || len(session.PlayerEffects()) > 0 {
+	if session.hasAnyPlayerEffects() {
 		s.TickPlayerEffects(session)
-		if session.IsDead() {
+		needRefresh = true
+	}
+
+	if needRefresh {
+		session.mu.RLock()
+		gm = session.gameMode
+		health = session.health
+		food = session.foodLevel
+		sat = session.foodSaturation
+		camID = session.cameraEntityID
+		session.mu.RUnlock()
+		if health <= 0 {
 			s.CancelEating(session)
-			return
+			return gm, camID
 		}
 	}
 
-	session.mu.RLock()
-	gm := session.gameMode
-	health := session.health
-	food := session.foodLevel
-	sat := session.foodSaturation
-	session.mu.RUnlock()
-
 	if gm == GameModeCreative || gm == GameModeSpectator || health <= 0 {
-		return
+		return gm, camID
 	}
 
-	diff := s.Difficulty()
-	naturalRegen := s.NaturalRegeneration()
-
-	st := getHungerState(session)
+	if st == nil {
+		// Fast path: no hunger state allocated yet (exhaustion=0, tickTimer=0, not sprinting).
+		if diff != DifficultyPeaceful && health >= world.DefaultPlayerHealth && food > StarveFoodLevel {
+			return gm, camID
+		}
+		st = getHungerState(session)
+	}
 	st.mu.Lock()
 	exhaustion := st.exhaustion
 	tickTimer := st.tickTimer
@@ -838,6 +931,7 @@ func (s *Server) TickPlayerHunger(session *PlayerSession) {
 		s.DamagePlayer(session, 1.0, "starve")
 		s.RecordDamageExhaustion(session)
 	}
+	return gm, camID
 }
 
 // TickAllPlayersHunger steps hunger, eating, status effects, and combat cooldowns
@@ -846,19 +940,38 @@ func (s *Server) TickAllPlayersHunger() {
 	if s == nil {
 		return
 	}
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
 	for _, p := range s.players {
 		players = append(players, p)
 	}
 	s.playersMu.RUnlock()
 
-	for _, p := range players {
-		s.TickPlayerHunger(p)
-		s.TickSpectatorCamera(p)
+	if len(players) > 0 {
+		diff := s.Difficulty()
+		naturalRegen := s.NaturalRegeneration()
+		for _, p := range players {
+			if p == nil {
+				continue
+			}
+			gm, camID := s.tickPlayerHungerWithRules(p, diff, naturalRegen)
+			if gm == GameModeSpectator && camID != 0 && camID != p.EntityID {
+				s.TickSpectatorCamera(p)
+			}
+		}
 	}
 	s.TickAllEntityEffects()
-	s.TickElytraPlayers()
+	for _, p := range players {
+		if p != nil && p.IsJoined() {
+			if _, ok := playerElytraStates.Load(p); ok && p.IsFallFlying() {
+				s.TickPlayerElytra(p)
+			}
+		}
+	}
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
 }
 
 func (session *PlayerSession) handSlotAndStack(hand int32) (slot int, stack world.ItemStack) {
@@ -916,6 +1029,7 @@ func (s *Server) StartEating(session *PlayerSession, hand int32) bool {
 	st := getHungerState(session)
 	st.mu.Lock()
 	st.usingItem = true
+	st.usingItemAtomic.Store(true)
 	st.usingHand = hand
 	st.usingSlot = slot
 	st.usingItemName = stack.ResolvedID()
@@ -930,9 +1044,13 @@ func (s *Server) CancelEating(session *PlayerSession) {
 	if session == nil {
 		return
 	}
-	st := getHungerState(session)
+	st := peekHungerState(session)
+	if st == nil || !st.usingItemAtomic.Load() {
+		return
+	}
 	st.mu.Lock()
 	st.usingItem = false
+	st.usingItemAtomic.Store(false)
 	st.usingTicksRemaining = 0
 	st.usingTotalTicks = 0
 	st.usingItemName = ""
@@ -981,6 +1099,7 @@ func (s *Server) CompleteEating(session *PlayerSession) bool {
 	st.mu.Lock()
 	hand := st.usingHand
 	st.usingItem = false
+	st.usingItemAtomic.Store(false)
 	st.usingTicksRemaining = 0
 	st.usingTotalTicks = 0
 	st.usingItemName = ""

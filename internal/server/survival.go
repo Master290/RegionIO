@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -57,10 +58,22 @@ type playerSurvivalState struct {
 	bubbleVX             float64
 	bubbleVY             float64
 	bubbleVZ             float64
+	inBubble             atomic.Bool
+	hasCooldowns         atomic.Bool
 	itemCooldowns        map[string]int
 }
 
 var playerSurvivalStates sync.Map // map[*PlayerSession]*playerSurvivalState
+
+func peekSurvivalState(session *PlayerSession) *playerSurvivalState {
+	if session == nil {
+		return nil
+	}
+	if v, ok := playerSurvivalStates.Load(session); ok {
+		return v.(*playerSurvivalState)
+	}
+	return nil
+}
 
 func getSurvivalState(session *PlayerSession) *playerSurvivalState {
 	if session == nil {
@@ -78,8 +91,11 @@ func (session *PlayerSession) IsItemOnCooldown(itemID string) bool {
 	if session == nil {
 		return false
 	}
+	st := peekSurvivalState(session)
+	if st == nil || !st.hasCooldowns.Load() {
+		return false
+	}
 	key := canonicalResourceName(itemID)
-	st := getSurvivalState(session)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.itemCooldowns == nil {
@@ -98,6 +114,9 @@ func (session *PlayerSession) SetItemCooldown(itemID string, ticks int) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.itemCooldowns == nil {
+		if ticks <= 0 {
+			return
+		}
 		st.itemCooldowns = make(map[string]int)
 	}
 	if ticks <= 0 {
@@ -105,6 +124,7 @@ func (session *PlayerSession) SetItemCooldown(itemID string, ticks int) {
 	} else {
 		st.itemCooldowns[key] = ticks
 	}
+	st.hasCooldowns.Store(len(st.itemCooldowns) > 0)
 }
 
 // TickItemCooldowns decrements active item cooldown timers by 1 tick.
@@ -112,9 +132,11 @@ func (session *PlayerSession) TickItemCooldowns() {
 	if session == nil {
 		return
 	}
-	st := getSurvivalState(session)
+	st := peekSurvivalState(session)
+	if st == nil || !st.hasCooldowns.Load() {
+		return
+	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	for k, v := range st.itemCooldowns {
 		if v <= 1 {
 			delete(st.itemCooldowns, k)
@@ -122,6 +144,10 @@ func (session *PlayerSession) TickItemCooldowns() {
 			st.itemCooldowns[k] = v - 1
 		}
 	}
+	if len(st.itemCooldowns) == 0 {
+		st.hasCooldowns.Store(false)
+	}
+	st.mu.Unlock()
 }
 
 // Health returns the player's current health points.
@@ -475,148 +501,168 @@ func (s *Server) ConsumeInventorySlotItem(session *PlayerSession, slot int, coun
 // them to the player's inventory, sends take_item_entity + container_set_slot,
 // and removes or decrements the picked-up item entities. Returns total items picked up.
 func (s *Server) TryPickupItems(session *PlayerSession) int32 {
-	if s == nil || s.entities == nil || session == nil || session.IsDead() {
+	if s == nil || s.entities == nil || session == nil {
 		return 0
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+	session.mu.RLock()
+	gm := session.gameMode
+	health := session.health
+	px, py, pz := session.position[0], session.position[1], session.position[2]
+	session.mu.RUnlock()
+	if gm == GameModeSpectator || health <= 0 {
 		return 0
 	}
-	playerDim := world.NormalizeDimension(snap.Dimension)
-
-	cx := int32(int64(math.Floor(snap.X)) >> 4)
-	cz := int32(int64(math.Floor(snap.Z)) >> 4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
+	playerDim := session.Dimension()
+	if playerDim != world.DimensionOverworld {
+		playerDim = world.NormalizeDimension(playerDim)
+	}
 
 	var totalPickedUp int32
-	for i := range nearby {
-		ent := &nearby[i]
-		if !ent.IsItem() || ent.IsExperienceOrb() || ent.PickupDelay > 0 || ent.Item.IsEmpty() {
-			continue
-		}
-		if ent.EffectiveDimension() != playerDim {
-			continue
-		}
-		if math.Abs(ent.X-snap.X) > ItemPickupHorizontalRadius ||
-			math.Abs(ent.Z-snap.Z) > ItemPickupHorizontalRadius ||
-			math.Abs(ent.Y-snap.Y) > ItemPickupVerticalRadius {
-			continue
-		}
-		// Re-fetch under lock to ensure the entity wasn't already picked up.
-		live := s.entities.Get(ent.ID)
-		if live == nil || !live.IsItem() || live.IsExperienceOrb() || live.PickupDelay > 0 || live.Item.IsEmpty() || live.EffectiveDimension() != playerDim {
-			continue
-		}
+	if s.entities.Count() > 0 {
+		cx := int32(int64(math.Floor(px)) >> 4)
+		cz := int32(int64(math.Floor(pz)) >> 4)
+		var candIDsBuf [8]int32
+		candIDs := candIDsBuf[:0]
+		s.entities.ForEachInChunkRange(cx, cz, 1, func(ent world.Entity) {
+			if !ent.IsItem() || ent.IsExperienceOrb() || ent.PickupDelay > 0 || ent.Item.IsEmpty() {
+				return
+			}
+			if ent.EffectiveDimension() != playerDim {
+				return
+			}
+			if math.Abs(ent.X-px) > ItemPickupHorizontalRadius ||
+				math.Abs(ent.Z-pz) > ItemPickupHorizontalRadius ||
+				math.Abs(ent.Y-py) > ItemPickupVerticalRadius {
+				return
+			}
+			candIDs = append(candIDs, ent.ID)
+		})
 
-		added, changedSlots := session.AddItemToInventory(live.Item)
-		if added <= 0 {
-			continue
-		}
-		if fishMeta, ok := s.DroppedFishingItemMeta(live.ID); ok && !fishMeta.IsEmpty() {
-			for _, slot := range changedSlots {
-				SetSlotItemMeta(session, slot, fishMeta)
+		for _, entID := range candIDs {
+			// Re-fetch under lock to ensure the entity wasn't already picked up.
+			live := s.entities.Get(entID)
+			if live == nil || !live.IsItem() || live.IsExperienceOrb() || live.PickupDelay > 0 || live.Item.IsEmpty() || live.EffectiveDimension() != playerDim {
+				continue
 			}
-		}
-		if hornInst, ok := s.DroppedGoatHornInstrument(live.ID); ok && hornInst != "" {
-			for _, slot := range changedSlots {
-				SetSlotGoatHornInstrument(session, slot, hornInst)
-			}
-		}
-		if mapID, ok := s.DroppedMapEntityID(live.ID); ok {
-			for _, slot := range changedSlots {
-				SetSlotMapID(session, slot, mapID)
-			}
-		}
-		if omenAmp, ok := s.DroppedOminousBottleAmplifier(live.ID); ok && IsOminousBottleItem(live.Item) {
-			for _, slot := range changedSlots {
-				SetSlotOminousBottleAmplifier(session, slot, omenAmp)
-			}
-			if added >= live.Item.Count {
-				s.TakeDroppedOminousBottleAmplifier(live.ID)
-			}
-		}
-		if potionType, ok := s.DroppedPotionEntityType(live.ID); ok && IsPotionOrTippedArrowItem(live.Item) {
-			for _, slot := range changedSlots {
-				SetSlotPotionType(session, slot, potionType)
-			}
-			if added >= live.Item.Count {
-				s.TakeDroppedPotionEntityType(live.ID)
-			}
-		}
-		hasBundleContents := false
-		if bundleItems, ok := s.DroppedBundleContents(live.ID); ok && len(bundleItems) > 0 {
-			hasBundleContents = true
-			for _, slot := range changedSlots {
-				SetSlotBundleContents(session, slot, bundleItems)
-			}
-		}
-		if shData, ok := s.DroppedShulkerBoxItemData(live.ID); ok && IsShulkerBoxItemOrBlock(live.Item.ResolvedID()) {
-			for _, slot := range changedSlots {
-				SetSlotShulkerBoxData(session, slot, shData)
-				if shData.CustomName != "" {
-					meta := GetSlotItemMeta(session, slot)
-					meta.CustomName = shData.CustomName
-					SetSlotItemMeta(session, slot, meta)
-				}
-			}
-			if added >= live.Item.Count {
-				s.TakeDroppedShulkerBoxItemData(live.ID)
-			}
-		}
-		if bPatterns, bName, ok := s.DroppedBannerData(live.ID); ok && IsBannerItem(live.Item.ResolvedID()) {
-			for _, slot := range changedSlots {
-				if !bPatterns.IsEmpty() {
-					SetSlotBannerPatterns(session, slot, bPatterns)
-				}
-				if bName != nil && bName.PlainText() != "" {
-					meta := GetSlotItemMeta(session, slot)
-					meta.CustomName = bName.PlainText()
-					SetSlotItemMeta(session, slot, meta)
-				}
-			}
-			if added >= live.Item.Count {
-				s.TakeDroppedBannerData(live.ID)
-			}
-		}
-		totalPickedUp += added
-		pickedStack := world.NewItemStack(live.Item.ResolvedItemID(), added)
-		if pickedStack.ID == "" {
-			pickedStack.ID = live.Item.ResolvedID()
-		}
-		s.RecordItemPickedUp(session, pickedStack.ResolvedID(), added)
-		s.TriggerItemAcquired(session, pickedStack)
-		s.UnlockRecipesForItem(session, pickedStack)
 
-		chunkPos := live.ChunkPos()
-		s.BroadcastDimensionChunk(playerDim, chunkPos.X, chunkPos.Z, protocol.PlayTakeItemEntity,
-			EncodeTakeItemEntity(live.ID, session.EntityID, added))
-
-		if session.send != nil {
-			if hasBundleContents {
-				s.syncPlayerInventoryContainer(session)
-			} else {
+			added, changedSlots := session.AddItemToInventory(live.Item)
+			if added <= 0 {
+				continue
+			}
+			if fishMeta, ok := s.DroppedFishingItemMeta(live.ID); ok && !fishMeta.IsEmpty() {
 				for _, slot := range changedSlots {
-					stateID := session.NextContainerStateID()
-					slotStack := session.InventorySlot(slot)
-					_ = session.send(protocol.PlayContainerSetSlot, encodeContainerSetSlotWithPotion(0, stateID, slot, slotStack, GetSlotPotionType(session, slot)))
+					SetSlotItemMeta(session, slot, fishMeta)
 				}
 			}
-		}
+			if hornInst, ok := s.DroppedGoatHornInstrument(live.ID); ok && hornInst != "" {
+				for _, slot := range changedSlots {
+					SetSlotGoatHornInstrument(session, slot, hornInst)
+				}
+			}
+			if mapID, ok := s.DroppedMapEntityID(live.ID); ok {
+				for _, slot := range changedSlots {
+					SetSlotMapID(session, slot, mapID)
+				}
+			}
+			if omenAmp, ok := s.DroppedOminousBottleAmplifier(live.ID); ok && IsOminousBottleItem(live.Item) {
+				for _, slot := range changedSlots {
+					SetSlotOminousBottleAmplifier(session, slot, omenAmp)
+				}
+				if added >= live.Item.Count {
+					s.TakeDroppedOminousBottleAmplifier(live.ID)
+				}
+			}
+			if potionType, ok := s.DroppedPotionEntityType(live.ID); ok && IsPotionOrTippedArrowItem(live.Item) {
+				for _, slot := range changedSlots {
+					SetSlotPotionType(session, slot, potionType)
+				}
+				if added >= live.Item.Count {
+					s.TakeDroppedPotionEntityType(live.ID)
+				}
+			}
+			hasBundleContents := false
+			if bundleItems, ok := s.DroppedBundleContents(live.ID); ok && len(bundleItems) > 0 {
+				hasBundleContents = true
+				for _, slot := range changedSlots {
+					SetSlotBundleContents(session, slot, bundleItems)
+				}
+			}
+			if shData, ok := s.DroppedShulkerBoxItemData(live.ID); ok && IsShulkerBoxItemOrBlock(live.Item.ResolvedID()) {
+				for _, slot := range changedSlots {
+					SetSlotShulkerBoxData(session, slot, shData)
+					if shData.CustomName != "" {
+						meta := GetSlotItemMeta(session, slot)
+						meta.CustomName = shData.CustomName
+						SetSlotItemMeta(session, slot, meta)
+					}
+				}
+				if added >= live.Item.Count {
+					s.TakeDroppedShulkerBoxItemData(live.ID)
+				}
+			}
+			if bPatterns, bName, ok := s.DroppedBannerData(live.ID); ok && IsBannerItem(live.Item.ResolvedID()) {
+				for _, slot := range changedSlots {
+					if !bPatterns.IsEmpty() {
+						SetSlotBannerPatterns(session, slot, bPatterns)
+					}
+					if bName != nil && bName.PlainText() != "" {
+						meta := GetSlotItemMeta(session, slot)
+						meta.CustomName = bName.PlainText()
+						SetSlotItemMeta(session, slot, meta)
+					}
+				}
+				if added >= live.Item.Count {
+					s.TakeDroppedBannerData(live.ID)
+				}
+			}
+			totalPickedUp += added
+			pickedStack := world.NewItemStack(live.Item.ResolvedItemID(), added)
+			if pickedStack.ID == "" {
+				pickedStack.ID = live.Item.ResolvedID()
+			}
+			s.RecordItemPickedUp(session, pickedStack.ResolvedID(), added)
+			s.TriggerItemAcquired(session, pickedStack)
+			s.UnlockRecipesForItem(session, pickedStack)
 
-		if added >= live.Item.Count {
-			s.entities.Remove(live.ID)
-			s.BroadcastDimensionChunk(playerDim, chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
-				encodeRemoveEntitiesPacket(nil, []int32{live.ID}))
-		} else {
-			remaining := world.NewItemStack(live.Item.ResolvedItemID(), live.Item.Count-added)
-			s.entities.Update(live.ID, func(e *world.Entity) {
-				e.Item = remaining
-			})
-			s.BroadcastDimensionChunk(playerDim, chunkPos.X, chunkPos.Z, protocol.PlaySetEntityData,
-				EncodeItemEntityData(live.ID, remaining))
+			chunkPos := live.ChunkPos()
+			s.BroadcastDimensionChunk(playerDim, chunkPos.X, chunkPos.Z, protocol.PlayTakeItemEntity,
+				EncodeTakeItemEntity(live.ID, session.EntityID, added))
+
+			if session.send != nil {
+				if hasBundleContents {
+					s.syncPlayerInventoryContainer(session)
+				} else {
+					for _, slot := range changedSlots {
+						stateID := session.NextContainerStateID()
+						slotStack := session.InventorySlot(slot)
+						_ = session.send(protocol.PlayContainerSetSlot, encodeContainerSetSlotWithPotion(0, stateID, slot, slotStack, GetSlotPotionType(session, slot)))
+					}
+				}
+			}
+
+			if added >= live.Item.Count {
+				s.entities.Remove(live.ID)
+				s.BroadcastDimensionChunk(playerDim, chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
+					encodeRemoveEntitiesPacket(nil, []int32{live.ID}))
+			} else {
+				remaining := world.NewItemStack(live.Item.ResolvedItemID(), live.Item.Count-added)
+				s.entities.Update(live.ID, func(e *world.Entity) {
+					e.Item = remaining
+				})
+				s.BroadcastDimensionChunk(playerDim, chunkPos.X, chunkPos.Z, protocol.PlaySetEntityData,
+					EncodeItemEntityData(live.ID, remaining))
+			}
 		}
 	}
-	totalPickedUp += s.TryPickupGroundedProjectiles(session)
+	if v, ok := serverRangedManagers.Load(s); ok {
+		mgr := v.(*rangedWeaponsManager)
+		mgr.mu.Lock()
+		hasProj := len(mgr.arrows) > 0 || len(mgr.tridents) > 0
+		mgr.mu.Unlock()
+		if hasProj {
+			totalPickedUp += s.TryPickupGroundedProjectiles(session)
+		}
+	}
 	if totalPickedUp > 0 {
 		s.TriggerInventoryChanged(session)
 		s.UnlockRecipesForInventory(session)

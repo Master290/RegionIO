@@ -26,23 +26,45 @@ func SetInfestedSilverfishSpawnHook(fn InfestedSilverfishSpawnHookFunc) {
 	infestedSilverfishHookMu.Unlock()
 }
 
+// playerSlotEnchantmentLevelFast reads the level of an already-canonical
+// enchantment key (e.g. "minecraft:efficiency") on session's inventory slot
+// without cloning the ItemMeta map or allocating a tracker when absent.
+func playerSlotEnchantmentLevelFast(session *PlayerSession, slot int, canonKey string) int {
+	if session == nil || slot < 0 || slot >= world.PlayerInventorySlots {
+		return 0
+	}
+	v, ok := playerItemMetas.Load(session)
+	if !ok {
+		return 0
+	}
+	tr := v.(*sessionItemMetaTracker)
+	tr.mu.Lock()
+	lvl := tr.invMeta[slot].Enchantments[canonKey]
+	tr.mu.Unlock()
+	return lvl
+}
+
 // PlayerEffectiveHasteLevel returns the effective Haste / Conduit Power level
 // (1-based: Amplifier+1) for block mining speed calculation.
 func (s *Server) PlayerEffectiveHasteLevel(session *PlayerSession) int {
 	if session == nil {
 		return 0
 	}
+	tr := peekPlayerEffectTracker(session)
+	if tr == nil || tr.effectCount.Load() == 0 {
+		return 0
+	}
 	lvl := 0
-	if h, ok := session.PlayerEffect(EffectHaste); ok {
-		if int(h.Amplifier)+1 > lvl {
-			lvl = int(h.Amplifier) + 1
+	tr.mu.Lock()
+	for i := range tr.entries {
+		switch tr.entries[i].ID {
+		case EffectHaste, EffectConduitPower:
+			if int(tr.entries[i].Amplifier)+1 > lvl {
+				lvl = int(tr.entries[i].Amplifier) + 1
+			}
 		}
 	}
-	if cp, ok := session.PlayerEffect(EffectConduitPower); ok {
-		if int(cp.Amplifier)+1 > lvl {
-			lvl = int(cp.Amplifier) + 1
-		}
-	}
+	tr.mu.Unlock()
 	return lvl
 }
 
@@ -52,12 +74,18 @@ func (s *Server) PlayerMiningFatigueLevel(session *PlayerSession) int {
 	if session == nil {
 		return 0
 	}
-	if mf, ok := session.PlayerEffect(EffectMiningFatigue); ok {
-		if mf.Amplifier >= 0 {
-			return int(mf.Amplifier) + 1
-		}
+	tr := peekPlayerEffectTracker(session)
+	if tr == nil || tr.effectCount.Load() == 0 {
+		return 0
 	}
-	return 0
+	tr.mu.Lock()
+	idx := tr.findLocked(EffectMiningFatigue)
+	var lvl int
+	if idx >= 0 && tr.entries[idx].Amplifier >= 0 {
+		lvl = int(tr.entries[idx].Amplifier) + 1
+	}
+	tr.mu.Unlock()
+	return lvl
 }
 
 // IsPlayerEyeInWater reports whether the block at session's eye height contains
@@ -66,19 +94,23 @@ func (s *Server) IsPlayerEyeInWater(session *PlayerSession) bool {
 	if s == nil || session == nil {
 		return false
 	}
-	snap := session.Snapshot()
-	dim := world.NormalizeDimension(snap.Dimension)
-	cache := s.DimensionChunks(dim)
+	session.mu.RLock()
+	px, py, pz := session.position[0], session.position[1], session.position[2]
+	session.mu.RUnlock()
+	cache := s.chunksForDim(session.Dimension())
 	if cache == nil {
 		return false
 	}
-	eyeY := snap.Y + 1.62
-	bx := int(math.Floor(snap.X))
-	by := int(math.Floor(eyeY))
-	bz := int(math.Floor(snap.Z))
-	st := cache.GetBlock(bx, by, bz)
+	eyeY := py + 1.62
+	st := cache.GetBlock(int(math.Floor(px)), int(math.Floor(eyeY)), int(math.Floor(pz)))
+	if st == world.StateAir {
+		return false
+	}
+	if st == world.StateWater || world.IsBubbleColumnBlock(st) {
+		return true
+	}
 	kind, _, _, _, _, ok := world.ClassifyFluidState(st)
-	return (ok && kind == world.FluidWater) || world.BlockName(st) == "minecraft:bubble_column"
+	return ok && kind == world.FluidWater
 }
 
 // HasPlayerAquaAffinity reports whether the player is wearing a helmet with
@@ -87,12 +119,13 @@ func HasPlayerAquaAffinity(session *PlayerSession) bool {
 	if session == nil {
 		return false
 	}
-	helmet := session.InventorySlot(ArmorSlotHead)
-	if helmet.IsEmpty() {
+	session.mu.RLock()
+	empty := session.inventory[ArmorSlotHead].IsEmpty()
+	session.mu.RUnlock()
+	if empty {
 		return false
 	}
-	meta := GetSlotItemMeta(session, ArmorSlotHead)
-	return meta.EnchantmentLevel("minecraft:aqua_affinity") > 0
+	return playerSlotEnchantmentLevelFast(session, ArmorSlotHead, "minecraft:aqua_affinity") > 0
 }
 
 func (s *Server) playerMiningInputs(session *PlayerSession) (toolItem string, efficiencyLevel, hasteLevel, fatigueLevel int, underwaterWithoutAquaAffinity, onGround bool) {
@@ -100,19 +133,60 @@ func (s *Server) playerMiningInputs(session *PlayerSession) (toolItem string, ef
 	if session == nil {
 		return "", 0, 0, 0, false, true
 	}
-	snap := session.Snapshot()
-	onGround = snap.OnGround
-	if heldSlot := session.HeldInventorySlot(); heldSlot >= 0 {
-		held := session.InventorySlot(heldSlot)
-		if !held.IsEmpty() {
-			toolItem = held.ResolvedID()
-			meta := GetSlotItemMeta(session, heldSlot)
-			efficiencyLevel = meta.EnchantmentLevel("minecraft:efficiency")
+	session.mu.RLock()
+	onGround = session.onGround
+	px, py, pz := session.position[0], session.position[1], session.position[2]
+	sel := int(session.selectedSlot)
+	if sel < 0 || sel >= world.HotbarSlotCount {
+		sel = 0
+	}
+	heldSlot := world.HotbarContainerOffset + sel
+	held := session.inventory[heldSlot]
+	if held.IsEmpty() && !session.inventory[sel].IsEmpty() {
+		heldSlot = sel
+		held = session.inventory[sel]
+	}
+	helmetEmpty := session.inventory[ArmorSlotHead].IsEmpty()
+	session.mu.RUnlock()
+
+	if !held.IsEmpty() {
+		toolItem = held.ResolvedID()
+		efficiencyLevel = playerSlotEnchantmentLevelFast(session, heldSlot, "minecraft:efficiency")
+	}
+	if tr := peekPlayerEffectTracker(session); tr != nil && tr.effectCount.Load() > 0 {
+		tr.mu.Lock()
+		for i := range tr.entries {
+			switch tr.entries[i].ID {
+			case EffectHaste, EffectConduitPower:
+				if int(tr.entries[i].Amplifier)+1 > hasteLevel {
+					hasteLevel = int(tr.entries[i].Amplifier) + 1
+				}
+			case EffectMiningFatigue:
+				if tr.entries[i].Amplifier >= 0 {
+					fatigueLevel = int(tr.entries[i].Amplifier) + 1
+				}
+			}
+		}
+		tr.mu.Unlock()
+	}
+	if s != nil {
+		cache := s.chunksForDim(session.Dimension())
+		if cache != nil {
+			eyeY := py + 1.62
+			st := cache.GetBlock(int(math.Floor(px)), int(math.Floor(eyeY)), int(math.Floor(pz)))
+			if st != world.StateAir {
+				inWater := st == world.StateWater || world.IsBubbleColumnBlock(st)
+				if !inWater {
+					kind, _, _, _, _, ok := world.ClassifyFluidState(st)
+					inWater = ok && kind == world.FluidWater
+				}
+				if inWater {
+					aqua := !helmetEmpty && playerSlotEnchantmentLevelFast(session, ArmorSlotHead, "minecraft:aqua_affinity") > 0
+					underwaterWithoutAquaAffinity = !aqua
+				}
+			}
 		}
 	}
-	hasteLevel = s.PlayerEffectiveHasteLevel(session)
-	fatigueLevel = s.PlayerMiningFatigueLevel(session)
-	underwaterWithoutAquaAffinity = s.IsPlayerEyeInWater(session) && !HasPlayerAquaAffinity(session)
 	return
 }
 

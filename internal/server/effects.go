@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -231,6 +232,19 @@ func MobEffectByIndex(index int32) (*MobEffectDef, bool) {
 }
 
 func canonicalEffectID(id string) string {
+	if len(id) > 10 && id[:10] == "minecraft:" {
+		clean := true
+		for i := 10; i < len(id); i++ {
+			c := id[i]
+			if (c >= 'A' && c <= 'Z') || c <= ' ' || c >= 0x80 {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return id
+		}
+	}
 	id = strings.TrimSpace(strings.ToLower(id))
 	if id == "" {
 		return ""
@@ -425,6 +439,13 @@ func ShouldApplyPeriodicEffect(effectID string, duration, amplifier int32) bool 
 	if duration <= 0 && duration != InfiniteEffectDuration {
 		return false
 	}
+	return shouldApplyPeriodicEffectCanonical(canonicalEffectID(effectID), duration, amplifier)
+}
+
+func shouldApplyPeriodicEffectCanonical(canonicalID string, duration, amplifier int32) bool {
+	if duration <= 0 && duration != InfiniteEffectDuration {
+		return false
+	}
 	if amplifier < 0 {
 		amplifier = 0
 	}
@@ -432,7 +453,7 @@ func ShouldApplyPeriodicEffect(effectID string, duration, amplifier int32) bool 
 	if tick < 0 {
 		tick = 1
 	}
-	switch canonicalEffectID(effectID) {
+	switch canonicalID {
 	case EffectRegeneration:
 		interval := int32(50) >> minInt32(amplifier, 30)
 		if interval <= 0 {
@@ -502,20 +523,77 @@ func MergeEffectInstance(existing, incoming StatusEffectInstance) (merged Status
 // --- Per-Player & Per-Entity Status Effect State ---
 
 type playerEffectTracker struct {
-	mu         sync.Mutex
-	effects    map[string]StatusEffectInstance
-	absorption float32
+	mu          sync.Mutex
+	entries     []StatusEffectInstance // kept sorted ascending by ID
+	effectCount atomic.Int32
+	absorption  float32
+}
+
+func (tr *playerEffectTracker) findLocked(id string) int {
+	for i := range tr.entries {
+		if tr.entries[i].ID == id {
+			return i
+		}
+		if tr.entries[i].ID > id {
+			return -1
+		}
+	}
+	return -1
+}
+
+func (tr *playerEffectTracker) insertSortedLocked(inst StatusEffectInstance) {
+	pos := len(tr.entries)
+	for i := range tr.entries {
+		if tr.entries[i].ID >= inst.ID {
+			if tr.entries[i].ID == inst.ID {
+				tr.entries[i] = inst
+				return
+			}
+			pos = i
+			break
+		}
+	}
+	tr.entries = append(tr.entries, StatusEffectInstance{})
+	copy(tr.entries[pos+1:], tr.entries[pos:])
+	tr.entries[pos] = inst
+}
+
+func (tr *playerEffectTracker) deleteAtLocked(idx int) {
+	copy(tr.entries[idx:], tr.entries[idx+1:])
+	tr.entries[len(tr.entries)-1] = StatusEffectInstance{}
+	tr.entries = tr.entries[:len(tr.entries)-1]
 }
 
 type entityEffectTracker struct {
-	mu      sync.Mutex
-	effects map[int32]map[string]StatusEffectInstance
+	mu          sync.Mutex
+	effects     map[int32]map[string]StatusEffectInstance
+	activeCount atomic.Int32
+	entScratch  []world.Entity
+	liveSet     map[int32]struct{}
 }
 
 var (
 	playerEffects sync.Map // map[*PlayerSession]*playerEffectTracker
 	serverEffects sync.Map // map[*Server]*entityEffectTracker
 )
+
+func peekPlayerEffectTracker(session *PlayerSession) *playerEffectTracker {
+	if session == nil {
+		return nil
+	}
+	if v, ok := playerEffects.Load(session); ok {
+		return v.(*playerEffectTracker)
+	}
+	return nil
+}
+
+func (session *PlayerSession) hasAnyPlayerEffects() bool {
+	if session == nil {
+		return false
+	}
+	tr := peekPlayerEffectTracker(session)
+	return tr != nil && tr.effectCount.Load() > 0
+}
 
 func getPlayerEffectTracker(session *PlayerSession) *playerEffectTracker {
 	if session == nil {
@@ -524,10 +602,18 @@ func getPlayerEffectTracker(session *PlayerSession) *playerEffectTracker {
 	if v, ok := playerEffects.Load(session); ok {
 		return v.(*playerEffectTracker)
 	}
-	actual, _ := playerEffects.LoadOrStore(session, &playerEffectTracker{
-		effects: make(map[string]StatusEffectInstance),
-	})
+	actual, _ := playerEffects.LoadOrStore(session, &playerEffectTracker{})
 	return actual.(*playerEffectTracker)
+}
+
+func (s *Server) peekEntityEffectState() *entityEffectTracker {
+	if s == nil {
+		return nil
+	}
+	if v, ok := serverEffects.Load(s); ok {
+		return v.(*entityEffectTracker)
+	}
+	return nil
 }
 
 func (s *Server) entityEffectState() *entityEffectTracker {
@@ -570,19 +656,19 @@ func (session *PlayerSession) PlayerEffects() []StatusEffectInstance {
 	if session == nil {
 		return nil
 	}
-	tr := getPlayerEffectTracker(session)
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	if len(tr.effects) == 0 {
+	tr := peekPlayerEffectTracker(session)
+	if tr == nil || tr.effectCount.Load() == 0 {
 		return nil
 	}
-	out := make([]StatusEffectInstance, 0, len(tr.effects))
-	for _, inst := range tr.effects {
-		out = append(out, inst.Clone())
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if len(tr.entries) == 0 {
+		return nil
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
-	})
+	out := make([]StatusEffectInstance, len(tr.entries))
+	for i, inst := range tr.entries {
+		out[i] = inst.Clone()
+	}
 	return out
 }
 
@@ -591,17 +677,35 @@ func (session *PlayerSession) PlayerEffect(effectID string) (StatusEffectInstanc
 	if session == nil {
 		return StatusEffectInstance{}, false
 	}
+	tr := peekPlayerEffectTracker(session)
+	if tr == nil || tr.effectCount.Load() == 0 {
+		return StatusEffectInstance{}, false
+	}
 	id := canonicalEffectID(effectID)
-	tr := getPlayerEffectTracker(session)
 	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	inst, ok := tr.effects[id]
-	return inst.Clone(), ok
+	idx := tr.findLocked(id)
+	if idx < 0 {
+		tr.mu.Unlock()
+		return StatusEffectInstance{}, false
+	}
+	inst := tr.entries[idx]
+	tr.mu.Unlock()
+	return inst.Clone(), true
 }
 
 // HasPlayerEffect reports whether session currently has effectID active.
 func (session *PlayerSession) HasPlayerEffect(effectID string) bool {
-	_, ok := session.PlayerEffect(effectID)
+	if session == nil {
+		return false
+	}
+	tr := peekPlayerEffectTracker(session)
+	if tr == nil || tr.effectCount.Load() == 0 {
+		return false
+	}
+	id := canonicalEffectID(effectID)
+	tr.mu.Lock()
+	ok := tr.findLocked(id) >= 0
+	tr.mu.Unlock()
 	return ok
 }
 
@@ -676,17 +780,18 @@ func (s *Server) ApplyPlayerEffectScaled(session *PlayerSession, inst StatusEffe
 
 	tr := getPlayerEffectTracker(session)
 	tr.mu.Lock()
-	existing, exists := tr.effects[def.ID]
+	idx := tr.findLocked(def.ID)
 	var active StatusEffectInstance
 	changed := false
-	if !exists {
+	if idx < 0 {
 		active = inst
-		tr.effects[def.ID] = active
+		tr.insertSortedLocked(active)
+		tr.effectCount.Store(int32(len(tr.entries)))
 		changed = true
 	} else {
-		active, changed = MergeEffectInstance(existing, inst)
+		active, changed = MergeEffectInstance(tr.entries[idx], inst)
 		if changed {
-			tr.effects[def.ID] = active
+			tr.entries[idx] = active
 		}
 	}
 	if changed && def.ID == EffectAbsorption {
@@ -716,9 +821,11 @@ func (s *Server) RemovePlayerEffect(session *PlayerSession, effectID string) boo
 	id := canonicalEffectID(effectID)
 	tr := getPlayerEffectTracker(session)
 	tr.mu.Lock()
-	_, exists := tr.effects[id]
+	idx := tr.findLocked(id)
+	exists := idx >= 0
 	if exists {
-		delete(tr.effects, id)
+		tr.deleteAtLocked(idx)
+		tr.effectCount.Store(int32(len(tr.entries)))
 		if id == EffectAbsorption {
 			tr.absorption = 0
 		}
@@ -740,20 +847,21 @@ func (s *Server) ClearPlayerEffects(session *PlayerSession) int {
 	}
 	tr := getPlayerEffectTracker(session)
 	tr.mu.Lock()
-	if len(tr.effects) == 0 {
+	if len(tr.entries) == 0 {
 		tr.absorption = 0
 		tr.mu.Unlock()
 		return 0
 	}
-	removed := make([]string, 0, len(tr.effects))
-	for id := range tr.effects {
-		removed = append(removed, id)
+	removed := make([]string, len(tr.entries))
+	for i, inst := range tr.entries {
+		removed[i] = inst.ID
 	}
-	tr.effects = make(map[string]StatusEffectInstance)
+	clear(tr.entries)
+	tr.entries = tr.entries[:0]
+	tr.effectCount.Store(0)
 	tr.absorption = 0
 	tr.mu.Unlock()
 
-	sort.Strings(removed)
 	for _, id := range removed {
 		s.sendRemoveMobEffect(session, id)
 	}
@@ -813,45 +921,54 @@ func (s *Server) TickPlayerEffects(session *PlayerSession) {
 	if session == nil {
 		return
 	}
+	tr := peekPlayerEffectTracker(session)
 	if session.IsDead() {
-		s.ClearPlayerEffects(session)
+		if tr != nil {
+			s.ClearPlayerEffects(session)
+		}
+		return
+	}
+	if tr == nil || tr.effectCount.Load() == 0 {
 		return
 	}
 
-	tr := getPlayerEffectTracker(session)
 	tr.mu.Lock()
-	if len(tr.effects) == 0 {
+	n := len(tr.entries)
+	if n == 0 {
+		tr.effectCount.Store(0)
 		tr.mu.Unlock()
 		return
 	}
 
-	keys := make([]string, 0, len(tr.effects))
-	for k := range tr.effects {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
 	var (
-		toFire  []StatusEffectInstance
-		expired []string
+		toFireBuf  [4]StatusEffectInstance
+		expiredBuf [4]string
+		toFire     = toFireBuf[:0]
+		expired    = expiredBuf[:0]
 	)
-	for _, id := range keys {
-		inst := tr.effects[id]
-		if ShouldApplyPeriodicEffect(inst.ID, inst.Duration, inst.Amplifier) {
+	writeIdx := 0
+	for i := 0; i < n; i++ {
+		inst := tr.entries[i]
+		if shouldApplyPeriodicEffectCanonical(inst.ID, inst.Duration, inst.Amplifier) {
 			toFire = append(toFire, inst)
 		}
 		if !inst.IsInfinite() {
 			inst.Duration--
 			if inst.Duration <= 0 {
-				delete(tr.effects, id)
-				if id == EffectAbsorption {
+				if inst.ID == EffectAbsorption {
 					tr.absorption = 0
 				}
-				expired = append(expired, id)
-			} else {
-				tr.effects[id] = inst
+				expired = append(expired, inst.ID)
+				continue
 			}
 		}
+		tr.entries[writeIdx] = inst
+		writeIdx++
+	}
+	if writeIdx < n {
+		clear(tr.entries[writeIdx:n])
+		tr.entries = tr.entries[:writeIdx]
+		tr.effectCount.Store(int32(writeIdx))
 	}
 	tr.mu.Unlock()
 
@@ -869,8 +986,9 @@ func (s *Server) TickAllPlayerEffects() {
 	if s == nil {
 		return
 	}
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
 	for _, p := range s.players {
 		players = append(players, p)
 	}
@@ -879,6 +997,10 @@ func (s *Server) TickAllPlayerEffects() {
 	for _, p := range players {
 		s.TickPlayerEffects(p)
 	}
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
+
 	s.TickAllEntityEffects()
 	s.TickLingeringClouds()
 }
@@ -1265,6 +1387,7 @@ func (s *Server) ApplyEntityEffectScaled(entityID int32, inst StatusEffectInstan
 	if !exists {
 		active = inst
 		m[def.ID] = active
+		es.activeCount.Store(int32(len(es.effects)))
 		changed = true
 	} else {
 		active, changed = MergeEffectInstance(existing, inst)
@@ -1312,9 +1435,20 @@ func (s *Server) TickAllEntityEffects() {
 	if s == nil || s.entities == nil {
 		return
 	}
-	es := s.entityEffectState()
+	es := s.peekEntityEffectState()
+	if es == nil || es.activeCount.Load() == 0 {
+		return
+	}
 	es.mu.Lock()
 	if len(es.effects) == 0 {
+		es.activeCount.Store(0)
+		es.mu.Unlock()
+		return
+	}
+	totalEnts := s.entities.Count()
+	if totalEnts == 0 {
+		clear(es.effects)
+		es.activeCount.Store(0)
 		es.mu.Unlock()
 		return
 	}
@@ -1327,17 +1461,40 @@ func (s *Server) TickAllEntityEffects() {
 		effectID string
 	}
 	var (
-		toFire  []pendingTick
-		expired []pendingRemove
+		toFireBuf  [8]pendingTick
+		expiredBuf [8]pendingRemove
+		toFire     = toFireBuf[:0]
+		expired    = expiredBuf[:0]
 	)
+	useLiveSet := len(es.effects) >= 4 && totalEnts <= len(es.effects)*4
+	if useLiveSet {
+		es.entScratch = s.entities.AppendAll(es.entScratch[:0])
+		if es.liveSet == nil {
+			es.liveSet = make(map[int32]struct{}, len(es.entScratch))
+		} else {
+			clear(es.liveSet)
+		}
+		for i := range es.entScratch {
+			es.liveSet[es.entScratch[i].ID] = struct{}{}
+		}
+		clear(es.entScratch)
+		es.entScratch = es.entScratch[:0]
+	}
+	deletedAny := false
 	for entityID, m := range es.effects {
-		ent := s.entities.Get(entityID)
-		if ent == nil {
+		var alive bool
+		if useLiveSet {
+			_, alive = es.liveSet[entityID]
+		} else {
+			alive = s.entities.Get(entityID) != nil
+		}
+		if !alive {
 			delete(es.effects, entityID)
+			deletedAny = true
 			continue
 		}
 		for id, inst := range m {
-			if ShouldApplyPeriodicEffect(inst.ID, inst.Duration, inst.Amplifier) {
+			if shouldApplyPeriodicEffectCanonical(inst.ID, inst.Duration, inst.Amplifier) {
 				toFire = append(toFire, pendingTick{entityID: entityID, inst: inst})
 			}
 			if !inst.IsInfinite() {
@@ -1352,7 +1509,11 @@ func (s *Server) TickAllEntityEffects() {
 		}
 		if len(m) == 0 {
 			delete(es.effects, entityID)
+			deletedAny = true
 		}
+	}
+	if deletedAny {
+		es.activeCount.Store(int32(len(es.effects)))
 	}
 	es.mu.Unlock()
 
@@ -1436,8 +1597,11 @@ func (s *Server) HasEntityEffect(entityID int32, effectID string) bool {
 	if s == nil || entityID <= 0 {
 		return false
 	}
+	es := s.peekEntityEffectState()
+	if es == nil || es.activeCount.Load() == 0 {
+		return false
+	}
 	id := canonicalEffectID(effectID)
-	es := s.entityEffectState()
 	es.mu.Lock()
 	defer es.mu.Unlock()
 	m := es.effects[entityID]
@@ -1676,10 +1840,12 @@ func (s *Server) OnEntityDiedWithEffects(entityID int32) {
 	if s.HasEntityEffect(entityID, EffectOozing) {
 		s.TriggerOozingDeathSlimes(dim, ent.X, ent.Y, ent.Z, ent.TypeName)
 	}
-	es := s.entityEffectState()
-	es.mu.Lock()
-	delete(es.effects, entityID)
-	es.mu.Unlock()
+	if es := s.peekEntityEffectState(); es != nil {
+		es.mu.Lock()
+		delete(es.effects, entityID)
+		es.activeCount.Store(int32(len(es.effects)))
+		es.mu.Unlock()
+	}
 }
 
 // OnPlayerDiedWithEffects triggers any active death-triggered status effects
@@ -1804,14 +1970,15 @@ func DecodePlayerEffectsNBT(session *PlayerSession, list nbt.List) {
 	}
 	tr := getPlayerEffectTracker(session)
 	tr.mu.Lock()
-	tr.effects = make(map[string]StatusEffectInstance)
+	clear(tr.entries)
+	tr.entries = tr.entries[:0]
 	for _, elem := range list.Elems {
 		comp, ok := elem.(*nbt.Compound)
 		if !ok {
 			continue
 		}
 		if inst, valid := DecodeEffectInstanceNBT(comp); valid {
-			tr.effects[inst.ID] = inst
+			tr.insertSortedLocked(inst)
 			if inst.ID == EffectAbsorption {
 				abs := float32(4 * (inst.Amplifier + 1))
 				if abs > tr.absorption {
@@ -1820,6 +1987,7 @@ func DecodePlayerEffectsNBT(session *PlayerSession, list nbt.List) {
 			}
 		}
 	}
+	tr.effectCount.Store(int32(len(tr.entries)))
 	tr.mu.Unlock()
 }
 

@@ -396,11 +396,10 @@ var bucketFaceOffsets = [6][3]int{
 	{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0},
 }
 
-func isWaterOrBubbleOrWaterloggedAt(cache *world.Cache, x, y, z int) bool {
-	if cache == nil || y < world.MinY || y >= world.MinY+world.WorldHeight {
+func isWaterOrBubbleOrWaterloggedState(st uint16) bool {
+	if st == world.StateAir {
 		return false
 	}
-	st := cache.GetBlock(x, y, z)
 	if st == world.StateWater || world.IsBubbleColumnBlock(st) || world.IsWaterlogged(st) {
 		return true
 	}
@@ -408,6 +407,13 @@ func isWaterOrBubbleOrWaterloggedAt(cache *world.Cache, x, y, z int) bool {
 		return true
 	}
 	return false
+}
+
+func isWaterOrBubbleOrWaterloggedAt(cache *world.Cache, x, y, z int) bool {
+	if cache == nil || y < world.MinY || y >= world.MinY+world.WorldHeight {
+		return false
+	}
+	return isWaterOrBubbleOrWaterloggedState(cache.GetBlock(x, y, z))
 }
 
 // StepPlayerFluidAndBubbleColumn checks whether session is inside a
@@ -419,57 +425,97 @@ func isWaterOrBubbleOrWaterloggedAt(cache *world.Cache, x, y, z int) bool {
 //     and extinguishes player fire ticks (or evaporates waterlogged water in
 //     ultrawarm dimensions such as the Nether).
 func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy, vz float64, inBubbleColumn, inWater bool) {
-	if s == nil || session == nil || session.IsDead() {
+	if s == nil || session == nil {
 		return 0, 0, 0, false, false
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator {
+	session.mu.RLock()
+	health := session.health
+	gm := session.gameMode
+	px, py, pz := session.position[0], session.position[1], session.position[2]
+	send := session.send
+	session.mu.RUnlock()
+	if health <= 0 || gm == GameModeSpectator {
 		return 0, 0, 0, false, false
 	}
-	dim := world.NormalizeDimension(snap.Dimension)
-	cache := s.DimensionChunks(dim)
+	dim := session.Dimension()
+	if dim != world.DimensionOverworld {
+		dim = world.NormalizeDimension(dim)
+	}
+	cache := s.chunksForDim(dim)
 	if cache == nil {
 		return 0, 0, 0, false, false
 	}
-	bx, by, bz := int(math.Floor(snap.X)), int(math.Floor(snap.Y)), int(math.Floor(snap.Z))
-	st := getSurvivalState(session)
-
-	st.mu.Lock()
-	curVX, curVY, curVZ := st.bubbleVX, st.bubbleVY, st.bubbleVZ
-	st.mu.Unlock()
-
-	nx, ny, nz, ok := cache.BubbleColumnVelocityAt(bx, by, bz, curVX, curVY, curVZ)
-	if !ok && by+1 < world.MinY+world.WorldHeight {
-		nx, ny, nz, ok = cache.BubbleColumnVelocityAt(bx, by+1, bz, curVX, curVY, curVZ)
+	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+	maxY := world.MinY + world.WorldHeight
+	blk0 := world.StateAir
+	if by >= world.MinY && by < maxY {
+		blk0 = cache.GetBlock(bx, by, bz)
 	}
-	if ok {
+	blk1 := world.StateAir
+	if by+1 >= world.MinY && by+1 < maxY {
+		blk1 = cache.GetBlock(bx, by+1, bz)
+	}
+
+	// Fast path: player feet and head are both in air (99% of ticks).
+	if blk0 == world.StateAir && blk1 == world.StateAir {
+		if st := peekSurvivalState(session); st != nil && st.inBubble.Load() {
+			st.mu.Lock()
+			st.bubbleVX = 0
+			st.bubbleVY = 0
+			st.bubbleVZ = 0
+			st.inBubble.Store(false)
+			st.mu.Unlock()
+		}
+		return 0, 0, 0, false, false
+	}
+
+	// Check bubble column only when at least one of the two blocks is a bubble column.
+	isBC0 := world.IsBubbleColumnBlock(blk0)
+	isBC1 := !isBC0 && world.IsBubbleColumnBlock(blk1)
+	if isBC0 || isBC1 {
+		st := getSurvivalState(session)
 		st.mu.Lock()
-		st.fallDistance = 0
-		st.bubbleVX = nx
-		st.bubbleVY = ny
-		st.bubbleVZ = nz
+		curVX, curVY, curVZ := st.bubbleVX, st.bubbleVY, st.bubbleVZ
 		st.mu.Unlock()
-		if s.PlayerFireTicks(session) > 0 {
-			s.SetPlayerFireTicks(session, 0)
+		bcY := by
+		if !isBC0 {
+			bcY = by + 1
 		}
-		if session.send != nil {
-			_ = session.send(protocol.PlaySetEntityMotion, EncodeSetEntityMotionPacket(snap.EntityID, nx, ny, nz))
+		if nx, ny, nz, ok := cache.BubbleColumnVelocityAt(bx, bcY, bz, curVX, curVY, curVZ); ok {
+			st.mu.Lock()
+			st.fallDistance = 0
+			st.bubbleVX = nx
+			st.bubbleVY = ny
+			st.bubbleVZ = nz
+			st.inBubble.Store(true)
+			st.mu.Unlock()
+			if s.PlayerFireTicks(session) > 0 {
+				s.SetPlayerFireTicks(session, 0)
+			}
+			if send != nil {
+				_ = send(protocol.PlaySetEntityMotion, EncodeSetEntityMotionPacket(session.EntityID, nx, ny, nz))
+			}
+			return nx, ny, nz, true, true
 		}
-		return nx, ny, nz, true, true
 	}
 
-	st.mu.Lock()
-	st.bubbleVX = 0
-	st.bubbleVY = 0
-	st.bubbleVZ = 0
-	st.mu.Unlock()
+	if st := peekSurvivalState(session); st != nil && st.inBubble.Load() {
+		st.mu.Lock()
+		st.bubbleVX = 0
+		st.bubbleVY = 0
+		st.bubbleVZ = 0
+		st.inBubble.Store(false)
+		st.mu.Unlock()
+	}
 
 	evaporates := cache.IsWaterEvaporatingDimension()
-	for _, cy := range [2]int{by, by + 1} {
-		if cy < world.MinY || cy >= world.MinY+world.WorldHeight {
+	blks := [2]uint16{blk0, blk1}
+	for i := 0; i < 2; i++ {
+		blk := blks[i]
+		if blk == world.StateAir {
 			continue
 		}
-		blk := cache.GetBlock(bx, cy, bz)
+		cy := by + i
 		if world.IsWaterlogged(blk) && evaporates {
 			if dry, changed := world.SetWaterlogged(blk, false); changed {
 				if applied, upd := cache.ApplyBlockWithUpdates(bx, cy, bz, dry); applied {
@@ -480,12 +526,13 @@ func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy,
 			}
 			continue
 		}
-		if isWaterOrBubbleOrWaterloggedAt(cache, bx, cy, bz) {
+		if isWaterOrBubbleOrWaterloggedState(blk) {
 			inWater = true
 		}
 	}
 
 	if inWater {
+		st := getSurvivalState(session)
 		st.mu.Lock()
 		st.fallDistance = 0
 		st.mu.Unlock()

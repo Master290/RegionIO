@@ -733,19 +733,25 @@ func (s *Server) TickDispenserProjectiles() int {
 	if s == nil {
 		return 0
 	}
-	ds := s.dispenserState()
+	v, ok := serverDispensers.Load(s)
+	if !ok {
+		return 0
+	}
+	ds := v.(*serverDispenserState)
 	ds.mu.Lock()
 	if len(ds.projectiles) == 0 {
 		ds.mu.Unlock()
 		return 0
 	}
-	var toRemove []int32
+	var toRemoveBuf [8]int32
+	toRemove := toRemoveBuf[:0]
 	type bellHit struct {
 		dim        string
 		x, y, z    int
 		projEntity int32
 	}
-	var bellHits []bellHit
+	var bellHitsBuf [4]bellHit
+	bellHits := bellHitsBuf[:0]
 	ticked := 0
 	for id, proj := range ds.projectiles {
 		if proj == nil {
@@ -767,7 +773,7 @@ func (s *Server) TickDispenserProjectiles() int {
 			proj.VY *= 0.99
 			proj.VZ *= 0.99
 		}
-		if cache := s.DimensionChunks(proj.Dimension); cache != nil {
+		if cache := s.chunksForDim(proj.Dimension); cache != nil {
 			bx, by, bz := int(math.Floor(proj.X)), int(math.Floor(proj.Y)), int(math.Floor(proj.Z))
 			if by >= world.MinY && by < world.MinY+world.WorldHeight && world.IsBellBlock(cache.GetBlock(bx, by, bz)) {
 				proj.Impacted = true
@@ -871,23 +877,27 @@ func (s *Server) broadcastBlockUpdate(x, y, z int, state uint16) {
 // ApplyPlayerFrostWalker freezes exposed source water around (blockX, blockY, blockZ)
 // into frosted_ice[age=0] when session is wearing boots enchanted with frost_walker.
 func (s *Server) ApplyPlayerFrostWalker(session *PlayerSession, blockX, blockY, blockZ int) int {
-	if s == nil || session == nil || session.IsDead() {
+	if s == nil || session == nil {
 		return 0
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator || !snap.OnGround {
+	session.mu.RLock()
+	health := session.health
+	gm := session.gameMode
+	onGround := session.onGround
+	bootsEmpty := session.inventory[ArmorSlotFeet].IsEmpty()
+	session.mu.RUnlock()
+	if health <= 0 || gm == GameModeSpectator || !onGround || bootsEmpty {
 		return 0
 	}
-	boots := session.InventorySlot(ArmorSlotFeet)
-	if boots.IsEmpty() {
-		return 0
-	}
-	lvl := int(GetSlotItemMeta(session, ArmorSlotFeet).EnchantmentLevel("minecraft:frost_walker"))
+	lvl := playerSlotEnchantmentLevelFast(session, ArmorSlotFeet, "minecraft:frost_walker")
 	if lvl <= 0 {
 		return 0
 	}
-	dim := world.NormalizeDimension(snap.Dimension)
-	cache := s.DimensionChunks(dim)
+	dim := session.Dimension()
+	if dim != world.DimensionOverworld {
+		dim = world.NormalizeDimension(dim)
+	}
+	cache := s.chunksForDim(dim)
 	if cache == nil {
 		return 0
 	}

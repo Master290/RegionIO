@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
@@ -17,14 +18,24 @@ type playerDigKey struct {
 // playerDiggingState tracks Vanilla 26.1.2 ServerPlayerGameMode multi-tick
 // survival/adventure block breaking state for one connected player.
 type playerDiggingState struct {
-	mu               sync.Mutex
-	gameTicks        int
-	isDestroying     bool
-	destroyX         int
-	destroyY         int
-	destroyZ         int
-	destroyStartTick int
-	lastSentStage    int
+	mu                sync.Mutex
+	gameTicks         int
+	isDestroying      bool
+	destroying        atomic.Bool
+	destroyX          int
+	destroyY          int
+	destroyZ          int
+	destroyStartTick  int
+	lastSentStage     int
+	cachedProgValid   bool
+	cachedBlockState  uint16
+	cachedToolItem    string
+	cachedEff         int
+	cachedHaste       int
+	cachedFatigue     int
+	cachedUWNoAqua    bool
+	cachedOnGround    bool
+	cachedProgPerTick float32
 }
 
 var playerDiggingStates sync.Map // map[playerDigKey]*playerDiggingState
@@ -36,6 +47,16 @@ var digFaceOffsets = [6][3]int{
 	{0, 0, 1},  // 3: south
 	{-1, 0, 0}, // 4: west
 	{1, 0, 0},  // 5: east
+}
+
+func (s *Server) peekPlayerDiggingState(session *PlayerSession) *playerDiggingState {
+	if s == nil || session == nil {
+		return nil
+	}
+	if v, ok := playerDiggingStates.Load(playerDigKey{srv: s, uuid: session.Profile.UUID}); ok {
+		return v.(*playerDiggingState)
+	}
+	return nil
 }
 
 func (s *Server) getPlayerDiggingState(session *PlayerSession) *playerDiggingState {
@@ -66,11 +87,15 @@ func (s *Server) ClearPlayerDiggingState(session *PlayerSession) {
 	active := st.isDestroying
 	dx, dy, dz := st.destroyX, st.destroyY, st.destroyZ
 	st.isDestroying = false
+	st.destroying.Store(false)
 	st.lastSentStage = -1
+	st.cachedProgValid = false
 	st.mu.Unlock()
 	if active {
-		snap := session.Snapshot()
-		s.BroadcastBlockDestruction(snap.Dimension, snap.EntityID, dx, dy, dz, -1)
+		if rules := s.peekHungerRules(); rules != nil {
+			rules.activeDiggers.Add(-1)
+		}
+		s.BroadcastBlockDestruction(session.Dimension(), session.EntityID, dx, dy, dz, -1)
 	}
 }
 
@@ -82,11 +107,9 @@ func (s *Server) BroadcastBlockDestruction(dim string, breakerEntityID int32, x,
 	if s == nil {
 		return
 	}
-	normDim := world.NormalizeDimension(dim)
-	pkt := EncodeBlockDestructionPacket(breakerEntityID, x, y, z, progress)
-
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
 	for _, p := range s.players {
 		if p != nil && p.IsJoined() {
 			players = append(players, p)
@@ -94,21 +117,44 @@ func (s *Server) BroadcastBlockDestruction(dim string, breakerEntityID int32, x,
 	}
 	s.playersMu.RUnlock()
 
+	if len(players) == 0 {
+		*bufPtr = players[:0]
+		playerSessionSlicePool.Put(bufPtr)
+		return
+	}
+
+	normDim := dim
+	if normDim != world.DimensionOverworld {
+		normDim = world.NormalizeDimension(dim)
+	}
+	var pkt []byte
 	for _, p := range players {
+		if p.EntityID == breakerEntityID {
+			continue
+		}
 		if p.Dimension() != normDim {
 			continue
 		}
-		pSnap := p.Snapshot()
-		if pSnap.EntityID == breakerEntityID {
+		p.mu.RLock()
+		px, py, pz := p.position[0], p.position[1], p.position[2]
+		send := p.send
+		p.mu.RUnlock()
+		if send == nil {
 			continue
 		}
-		dx := float64(x) - pSnap.X
-		dy := float64(y) - pSnap.Y
-		dz := float64(z) - pSnap.Z
-		if dx*dx+dy*dy+dz*dz < 1024.0 && p.send != nil {
-			_ = p.send(protocol.PlayBlockDestruction, pkt)
+		dx := float64(x) - px
+		dy := float64(y) - py
+		dz := float64(z) - pz
+		if dx*dx+dy*dy+dz*dz < 1024.0 {
+			if pkt == nil {
+				pkt = EncodeBlockDestructionPacket(breakerEntityID, x, y, z, progress)
+			}
+			_ = send(protocol.PlayBlockDestruction, pkt)
 		}
 	}
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
 }
 
 // SendPlayerBlockUpdate sends a targeted PlayBlockUpdate packet to session to
@@ -130,7 +176,10 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 	if s == nil || session == nil {
 		return
 	}
-	st := s.getPlayerDiggingState(session)
+	st := s.peekPlayerDiggingState(session)
+	if st == nil || !st.destroying.Load() {
+		return
+	}
 	st.mu.Lock()
 	st.gameTicks++
 	if !st.isDestroying {
@@ -141,35 +190,62 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 	startTick := st.destroyStartTick
 	curGameTicks := st.gameTicks
 	lastStage := st.lastSentStage
+	cValid := st.cachedProgValid
+	cBlock := st.cachedBlockState
+	cTool := st.cachedToolItem
+	cEff := st.cachedEff
+	cHaste := st.cachedHaste
+	cFatigue := st.cachedFatigue
+	cUW := st.cachedUWNoAqua
+	cGround := st.cachedOnGround
+	cProg := st.cachedProgPerTick
 	st.mu.Unlock()
 
-	snap := session.Snapshot()
-	dim := world.NormalizeDimension(snap.Dimension)
-	cache := s.DimensionChunks(dim)
+	session.mu.RLock()
+	gm := session.gameMode
+	health := session.health
+	session.mu.RUnlock()
+	entityID := session.EntityID
+	dim := session.Dimension()
+	cache := s.chunksForDim(dim)
 	clearDestruction := func() {
 		st.mu.Lock()
 		wasActive := st.isDestroying && st.destroyX == dx && st.destroyY == dy && st.destroyZ == dz
 		if wasActive {
 			st.isDestroying = false
+			st.destroying.Store(false)
 			st.lastSentStage = -1
+			st.cachedProgValid = false
 		}
 		st.mu.Unlock()
 		if wasActive {
-			s.BroadcastBlockDestruction(dim, snap.EntityID, dx, dy, dz, -1)
+			if rules := s.peekHungerRules(); rules != nil {
+				rules.activeDiggers.Add(-1)
+			}
+			s.BroadcastBlockDestruction(dim, entityID, dx, dy, dz, -1)
 		}
 	}
-	if cache == nil || session.IsDead() || snap.GameMode == GameModeSpectator {
+	if cache == nil || health <= 0 || gm == GameModeSpectator {
 		clearDestruction()
 		return
 	}
 	blockState := cache.GetBlock(dx, dy, dz)
 	if blockState == world.StateAir || blockState == world.StateWater ||
-		(snap.GameMode == GameModeAdventure && !CanBreakBlockInAdventure(session.HeldItemMeta(), blockState)) {
+		(gm == GameModeAdventure && !CanBreakBlockInAdventure(session.HeldItemMeta(), blockState)) {
 		clearDestruction()
 		return
 	}
 
-	progPerTick := float32(s.PlayerBlockDestroyProgressPerTick(session, blockState))
+	toolItem, eff, haste, fatigue, uwNoAqua, onGround := s.playerMiningInputs(session)
+	var progPerTick float32
+	cacheMiss := !(cValid && cBlock == blockState && cTool == toolItem &&
+		cEff == eff && cHaste == haste && cFatigue == fatigue &&
+		cUW == uwNoAqua && cGround == onGround)
+	if cacheMiss {
+		progPerTick = float32(world.BlockDestroyProgressPerTick(blockState, toolItem, eff, haste, fatigue, uwNoAqua, onGround))
+	} else {
+		progPerTick = cProg
+	}
 	ticks := curGameTicks - startTick
 	stage := -1
 	if progPerTick > 0 {
@@ -178,15 +254,28 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 			stage = 9
 		}
 	}
-	if stage != lastStage {
+	if stage != lastStage || cacheMiss {
 		st.mu.Lock()
 		stillActive := st.isDestroying && st.destroyX == dx && st.destroyY == dy && st.destroyZ == dz && st.destroyStartTick == startTick
 		if stillActive {
-			st.lastSentStage = stage
+			if stage != lastStage {
+				st.lastSentStage = stage
+			}
+			if cacheMiss {
+				st.cachedProgValid = true
+				st.cachedBlockState = blockState
+				st.cachedToolItem = toolItem
+				st.cachedEff = eff
+				st.cachedHaste = haste
+				st.cachedFatigue = fatigue
+				st.cachedUWNoAqua = uwNoAqua
+				st.cachedOnGround = onGround
+				st.cachedProgPerTick = progPerTick
+			}
 		}
 		st.mu.Unlock()
-		if stillActive && stage >= 0 {
-			s.BroadcastBlockDestruction(dim, snap.EntityID, dx, dy, dz, stage)
+		if stillActive && stage != lastStage && stage >= 0 {
+			s.BroadcastBlockDestruction(dim, entityID, dx, dy, dz, stage)
 		}
 	}
 }
@@ -196,8 +285,13 @@ func (s *Server) TickAllPlayersBlockBreaking() {
 	if s == nil {
 		return
 	}
+	rules := s.peekHungerRules()
+	if rules == nil || rules.activeDiggers.Load() <= 0 {
+		return
+	}
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
 	for _, p := range s.players {
 		if p != nil && p.IsJoined() {
 			players = append(players, p)
@@ -207,6 +301,9 @@ func (s *Server) TickAllPlayersBlockBreaking() {
 	for _, p := range players {
 		s.TickPlayerBlockBreaking(p)
 	}
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
 }
 
 // CanItemAttackDestroyBlocksInCreative mirrors Vanilla 26.1.2
@@ -224,19 +321,23 @@ func CanItemAttackDestroyBlocksInCreative(itemID string) bool {
 }
 
 func (s *Server) clearActiveDiggingForSession(session *PlayerSession) {
-	st := s.getPlayerDiggingState(session)
-	if st == nil {
+	st := s.peekPlayerDiggingState(session)
+	if st == nil || !st.destroying.Load() {
 		return
 	}
 	st.mu.Lock()
 	active := st.isDestroying
 	ox, oy, oz := st.destroyX, st.destroyY, st.destroyZ
 	st.isDestroying = false
+	st.destroying.Store(false)
 	st.lastSentStage = -1
+	st.cachedProgValid = false
 	st.mu.Unlock()
 	if active {
-		snap := session.Snapshot()
-		s.BroadcastBlockDestruction(snap.Dimension, snap.EntityID, ox, oy, oz, -1)
+		if rules := s.peekHungerRules(); rules != nil {
+			rules.activeDiggers.Add(-1)
+		}
+		s.BroadcastBlockDestruction(session.Dimension(), session.EntityID, ox, oy, oz, -1)
 	}
 }
 
@@ -349,13 +450,19 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 			}
 		}
 		st.mu.Lock()
+		wasActive := st.isDestroying
 		st.isDestroying = true
+		st.destroying.Store(true)
 		st.destroyX = x
 		st.destroyY = y
 		st.destroyZ = z
 		st.destroyStartTick = st.gameTicks
 		st.lastSentStage = stage
+		st.cachedProgValid = false
 		st.mu.Unlock()
+		if !wasActive {
+			s.hungerRules().activeDiggers.Add(1)
+		}
 		if stage >= 0 {
 			s.BroadcastBlockDestruction(dim, snap.EntityID, x, y, z, stage)
 		}
@@ -369,10 +476,15 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 		ticksSpent := st.gameTicks - st.destroyStartTick
 		if wasActive {
 			st.isDestroying = false
+			st.destroying.Store(false)
 			st.lastSentStage = -1
+			st.cachedProgValid = false
 		}
 		st.mu.Unlock()
 		if wasActive {
+			if rules := s.peekHungerRules(); rules != nil {
+				rules.activeDiggers.Add(-1)
+			}
 			s.BroadcastBlockDestruction(dim, snap.EntityID, ox, oy, oz, -1)
 		}
 
@@ -475,8 +587,9 @@ func (s *Server) IsBlockPlacementUnobstructed(dim string, bx, by, bz int, state 
 	normDim := world.NormalizeDimension(dim)
 	const eps = 1e-7
 
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
 	for _, p := range s.players {
 		if p != nil && p.IsJoined() {
 			players = append(players, p)
@@ -484,35 +597,51 @@ func (s *Server) IsBlockPlacementUnobstructed(dim string, bx, by, bz int, state 
 	}
 	s.playersMu.RUnlock()
 
+	obstructed := false
 	for _, p := range players {
-		if p.Dimension() != normDim || p.IsDead() {
+		if p.Dimension() != normDim {
 			continue
 		}
-		snap := p.Snapshot()
-		if snap.GameMode == GameModeSpectator {
+		p.mu.RLock()
+		gm := p.gameMode
+		health := p.health
+		px, py, pz := p.position[0], p.position[1], p.position[2]
+		p.mu.RUnlock()
+		if health <= 0 || gm == GameModeSpectator {
 			continue
 		}
 		h := 1.8
 		if p.IsSneaking() {
 			h = 1.5
 		}
-		pBox := world.EntityAABB(snap.X, snap.Y, snap.Z, 0.6, h)
+		pBox := world.EntityAABB(px, py, pz, 0.6, h)
 		for _, bb := range blockBoxes {
 			if aabbOverlapsWithEps(bb, pBox, eps) {
-				return false
+				obstructed = true
+				break
 			}
 		}
+		if obstructed {
+			break
+		}
 	}
-	if s.entities != nil {
-		nearby := s.entities.AppendInChunkRange(nil, int32(bx>>4), int32(bz>>4), 1)
-		for i := range nearby {
-			ent := &nearby[i]
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
+	if obstructed {
+		return false
+	}
+	if s.entities != nil && s.entities.Count() > 0 {
+		s.entities.ForEachInChunkRange(int32(bx>>4), int32(bz>>4), 1, func(ent world.Entity) {
+			if obstructed {
+				return
+			}
 			if ent.EffectiveDimension() != normDim || ent.IsItem() || ent.IsExperienceOrb() {
-				continue
+				return
 			}
 			isVehicle := ent.IsVehicle()
 			if ent.Health <= 0 && !isVehicle {
-				continue
+				return
 			}
 			w, h := 0.6, 1.8
 			if isVehicle {
@@ -521,9 +650,13 @@ func (s *Server) IsBlockPlacementUnobstructed(dim string, bx, by, bz int, state 
 			eBox := world.EntityAABB(ent.X, ent.Y, ent.Z, w, h)
 			for _, bb := range blockBoxes {
 				if aabbOverlapsWithEps(bb, eBox, eps) {
-					return false
+					obstructed = true
+					return
 				}
 			}
+		})
+		if obstructed {
+			return false
 		}
 	}
 	return true
