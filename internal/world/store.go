@@ -155,20 +155,23 @@ func biomeIDByName(name string) uint16 {
 	return BiomePlains
 }
 
-// Store reads and writes chunks under a world directory's region/ folder.
+// Store reads and writes chunks under a world directory's region/ folder,
+// entities under entities/, and points of interest under poi/.
 type Store struct {
 	dir           string
 	mu            sync.RWMutex
 	regions       map[[2]int]*RegionFile
 	entityRegions map[[2]int]*RegionFile
+	poiRegions    map[[2]int]*RegionFile
 
 	metaMu sync.Mutex
 	meta   worldMetadata
 
-	fallbackDir string
-	dimType     *DimensionType
-	dimMu       sync.Mutex
-	dimStores   map[string]*Store
+	fallbackDir    string
+	dimType        *DimensionType
+	dimMu          sync.Mutex
+	dimStores      map[string]*Store
+	anvilDimStores map[string]*Store
 }
 
 const worldMetadataFile = "regionio-world.json"
@@ -204,6 +207,7 @@ func newStore(dir string, seed *int64) (*Store, error) {
 		dir:           dir,
 		regions:       make(map[[2]int]*RegionFile),
 		entityRegions: make(map[[2]int]*RegionFile),
+		poiRegions:    make(map[[2]int]*RegionFile),
 	}
 	if seed != nil {
 		meta, err := validateWorldMetadata(dir, *seed)
@@ -610,6 +614,9 @@ func (s *Store) Close() error {
 		return nil
 	}
 	firstErr := s.closeDimensionStores()
+	if err := s.closeAnvilDimensionStores(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, rf := range s.regions {
@@ -630,5 +637,14 @@ func (s *Store) Close() error {
 		}
 	}
 	s.entityRegions = nil
+	for _, rf := range s.poiRegions {
+		if rf == nil {
+			continue
+		}
+		if err := rf.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.poiRegions = nil
 	return firstErr
 }

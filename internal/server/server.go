@@ -189,6 +189,7 @@ type Server struct {
 	closed         atomic.Bool
 
 	clock worldClock
+	pois  serverPOIState
 }
 
 var (
@@ -393,7 +394,10 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		_ = s.LoadBeesAndBeehivesFile(filepath.Join(cfg.WorldDir, "bees_and_beehives.json"))
 		_ = s.LoadBrushableBlocks()
 		_ = s.LoadTrialSpawnersAndVaults()
+	}
+	if store != nil || cfg.WorldDir != "" {
 		_ = s.LoadWorldEntitiesFile()
+		_ = s.LoadAllPOIsFromAnvil()
 	}
 	s.startupLoaded.Store(true)
 	return s
@@ -486,6 +490,9 @@ func (s *Server) SaveAll() error {
 		firstErr = err
 	}
 	if err := s.SaveWorldEntitiesFile(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := s.SaveAllPOIsToAnvil(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if err := s.SaveAllMaps(); err != nil && firstErr == nil {
