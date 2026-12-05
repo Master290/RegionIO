@@ -190,6 +190,9 @@ func (c *Cache) stepFluid(x, y, z int, res *BlockUpdateResult) {
 	for i := 0; i < dirCount; i++ {
 		off := dirs[i]
 		nx, nz := x+off[0], z+off[2]
+		if (nx>>4 != x>>4 || nz>>4 != z>>4) && !c.IsChunkLoaded(int32(nx>>4), int32(nz>>4)) {
+			continue
+		}
 		target := c.GetBlock(nx, y, nz)
 		if c.tryInteractOppositeFluidHorizontally(nx, y, nz, kind, target, res) {
 			continue

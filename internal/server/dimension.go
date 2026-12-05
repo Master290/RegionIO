@@ -559,6 +559,10 @@ func (s *Server) BroadcastDimensionChunkExcept(dim string, cx, cz int32, exceptU
 // sending the vanilla 26.1.2 respawn/dimension-change packet sequence and
 // switching the player's chunk streamer to the destination dimension's cache.
 func (s *Server) ChangePlayerDimension(session *PlayerSession, targetDim string, x, y, z float64, yaw, pitch float32) error {
+	return s.changePlayerDimension(session, targetDim, x, y, z, yaw, pitch, false)
+}
+
+func (s *Server) changePlayerDimension(session *PlayerSession, targetDim string, x, y, z float64, yaw, pitch float32, sendPortalSound bool) error {
 	if s == nil || session == nil {
 		return errors.New("server: nil player session")
 	}
@@ -725,6 +729,9 @@ func (s *Server) ChangePlayerDimension(session *PlayerSession, targetDim string,
 		_ = s.SendPlayerAttributes(session)
 		_ = s.SendPlayerExperience(session)
 		_ = send(protocol.PlaySetHealth, EncodeSetHealth(health, food, saturation))
+		if sendPortalSound {
+			_ = send(PlayLevelEventCB, EncodeLevelEventPacket(LevelEventPortalTravel, 0, 0, 0, 0, false))
+		}
 	}
 
 	if switchDim != nil {

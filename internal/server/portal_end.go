@@ -295,13 +295,13 @@ func (s *Server) TravelThroughEndPortal(session *PlayerSession) (PortalTravelRes
 		if err := s.ChangeVehicleDimensionWithPassengers(vID, toDim, destX, destY, destZ, 90.0); err != nil {
 			return PortalTravelResult{}, err
 		}
+		if session.send != nil {
+			_ = session.send(PlayLevelEventCB, EncodeLevelEventPacket(LevelEventPortalTravel, 0, 0, 0, 0, false))
+		}
 	} else {
-		if err := s.ChangePlayerDimension(session, toDim, destX, destY, destZ, 90.0, 0.0); err != nil {
+		if err := s.changePlayerDimension(session, toDim, destX, destY, destZ, 90.0, 0.0, true); err != nil {
 			return PortalTravelResult{}, err
 		}
-	}
-	if session.send != nil {
-		_ = session.send(PlayLevelEventCB, EncodeLevelEventPacket(LevelEventPortalTravel, 0, 0, 0, 0, false))
 	}
 	s.TriggerChangeDimension(session, toDim)
 	return PortalTravelResult{

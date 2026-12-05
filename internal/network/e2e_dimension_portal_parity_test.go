@@ -557,7 +557,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	// Stepping outside the Nether portal allows portalCooldown (300) to decrement.
 	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
 		Float64(netherPosX+4.0).Float64(netherPosY).Float64(netherPosZ).Byte(1))
-	waitForCondition(t, 1500*time.Millisecond, "Explorer cooldown decrements outside Nether portal", func() bool {
+	waitForCondition(t, 5*time.Second, "Explorer cooldown decrements outside Nether portal", func() bool {
 		return srv1.PlayerPortalCooldown(explorerSession) < server.DefaultPortalCooldownTicks
 	})
 

@@ -310,13 +310,13 @@ func (s *Server) TravelThroughNetherPortal(session *PlayerSession) (PortalTravel
 		if err := s.ChangeVehicleDimensionWithPassengers(vID, toDim, destX, destY, destZ, destYaw); err != nil {
 			return PortalTravelResult{}, err
 		}
+		if session.send != nil {
+			_ = session.send(PlayLevelEventCB, EncodeLevelEventPacket(LevelEventPortalTravel, 0, 0, 0, 0, false))
+		}
 	} else {
-		if err := s.ChangePlayerDimension(session, toDim, destX, destY, destZ, destYaw, snap.Pitch); err != nil {
+		if err := s.changePlayerDimension(session, toDim, destX, destY, destZ, destYaw, snap.Pitch, true); err != nil {
 			return PortalTravelResult{}, err
 		}
-	}
-	if session.send != nil {
-		_ = session.send(PlayLevelEventCB, EncodeLevelEventPacket(LevelEventPortalTravel, 0, 0, 0, 0, false))
 	}
 	s.TriggerChangeDimension(session, toDim)
 	if checkFastTravel {

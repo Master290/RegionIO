@@ -454,7 +454,11 @@ func (c *Cache) HasFlammableNeighbor(x, y, z int) bool {
 		if ny < minY || ny >= maxY {
 			continue
 		}
-		if IsFlammableBlock(c.GetBlock(x+off[0], ny, z+off[2])) {
+		nx, nz := x+off[0], z+off[2]
+		if !c.IsChunkLoaded(int32(nx>>4), int32(nz>>4)) {
+			continue
+		}
+		if IsFlammableBlock(c.GetBlock(nx, ny, nz)) {
 			return true
 		}
 	}
@@ -571,7 +575,7 @@ func (c *Cache) IsRainingAroundFire(x, y, z int) bool {
 // MaxNeighborIgniteOdds returns the highest igniteOdds among the 6 neighbors of
 // an air cell at (x, y, z) (or 0 if (x, y, z) is not air).
 func (c *Cache) MaxNeighborIgniteOdds(x, y, z int) int {
-	if c == nil || !c.inYBounds(y) {
+	if c == nil || !c.inYBounds(y) || !c.IsChunkLoaded(int32(x>>4), int32(z>>4)) {
 		return 0
 	}
 	if !isAirState(c.GetBlock(x, y, z)) {
@@ -584,7 +588,11 @@ func (c *Cache) MaxNeighborIgniteOdds(x, y, z int) int {
 		if ny < minY || ny >= maxY {
 			continue
 		}
-		if odds := BlockIgniteOdds(c.GetBlock(x+off[0], ny, z+off[2])); odds > best {
+		nx, nz := x+off[0], z+off[2]
+		if !c.IsChunkLoaded(int32(nx>>4), int32(nz>>4)) {
+			continue
+		}
+		if odds := BlockIgniteOdds(c.GetBlock(nx, ny, nz)); odds > best {
 			best = odds
 		}
 	}
@@ -716,7 +724,7 @@ func (c *Cache) stepFireWithRand(x, y, z int, rng *rand.Rand, res *BlockUpdateRe
 	}
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < minY || ny >= maxY {
+		if ny < minY || ny >= maxY || !c.IsChunkLoaded(int32(nx>>4), int32(nz>>4)) {
 			continue
 		}
 		bound := 300 + burnPenalty
@@ -734,7 +742,7 @@ func (c *Cache) stepFireWithRand(x, y, z int, rng *rand.Rand, res *BlockUpdateRe
 					continue
 				}
 				tx, ty, tz := x+dx, y+dy, z+dz
-				if ty < minY || ty >= maxY {
+				if ty < minY || ty >= maxY || !c.IsChunkLoaded(int32(tx>>4), int32(tz>>4)) {
 					continue
 				}
 				igniteOdds := c.MaxNeighborIgniteOdds(tx, ty, tz)
@@ -845,7 +853,7 @@ func (c *Cache) RandomTickLavaAt(x, y, z int, rng *rand.Rand) (ignited bool, res
 			px += rng.Intn(3) - 1
 			py++
 			pz += rng.Intn(3) - 1
-			if py >= c.maxY() {
+			if py >= c.maxY() || !c.IsChunkLoaded(int32(px>>4), int32(pz>>4)) {
 				return ignited, res
 			}
 			st := c.GetBlock(px, py, pz)
@@ -868,7 +876,7 @@ func (c *Cache) RandomTickLavaAt(x, y, z int, rng *rand.Rand) (ignited bool, res
 	for k := 0; k < 3; k++ {
 		tx := x + rng.Intn(3) - 1
 		tz := z + rng.Intn(3) - 1
-		if y+1 >= c.maxY() {
+		if y+1 >= c.maxY() || !c.IsChunkLoaded(int32(tx>>4), int32(tz>>4)) {
 			continue
 		}
 		if isAirState(c.GetBlock(tx, y+1, tz)) && IsFlammableBlock(c.GetBlock(tx, y, tz)) && !c.IsRainingAroundFire(tx, y+1, tz) {
