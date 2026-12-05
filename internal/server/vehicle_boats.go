@@ -36,18 +36,22 @@ func (s *Server) UseBoatItemInAir(session *PlayerSession, hand int32) (int32, bo
 	if !ok || !IsBoatEntity(vehType) {
 		return 0, false
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator {
+	session.mu.RLock()
+	gameMode := session.gameMode
+	eyeX, eyeY, eyeZ := session.position[0], session.position[1]+1.62, session.position[2]
+	yaw, pitch := session.yaw, session.pitch
+	session.mu.RUnlock()
+	if gameMode == GameModeSpectator {
 		return 0, false
 	}
-	dim := world.NormalizeDimension(snap.Dimension)
+	dim := world.NormalizeDimension(session.Dimension())
 	cache := s.DimensionChunks(dim)
 	if cache == nil {
 		return 0, false
 	}
+	initVehicleBlockTable()
 
-	lx, ly, lz := ElytraLookVector(snap.Yaw, snap.Pitch)
-	eyeX, eyeY, eyeZ := snap.X, snap.Y+1.62, snap.Z
+	lx, ly, lz := ElytraLookVector(yaw, pitch)
 	for step := 1; step <= 20; step++ {
 		dist := float64(step) * 0.25
 		rx := eyeX + lx*dist
@@ -58,17 +62,18 @@ func (s *Server) UseBoatItemInAir(session *PlayerSession, hand int32) (int32, bo
 		if st == world.StateAir {
 			continue
 		}
-		name := world.BlockName(st)
-		if name == "minecraft:water" || !isPassableBlock(st) {
+		info := vehicleBlockTable[st]
+		isWater := info&vblkSurfaceMask == vblkSurfaceWater
+		if isWater || info&vblkPassableBit == 0 {
 			if !s.consumeHandItemOne(session, hand) {
 				return 0, false
 			}
 			s.RecordItemUsed(session, vehType, 1)
 			spawnY := float64(by + 1)
-			if name == "minecraft:water" {
+			if isWater {
 				spawnY = float64(by+1) - 0.1
 			}
-			id, _ := s.SpawnVehicle(dim, vehType, float64(bx)+0.5, spawnY, float64(bz)+0.5, snap.Yaw)
+			id, _ := s.SpawnVehicle(dim, vehType, float64(bx)+0.5, spawnY, float64(bz)+0.5, yaw)
 			return id, id != 0
 		}
 	}
@@ -86,14 +91,10 @@ func (s *Server) checkBoatWithGoatAdvancement(vehicleID int32) {
 		mgr.mu.Unlock()
 		return
 	}
-	passengers := make([]int32, len(st.Passengers))
-	copy(passengers, st.Passengers)
-	var sessions []*PlayerSession
-	for sess, vid := range mgr.byPassengerPlayer {
-		if vid == vehicleID && sess != nil {
-			sessions = append(sessions, sess)
-		}
-	}
+	var passBuf [MaxBoatPassengers]int32
+	passengers := append(passBuf[:0], st.Passengers...)
+	var sessBuf [MaxBoatPassengers]*PlayerSession
+	sessions := mgr.collectVehiclePlayersLocked(vehicleID, sessBuf[:0])
 	mgr.mu.Unlock()
 	if len(sessions) == 0 {
 		return
@@ -101,7 +102,7 @@ func (s *Server) checkBoatWithGoatAdvancement(vehicleID int32) {
 	hasGoat := false
 	for _, pid := range passengers {
 		if pid > 0 {
-			if ent := s.entities.Get(pid); ent != nil && canonicalResourceName(ent.TypeName) == "minecraft:goat" {
+			if ent := s.entities.Get(pid); ent != nil && fastCanonicalVehicleName(ent.TypeName) == "minecraft:goat" {
 				hasGoat = true
 				break
 			}
@@ -160,6 +161,68 @@ func (s *Server) HandlePaddleBoatPacket(session *PlayerSession, r *protocol.Read
 
 // --- Boat Surface Medium & Physics Helpers (5) ---
 
+func isBoatWaterOrBubbleInfo(info uint16) bool {
+	surf := info & vblkSurfaceMask
+	return surf == vblkSurfaceWater || surf == vblkSurfaceBubbleUp || surf == vblkSurfaceBubbleDrag
+}
+
+func isBoatBubbleInfo(info uint16) bool {
+	surf := info & vblkSurfaceMask
+	return surf == vblkSurfaceBubbleUp || surf == vblkSurfaceBubbleDrag
+}
+
+func isBoatDestPassableInfo(info uint16) bool {
+	if info&vblkPassableBit != 0 {
+		return true
+	}
+	surf := info & vblkSurfaceMask
+	return surf == vblkSurfaceWater || surf == vblkSurfaceBubbleUp || surf == vblkSurfaceBubbleDrag || surf == vblkSurfaceLilyPad
+}
+
+// classifyBoatMediumWithCache classifies a boat's surface medium in a single
+// GetColumnBlocks call and returns the LUT-decoded curInfo and belowInfo for
+// reuse by buoyancy, bubble-column, and collision checks.
+func classifyBoatMediumWithCache(cache *world.Cache, x, y, z float64) (medium BoatMedium, curInfo, belowInfo uint16, bx, by, belowY, bz int) {
+	if cache == nil {
+		return BoatMediumInAir, 0, 0, 0, 0, 0, 0
+	}
+	bx = int(math.Floor(x))
+	by = int(math.Floor(y))
+	bz = int(math.Floor(z))
+	belowY = int(math.Floor(y - 0.05))
+
+	var colBuf [3]uint16
+	loY, hiY := cache.GetColumnBlocks(bx, bz, belowY, by+1, colBuf[:])
+	curState := vehicleColStateAt(colBuf[:], loY, hiY, by)
+	aboveState := vehicleColStateAt(colBuf[:], loY, hiY, by+1)
+	belowState := vehicleColStateAt(colBuf[:], loY, hiY, belowY)
+
+	curInfo = vehicleBlockTable[curState]
+	aboveInfo := vehicleBlockTable[aboveState]
+	belowInfo = vehicleBlockTable[belowState]
+
+	curWater := isBoatWaterOrBubbleInfo(curInfo)
+	if curWater && isBoatWaterOrBubbleInfo(aboveInfo) {
+		return BoatMediumUnderWater, curInfo, belowInfo, bx, by, belowY, bz
+	}
+	if curWater {
+		return BoatMediumInWater, curInfo, belowInfo, bx, by, belowY, bz
+	}
+	if isBoatWaterOrBubbleInfo(belowInfo) {
+		return BoatMediumInWater, curInfo, belowInfo, bx, by, belowY, bz
+	}
+	switch belowInfo & vblkSurfaceMask {
+	case vblkSurfaceBlueIce:
+		return BoatMediumOnBlueIce, curInfo, belowInfo, bx, by, belowY, bz
+	case vblkSurfaceIce:
+		return BoatMediumOnIce, curInfo, belowInfo, bx, by, belowY, bz
+	}
+	if belowInfo&vblkPassableBit == 0 {
+		return BoatMediumOnLand, curInfo, belowInfo, bx, by, belowY, bz
+	}
+	return BoatMediumInAir, curInfo, belowInfo, bx, by, belowY, bz
+}
+
 // ClassifyBoatMedium determines the surface medium (water, underwater, ice,
 // blue ice, land, or air) for a boat at (x, y, z) in dim.
 func (s *Server) ClassifyBoatMedium(dim string, x, y, z float64) BoatMedium {
@@ -170,37 +233,9 @@ func (s *Server) ClassifyBoatMedium(dim string, x, y, z float64) BoatMedium {
 	if cache == nil {
 		return BoatMediumInAir
 	}
-	bx := int(math.Floor(x))
-	by := int(math.Floor(y))
-	bz := int(math.Floor(z))
-
-	curState := cache.GetBlock(bx, by, bz)
-	curName := world.BlockName(curState)
-	aboveState := cache.GetBlock(bx, by+1, bz)
-	aboveName := world.BlockName(aboveState)
-
-	if (curName == "minecraft:water" || curName == "minecraft:bubble_column") &&
-		(aboveName == "minecraft:water" || aboveName == "minecraft:bubble_column") {
-		return BoatMediumUnderWater
-	}
-	if curName == "minecraft:water" || curName == "minecraft:bubble_column" {
-		return BoatMediumInWater
-	}
-	belowState := cache.GetBlock(bx, int(math.Floor(y-0.05)), bz)
-	belowName := world.BlockName(belowState)
-	if belowName == "minecraft:water" || belowName == "minecraft:bubble_column" {
-		return BoatMediumInWater
-	}
-	switch belowName {
-	case "minecraft:blue_ice":
-		return BoatMediumOnBlueIce
-	case "minecraft:ice", "minecraft:packed_ice", "minecraft:frosted_ice":
-		return BoatMediumOnIce
-	}
-	if !isPassableBlock(belowState) {
-		return BoatMediumOnLand
-	}
-	return BoatMediumInAir
+	initVehicleBlockTable()
+	medium, _, _, _, _, _, _ := classifyBoatMediumWithCache(cache, x, y, z)
+	return medium
 }
 
 // BoatFrictionForMedium returns the horizontal velocity retention factor per
@@ -226,19 +261,38 @@ func (s *Server) breakLilyPadsInBoatPath(dim string, x, y, z float64) {
 	if cache == nil {
 		return
 	}
+	initVehicleBlockTable()
+	s.breakLilyPadsInBoatPathWithCache(nil, cache, dim, x, y, z)
+}
+
+func (s *Server) breakLilyPadsInBoatPathWithCache(sc *vehicleTickScratch, cache *world.Cache, dim string, x, y, z float64) {
+	if cache == nil {
+		return
+	}
 	by := int(math.Floor(y))
-	for dy := 0; dy <= 1; dy++ {
-		for dx := -1; dx <= 1; dx++ {
-			for dz := -1; dz <= 1; dz++ {
-				bx := int(math.Floor(x + float64(dx)*0.6))
-				bz := int(math.Floor(z + float64(dz)*0.6))
-				st := cache.GetBlock(bx, by+dy, bz)
-				if world.BlockName(st) == "minecraft:lily_pad" {
-					if broken, upd := cache.BreakBlockWithUpdates(bx, by+dy, bz); broken {
+	// Deduplicate {floor(x-0.6), floor(x), floor(x+0.6)} -> contiguous [bxMin..bxMax] (2 or 3 values).
+	bxMin := int(math.Floor(x - 0.6))
+	bxMax := int(math.Floor(x + 0.6))
+	bzMin := int(math.Floor(z - 0.6))
+	bzMax := int(math.Floor(z + 0.6))
+
+	var colBuf [2]uint16
+	for bx := bxMin; bx <= bxMax; bx++ {
+		for bz := bzMin; bz <= bzMax; bz++ {
+			loY, hiY := cache.GetColumnBlocks(bx, bz, by, by+1, colBuf[:])
+			if loY > hiY {
+				continue
+			}
+			for py := loY; py <= hiY; py++ {
+				if vehicleBlockTable[colBuf[py-loY]]&vblkSurfaceMask == vblkSurfaceLilyPad {
+					if broken, upd := cache.BreakBlockWithUpdates(bx, py, bz); broken {
 						s.broadcastDimensionBlockChanges(dim, cache, upd.Changes, upd.LightChanged)
 						if s.DoTileDrops() {
-							s.SpawnItemEntityInDimension(dim, float64(bx)+0.5, float64(by+dy)+0.25, float64(bz)+0.5,
+							s.SpawnItemEntityInDimension(dim, float64(bx)+0.5, float64(py)+0.25, float64(bz)+0.5,
 								world.NewNamedItemStack("minecraft:lily_pad", 1))
+							if sc != nil {
+								sc.itemsDirty = true
+							}
 						}
 					}
 				}
@@ -247,42 +301,25 @@ func (s *Server) breakLilyPadsInBoatPath(dim string, x, y, z float64) {
 	}
 }
 
-func (s *Server) tickSingleBoat(entityID int32, ent *world.Entity) {
-	dim := ent.EffectiveDimension()
-	cache := s.DimensionChunks(dim)
+func (s *Server) tickSingleBoatWithCtx(mgr *serverVehicleManager, sc *vehicleTickScratch, entityID int32, ent *world.Entity, dim string, snap *vehicleTickSnap) {
+	cache := s.vehicleDimensionCache(sc, dim)
 	vx := float64(ent.VelocityX) / 8000.0
 	vy := float64(ent.VelocityY) / 8000.0
 	vz := float64(ent.VelocityZ) / 8000.0
 	yaw := ent.Yaw
 
-	mgr := s.vehicleManager()
-	mgr.mu.Lock()
-	st := mgr.vehicles[entityID]
-	if st == nil {
-		mgr.mu.Unlock()
-		return
-	}
-	typeName := st.TypeName
-	passengerCount := len(st.Passengers)
-	var driverInput PlayerInput
-	var hasDriver bool
-	if passengerCount > 0 {
-		driverID := st.Passengers[0]
-		for sess, vid := range mgr.byPassengerPlayer {
-			if vid == entityID && (sess.EntityID == driverID || (sess.EntityID == 0 && driverID == -1)) {
-				driverInput = mgr.playerInputs[sess]
-				hasDriver = true
-				break
-			}
-		}
-	}
-	deltaRot := st.DeltaRot
-	submerged := st.Submerged
-	bubbleTime := st.BubbleTime
-	leftPaddle, rightPaddle := st.LeftPaddle, st.RightPaddle
-	mgr.mu.Unlock()
+	origPassengerCount := snap.passCount
+	passCount := snap.passCount
+	passSessionCount := snap.passSessionCount
+	origDeltaRot := snap.deltaRot
+	origSubmerged := snap.submerged
+	origBubbleTime := snap.bubbleTime
+	deltaRot := origDeltaRot
+	submerged := origSubmerged
+	bubbleTime := origBubbleTime
+	leftPaddle, rightPaddle := snap.leftPaddle, snap.rightPaddle
 
-	medium := s.ClassifyBoatMedium(dim, ent.X, ent.Y, ent.Z)
+	medium, curInfo, origBelowInfo, bx, by, origBelowY, bz := classifyBoatMediumWithCache(cache, ent.X, ent.Y, ent.Z)
 	friction := BoatFrictionForMedium(medium)
 
 	// Apply medium-specific vertical buoyancy / gravity.
@@ -291,16 +328,15 @@ func (s *Server) tickSingleBoat(entityID int32, ent *world.Entity) {
 		submerged++
 		if submerged >= BoatMaxSubmergedTicks {
 			s.DismountAllVehiclePassengers(entityID)
+			passCount = 0
+			passSessionCount = 0
 		}
 		vy = (vy + 0.06) * 0.6
 	case BoatMediumInWater:
 		submerged = 0
 		waterY := math.Floor(ent.Y) + 0.9
-		if cache != nil {
-			curName := world.BlockName(cache.GetBlock(int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))))
-			if curName != "minecraft:water" && curName != "minecraft:bubble_column" {
-				waterY = math.Floor(ent.Y-0.05) + 0.9
-			}
+		if cache != nil && !isBoatWaterOrBubbleInfo(curInfo) {
+			waterY = math.Floor(ent.Y-0.05) + 0.9
 		}
 		vy = (waterY - ent.Y) * 0.2
 	case BoatMediumOnIce, BoatMediumOnBlueIce, BoatMediumOnLand:
@@ -314,19 +350,19 @@ func (s *Server) tickSingleBoat(entityID int32, ent *world.Entity) {
 	// Bubble column rocking / upward bounce / whirlpool sinking.
 	var bubbleMetaChanged bool
 	if cache != nil {
-		bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
-		colState := cache.GetBlock(bx, by, bz)
-		if world.BlockName(colState) != "minecraft:bubble_column" {
-			colState = cache.GetBlock(bx, int(math.Floor(ent.Y-0.05)), bz)
+		colInfo := curInfo
+		if !isBoatBubbleInfo(colInfo) {
+			colInfo = origBelowInfo
 		}
-		if world.BlockName(colState) == "minecraft:bubble_column" {
+		if isBoatBubbleInfo(colInfo) {
 			bubbleTime++
 			bubbleMetaChanged = true
-			_, props, _ := world.BlockStateProperties(colState)
-			if props["drag"] == "true" {
+			if colInfo&vblkSurfaceMask == vblkSurfaceBubbleDrag {
 				vy -= 0.03
 				if bubbleTime >= 60 {
 					s.DismountAllVehiclePassengers(entityID)
+					passCount = 0
+					passSessionCount = 0
 					vy -= 0.06
 				}
 			} else {
@@ -341,7 +377,8 @@ func (s *Server) tickSingleBoat(entityID int32, ent *world.Entity) {
 	}
 
 	// Apply driver steering input when mounted.
-	if hasDriver {
+	if snap.hasDriver {
+		driverInput := snap.driverInput
 		deltaRot *= BoatYawDecay
 		if driverInput.Left {
 			deltaRot -= 1.0
@@ -378,39 +415,54 @@ func (s *Server) tickSingleBoat(entityID int32, ent *world.Entity) {
 		vz = 0
 	}
 
-	mgr.mu.Lock()
-	if st := mgr.vehicles[entityID]; st != nil {
-		st.DeltaRot = deltaRot
-		st.Submerged = submerged
-		st.BubbleTime = bubbleTime
+	if deltaRot != origDeltaRot || submerged != origSubmerged || bubbleTime != origBubbleTime {
+		mgr.mu.Lock()
+		if st := mgr.vehicles[entityID]; st != nil {
+			st.DeltaRot = deltaRot
+			st.Submerged = submerged
+			st.BubbleTime = bubbleTime
+		}
+		mgr.mu.Unlock()
 	}
-	mgr.mu.Unlock()
 
 	if bubbleMetaChanged {
 		cp := ent.ChunkPos()
-		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlaySetEntityData,
-			EncodeBoatPaddleDataPacket(entityID, leftPaddle, rightPaddle, bubbleTime))
+		broadcastBoatPaddleData(sc, dim, cp.X, cp.Z, entityID, leftPaddle, rightPaddle, bubbleTime)
 	}
 
 	nextX := ent.X + vx
 	nextY := ent.Y + vy
 	nextZ := ent.Z + vz
 
-	// Check horizontal solid block collision.
+	// Check horizontal solid block collision and vertical ground support.
 	if cache != nil {
 		nbx, nby, nbz := int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))
-		destState := cache.GetBlock(nbx, nby, nbz)
-		destName := world.BlockName(destState)
-		if destName != "minecraft:water" && destName != "minecraft:bubble_column" &&
-			destName != "minecraft:lily_pad" && !isPassableBlock(destState) {
+		var destInfo uint16
+		if nbx == bx && nby == by && nbz == bz {
+			destInfo = curInfo
+		} else if nbx == bx && nby == origBelowY && nbz == bz {
+			destInfo = origBelowInfo
+		} else {
+			destInfo = vehicleBlockTable[cache.GetBlock(nbx, nby, nbz)]
+		}
+		if !isBoatDestPassableInfo(destInfo) {
 			nextX, nextZ = ent.X, ent.Z
 			vx, vz = 0, 0
+			nbx, nbz = bx, bz
 		}
 		belowY := int(math.Floor(nextY - 0.05))
 		if belowY >= world.MinY {
-			belowState := cache.GetBlock(int(math.Floor(nextX)), belowY, int(math.Floor(nextZ)))
-			belowName := world.BlockName(belowState)
-			if belowName != "minecraft:water" && belowName != "minecraft:bubble_column" && !isPassableBlock(belowState) && nextY < float64(belowY+1) {
+			var bInfo uint16
+			if nbx == bx && nbz == bz && belowY == origBelowY {
+				bInfo = origBelowInfo
+			} else if nbx == bx && nbz == bz && belowY == by {
+				bInfo = curInfo
+			} else if belowY == nby {
+				bInfo = destInfo
+			} else {
+				bInfo = vehicleBlockTable[cache.GetBlock(nbx, belowY, nbz)]
+			}
+			if !isBoatWaterOrBubbleInfo(bInfo) && bInfo&vblkPassableBit == 0 && nextY < float64(belowY+1) {
 				nextY = float64(belowY + 1)
 				vy = 0
 			}
@@ -418,30 +470,42 @@ func (s *Server) tickSingleBoat(entityID int32, ent *world.Entity) {
 	}
 
 	if vx != 0 || vz != 0 {
-		s.breakLilyPadsInBoatPath(dim, nextX, nextY, nextZ)
+		s.breakLilyPadsInBoatPathWithCache(sc, cache, dim, nextX, nextY, nextZ)
 	}
 
 	posChanged := nextX != ent.X || nextY != ent.Y || nextZ != ent.Z || yaw != ent.Yaw
 	if posChanged {
+		nvx, nvy, nvz := clampVelocityShort(vx), clampVelocityShort(vy), clampVelocityShort(vz)
 		s.entities.Update(entityID, func(e *world.Entity) {
 			e.X = nextX
 			e.Y = nextY
 			e.Z = nextZ
 			e.Yaw = yaw
 			e.HeadYaw = yaw
-			e.VelocityX = clampVelocityShort(vx)
-			e.VelocityY = clampVelocityShort(vy)
-			e.VelocityZ = clampVelocityShort(vz)
+			e.VelocityX = nvx
+			e.VelocityY = nvy
+			e.VelocityZ = nvz
 		})
-		s.syncVehiclePassengerPositions(entityID, nextX, nextY, nextZ)
-		if updated := s.entities.Get(entityID); updated != nil {
+		if passCount > 0 || passSessionCount > 0 {
+			s.syncVehiclePassengerPositionsFast(sc, snap, passCount, passSessionCount, nextX, nextY, nextZ)
+		}
+		if len(sc.players) > 0 {
+			updated := *ent
+			updated.X = nextX
+			updated.Y = nextY
+			updated.Z = nextZ
+			updated.Yaw = yaw
+			updated.HeadYaw = yaw
+			updated.VelocityX = nvx
+			updated.VelocityY = nvy
+			updated.VelocityZ = nvz
 			cp := updated.ChunkPos()
-			s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, updated))
+			broadcastVehicleTeleport(sc, dim, cp.X, cp.Z, &updated)
 		}
 	}
 
 	// Boats with open passenger seats pick up nearby non-aquatic mobs on collision.
-	if passengerCount < MaxVehiclePassengers(typeName) && (vx*vx+vz*vz > 0.0025) {
-		s.tryPickupMobIntoVehicle(entityID, dim, nextX, nextY, nextZ)
+	if origPassengerCount < snap.kind.maxPassengers() && (vx*vx+vz*vz > 0.0025) {
+		s.tryPickupMobIntoVehicleWithScratch(sc, entityID, dim, nextX, nextY, nextZ)
 	}
 }

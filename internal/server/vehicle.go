@@ -3,10 +3,12 @@
 package server
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/protocol"
 	"regionio/internal/registry"
@@ -199,6 +201,254 @@ type VehicleState struct {
 	// Hopper minecart fields.
 	HopperEnabled    bool
 	TransferCooldown int
+
+	kind vehicleKind
+}
+
+type vehicleKind uint8
+
+const (
+	vehicleKindUnknown vehicleKind = iota
+	vehicleKindMinecart
+	vehicleKindChestMinecart
+	vehicleKindFurnaceMinecart
+	vehicleKindTNTMinecart
+	vehicleKindHopperMinecart
+	vehicleKindOtherMinecart
+	vehicleKindBoat
+	vehicleKindChestBoat
+)
+
+func (k vehicleKind) isMinecart() bool {
+	return k >= vehicleKindMinecart && k <= vehicleKindOtherMinecart
+}
+
+func (k vehicleKind) isBoat() bool {
+	return k == vehicleKindBoat || k == vehicleKindChestBoat
+}
+
+func (k vehicleKind) maxPassengers() int {
+	switch k {
+	case vehicleKindMinecart:
+		return MaxMinecartPassengers
+	case vehicleKindChestBoat:
+		return MaxChestBoatPassengers
+	case vehicleKindBoat:
+		return MaxBoatPassengers
+	default:
+		return 0
+	}
+}
+
+func fastCanonicalVehicleName(s string) string {
+	if len(s) > 10 && s[0] == 'm' && s[9] == ':' && s[:10] == "minecraft:" {
+		clean := true
+		for i := 10; i < len(s); i++ {
+			c := s[i]
+			if (c >= 'A' && c <= 'Z') || c <= ' ' {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return s
+		}
+	}
+	return canonicalResourceName(s)
+}
+
+func classifyVehicleKind(typeName string) vehicleKind {
+	norm := fastCanonicalVehicleName(typeName)
+	switch norm {
+	case EntityTypeMinecart:
+		return vehicleKindMinecart
+	case EntityTypeChestMinecart:
+		return vehicleKindChestMinecart
+	case EntityTypeFurnaceMinecart:
+		return vehicleKindFurnaceMinecart
+	case EntityTypeTNTMinecart:
+		return vehicleKindTNTMinecart
+	case EntityTypeHopperMinecart:
+		return vehicleKindHopperMinecart
+	case EntityTypeSpawnerMinecart, EntityTypeCommandBlockMinecart:
+		return vehicleKindOtherMinecart
+	}
+	if strings.HasSuffix(norm, "_chest_boat") || strings.HasSuffix(norm, "_chest_raft") {
+		return vehicleKindChestBoat
+	}
+	if strings.HasSuffix(norm, "_boat") || strings.HasSuffix(norm, "_raft") {
+		return vehicleKindBoat
+	}
+	return vehicleKindUnknown
+}
+
+// --- Precomputed [65536] Block-State LUT for Vehicle Physics ---
+
+const (
+	// Bits 0..3: rail shape (0..9)
+	vblkRailShapeMask uint16 = 0x000F
+
+	vblkRailShapeNS       uint16 = 0
+	vblkRailShapeEW       uint16 = 1
+	vblkRailShapeAscEast  uint16 = 2
+	vblkRailShapeAscWest  uint16 = 3
+	vblkRailShapeAscNorth uint16 = 4
+	vblkRailShapeAscSouth uint16 = 5
+	vblkRailShapeSE       uint16 = 6
+	vblkRailShapeSW       uint16 = 7
+	vblkRailShapeNW       uint16 = 8
+	vblkRailShapeNE       uint16 = 9
+
+	// Bits 4..6: rail kind (0 = none, 1 = rail, 2 = powered_rail, 3 = detector_rail, 4 = activator_rail)
+	vblkRailKindShift uint16 = 4
+	vblkRailKindMask  uint16 = 0x0070
+
+	vblkRailKindNone      uint16 = 0 << vblkRailKindShift
+	vblkRailKindNormal    uint16 = 1 << vblkRailKindShift
+	vblkRailKindPowered   uint16 = 2 << vblkRailKindShift
+	vblkRailKindDetector  uint16 = 3 << vblkRailKindShift
+	vblkRailKindActivator uint16 = 4 << vblkRailKindShift
+
+	// Bit 7: block state property powered == "true"
+	vblkPoweredBit uint16 = 1 << 7
+
+	// Bits 8..10: boat/vehicle surface or hazard class
+	vblkSurfaceShift uint16 = 8
+	vblkSurfaceMask  uint16 = 0x0700
+
+	vblkSurfaceNone       uint16 = 0 << vblkSurfaceShift
+	vblkSurfaceWater      uint16 = 1 << vblkSurfaceShift
+	vblkSurfaceBubbleUp   uint16 = 2 << vblkSurfaceShift
+	vblkSurfaceBubbleDrag uint16 = 3 << vblkSurfaceShift
+	vblkSurfaceBlueIce    uint16 = 4 << vblkSurfaceShift
+	vblkSurfaceIce        uint16 = 5 << vblkSurfaceShift
+	vblkSurfaceLilyPad    uint16 = 6 << vblkSurfaceShift
+	vblkSurfaceTNTIgnite  uint16 = 7 << vblkSurfaceShift
+
+	// Bit 11: isPassableBlock(state)
+	vblkPassableBit uint16 = 1 << 11
+
+	// Bit 12: waterlogged == "true"
+	vblkWaterloggedBit uint16 = 1 << 12
+)
+
+var (
+	vehicleBlockTableOnce sync.Once
+	vehicleBlockTable     [65536]uint16
+	// detectorRailToggleTable[shape][waterlogged][powered] -> detector_rail block state ID
+	detectorRailToggleTable [10][2][2]uint16
+	railShapeNames          = [10]string{
+		vblkRailShapeNS:       "north_south",
+		vblkRailShapeEW:       "east_west",
+		vblkRailShapeAscEast:  "ascending_east",
+		vblkRailShapeAscWest:  "ascending_west",
+		vblkRailShapeAscNorth: "ascending_north",
+		vblkRailShapeAscSouth: "ascending_south",
+		vblkRailShapeSE:       "south_east",
+		vblkRailShapeSW:       "south_west",
+		vblkRailShapeNW:       "north_west",
+		vblkRailShapeNE:       "north_east",
+	}
+)
+
+func initVehicleBlockTable() {
+	vehicleBlockTableOnce.Do(func() {
+		for id := 0; id < 65536; id++ {
+			st := uint16(id)
+			var info uint16
+			if isPassableBlock(st) {
+				info |= vblkPassableBit
+			}
+			name, props, ok := world.BlockStateProperties(st)
+			if !ok || name == "" {
+				vehicleBlockTable[id] = info
+				continue
+			}
+			if props["powered"] == "true" {
+				info |= vblkPoweredBit
+			}
+			if props["waterlogged"] == "true" {
+				info |= vblkWaterloggedBit
+			}
+			var railKind uint16
+			switch name {
+			case "minecraft:rail":
+				railKind = vblkRailKindNormal
+			case "minecraft:powered_rail":
+				railKind = vblkRailKindPowered
+			case "minecraft:detector_rail":
+				railKind = vblkRailKindDetector
+			case "minecraft:activator_rail":
+				railKind = vblkRailKindActivator
+			case "minecraft:water":
+				info |= vblkSurfaceWater
+			case "minecraft:bubble_column":
+				if props["drag"] == "true" {
+					info |= vblkSurfaceBubbleDrag
+				} else {
+					info |= vblkSurfaceBubbleUp
+				}
+			case "minecraft:blue_ice":
+				info |= vblkSurfaceBlueIce
+			case "minecraft:ice", "minecraft:packed_ice", "minecraft:frosted_ice":
+				info |= vblkSurfaceIce
+			case "minecraft:lily_pad":
+				info |= vblkSurfaceLilyPad
+			case "minecraft:fire", "minecraft:soul_fire", "minecraft:lava":
+				info |= vblkSurfaceTNTIgnite
+			}
+			if railKind != 0 {
+				var shape uint16
+				switch props["shape"] {
+				case "east_west":
+					shape = vblkRailShapeEW
+				case "ascending_east":
+					shape = vblkRailShapeAscEast
+				case "ascending_west":
+					shape = vblkRailShapeAscWest
+				case "ascending_north":
+					shape = vblkRailShapeAscNorth
+				case "ascending_south":
+					shape = vblkRailShapeAscSouth
+				case "south_east":
+					shape = vblkRailShapeSE
+				case "south_west":
+					shape = vblkRailShapeSW
+				case "north_west":
+					shape = vblkRailShapeNW
+				case "north_east":
+					shape = vblkRailShapeNE
+				default:
+					shape = vblkRailShapeNS
+				}
+				info |= railKind | shape
+				if railKind == vblkRailKindDetector && shape < 10 {
+					wl := 0
+					if info&vblkWaterloggedBit != 0 {
+						wl = 1
+					}
+					pw := 0
+					if info&vblkPoweredBit != 0 {
+						pw = 1
+					}
+					detectorRailToggleTable[shape][wl][pw] = st
+				}
+			}
+			vehicleBlockTable[id] = info
+		}
+	})
+}
+
+func isVehicleRailState(state uint16) bool {
+	initVehicleBlockTable()
+	return vehicleBlockTable[state]&vblkRailKindMask != 0
+}
+
+func vehicleColStateAt(col []uint16, loY, hiY, y int) uint16 {
+	if y >= loY && y <= hiY {
+		return col[y-loY]
+	}
+	return 0
 }
 
 // Clone returns a deep copy of VehicleState.
@@ -225,36 +475,396 @@ type serverVehicleManager struct {
 	vehicles            map[int32]*VehicleState
 	byPassengerPlayer   map[*PlayerSession]int32 // session -> vehicleEntityID
 	byPassengerEntity   map[int32]int32          // passengerEntityID -> vehicleEntityID
+	byVehiclePlayers    map[int32][]*PlayerSession
 	playerInputs        map[*PlayerSession]PlayerInput
 	activeDetectorRails map[dimBlockKey]int
 	hopperHook          HopperMinecartTransferHook
 	detectorRailHook    DetectorRailStateHook
+	vehicleCount        atomic.Int32
+	detectorRailCount   atomic.Int32
 }
 
 var serverVehicleManagers sync.Map // map[*Server]*serverVehicleManager
 
+func newServerVehicleManager() *serverVehicleManager {
+	return &serverVehicleManager{
+		vehicles:            make(map[int32]*VehicleState),
+		byPassengerPlayer:   make(map[*PlayerSession]int32),
+		byPassengerEntity:   make(map[int32]int32),
+		byVehiclePlayers:    make(map[int32][]*PlayerSession),
+		playerInputs:        make(map[*PlayerSession]PlayerInput),
+		activeDetectorRails: make(map[dimBlockKey]int),
+	}
+}
+
 func (s *Server) vehicleManager() *serverVehicleManager {
 	if s == nil {
-		return &serverVehicleManager{
-			vehicles:            make(map[int32]*VehicleState),
-			byPassengerPlayer:   make(map[*PlayerSession]int32),
-			byPassengerEntity:   make(map[int32]int32),
-			playerInputs:        make(map[*PlayerSession]PlayerInput),
-			activeDetectorRails: make(map[dimBlockKey]int),
-		}
+		return newServerVehicleManager()
 	}
 	if v, ok := serverVehicleManagers.Load(s); ok {
 		return v.(*serverVehicleManager)
 	}
-	initMgr := &serverVehicleManager{
-		vehicles:            make(map[int32]*VehicleState),
-		byPassengerPlayer:   make(map[*PlayerSession]int32),
-		byPassengerEntity:   make(map[int32]int32),
-		playerInputs:        make(map[*PlayerSession]PlayerInput),
-		activeDetectorRails: make(map[dimBlockKey]int),
-	}
+	initMgr := newServerVehicleManager()
 	actual, _ := serverVehicleManagers.LoadOrStore(s, initMgr)
 	return actual.(*serverVehicleManager)
+}
+
+func (s *Server) peekVehicleManager() *serverVehicleManager {
+	if s == nil {
+		return nil
+	}
+	if v, ok := serverVehicleManagers.Load(s); ok {
+		return v.(*serverVehicleManager)
+	}
+	return nil
+}
+
+// addVehiclePlayerLocked records session in byVehiclePlayers[vehicleID]. Caller must hold mgr.mu.
+func (mgr *serverVehicleManager) addVehiclePlayerLocked(vehicleID int32, session *PlayerSession) {
+	if mgr.byVehiclePlayers == nil {
+		mgr.byVehiclePlayers = make(map[int32][]*PlayerSession)
+	}
+	list := mgr.byVehiclePlayers[vehicleID]
+	for _, existing := range list {
+		if existing == session {
+			return
+		}
+	}
+	mgr.byVehiclePlayers[vehicleID] = append(list, session)
+}
+
+// removeVehiclePlayerLocked removes session from byVehiclePlayers[vehicleID]. Caller must hold mgr.mu.
+func (mgr *serverVehicleManager) removeVehiclePlayerLocked(vehicleID int32, session *PlayerSession) {
+	list := mgr.byVehiclePlayers[vehicleID]
+	for i, existing := range list {
+		if existing == session {
+			list[i] = list[len(list)-1]
+			list[len(list)-1] = nil
+			list = list[:len(list)-1]
+			if len(list) == 0 {
+				delete(mgr.byVehiclePlayers, vehicleID)
+			} else {
+				mgr.byVehiclePlayers[vehicleID] = list
+			}
+			return
+		}
+	}
+}
+
+// collectVehiclePlayersLocked copies active mounted player sessions for vehicleID
+// into dst, lazily pruning any session removed via cleanupServerPlayerSubMaps.
+// Caller must hold mgr.mu.
+func (mgr *serverVehicleManager) collectVehiclePlayersLocked(vehicleID int32, dst []*PlayerSession) []*PlayerSession {
+	list := mgr.byVehiclePlayers[vehicleID]
+	if len(list) == 0 {
+		return dst
+	}
+	writeIdx := 0
+	for i := 0; i < len(list); i++ {
+		sess := list[i]
+		if sess != nil && mgr.byPassengerPlayer[sess] == vehicleID {
+			list[writeIdx] = sess
+			writeIdx++
+			dst = append(dst, sess)
+		}
+	}
+	if writeIdx != len(list) {
+		for i := writeIdx; i < len(list); i++ {
+			list[i] = nil
+		}
+		if writeIdx == 0 {
+			delete(mgr.byVehiclePlayers, vehicleID)
+		} else {
+			mgr.byVehiclePlayers[vehicleID] = list[:writeIdx]
+		}
+	}
+	return dst
+}
+
+// --- Pooled Per-Tick Scratch Buffers & Lightweight Player Broadcasts ---
+
+type vehiclePlayerSnap struct {
+	session  *PlayerSession
+	dim      string
+	pcx, pcz int32
+	viewDist int32
+}
+
+type vehicleTickScratch struct {
+	ids            []int32
+	entIdx         map[int32]int
+	entities       []world.Entity
+	mobIdxs        []int
+	itemIdxs       []int
+	hasAllEntities bool
+	itemsDirty     bool
+	detectorKeys   []dimBlockKey
+	pickupIDs      []int32
+	sessions       []*PlayerSession
+	players        []vehiclePlayerSnap
+	pktBuf         []byte
+	overworldCache *world.Cache
+	lastDim        string
+	lastCache      *world.Cache
+}
+
+func newVehicleTickScratch() any {
+	return &vehicleTickScratch{
+		ids:          make([]int32, 0, 32),
+		entIdx:       make(map[int32]int, 32),
+		entities:     make([]world.Entity, 0, 64),
+		mobIdxs:      make([]int, 0, 32),
+		itemIdxs:     make([]int, 0, 16),
+		detectorKeys: make([]dimBlockKey, 0, 8),
+		pickupIDs:    make([]int32, 0, 8),
+		sessions:     make([]*PlayerSession, 0, 16),
+		players:      make([]vehiclePlayerSnap, 0, 16),
+		pktBuf:       make([]byte, 0, 80),
+	}
+}
+
+var vehicleTickScratchPool = sync.Pool{
+	New: newVehicleTickScratch,
+}
+
+func acquireVehicleTickScratch() *vehicleTickScratch {
+	sc := vehicleTickScratchPool.Get().(*vehicleTickScratch)
+	sc.ids = sc.ids[:0]
+	clear(sc.entIdx)
+	sc.entities = sc.entities[:0]
+	sc.mobIdxs = sc.mobIdxs[:0]
+	sc.itemIdxs = sc.itemIdxs[:0]
+	sc.hasAllEntities = false
+	sc.itemsDirty = false
+	sc.detectorKeys = sc.detectorKeys[:0]
+	sc.pickupIDs = sc.pickupIDs[:0]
+	sc.sessions = sc.sessions[:0]
+	sc.players = sc.players[:0]
+	sc.pktBuf = sc.pktBuf[:0]
+	sc.overworldCache = nil
+	sc.lastDim = ""
+	sc.lastCache = nil
+	return sc
+}
+
+func releaseVehicleTickScratch(sc *vehicleTickScratch) {
+	if cap(sc.ids) > 1024 {
+		sc.ids = make([]int32, 0, 32)
+	} else {
+		sc.ids = sc.ids[:0]
+	}
+	if len(sc.entIdx) > 1024 {
+		sc.entIdx = make(map[int32]int, 32)
+	} else {
+		clear(sc.entIdx)
+	}
+	clear(sc.entities)
+	if cap(sc.entities) > 1024 {
+		sc.entities = make([]world.Entity, 0, 64)
+	} else {
+		sc.entities = sc.entities[:0]
+	}
+	if cap(sc.mobIdxs) > 512 {
+		sc.mobIdxs = make([]int, 0, 32)
+	} else {
+		sc.mobIdxs = sc.mobIdxs[:0]
+	}
+	if cap(sc.itemIdxs) > 512 {
+		sc.itemIdxs = make([]int, 0, 16)
+	} else {
+		sc.itemIdxs = sc.itemIdxs[:0]
+	}
+	sc.hasAllEntities = false
+	sc.itemsDirty = false
+	if cap(sc.detectorKeys) > 256 {
+		sc.detectorKeys = make([]dimBlockKey, 0, 8)
+	} else {
+		sc.detectorKeys = sc.detectorKeys[:0]
+	}
+	if cap(sc.pickupIDs) > 256 {
+		sc.pickupIDs = make([]int32, 0, 8)
+	} else {
+		sc.pickupIDs = sc.pickupIDs[:0]
+	}
+	clear(sc.sessions)
+	if cap(sc.sessions) > 256 {
+		sc.sessions = make([]*PlayerSession, 0, 16)
+	} else {
+		sc.sessions = sc.sessions[:0]
+	}
+	clear(sc.players)
+	if cap(sc.players) > 256 {
+		sc.players = make([]vehiclePlayerSnap, 0, 16)
+	} else {
+		sc.players = sc.players[:0]
+	}
+	if cap(sc.pktBuf) > 1024 {
+		sc.pktBuf = make([]byte, 0, 80)
+	} else {
+		sc.pktBuf = sc.pktBuf[:0]
+	}
+	sc.overworldCache = nil
+	sc.lastDim = ""
+	sc.lastCache = nil
+	vehicleTickScratchPool.Put(sc)
+}
+
+func (s *Server) snapshotVehiclePlayers(sc *vehicleTickScratch) {
+	sc.players = sc.players[:0]
+	s.playersMu.RLock()
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return
+	}
+	sessions := sc.sessions[:0]
+	for _, p := range s.players {
+		if p != nil && p.IsJoined() && p.send != nil {
+			sessions = append(sessions, p)
+		}
+	}
+	s.playersMu.RUnlock()
+	sc.sessions = sessions
+
+	for _, p := range sessions {
+		p.mu.RLock()
+		px := p.position[0]
+		pz := p.position[2]
+		vd := int32(p.viewDist)
+		p.mu.RUnlock()
+		sc.players = append(sc.players, vehiclePlayerSnap{
+			session:  p,
+			dim:      p.Dimension(),
+			pcx:      int32(int64(math.Floor(px)) >> 4),
+			pcz:      int32(int64(math.Floor(pz)) >> 4),
+			viewDist: vd,
+		})
+	}
+}
+
+func (sc *vehicleTickScratch) updatePlayerChunkPos(sess *PlayerSession, vx, vz float64) {
+	if len(sc.players) == 0 {
+		return
+	}
+	ncx := int32(int64(math.Floor(vx)) >> 4)
+	ncz := int32(int64(math.Floor(vz)) >> 4)
+	for i := range sc.players {
+		if sc.players[i].session == sess {
+			sc.players[i].pcx = ncx
+			sc.players[i].pcz = ncz
+			return
+		}
+	}
+}
+
+func (s *Server) vehicleDimensionCache(sc *vehicleTickScratch, dim string) *world.Cache {
+	if dim == "" || dim == world.DimensionOverworld {
+		if sc.overworldCache != nil {
+			return sc.overworldCache
+		}
+		c := s.DimensionChunks(world.DimensionOverworld)
+		sc.overworldCache = c
+		return c
+	}
+	if sc.lastCache != nil && sc.lastDim == dim {
+		return sc.lastCache
+	}
+	c := s.DimensionChunks(dim)
+	sc.lastDim = dim
+	sc.lastCache = c
+	return c
+}
+
+func broadcastVehicleTeleport(sc *vehicleTickScratch, dim string, cx, cz int32, e *world.Entity) {
+	if len(sc.players) == 0 {
+		return
+	}
+	var body []byte
+	for i := range sc.players {
+		p := &sc.players[i]
+		if p.dim != dim || chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = encodeTeleportEntityPacket(sc.pktBuf[:0], e)
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlayTeleportEntity, body)
+	}
+}
+
+func broadcastVehicleEntityData(sc *vehicleTickScratch, dim string, cx, cz, entityID, hurtTime, hurtDir int32, damage float32) {
+	if len(sc.players) == 0 {
+		return
+	}
+	var body []byte
+	for i := range sc.players {
+		p := &sc.players[i]
+		if p.dim != dim || chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = appendVehicleEntityDataPacket(sc.pktBuf[:0], entityID, hurtTime, hurtDir, damage)
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlaySetEntityData, body)
+	}
+}
+
+func broadcastBoatPaddleData(sc *vehicleTickScratch, dim string, cx, cz, entityID int32, leftPaddle, rightPaddle bool, bubbleTime int32) {
+	if len(sc.players) == 0 {
+		return
+	}
+	var body []byte
+	for i := range sc.players {
+		p := &sc.players[i]
+		if p.dim != dim || chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = appendBoatPaddleDataPacket(sc.pktBuf[:0], entityID, leftPaddle, rightPaddle, bubbleTime)
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlaySetEntityData, body)
+	}
+}
+
+func broadcastFurnaceMinecartData(sc *vehicleTickScratch, dim string, cx, cz, entityID int32, lit bool) {
+	if len(sc.players) == 0 {
+		return
+	}
+	var body []byte
+	for i := range sc.players {
+		p := &sc.players[i]
+		if p.dim != dim || chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = appendFurnaceMinecartDataPacket(sc.pktBuf[:0], entityID, lit)
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlaySetEntityData, body)
+	}
+}
+
+func broadcastVehicleRemoveEntity(sc *vehicleTickScratch, dim string, cx, cz, entityID int32) {
+	if len(sc.players) == 0 {
+		return
+	}
+	var body []byte
+	var ids [1]int32
+	ids[0] = entityID
+	for i := range sc.players {
+		p := &sc.players[i]
+		if p.dim != dim || chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			sc.pktBuf = encodeRemoveEntitiesPacket(sc.pktBuf[:0], ids[:])
+			body = sc.pktBuf
+		}
+		_ = p.session.send(protocol.PlayRemoveEntities, body)
+	}
 }
 
 // RegisterHopperMinecartHook registers a callback invoked every tick for each
@@ -286,7 +896,7 @@ func (s *Server) RegisterDetectorRailHook(hook DetectorRailStateHook) {
 
 // IsMinecartEntity reports whether typeName is a minecart entity type.
 func IsMinecartEntity(typeName string) bool {
-	norm := canonicalResourceName(typeName)
+	norm := fastCanonicalVehicleName(typeName)
 	switch norm {
 	case EntityTypeMinecart, EntityTypeChestMinecart, EntityTypeFurnaceMinecart,
 		EntityTypeTNTMinecart, EntityTypeHopperMinecart,
@@ -299,26 +909,26 @@ func IsMinecartEntity(typeName string) bool {
 
 // IsBoatEntity reports whether typeName is any boat or raft entity (including chest boats/rafts).
 func IsBoatEntity(typeName string) bool {
-	norm := canonicalResourceName(typeName)
+	norm := fastCanonicalVehicleName(typeName)
 	return strings.HasSuffix(norm, "_boat") || strings.HasSuffix(norm, "_raft")
 }
 
 // IsChestBoatEntity reports whether typeName is a chest boat or chest raft entity.
 func IsChestBoatEntity(typeName string) bool {
-	norm := canonicalResourceName(typeName)
+	norm := fastCanonicalVehicleName(typeName)
 	return strings.HasSuffix(norm, "_chest_boat") || strings.HasSuffix(norm, "_chest_raft")
 }
 
 // IsVehicleEntity reports whether typeName is a minecart or boat/raft entity.
 func IsVehicleEntity(typeName string) bool {
-	return IsMinecartEntity(typeName) || IsBoatEntity(typeName)
+	return classifyVehicleKind(typeName) != vehicleKindUnknown
 }
 
 // IsRideableVehicleEntity reports whether a player or mob can mount the vehicle
 // (rideable `minecraft:minecart` or any boat/raft).
 func IsRideableVehicleEntity(typeName string) bool {
-	norm := canonicalResourceName(typeName)
-	return norm == EntityTypeMinecart || IsBoatEntity(norm)
+	k := classifyVehicleKind(typeName)
+	return k == vehicleKindMinecart || k.isBoat()
 }
 
 // IsBoatItem reports whether itemID is a boat or raft item.
@@ -329,8 +939,8 @@ func IsBoatItem(itemID string) bool {
 // IsContainerVehicleEntity reports whether the vehicle has an inventory screen
 // (`minecraft:chest_minecart`, `minecraft:hopper_minecart`, or `*_chest_boat`/`*_chest_raft`).
 func IsContainerVehicleEntity(typeName string) bool {
-	norm := canonicalResourceName(typeName)
-	return norm == EntityTypeChestMinecart || norm == EntityTypeHopperMinecart || IsChestBoatEntity(norm)
+	k := classifyVehicleKind(typeName)
+	return k == vehicleKindChestMinecart || k == vehicleKindHopperMinecart || k == vehicleKindChestBoat
 }
 
 // IsVehicleContainerEntity is an alias for IsContainerVehicleEntity.
@@ -340,23 +950,13 @@ func IsVehicleContainerEntity(typeName string) bool {
 
 // MaxVehiclePassengers returns the maximum number of simultaneous passengers for typeName.
 func MaxVehiclePassengers(typeName string) int {
-	norm := canonicalResourceName(typeName)
-	switch {
-	case norm == EntityTypeMinecart:
-		return MaxMinecartPassengers
-	case IsChestBoatEntity(norm):
-		return MaxChestBoatPassengers
-	case IsBoatEntity(norm):
-		return MaxBoatPassengers
-	default:
-		return 0
-	}
+	return classifyVehicleKind(typeName).maxPassengers()
 }
 
 // VehicleEntityTypeForItem maps a minecart or boat/raft item ID to its entity_type ID.
 func VehicleEntityTypeForItem(itemID string) (string, bool) {
-	norm := canonicalResourceName(itemID)
-	if IsMinecartEntity(norm) || IsBoatEntity(norm) {
+	norm := fastCanonicalVehicleName(itemID)
+	if classifyVehicleKind(norm) != vehicleKindUnknown {
 		return norm, true
 	}
 	return "", false
@@ -364,12 +964,12 @@ func VehicleEntityTypeForItem(itemID string) (string, bool) {
 
 // VehicleDropItemForType returns the primary item ID dropped when a vehicle breaks.
 func VehicleDropItemForType(typeName string) string {
-	norm := canonicalResourceName(typeName)
+	norm := fastCanonicalVehicleName(typeName)
 	switch norm {
 	case EntityTypeSpawnerMinecart, EntityTypeCommandBlockMinecart:
 		return EntityTypeMinecart
 	default:
-		if IsVehicleEntity(norm) {
+		if classifyVehicleKind(norm) != vehicleKindUnknown {
 			return norm
 		}
 		return ""
@@ -379,7 +979,7 @@ func VehicleDropItemForType(typeName string) string {
 // IsRailBlockState reports whether state is any vanilla rail block (`rail`,
 // `powered_rail`, `detector_rail`, `activator_rail`).
 func IsRailBlockState(state uint16) bool {
-	return isRailBlock(state)
+	return isVehicleRailState(state)
 }
 
 // --- Packet Encoding & Decoding (Protocol 775 / 26.1.2) ---
@@ -529,52 +1129,58 @@ func DecodeVehiclePassengersPacket(r *protocol.Reader) (vehicleEntityID int32, p
 	return vehicleEntityID, passengerIDs, nil
 }
 
+func appendVehicleEntityDataPacket(dst []byte, entityID, hurtTime, hurtDir int32, damage float32) []byte {
+	dst = protocol.AppendVarInt(dst, entityID)
+	dst = append(dst, EntityDataVehicleHurtID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerInt)
+	dst = protocol.AppendVarInt(dst, hurtTime)
+	dst = append(dst, EntityDataVehicleHurtDirID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerInt)
+	dst = protocol.AppendVarInt(dst, hurtDir)
+	dst = append(dst, EntityDataVehicleDamageID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerFloat)
+	dst = binary.BigEndian.AppendUint32(dst, math.Float32bits(damage))
+	return append(dst, 0xFF)
+}
+
 // EncodeVehicleEntityDataPacket encodes VehicleEntity hurt/damage synched entity
 // data (indices 8, 9, 10).
 func EncodeVehicleEntityDataPacket(entityID, hurtTime, hurtDir int32, damage float32) []byte {
-	w := protocol.NewWriter(24)
-	w.VarInt(entityID)
-	w.Byte(EntityDataVehicleHurtID)
-	w.VarInt(EntityDataSerializerInt)
-	w.VarInt(hurtTime)
-	w.Byte(EntityDataVehicleHurtDirID)
-	w.VarInt(EntityDataSerializerInt)
-	w.VarInt(hurtDir)
-	w.Byte(EntityDataVehicleDamageID)
-	w.VarInt(EntityDataSerializerFloat)
-	w.Float32(damage)
-	w.Byte(0xFF)
-	return w.Bytes()
+	return appendVehicleEntityDataPacket(make([]byte, 0, 24), entityID, hurtTime, hurtDir, damage)
+}
+
+func appendBoatPaddleDataPacket(dst []byte, entityID int32, leftPaddle, rightPaddle bool, bubbleTime int32) []byte {
+	dst = protocol.AppendVarInt(dst, entityID)
+	dst = append(dst, EntityDataBoatLeftPaddleID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerBool)
+	dst = appendBoolByte(dst, leftPaddle)
+	dst = append(dst, EntityDataBoatRightPaddleID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerBool)
+	dst = appendBoolByte(dst, rightPaddle)
+	dst = append(dst, EntityDataBoatBubbleTimeID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerInt)
+	dst = protocol.AppendVarInt(dst, bubbleTime)
+	return append(dst, 0xFF)
 }
 
 // EncodeBoatPaddleDataPacket encodes AbstractBoat paddle turning and bubble time
 // synched entity data (indices 11, 12, 13).
 func EncodeBoatPaddleDataPacket(entityID int32, leftPaddle, rightPaddle bool, bubbleTime int32) []byte {
-	w := protocol.NewWriter(20)
-	w.VarInt(entityID)
-	w.Byte(EntityDataBoatLeftPaddleID)
-	w.VarInt(EntityDataSerializerBool)
-	w.Bool(leftPaddle)
-	w.Byte(EntityDataBoatRightPaddleID)
-	w.VarInt(EntityDataSerializerBool)
-	w.Bool(rightPaddle)
-	w.Byte(EntityDataBoatBubbleTimeID)
-	w.VarInt(EntityDataSerializerInt)
-	w.VarInt(bubbleTime)
-	w.Byte(0xFF)
-	return w.Bytes()
+	return appendBoatPaddleDataPacket(make([]byte, 0, 20), entityID, leftPaddle, rightPaddle, bubbleTime)
+}
+
+func appendFurnaceMinecartDataPacket(dst []byte, entityID int32, lit bool) []byte {
+	dst = protocol.AppendVarInt(dst, entityID)
+	dst = append(dst, EntityDataFurnaceMinecartFuelID)
+	dst = protocol.AppendVarInt(dst, EntityDataSerializerBool)
+	dst = appendBoolByte(dst, lit)
+	return append(dst, 0xFF)
 }
 
 // EncodeFurnaceMinecartDataPacket encodes MinecartFurnace lit fuel synched entity
 // data (index 13).
 func EncodeFurnaceMinecartDataPacket(entityID int32, lit bool) []byte {
-	w := protocol.NewWriter(10)
-	w.VarInt(entityID)
-	w.Byte(EntityDataFurnaceMinecartFuelID)
-	w.VarInt(EntityDataSerializerBool)
-	w.Bool(lit)
-	w.Byte(0xFF)
-	return w.Bytes()
+	return appendFurnaceMinecartDataPacket(make([]byte, 0, 10), entityID, lit)
 }
 
 // VehicleEntityDataPackets returns the PlaySetEntityData packets reflecting the
@@ -611,8 +1217,9 @@ func (s *Server) SpawnVehicle(dim, typeName string, x, y, z float64, yaw float32
 	if s == nil || s.entities == nil {
 		return 0, nil
 	}
-	normType := canonicalResourceName(typeName)
-	if !IsVehicleEntity(normType) {
+	normType := fastCanonicalVehicleName(typeName)
+	kind := classifyVehicleKind(normType)
+	if kind == vehicleKindUnknown {
 		return 0, nil
 	}
 	normDim := world.NormalizeDimension(dim)
@@ -622,13 +1229,13 @@ func (s *Server) SpawnVehicle(dim, typeName string, x, y, z float64, yaw float32
 	}
 
 	// If spawning a minecart on a rail block, snap Y to the rail height.
-	if IsMinecartEntity(normType) {
+	if kind.isMinecart() {
 		if cache := s.DimensionChunks(normDim); cache != nil {
 			bx := int(math.Floor(x))
 			by := int(math.Floor(y))
 			bz := int(math.Floor(z))
-			if isRailBlock(cache.GetBlock(bx, by, bz)) {
-				y = railElevationAt(cache.GetBlock(bx, by, bz), x, by, z)
+			if railSt := cache.GetBlock(bx, by, bz); isVehicleRailState(railSt) {
+				y = railElevationAt(railSt, x, by, z)
 			}
 		}
 	}
@@ -655,14 +1262,16 @@ func (s *Server) SpawnVehicle(dim, typeName string, x, y, z float64, yaw float32
 		HurtDir:       1,
 		FuseTicks:     -1,
 		HopperEnabled: true,
+		kind:          kind,
 	}
 	mgr := s.vehicleManager()
 	mgr.mu.Lock()
 	mgr.vehicles[entityID] = st
+	mgr.vehicleCount.Store(int32(len(mgr.vehicles)))
 	mgr.mu.Unlock()
 
 	saved := s.entities.Get(entityID)
-	if saved != nil {
+	if saved != nil && s.hasConnectedPlayers() {
 		cp := saved.ChunkPos()
 		s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, protocol.PlayAddEntity, encodeAddEntityPacket(nil, saved))
 		s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, protocol.PlaySetEntityData,
@@ -670,7 +1279,7 @@ func (s *Server) SpawnVehicle(dim, typeName string, x, y, z float64, yaw float32
 	}
 
 	// If a minecart spawns directly on a detector_rail or activator_rail, evaluate immediately.
-	if IsMinecartEntity(normType) {
+	if kind.isMinecart() {
 		s.evaluateMinecartRailTriggers(entityID)
 	}
 	return entityID, saved
@@ -681,10 +1290,14 @@ func (s *Server) ensureVehicleState(entityID int32) *VehicleState {
 		return nil
 	}
 	ent := s.entities.Get(entityID)
-	if ent == nil || !IsVehicleEntity(ent.TypeName) {
+	if ent == nil {
 		return nil
 	}
-	normType := canonicalResourceName(ent.TypeName)
+	normType := fastCanonicalVehicleName(ent.TypeName)
+	kind := classifyVehicleKind(normType)
+	if kind == vehicleKindUnknown {
+		return nil
+	}
 	mgr := s.vehicleManager()
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
@@ -697,8 +1310,12 @@ func (s *Server) ensureVehicleState(entityID int32) *VehicleState {
 			HurtDir:       1,
 			FuseTicks:     -1,
 			HopperEnabled: true,
+			kind:          kind,
 		}
 		mgr.vehicles[entityID] = st
+		mgr.vehicleCount.Store(int32(len(mgr.vehicles)))
+	} else if st.kind == vehicleKindUnknown {
+		st.kind = kind
 	}
 	return st
 }
@@ -751,7 +1368,7 @@ func (s *Server) UseVehicleItemOnBlock(
 	clickedState := cache.GetBlock(blockX, blockY, blockZ)
 	if IsMinecartEntity(vehType) {
 		// Minecarts can only be placed directly on rail blocks.
-		if !isRailBlock(clickedState) {
+		if !isVehicleRailState(clickedState) {
 			return 0, false
 		}
 		if !s.consumeHandItemOne(session, hand) {
@@ -837,41 +1454,144 @@ func (s *Server) TickVehicles() {
 	if s == nil || s.entities == nil {
 		return
 	}
-	mgr := s.vehicleManager()
-	mgr.mu.Lock()
-	if len(mgr.vehicles) == 0 && len(mgr.activeDetectorRails) == 0 {
-		mgr.mu.Unlock()
+	mgr := s.peekVehicleManager()
+	if mgr == nil {
 		return
 	}
-	ids := make([]int32, 0, len(mgr.vehicles))
-	for id := range mgr.vehicles {
-		ids = append(ids, id)
+	hasVehicles := mgr.vehicleCount.Load() > 0
+	hasDetectors := mgr.detectorRailCount.Load() > 0
+	if !hasVehicles && !hasDetectors {
+		return
 	}
-	mgr.mu.Unlock()
+	initVehicleBlockTable()
 
-	for _, id := range ids {
-		s.tickSingleVehicle(id)
+	sc := acquireVehicleTickScratch()
+	defer releaseVehicleTickScratch(sc)
+
+	if hasVehicles {
+		mgr.mu.Lock()
+		for id := range mgr.vehicles {
+			sc.ids = append(sc.ids, id)
+		}
+		mgr.mu.Unlock()
+
+		if len(sc.ids) > 0 {
+			s.snapshotVehiclePlayers(sc)
+			// Batch-snapshot all entities into pooled scratch when entity count is
+			// reasonable relative to active vehicles, eliminating N heap-allocated
+			// EntityManager.Get calls and N*9 chunk-bucket scans for pickup checks.
+			entCount := s.entities.Count()
+			batchLimit := len(sc.ids) * 8
+			if batchLimit < 64 {
+				batchLimit = 64
+			}
+			if batchLimit > 512 {
+				batchLimit = 512
+			}
+			if entCount > 0 && entCount <= batchLimit {
+				for _, id := range sc.ids {
+					sc.entIdx[id] = -1
+				}
+				sc.entities = s.entities.AppendAll(sc.entities[:0])
+				for i := range sc.entities {
+					e := &sc.entities[i]
+					if _, isVeh := sc.entIdx[e.ID]; isVeh {
+						sc.entIdx[e.ID] = i
+					} else if e.IsItem() {
+						if !e.IsExperienceOrb() && !e.Item.IsEmpty() {
+							sc.itemIdxs = append(sc.itemIdxs, i)
+						}
+					} else if !e.IsExperienceOrb() && !IsVehicleEntity(e.TypeName) && !IsDecorationEntity(e.TypeName) {
+						sc.mobIdxs = append(sc.mobIdxs, i)
+					}
+				}
+				sc.hasAllEntities = true
+			}
+
+			for _, id := range sc.ids {
+				var ent *world.Entity
+				if sc.hasAllEntities {
+					if idx := sc.entIdx[id]; idx >= 0 {
+						ent = &sc.entities[idx]
+					}
+				} else {
+					ent = s.entities.Get(id)
+				}
+				s.tickSingleVehicleWithCtx(mgr, sc, id, ent)
+			}
+		}
 	}
-	s.tickDetectorRails()
+	if hasDetectors || mgr.detectorRailCount.Load() > 0 {
+		s.tickDetectorRailsWithCtx(mgr, sc)
+	}
 }
 
-func (s *Server) tickSingleVehicle(entityID int32) {
-	ent := s.entities.Get(entityID)
-	if ent == nil || !IsVehicleEntity(ent.TypeName) {
+type vehicleTickSnap struct {
+	kind             vehicleKind
+	passIDs          [MaxBoatPassengers]int32
+	extraPassIDs     []int32
+	passCount        int
+	passSessions     [MaxBoatPassengers]*PlayerSession
+	extraSessions    []*PlayerSession
+	passSessionCount int
+	driverInput      PlayerInput
+	hasDriver        bool
+
+	// Boat fields
+	deltaRot    float32
+	submerged   int
+	bubbleTime  int32
+	leftPaddle  bool
+	rightPaddle bool
+
+	// Minecart fields
+	furnaceLitChanged bool
+	furnaceNowLit     bool
+	pushX, pushZ      float64
+	hopperEnabled     bool
+	hopperHook        HopperMinecartTransferHook
+}
+
+func (s *Server) tickSingleVehicleWithCtx(mgr *serverVehicleManager, sc *vehicleTickScratch, entityID int32, ent *world.Entity) {
+	if ent == nil {
 		s.RemoveVehicle(entityID)
 		return
 	}
 
-	mgr := s.vehicleManager()
+	var snap vehicleTickSnap
+	var (
+		metaChanged     bool
+		hurtTime        int32
+		hurtDir         int32
+		dmg             float32
+		detonateTNTCart bool
+		entKind         vehicleKind
+	)
+
 	mgr.mu.Lock()
 	st, ok := mgr.vehicles[entityID]
 	if !ok || st == nil {
 		mgr.mu.Unlock()
 		return
 	}
+	kind := st.kind
+	if kind == vehicleKindUnknown {
+		kind = classifyVehicleKind(st.TypeName)
+		st.kind = kind
+	}
+	if ent.TypeName == st.TypeName {
+		entKind = kind
+	} else {
+		entKind = classifyVehicleKind(ent.TypeName)
+	}
+	if entKind == vehicleKindUnknown {
+		mgr.mu.Unlock()
+		s.RemoveVehicle(entityID)
+		return
+	}
+	snap.kind = kind
 
 	// 1. Decay hurt timer and wobble damage.
-	metaChanged := false
 	if st.HurtTime > 0 {
 		st.HurtTime--
 		metaChanged = true
@@ -883,49 +1603,133 @@ func (s *Server) tickSingleVehicle(entityID int32) {
 		}
 		metaChanged = true
 	}
-	hurtTime, hurtDir, dmg := st.HurtTime, st.HurtDir, st.Damage
+	hurtTime, hurtDir, dmg = st.HurtTime, st.HurtDir, st.Damage
 
 	// 2. Check TNT minecart fuse countdown.
-	if st.TypeName == EntityTypeTNTMinecart && st.FuseTicks >= 0 {
+	if kind == vehicleKindTNTMinecart && st.FuseTicks >= 0 {
 		st.FuseTicks--
 		if st.FuseTicks <= 0 {
-			mgr.mu.Unlock()
-			s.DetonateTNTMinecart(entityID)
-			return
+			detonateTNTCart = true
+		}
+	}
+
+	if !detonateTNTCart {
+		// 3. Snapshot passengers, mounted player sessions, and driver input in O(1).
+		snap.passCount = len(st.Passengers)
+		if snap.passCount > 0 {
+			if snap.passCount <= len(snap.passIDs) {
+				copy(snap.passIDs[:], st.Passengers)
+			} else {
+				snap.extraPassIDs = append([]int32(nil), st.Passengers...)
+			}
+			var sessBuf [MaxBoatPassengers]*PlayerSession
+			sessions := mgr.collectVehiclePlayersLocked(entityID, sessBuf[:0])
+			snap.passSessionCount = len(sessions)
+			if snap.passSessionCount <= len(snap.passSessions) {
+				copy(snap.passSessions[:], sessions)
+			} else {
+				snap.extraSessions = append([]*PlayerSession(nil), sessions...)
+			}
+			driverID := st.Passengers[0]
+			for _, sess := range sessions {
+				if sess.EntityID == driverID || (sess.EntityID == 0 && driverID == -1) {
+					snap.driverInput = mgr.playerInputs[sess]
+					snap.hasDriver = true
+					break
+				}
+			}
+		}
+
+		// 4. Snapshot subtype-specific fields (and step furnace fuel).
+		if kind.isMinecart() {
+			if kind == vehicleKindFurnaceMinecart && st.Fuel > 0 {
+				st.Fuel--
+				snap.pushX, snap.pushZ = st.PushX, st.PushZ
+				if st.Fuel == 0 {
+					st.PushX, st.PushZ = 0, 0
+					snap.furnaceLitChanged = true
+					snap.furnaceNowLit = false
+				}
+			}
+			snap.hopperEnabled = st.HopperEnabled
+			snap.hopperHook = mgr.hopperHook
+		} else {
+			snap.deltaRot = st.DeltaRot
+			snap.submerged = st.Submerged
+			snap.bubbleTime = st.BubbleTime
+			snap.leftPaddle = st.LeftPaddle
+			snap.rightPaddle = st.RightPaddle
 		}
 	}
 	mgr.mu.Unlock()
 
-	dim := ent.EffectiveDimension()
-	cp := ent.ChunkPos()
-	if metaChanged {
-		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlaySetEntityData,
-			EncodeVehicleEntityDataPacket(entityID, hurtTime, hurtDir, dmg))
+	if detonateTNTCart {
+		sc.itemsDirty = true
+		s.DetonateTNTMinecart(entityID)
+		return
 	}
 
-	if IsMinecartEntity(ent.TypeName) {
-		s.tickSingleMinecart(entityID, ent)
-	} else if IsBoatEntity(ent.TypeName) {
-		s.tickSingleBoat(entityID, ent)
+	dim := ent.EffectiveDimension()
+	if metaChanged {
+		cp := ent.ChunkPos()
+		broadcastVehicleEntityData(sc, dim, cp.X, cp.Z, entityID, hurtTime, hurtDir, dmg)
+	}
+
+	if entKind.isMinecart() {
+		s.tickSingleMinecartWithCtx(mgr, sc, entityID, ent, dim, &snap)
+	} else if entKind.isBoat() {
+		s.tickSingleBoatWithCtx(mgr, sc, entityID, ent, dim, &snap)
 	}
 }
 
-func (s *Server) tryPickupMobIntoVehicle(vehicleID int32, dim string, x, y, z float64) {
-	cx, cz := int32(int64(math.Floor(x))>>4), int32(int64(math.Floor(z))>>4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
-	for i := range nearby {
-		other := &nearby[i]
-		if other.ID == vehicleID || other.IsItem() || other.IsExperienceOrb() ||
-			IsVehicleEntity(other.TypeName) || IsDecorationEntity(other.TypeName) ||
-			other.EffectiveDimension() != dim {
-			continue
+func (s *Server) tryPickupMobIntoVehicleWithScratch(sc *vehicleTickScratch, vehicleID int32, dim string, x, y, z float64) {
+	if sc.hasAllEntities {
+		if len(sc.mobIdxs) == 0 {
+			return
 		}
-		if math.Abs(other.X-x) <= 0.8 && math.Abs(other.Y-y) <= 0.8 && math.Abs(other.Z-z) <= 0.8 {
+		for _, idx := range sc.mobIdxs {
+			other := &sc.entities[idx]
+			if other.ID == vehicleID {
+				continue
+			}
+			if math.Abs(other.X-x) > 0.8 || math.Abs(other.Y-y) > 0.8 || math.Abs(other.Z-z) > 0.8 {
+				continue
+			}
+			if other.EffectiveDimension() != dim {
+				continue
+			}
 			if _, ok := s.MountEntityOnVehicle(other.ID, vehicleID); ok {
 				return
 			}
 		}
+		return
 	}
+	cx, cz := int32(int64(math.Floor(x))>>4), int32(int64(math.Floor(z))>>4)
+	candidates := sc.pickupIDs[:0]
+	s.entities.ForEachInChunkRange(cx, cz, 1, func(other world.Entity) {
+		if other.ID == vehicleID || other.IsItem() || other.IsExperienceOrb() {
+			return
+		}
+		if math.Abs(other.X-x) > 0.8 || math.Abs(other.Y-y) > 0.8 || math.Abs(other.Z-z) > 0.8 {
+			return
+		}
+		if other.EffectiveDimension() != dim || IsVehicleEntity(other.TypeName) || IsDecorationEntity(other.TypeName) {
+			return
+		}
+		candidates = append(candidates, other.ID)
+	})
+	sc.pickupIDs = candidates
+	for _, mobID := range candidates {
+		if _, ok := s.MountEntityOnVehicle(mobID, vehicleID); ok {
+			return
+		}
+	}
+}
+
+func (s *Server) tryPickupMobIntoVehicle(vehicleID int32, dim string, x, y, z float64) {
+	sc := acquireVehicleTickScratch()
+	defer releaseVehicleTickScratch(sc)
+	s.tryPickupMobIntoVehicleWithScratch(sc, vehicleID, dim, x, y, z)
 }
 
 // --- Vehicle Damage, Destruction & Item Drops (6) ---
@@ -948,7 +1752,12 @@ func (s *Server) DamageVehicle(entityID int32, damage float32, attacker *PlayerS
 		return false
 	}
 
-	creativeInstantBreak := attacker != nil && attacker.Snapshot().GameMode == GameModeCreative
+	creativeInstantBreak := false
+	if attacker != nil {
+		attacker.mu.RLock()
+		creativeInstantBreak = attacker.gameMode == GameModeCreative
+		attacker.mu.RUnlock()
+	}
 	wobbleDelta := damage * 10.0
 
 	mgr := s.vehicleManager()
@@ -1038,6 +1847,8 @@ func (s *Server) RemoveVehicle(entityID int32) {
 	mgr := s.vehicleManager()
 	mgr.mu.Lock()
 	delete(mgr.vehicles, entityID)
+	delete(mgr.byVehiclePlayers, entityID)
+	mgr.vehicleCount.Store(int32(len(mgr.vehicles)))
 	mgr.mu.Unlock()
 
 	if s.entities != nil {
@@ -1045,8 +1856,10 @@ func (s *Server) RemoveVehicle(entityID int32) {
 			dim := ent.EffectiveDimension()
 			cp := ent.ChunkPos()
 			s.entities.Remove(entityID)
-			s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayRemoveEntities,
-				encodeRemoveEntitiesPacket(nil, []int32{entityID}))
+			if s.hasConnectedPlayers() {
+				s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayRemoveEntities,
+					encodeRemoveEntitiesPacket(nil, []int32{entityID}))
+			}
 		}
 	}
 }

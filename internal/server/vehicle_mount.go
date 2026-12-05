@@ -17,7 +17,10 @@ func (s *Server) PlayerMountedVehicle(session *PlayerSession) int32 {
 	if s == nil || session == nil {
 		return 0
 	}
-	mgr := s.vehicleManager()
+	mgr := s.peekVehicleManager()
+	if mgr == nil {
+		return 0
+	}
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 	return mgr.byPassengerPlayer[session]
@@ -54,8 +57,12 @@ func (s *Server) MountPlayerOnVehicle(session *PlayerSession, vehicleID int32) (
 	if s == nil || s.entities == nil || session == nil || session.IsDead() {
 		return -1, false
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+	session.mu.RLock()
+	gameMode := session.gameMode
+	health := session.health
+	yaw, pitch := session.yaw, session.pitch
+	session.mu.RUnlock()
+	if gameMode == GameModeSpectator || health <= 0 {
 		return -1, false
 	}
 	ent := s.entities.Get(vehicleID)
@@ -63,7 +70,7 @@ func (s *Server) MountPlayerOnVehicle(session *PlayerSession, vehicleID int32) (
 		return -1, false
 	}
 	// Vanilla: cannot mount a rideable minecart that is currently on a powered activator_rail.
-	if canonicalResourceName(ent.TypeName) == EntityTypeMinecart && s.isVehicleOnPoweredActivatorRail(ent) {
+	if fastCanonicalVehicleName(ent.TypeName) == EntityTypeMinecart && s.isVehicleOnPoweredActivatorRail(ent) {
 		return -1, false
 	}
 
@@ -91,6 +98,7 @@ func (s *Server) MountPlayerOnVehicle(session *PlayerSession, vehicleID int32) (
 		if existing == pid {
 			mgr.byPassengerPlayer[session] = vehicleID
 			mgr.byPassengerEntity[pid] = vehicleID
+			mgr.addVehiclePlayerLocked(vehicleID, session)
 			mgr.mu.Unlock()
 			return i, true
 		}
@@ -103,11 +111,12 @@ func (s *Server) MountPlayerOnVehicle(session *PlayerSession, vehicleID int32) (
 	seatIndex = len(st.Passengers) - 1
 	mgr.byPassengerPlayer[session] = vehicleID
 	mgr.byPassengerEntity[pid] = vehicleID
+	mgr.addVehiclePlayerLocked(vehicleID, session)
 	passengersCopy := make([]int32, len(st.Passengers))
 	copy(passengersCopy, st.Passengers)
 	mgr.mu.Unlock()
 
-	s.SetPlayerTransform(session, ent.X, ent.Y, ent.Z, snap.Yaw, snap.Pitch, false)
+	s.SetPlayerTransform(session, ent.X, ent.Y, ent.Z, yaw, pitch, false)
 	session.SetFallDistance(0)
 	cp := ent.ChunkPos()
 	dim := ent.EffectiveDimension()
@@ -121,7 +130,7 @@ func (s *Server) MountPlayerOnVehicle(session *PlayerSession, vehicleID int32) (
 		Y:              ent.Y,
 		Z:              ent.Z,
 		Player:         session,
-		SourceEntityID: snap.EntityID,
+		SourceEntityID: session.EntityID,
 		Sneaking:       session.IsSneaking(),
 	})
 	return seatIndex, true
@@ -323,7 +332,10 @@ func (s *Server) DismountPlayerVehicle(session *PlayerSession) bool {
 		camelDismounted = true
 	}
 
-	mgr := s.vehicleManager()
+	mgr := s.peekVehicleManager()
+	if mgr == nil {
+		return camelDismounted
+	}
 	mgr.mu.Lock()
 	vehicleID, mounted := mgr.byPassengerPlayer[session]
 	if !mounted || vehicleID <= 0 {
@@ -331,6 +343,7 @@ func (s *Server) DismountPlayerVehicle(session *PlayerSession) bool {
 		return camelDismounted
 	}
 	delete(mgr.byPassengerPlayer, session)
+	mgr.removeVehiclePlayerLocked(vehicleID, session)
 	pid := session.EntityID
 	if pid == 0 {
 		pid = -1
@@ -350,9 +363,11 @@ func (s *Server) DismountPlayerVehicle(session *PlayerSession) bool {
 	}
 	mgr.mu.Unlock()
 
-	snap := session.Snapshot()
-	dim := world.NormalizeDimension(snap.Dimension)
-	dismountX, dismountY, dismountZ := snap.X, snap.Y, snap.Z
+	session.mu.RLock()
+	dismountX, dismountY, dismountZ := session.position[0], session.position[1], session.position[2]
+	yaw, pitch := session.yaw, session.pitch
+	session.mu.RUnlock()
+	dim := world.NormalizeDimension(session.Dimension())
 	var cx, cz int32
 	if s.entities != nil {
 		if ent := s.entities.Get(vehicleID); ent != nil {
@@ -362,7 +377,7 @@ func (s *Server) DismountPlayerVehicle(session *PlayerSession) bool {
 			dismountX, dismountY, dismountZ = s.resolveSafeDismountPos(dim, ent.X, ent.Y, ent.Z)
 		}
 	}
-	s.SetPlayerTransform(session, dismountX, dismountY, dismountZ, snap.Yaw, snap.Pitch, true)
+	s.SetPlayerTransform(session, dismountX, dismountY, dismountZ, yaw, pitch, true)
 	session.SetFallDistance(0)
 	s.broadcastVehiclePassengers(dim, cx, cz, vehicleID, passengersCopy)
 	s.refreshVehicleDetectorRailComparators(vehicleID)
@@ -373,7 +388,7 @@ func (s *Server) DismountPlayerVehicle(session *PlayerSession) bool {
 		Y:              dismountY,
 		Z:              dismountZ,
 		Player:         session,
-		SourceEntityID: snap.EntityID,
+		SourceEntityID: session.EntityID,
 		Sneaking:       session.IsSneaking(),
 	})
 	return true
@@ -384,7 +399,10 @@ func (s *Server) DismountAllVehiclePassengers(vehicleID int32) int {
 	if s == nil || vehicleID <= 0 {
 		return 0
 	}
-	mgr := s.vehicleManager()
+	mgr := s.peekVehicleManager()
+	if mgr == nil {
+		return 0
+	}
 	mgr.mu.Lock()
 	st := mgr.vehicles[vehicleID]
 	if st == nil || len(st.Passengers) == 0 {
@@ -401,6 +419,7 @@ func (s *Server) DismountAllVehiclePassengers(vehicleID int32) int {
 			sessionsToDismount = append(sessionsToDismount, sess)
 		}
 	}
+	delete(mgr.byVehiclePlayers, vehicleID)
 	for _, pid := range ejected {
 		delete(mgr.byPassengerEntity, pid)
 	}
@@ -419,8 +438,10 @@ func (s *Server) DismountAllVehiclePassengers(vehicleID int32) int {
 	}
 	dx, dy, dz := s.resolveSafeDismountPos(dim, vx, vy, vz)
 	for _, sess := range sessionsToDismount {
-		snap := sess.Snapshot()
-		s.SetPlayerTransform(sess, dx, dy, dz, snap.Yaw, snap.Pitch, true)
+		sess.mu.Lock()
+		sess.position = [3]float64{dx, dy, dz}
+		sess.onGround = true
+		sess.mu.Unlock()
 		sess.SetFallDistance(0)
 		s.EmitVibration(VibrationEvent{
 			Dimension:      dim,
@@ -429,7 +450,7 @@ func (s *Server) DismountAllVehiclePassengers(vehicleID int32) int {
 			Y:              dy,
 			Z:              dz,
 			Player:         sess,
-			SourceEntityID: snap.EntityID,
+			SourceEntityID: sess.EntityID,
 			Sneaking:       sess.IsSneaking(),
 		})
 	}
@@ -443,13 +464,18 @@ func (s *Server) resolveSafeDismountPos(dim string, vx, vy, vz float64) (float64
 	if cache == nil {
 		return vx + 1.0, vy, vz
 	}
-	offsets := [][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}
+	initVehicleBlockTable()
+	offsets := [8][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}
 	bx0, by0, bz0 := int(math.Floor(vx)), int(math.Floor(vy)), int(math.Floor(vz))
+	var colBuf [3]uint16
 	for _, off := range offsets {
 		tx, tz := bx0+off[0], bz0+off[1]
+		loY, hiY := cache.GetColumnBlocks(tx, tz, by0, by0+2, colBuf[:])
 		for dy := 0; dy <= 1; dy++ {
 			ty := by0 + dy
-			if isPassableBlock(cache.GetBlock(tx, ty, tz)) && isPassableBlock(cache.GetBlock(tx, ty+1, tz)) {
+			s0 := vehicleColStateAt(colBuf[:], loY, hiY, ty)
+			s1 := vehicleColStateAt(colBuf[:], loY, hiY, ty+1)
+			if vehicleBlockTable[s0]&vblkPassableBit != 0 && vehicleBlockTable[s1]&vblkPassableBit != 0 {
 				return float64(tx) + 0.5, float64(ty), float64(tz) + 0.5
 			}
 		}
@@ -472,20 +498,24 @@ func (s *Server) InteractWithVehicle(session *PlayerSession, entityID int32) (ha
 	if ent == nil || !IsVehicleEntity(ent.TypeName) {
 		return false, 0, nil
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+	session.mu.RLock()
+	gameMode := session.gameMode
+	health := session.health
+	px, py, pz := session.position[0], session.position[1], session.position[2]
+	session.mu.RUnlock()
+	if gameMode == GameModeSpectator || health <= 0 {
 		return false, 0, nil
 	}
-	dx := ent.X - snap.X
-	dy := ent.Y - snap.Y
-	dz := ent.Z - snap.Z
-	if (snap.X != 0 || snap.Y != 0 || snap.Z != 0) &&
-		snap.GameMode != GameModeCreative &&
+	dx := ent.X - px
+	dy := ent.Y - py
+	dz := ent.Z - pz
+	if (px != 0 || py != 0 || pz != 0) &&
+		gameMode != GameModeCreative &&
 		(dx*dx+dy*dy+dz*dz) > 36.0 {
 		return false, 0, nil
 	}
 
-	normType := canonicalResourceName(ent.TypeName)
+	normType := fastCanonicalVehicleName(ent.TypeName)
 	switch {
 	case normType == EntityTypeChestMinecart || normType == EntityTypeHopperMinecart:
 		cid, openErr := s.OpenVehicleContainer(session, entityID)
@@ -520,7 +550,10 @@ func (s *Server) PlayerVehicleInput(session *PlayerSession) PlayerInput {
 	if s == nil || session == nil {
 		return PlayerInput{}
 	}
-	mgr := s.vehicleManager()
+	mgr := s.peekVehicleManager()
+	if mgr == nil {
+		return PlayerInput{}
+	}
 	mgr.mu.Lock()
 	defer mgr.mu.Unlock()
 	return mgr.playerInputs[session]
@@ -549,7 +582,10 @@ func (s *Server) HandlePlayerInputPacket(session *PlayerSession, r *protocol.Rea
 		if s.PlayerMountedVehicle(session) != 0 || s.PlayerMountedCamel(session) != 0 || s.PlayerMountedEquine(session) != 0 {
 			s.DismountPlayerVehicle(session)
 		}
-		if session.Snapshot().GameMode == GameModeSpectator && session.CameraEntityID() != session.EntityID {
+		session.mu.RLock()
+		isSpec := session.gameMode == GameModeSpectator
+		session.mu.RUnlock()
+		if isSpec && session.CameraEntityID() != session.EntityID {
 			s.SetSpectatorCamera(session, session.EntityID)
 		}
 	}
@@ -609,22 +645,26 @@ func (s *Server) HandleMoveVehiclePacket(session *PlayerSession, r *protocol.Rea
 	}
 
 	dim := ent.EffectiveDimension()
-	if IsMinecartEntity(ent.TypeName) {
+	vehKind := classifyVehicleKind(ent.TypeName)
+	if vehKind.isMinecart() {
 		if cache := s.DimensionChunks(dim); cache != nil {
 			bx, by, bz := int(math.Floor(nx)), int(math.Floor(ny)), int(math.Floor(nz))
-			if isRailBlock(cache.GetBlock(bx, by, bz)) {
-				ny = railElevationAt(cache.GetBlock(bx, by, bz), nx, by, nz)
-			} else if isRailBlock(cache.GetBlock(bx, by-1, bz)) {
-				ny = railElevationAt(cache.GetBlock(bx, by-1, bz), nx, by-1, nz)
+			if st := cache.GetBlock(bx, by, bz); isVehicleRailState(st) {
+				ny = railElevationAt(st, nx, by, nz)
+			} else if by > world.MinY {
+				if stBelow := cache.GetBlock(bx, by-1, bz); isVehicleRailState(stBelow) {
+					ny = railElevationAt(stBelow, nx, by-1, nz)
+				}
 			}
 		}
-	} else if IsBoatEntity(ent.TypeName) {
+	} else if vehKind.isBoat() {
 		s.breakLilyPadsInBoatPath(dim, nx, ny, nz)
 	}
 
 	vx := nx - oldX
 	vy := ny - oldY
 	vz := nz - oldZ
+	nvx, nvy, nvz := clampVelocityShort(vx), clampVelocityShort(vy), clampVelocityShort(vz)
 	s.entities.Update(vehID, func(e *world.Entity) {
 		e.X = nx
 		e.Y = ny
@@ -632,9 +672,9 @@ func (s *Server) HandleMoveVehiclePacket(session *PlayerSession, r *protocol.Rea
 		e.Yaw = yaw
 		e.Pitch = pitch
 		e.HeadYaw = yaw
-		e.VelocityX = clampVelocityShort(vx)
-		e.VelocityY = clampVelocityShort(vy)
-		e.VelocityZ = clampVelocityShort(vz)
+		e.VelocityX = nvx
+		e.VelocityY = nvy
+		e.VelocityZ = nvz
 	})
 
 	s.syncVehiclePassengerPositions(vehID, nx, ny, nz)
@@ -642,20 +682,30 @@ func (s *Server) HandleMoveVehiclePacket(session *PlayerSession, r *protocol.Rea
 	// Award distance statistics in centimeters.
 	horizCm := int32(math.Round(math.Sqrt(dx*dx+dz*dz) * 100.0))
 	if horizCm > 0 {
-		if IsBoatEntity(ent.TypeName) {
+		if vehKind.isBoat() {
 			s.AwardCustomStat(session, StatBoatOneCm, horizCm)
-		} else if IsMinecartEntity(ent.TypeName) {
+		} else if vehKind.isMinecart() {
 			s.AwardCustomStat(session, StatMinecartOneCm, horizCm)
 		}
 	}
 
-	if IsMinecartEntity(ent.TypeName) {
+	if vehKind.isMinecart() {
 		s.evaluateMinecartRailTriggers(vehID)
 	}
 
-	if updated := s.entities.Get(vehID); updated != nil {
+	if s.hasConnectedPlayers() {
+		updated := *ent
+		updated.X = nx
+		updated.Y = ny
+		updated.Z = nz
+		updated.Yaw = yaw
+		updated.Pitch = pitch
+		updated.HeadYaw = yaw
+		updated.VelocityX = nvx
+		updated.VelocityY = nvy
+		updated.VelocityZ = nvz
 		cp := updated.ChunkPos()
-		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, updated))
+		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, &updated))
 		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayMoveVehicle, EncodeMoveVehiclePacket(nx, ny, nz, yaw, pitch))
 	}
 	return nil
@@ -681,6 +731,7 @@ func (s *Server) handleMoveMountedEquine(session *PlayerSession, eqID int32, nx,
 	}
 	dim := ent.EffectiveDimension()
 	vx, vy, vz := nx-oldX, ny-oldY, nz-oldZ
+	nvx, nvy, nvz := clampVelocityShort(vx), clampVelocityShort(vy), clampVelocityShort(vz)
 	s.entities.Update(eqID, func(e *world.Entity) {
 		e.X = nx
 		e.Y = ny
@@ -688,19 +739,31 @@ func (s *Server) handleMoveMountedEquine(session *PlayerSession, eqID int32, nx,
 		e.Yaw = yaw
 		e.Pitch = pitch
 		e.HeadYaw = yaw
-		e.VelocityX = clampVelocityShort(vx)
-		e.VelocityY = clampVelocityShort(vy)
-		e.VelocityZ = clampVelocityShort(vz)
+		e.VelocityX = nvx
+		e.VelocityY = nvy
+		e.VelocityZ = nvz
 	})
-	rs := session.Snapshot()
-	s.SetPlayerTransform(session, nx, ny, nz, rs.Yaw, rs.Pitch, false)
+	session.mu.Lock()
+	session.position = [3]float64{nx, ny, nz}
+	session.onGround = false
+	session.mu.Unlock()
 	horizCm := int32(math.Round(math.Sqrt(dx*dx+dz*dz) * 100.0))
 	if horizCm > 0 {
 		s.AwardCustomStat(session, StatHorseOneCm, horizCm)
 	}
-	if updated := s.entities.Get(eqID); updated != nil {
+	if s.hasConnectedPlayers() {
+		updated := *ent
+		updated.X = nx
+		updated.Y = ny
+		updated.Z = nz
+		updated.Yaw = yaw
+		updated.Pitch = pitch
+		updated.HeadYaw = yaw
+		updated.VelocityX = nvx
+		updated.VelocityY = nvy
+		updated.VelocityZ = nvz
 		cp := updated.ChunkPos()
-		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, updated))
+		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, &updated))
 		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayMoveVehicle, EncodeMoveVehiclePacket(nx, ny, nz, yaw, pitch))
 	}
 	return nil
@@ -738,6 +801,7 @@ func (s *Server) handleMoveMountedCamel(session *PlayerSession, camelID int32, n
 		}
 	}
 	vx, vy, vz := nx-oldX, ny-oldY, nz-oldZ
+	nvx, nvy, nvz := clampVelocityShort(vx), clampVelocityShort(vy), clampVelocityShort(vz)
 	s.entities.Update(camelID, func(e *world.Entity) {
 		e.X = nx
 		e.Y = ny
@@ -745,65 +809,122 @@ func (s *Server) handleMoveMountedCamel(session *PlayerSession, camelID int32, n
 		e.Yaw = yaw
 		e.Pitch = pitch
 		e.HeadYaw = yaw
-		e.VelocityX = clampVelocityShort(vx)
-		e.VelocityY = clampVelocityShort(vy)
-		e.VelocityZ = clampVelocityShort(vz)
+		e.VelocityX = nvx
+		e.VelocityY = nvy
+		e.VelocityZ = nvz
 	})
 	for _, pid := range s.CamelPassengers(camelID) {
 		if rider := s.playerByEntityID(pid); rider != nil {
-			rs := rider.Snapshot()
-			s.SetPlayerTransform(rider, nx, ny, nz, rs.Yaw, rs.Pitch, false)
+			rider.mu.Lock()
+			rider.position = [3]float64{nx, ny, nz}
+			rider.onGround = false
+			rider.mu.Unlock()
 		}
 	}
-	if updated := s.entities.Get(camelID); updated != nil {
+	if s.hasConnectedPlayers() {
+		updated := *ent
+		updated.X = nx
+		updated.Y = ny
+		updated.Z = nz
+		updated.Yaw = yaw
+		updated.Pitch = pitch
+		updated.HeadYaw = yaw
+		updated.VelocityX = nvx
+		updated.VelocityY = nvy
+		updated.VelocityZ = nvz
 		cp := updated.ChunkPos()
-		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, updated))
+		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, &updated))
 		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayMoveVehicle, EncodeMoveVehiclePacket(nx, ny, nz, yaw, pitch))
 	}
 	return nil
 }
 
-func (s *Server) syncVehiclePassengerPositions(vehicleID int32, vx, vy, vz float64) {
-	mgr := s.vehicleManager()
-	mgr.mu.Lock()
-	st := mgr.vehicles[vehicleID]
-	var typeName string
-	var passengers []int32
+func (s *Server) syncVehiclePassengerPositionsFast(sc *vehicleTickScratch, snap *vehicleTickSnap, passCount, passSessionCount int, vx, vy, vz float64) {
 	var sessions []*PlayerSession
-	if st != nil {
-		typeName = st.TypeName
-		passengers = make([]int32, len(st.Passengers))
-		copy(passengers, st.Passengers)
-		for sess, vid := range mgr.byPassengerPlayer {
-			if vid == vehicleID {
-				sessions = append(sessions, sess)
-			}
-		}
+	if passSessionCount <= len(snap.passSessions) {
+		sessions = snap.passSessions[:passSessionCount]
+	} else {
+		sessions = snap.extraSessions[:passSessionCount]
 	}
-	mgr.mu.Unlock()
+	var passengers []int32
+	if passCount <= len(snap.passIDs) {
+		passengers = snap.passIDs[:passCount]
+	} else {
+		passengers = snap.extraPassIDs[:passCount]
+	}
+	s.applyVehiclePassengerSync(sc, snap.kind, passengers, sessions, vx, vy, vz)
+}
 
+func (s *Server) applyVehiclePassengerSync(sc *vehicleTickScratch, kind vehicleKind, passengers []int32, sessions []*PlayerSession, vx, vy, vz float64) {
+	isBoat := kind.isBoat()
+	isMinecart := kind.isMinecart()
 	for _, sess := range sessions {
-		ps := sess.Snapshot()
-		horizCm := int32(math.Round(math.Hypot(vx-ps.X, vz-ps.Z) * 100.0))
-		s.SetPlayerTransform(sess, vx, vy, vz, ps.Yaw, ps.Pitch, false)
+		sess.mu.Lock()
+		oldX, oldZ := sess.position[0], sess.position[2]
+		sess.position = [3]float64{vx, vy, vz}
+		sess.onGround = false
+		sess.mu.Unlock()
+		if sc != nil {
+			sc.updatePlayerChunkPos(sess, vx, vz)
+		}
 		sess.SetFallDistance(0)
+		horizCm := int32(math.Round(math.Hypot(vx-oldX, vz-oldZ) * 100.0))
 		if horizCm > 0 {
-			if IsBoatEntity(typeName) {
+			if isBoat {
 				s.AwardCustomStat(sess, StatBoatOneCm, horizCm)
-			} else if IsMinecartEntity(typeName) {
+			} else if isMinecart {
 				s.AwardCustomStat(sess, StatMinecartOneCm, horizCm)
 			}
 		}
 	}
-	if s.entities != nil {
+	if s.entities != nil && len(passengers) > 0 {
 		for _, pid := range passengers {
-			if pid > 0 {
-				s.entities.Update(pid, func(e *world.Entity) {
-					e.X = vx
-					e.Y = vy
-					e.Z = vz
-				})
+			if pid <= 0 {
+				continue
 			}
+			isPlayer := false
+			for _, sess := range sessions {
+				if sess.EntityID == pid {
+					isPlayer = true
+					break
+				}
+			}
+			if isPlayer {
+				continue
+			}
+			s.entities.Update(pid, func(e *world.Entity) {
+				e.X = vx
+				e.Y = vy
+				e.Z = vz
+			})
 		}
 	}
+}
+
+func (s *Server) syncVehiclePassengerPositions(vehicleID int32, vx, vy, vz float64) {
+	mgr := s.peekVehicleManager()
+	if mgr == nil {
+		return
+	}
+	var passBuf [MaxBoatPassengers]int32
+	var sessBuf [MaxBoatPassengers]*PlayerSession
+	mgr.mu.Lock()
+	st := mgr.vehicles[vehicleID]
+	var kind vehicleKind
+	var passengers []int32
+	var sessions []*PlayerSession
+	if st != nil && len(st.Passengers) > 0 {
+		kind = st.kind
+		if kind == vehicleKindUnknown {
+			kind = classifyVehicleKind(st.TypeName)
+			st.kind = kind
+		}
+		passengers = append(passBuf[:0], st.Passengers...)
+		sessions = mgr.collectVehiclePlayersLocked(vehicleID, sessBuf[:0])
+	}
+	mgr.mu.Unlock()
+	if len(passengers) == 0 && len(sessions) == 0 {
+		return
+	}
+	s.applyVehiclePassengerSync(nil, kind, passengers, sessions, vx, vy, vz)
 }

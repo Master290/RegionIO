@@ -91,6 +91,11 @@ func ResolveRailPlacementAt(cache *world.Cache, x, y, z int, baseState uint16, p
 }
 
 func railShapeProperty(state uint16) string {
+	initVehicleBlockTable()
+	info := vehicleBlockTable[state]
+	if info&vblkRailKindMask != 0 {
+		return railShapeNames[info&vblkRailShapeMask]
+	}
 	_, props, ok := world.BlockStateProperties(state)
 	if !ok {
 		return "north_south"
@@ -102,27 +107,76 @@ func railShapeProperty(state uint16) string {
 }
 
 func railPoweredProperty(state uint16) bool {
-	_, props, ok := world.BlockStateProperties(state)
-	return ok && props["powered"] == "true"
+	initVehicleBlockTable()
+	return vehicleBlockTable[state]&vblkPoweredBit != 0
 }
 
-func railElevationAt(railState uint16, x float64, railY int, z float64) float64 {
+func detectorRailStateForPowered(curState uint16, powered bool) (uint16, bool) {
+	initVehicleBlockTable()
+	info := vehicleBlockTable[curState]
+	if info&vblkRailKindMask != vblkRailKindDetector {
+		return 0, false
+	}
+	shape := info & vblkRailShapeMask
+	wl := 0
+	if info&vblkWaterloggedBit != 0 {
+		wl = 1
+	}
+	pw := 0
+	if powered {
+		pw = 1
+	}
+	if shape < 10 {
+		if next := detectorRailToggleTable[shape][wl][pw]; next != 0 {
+			return next, true
+		}
+	}
+	return 0, false
+}
+
+func railElevationAtShape(shape uint16, x float64, railY int, z float64) float64 {
 	baseY := float64(railY) + 0.0625
-	shape := railShapeProperty(railState)
-	fracX := x - math.Floor(x)
-	fracZ := z - math.Floor(z)
 	switch shape {
-	case "ascending_east":
-		return baseY + math.Max(0, math.Min(1, fracX))
-	case "ascending_west":
-		return baseY + math.Max(0, math.Min(1, 1.0-fracX))
-	case "ascending_north":
-		return baseY + math.Max(0, math.Min(1, 1.0-fracZ))
-	case "ascending_south":
-		return baseY + math.Max(0, math.Min(1, fracZ))
+	case vblkRailShapeAscEast:
+		fracX := x - math.Floor(x)
+		if fracX < 0 {
+			fracX = 0
+		} else if fracX > 1 {
+			fracX = 1
+		}
+		return baseY + fracX
+	case vblkRailShapeAscWest:
+		frac := 1.0 - (x - math.Floor(x))
+		if frac < 0 {
+			frac = 0
+		} else if frac > 1 {
+			frac = 1
+		}
+		return baseY + frac
+	case vblkRailShapeAscNorth:
+		frac := 1.0 - (z - math.Floor(z))
+		if frac < 0 {
+			frac = 0
+		} else if frac > 1 {
+			frac = 1
+		}
+		return baseY + frac
+	case vblkRailShapeAscSouth:
+		fracZ := z - math.Floor(z)
+		if fracZ < 0 {
+			fracZ = 0
+		} else if fracZ > 1 {
+			fracZ = 1
+		}
+		return baseY + fracZ
 	default:
 		return baseY
 	}
+}
+
+func railElevationAt(railState uint16, x float64, railY int, z float64) float64 {
+	initVehicleBlockTable()
+	return railElevationAtShape(vehicleBlockTable[railState]&vblkRailShapeMask, x, railY, z)
 }
 
 // RefuelFurnaceMinecart adds 3600 ticks of fuel to a `minecraft:furnace_minecart`
@@ -144,11 +198,14 @@ func (s *Server) RefuelFurnaceMinecart(session *PlayerSession, entityID int32) b
 	if itemID != "minecraft:coal" && itemID != "minecraft:charcoal" {
 		return false
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator {
+	session.mu.RLock()
+	gameMode := session.gameMode
+	yaw := session.yaw
+	session.mu.RUnlock()
+	if gameMode == GameModeSpectator {
 		return false
 	}
-	if snap.GameMode != GameModeCreative {
+	if gameMode != GameModeCreative {
 		if _, _, ok := s.ConsumeHeldItem(session, 1); !ok {
 			return false
 		}
@@ -158,7 +215,7 @@ func (s *Server) RefuelFurnaceMinecart(session *PlayerSession, entityID int32) b
 	if st == nil {
 		return false
 	}
-	lx, _, lz := ElytraLookVector(snap.Yaw, 0)
+	lx, _, lz := ElytraLookVector(yaw, 0)
 	horizLen := math.Hypot(lx, lz)
 	if horizLen > 1e-6 {
 		lx /= horizLen
@@ -376,12 +433,45 @@ func (s *Server) isVehicleOnPoweredActivatorRail(ent *world.Entity) bool {
 	if cache == nil {
 		return false
 	}
+	initVehicleBlockTable()
 	bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
 	st := cache.GetBlock(bx, by, bz)
-	if !isRailBlock(st) && by > world.MinY {
+	info := vehicleBlockTable[st]
+	if info&vblkRailKindMask == 0 && by > world.MinY {
 		st = cache.GetBlock(bx, by-1, bz)
+		info = vehicleBlockTable[st]
 	}
-	return world.BlockName(st) == "minecraft:activator_rail" && railPoweredProperty(st)
+	return info&vblkRailKindMask == vblkRailKindActivator && info&vblkPoweredBit != 0
+}
+
+func (s *Server) applyMinecartRailTrigger(mgr *serverVehicleManager, entityID int32, dim string, cache *world.Cache, kind vehicleKind, bx, by, bz int, railState, railInfo uint16) {
+	switch railInfo & vblkRailKindMask {
+	case vblkRailKindDetector:
+		s.activateDetectorRailAtWithMgr(mgr, dim, cache, bx, by, bz, railState, railInfo)
+
+	case vblkRailKindActivator:
+		powered := railInfo&vblkPoweredBit != 0
+		switch kind {
+		case vehicleKindMinecart:
+			if powered {
+				s.DismountAllVehiclePassengers(entityID)
+			}
+		case vehicleKindTNTMinecart:
+			if powered {
+				s.PrimeTNTMinecart(entityID, TNTMinecartRailPrimeTicks)
+			}
+		case vehicleKindHopperMinecart:
+			wantEnabled := !powered
+			mgr.mu.Lock()
+			if st := mgr.vehicles[entityID]; st != nil {
+				st.HopperEnabled = wantEnabled
+				mgr.mu.Unlock()
+			} else {
+				mgr.mu.Unlock()
+				s.SetHopperMinecartEnabled(entityID, wantEnabled)
+			}
+		}
+	}
 }
 
 func (s *Server) evaluateMinecartRailTriggers(entityID int32) {
@@ -389,7 +479,11 @@ func (s *Server) evaluateMinecartRailTriggers(entityID int32) {
 		return
 	}
 	ent := s.entities.Get(entityID)
-	if ent == nil || !IsMinecartEntity(ent.TypeName) {
+	if ent == nil {
+		return
+	}
+	kind := classifyVehicleKind(ent.TypeName)
+	if !kind.isMinecart() {
 		return
 	}
 	dim := ent.EffectiveDimension()
@@ -397,60 +491,49 @@ func (s *Server) evaluateMinecartRailTriggers(entityID int32) {
 	if cache == nil {
 		return
 	}
+	initVehicleBlockTable()
 	bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
 	railState := cache.GetBlock(bx, by, bz)
-	if !isRailBlock(railState) && by > world.MinY {
-		if below := cache.GetBlock(bx, by-1, bz); isRailBlock(below) {
+	railInfo := vehicleBlockTable[railState]
+	if railInfo&vblkRailKindMask == 0 && by > world.MinY {
+		below := cache.GetBlock(bx, by-1, bz)
+		belowInfo := vehicleBlockTable[below]
+		if belowInfo&vblkRailKindMask != 0 {
 			by--
 			railState = below
+			railInfo = belowInfo
 		}
 	}
-	if !isRailBlock(railState) {
+	railKind := railInfo & vblkRailKindMask
+	if railKind != vblkRailKindDetector && railKind != vblkRailKindActivator {
 		return
 	}
-	railName := world.BlockName(railState)
-	powered := railPoweredProperty(railState)
-	normType := canonicalResourceName(ent.TypeName)
-
-	switch railName {
-	case "minecraft:detector_rail":
-		s.activateDetectorRailAt(dim, cache, bx, by, bz, railState)
-
-	case "minecraft:activator_rail":
-		switch normType {
-		case EntityTypeMinecart:
-			if powered {
-				s.DismountAllVehiclePassengers(entityID)
-			}
-		case EntityTypeTNTMinecart:
-			if powered {
-				s.PrimeTNTMinecart(entityID, TNTMinecartRailPrimeTicks)
-			}
-		case EntityTypeHopperMinecart:
-			s.SetHopperMinecartEnabled(entityID, !powered)
-		}
-	}
+	s.applyMinecartRailTrigger(s.vehicleManager(), entityID, dim, cache, kind, bx, by, bz, railState, railInfo)
 }
 
-func (s *Server) activateDetectorRailAt(dim string, cache *world.Cache, x, y, z int, railState uint16) {
+func (s *Server) activateDetectorRailAtWithMgr(mgr *serverVehicleManager, dim string, cache *world.Cache, x, y, z int, railState, railInfo uint16) {
 	key := dimBlockKey{dim: dim, pos: world.BlockPos{X: x, Y: y, Z: z}}
-	mgr := s.vehicleManager()
 	mgr.mu.Lock()
 	mgr.activeDetectorRails[key] = DetectorRailCheckIntervalTicks
+	mgr.detectorRailCount.Store(int32(len(mgr.activeDetectorRails)))
 	hook := mgr.detectorRailHook
 	mgr.mu.Unlock()
 
-	if !railPoweredProperty(railState) {
-		_, props, ok := world.BlockStateProperties(railState)
+	if railInfo&vblkPoweredBit == 0 {
+		nextState, ok := detectorRailStateForPowered(railState, true)
 		if !ok {
-			props = map[string]string{"shape": "north_south"}
+			_, props, propOK := world.BlockStateProperties(railState)
+			if !propOK {
+				props = map[string]string{"shape": "north_south"}
+			}
+			cpProps := make(map[string]string, len(props)+1)
+			for k, v := range props {
+				cpProps[k] = v
+			}
+			cpProps["powered"] = "true"
+			nextState, ok = world.BlockStateByName("minecraft:detector_rail", cpProps)
 		}
-		cpProps := make(map[string]string, len(props)+1)
-		for k, v := range props {
-			cpProps[k] = v
-		}
-		cpProps["powered"] = "true"
-		if nextState, ok := world.BlockStateByName("minecraft:detector_rail", cpProps); ok {
+		if ok {
 			s.BindNoteBlockAndJukeboxRedstone(dim)
 			if valid, lc := cache.SetBlockWithLight(x, y, z, nextState); valid {
 				s.broadcastDimensionBlockChanges(dim, cache, []world.BlockChange{
@@ -475,14 +558,17 @@ func (s *Server) activateDetectorRailAt(dim string, cache *world.Cache, x, y, z 
 	}
 }
 
-func (s *Server) tickDetectorRails() {
-	mgr := s.vehicleManager()
+func (s *Server) tickDetectorRailsWithCtx(mgr *serverVehicleManager, sc *vehicleTickScratch) {
+	if mgr.detectorRailCount.Load() == 0 {
+		return
+	}
 	mgr.mu.Lock()
 	if len(mgr.activeDetectorRails) == 0 {
+		mgr.detectorRailCount.Store(0)
 		mgr.mu.Unlock()
 		return
 	}
-	var toCheck []dimBlockKey
+	toCheck := sc.detectorKeys[:0]
 	for k, rem := range mgr.activeDetectorRails {
 		rem--
 		if rem <= 0 {
@@ -491,42 +577,52 @@ func (s *Server) tickDetectorRails() {
 			mgr.activeDetectorRails[k] = rem
 		}
 	}
+	sc.detectorKeys = toCheck
 	hook := mgr.detectorRailHook
 	mgr.mu.Unlock()
 
 	for _, key := range toCheck {
-		cache := s.DimensionChunks(key.dim)
+		cache := s.vehicleDimensionCache(sc, key.dim)
 		if cache == nil {
 			mgr.mu.Lock()
 			delete(mgr.activeDetectorRails, key)
+			mgr.detectorRailCount.Store(int32(len(mgr.activeDetectorRails)))
 			mgr.mu.Unlock()
 			continue
 		}
 		curState := cache.GetBlock(key.pos.X, key.pos.Y, key.pos.Z)
-		if world.BlockName(curState) != "minecraft:detector_rail" {
+		curInfo := vehicleBlockTable[curState]
+		if curInfo&vblkRailKindMask != vblkRailKindDetector {
 			mgr.mu.Lock()
 			delete(mgr.activeDetectorRails, key)
+			mgr.detectorRailCount.Store(int32(len(mgr.activeDetectorRails)))
 			mgr.mu.Unlock()
 			continue
 		}
 		if s.hasMinecartOnRailAt(key.dim, key.pos.X, key.pos.Y, key.pos.Z) {
 			mgr.mu.Lock()
 			mgr.activeDetectorRails[key] = DetectorRailCheckIntervalTicks
+			mgr.detectorRailCount.Store(int32(len(mgr.activeDetectorRails)))
 			mgr.mu.Unlock()
 			continue
 		}
 		mgr.mu.Lock()
 		delete(mgr.activeDetectorRails, key)
+		mgr.detectorRailCount.Store(int32(len(mgr.activeDetectorRails)))
 		mgr.mu.Unlock()
 
-		if railPoweredProperty(curState) {
-			_, props, _ := world.BlockStateProperties(curState)
-			cpProps := make(map[string]string, len(props)+1)
-			for k, v := range props {
-				cpProps[k] = v
+		if curInfo&vblkPoweredBit != 0 {
+			nextState, ok := detectorRailStateForPowered(curState, false)
+			if !ok {
+				_, props, _ := world.BlockStateProperties(curState)
+				cpProps := make(map[string]string, len(props)+1)
+				for k, v := range props {
+					cpProps[k] = v
+				}
+				cpProps["powered"] = "false"
+				nextState, ok = world.BlockStateByName("minecraft:detector_rail", cpProps)
 			}
-			cpProps["powered"] = "false"
-			if nextState, ok := world.BlockStateByName("minecraft:detector_rail", cpProps); ok {
+			if ok {
 				s.BindNoteBlockAndJukeboxRedstone(key.dim)
 				if valid, lc := cache.SetBlockWithLight(key.pos.X, key.pos.Y, key.pos.Z, nextState); valid {
 					s.broadcastDimensionBlockChanges(key.dim, cache, []world.BlockChange{
@@ -565,9 +661,10 @@ func (s *Server) refreshVehicleDetectorRailComparators(entityID int32) {
 	if cache == nil {
 		return
 	}
+	initVehicleBlockTable()
 	bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
-	if world.BlockName(cache.GetBlock(bx, by, bz)) != "minecraft:detector_rail" {
-		if by > world.MinY && world.BlockName(cache.GetBlock(bx, by-1, bz)) == "minecraft:detector_rail" {
+	if vehicleBlockTable[cache.GetBlock(bx, by, bz)]&vblkRailKindMask != vblkRailKindDetector {
+		if by > world.MinY && vehicleBlockTable[cache.GetBlock(bx, by-1, bz)]&vblkRailKindMask == vblkRailKindDetector {
 			by--
 		} else {
 			return
@@ -584,18 +681,21 @@ func (s *Server) hasMinecartOnRailAt(dim string, rx, ry, rz int) bool {
 	}
 	normDim := world.NormalizeDimension(dim)
 	cx, cz := int32(rx>>4), int32(rz>>4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
-	for i := range nearby {
-		ent := &nearby[i]
-		if !IsMinecartEntity(ent.TypeName) || ent.EffectiveDimension() != normDim {
-			continue
+	found := false
+	s.entities.ForEachInChunkRange(cx, cz, 1, func(ent world.Entity) {
+		if found {
+			return
 		}
 		bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
-		if bx == rx && bz == rz && (by == ry || by == ry+1) {
-			return true
+		if bx != rx || bz != rz || (by != ry && by != ry+1) {
+			return
 		}
-	}
-	return false
+		if !IsMinecartEntity(ent.TypeName) || ent.EffectiveDimension() != normDim {
+			return
+		}
+		found = true
+	})
+	return found
 }
 
 // DetectorRailComparatorOutput computes the redstone comparator signal strength
@@ -609,17 +709,51 @@ func (s *Server) DetectorRailComparatorOutput(dim string, x, y, z int) int {
 	}
 	normDim := world.NormalizeDimension(dim)
 	cx, cz := int32(x>>4), int32(z>>4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
-	for i := range nearby {
-		ent := &nearby[i]
-		if !IsMinecartEntity(ent.TypeName) || ent.EffectiveDimension() != normDim {
-			continue
-		}
+	var idBuf [4]int32
+	ids := idBuf[:0]
+	s.entities.ForEachInChunkRange(cx, cz, 1, func(ent world.Entity) {
 		bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
 		if bx != x || bz != z || (by != y && by != y+1) {
-			continue
+			return
 		}
-		st, ok := s.VehicleStateByID(ent.ID)
+		if !IsMinecartEntity(ent.TypeName) || ent.EffectiveDimension() != normDim {
+			return
+		}
+		ids = append(ids, ent.ID)
+	})
+	if len(ids) == 0 {
+		return 0
+	}
+	mgr := s.peekVehicleManager()
+	for _, id := range ids {
+		if mgr != nil {
+			mgr.mu.Lock()
+			st, ok := mgr.vehicles[id]
+			if ok && st != nil {
+				switch st.TypeName {
+				case EntityTypeChestMinecart:
+					sig := computeSlotsComparatorSignal(st.Items[:VehicleChestSlotCount])
+					mgr.mu.Unlock()
+					return sig
+				case EntityTypeHopperMinecart:
+					sig := computeSlotsComparatorSignal(st.Items[:HopperMinecartSlotCount])
+					mgr.mu.Unlock()
+					return sig
+				case EntityTypeMinecart:
+					occupied := len(st.Passengers) > 0
+					mgr.mu.Unlock()
+					if occupied {
+						return 15
+					}
+					continue
+				default:
+					mgr.mu.Unlock()
+					continue
+				}
+			}
+			mgr.mu.Unlock()
+		}
+		st, ok := s.VehicleStateByID(id)
 		if !ok {
 			continue
 		}
@@ -666,72 +800,50 @@ func computeSlotsComparatorSignal(slots []world.ItemStack) int {
 	return int(math.Floor(avg*14.0)) + 1
 }
 
-func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
-	dim := ent.EffectiveDimension()
-	cache := s.DimensionChunks(dim)
+func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicleTickScratch, entityID int32, ent *world.Entity, dim string, snap *vehicleTickSnap) {
+	cache := s.vehicleDimensionCache(sc, dim)
 	vx := float64(ent.VelocityX) / 8000.0
 	vy := float64(ent.VelocityY) / 8000.0
 	vz := float64(ent.VelocityZ) / 8000.0
 
-	mgr := s.vehicleManager()
-	mgr.mu.Lock()
-	st := mgr.vehicles[entityID]
-	if st == nil {
-		mgr.mu.Unlock()
-		return
-	}
-	typeName := st.TypeName
-	hasPassengers := len(st.Passengers) > 0
-	var driverInput PlayerInput
-	var hasDriverInput bool
-	if hasPassengers {
-		driverID := st.Passengers[0]
-		for sess, vid := range mgr.byPassengerPlayer {
-			if vid == entityID && (sess.EntityID == driverID || (sess.EntityID == 0 && driverID == -1)) {
-				driverInput = mgr.playerInputs[sess]
-				hasDriverInput = true
-				break
-			}
-		}
-	}
+	kind := snap.kind
+	hasPassengers := snap.passCount > 0
 
-	// Furnace minecart fuel tick.
-	var furnaceLitChanged bool
-	var furnaceNowLit bool
-	var pushX, pushZ float64
-	if typeName == EntityTypeFurnaceMinecart && st.Fuel > 0 {
-		st.Fuel--
-		pushX, pushZ = st.PushX, st.PushZ
-		if st.Fuel == 0 {
-			st.PushX, st.PushZ = 0, 0
-			furnaceLitChanged = true
-			furnaceNowLit = false
-		}
-	}
-	hopperEnabled := st.HopperEnabled
-	hopperHook := mgr.hopperHook
-	mgr.mu.Unlock()
-
-	if furnaceLitChanged {
+	if snap.furnaceLitChanged {
 		cp := ent.ChunkPos()
-		s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlaySetEntityData,
-			EncodeFurnaceMinecartDataPacket(entityID, furnaceNowLit))
+		broadcastFurnaceMinecartData(sc, dim, cp.X, cp.Z, entityID, snap.furnaceNowLit)
 	}
 
-	// Check if on a rail block.
+	// Check if on a rail block (single GetColumnBlocks for by-1..by).
 	bx, by, bz := int(math.Floor(ent.X)), int(math.Floor(ent.Y)), int(math.Floor(ent.Z))
-	var railState uint16
+	var railState, railInfo uint16
 	onRail := false
 	if cache != nil {
-		cand := cache.GetBlock(bx, by, bz)
-		if isRailBlock(cand) {
-			railState = cand
-			onRail = true
-		} else if by > world.MinY {
-			below := cache.GetBlock(bx, by-1, bz)
-			if isRailBlock(below) {
-				by--
-				railState = below
+		if by > world.MinY {
+			var colBuf [2]uint16
+			loY, hiY := cache.GetColumnBlocks(bx, bz, by-1, by, colBuf[:])
+			cand := vehicleColStateAt(colBuf[:], loY, hiY, by)
+			candInfo := vehicleBlockTable[cand]
+			if candInfo&vblkRailKindMask != 0 {
+				railState = cand
+				railInfo = candInfo
+				onRail = true
+			} else {
+				below := vehicleColStateAt(colBuf[:], loY, hiY, by-1)
+				belowInfo := vehicleBlockTable[below]
+				if belowInfo&vblkRailKindMask != 0 {
+					by--
+					railState = below
+					railInfo = belowInfo
+					onRail = true
+				}
+			}
+		} else {
+			cand := cache.GetBlock(bx, by, bz)
+			candInfo := vehicleBlockTable[cand]
+			if candInfo&vblkRailKindMask != 0 {
+				railState = cand
+				railInfo = candInfo
 				onRail = true
 			}
 		}
@@ -741,64 +853,67 @@ func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
 	nextYaw := ent.Yaw
 	onGround := ent.OnGround
 
+	finalOnRail := false
+	finalBX, finalBY, finalBZ := bx, by, bz
+	finalRailState, finalRailInfo := railState, railInfo
+
 	if onRail {
-		shape := railShapeProperty(railState)
-		railName := world.BlockName(railState)
-		powered := railPoweredProperty(railState)
+		shape := railInfo & vblkRailShapeMask
+		railKind := railInfo & vblkRailKindMask
+		powered := railInfo&vblkPoweredBit != 0
 
 		// 1. Slope gravity on ascending rails.
 		slopeAccel := MinecartSlopeGravity
 		switch shape {
-		case "ascending_east":
+		case vblkRailShapeAscEast:
 			vx -= slopeAccel
-		case "ascending_west":
+		case vblkRailShapeAscWest:
 			vx += slopeAccel
-		case "ascending_north":
+		case vblkRailShapeAscNorth:
 			vz += slopeAccel
-		case "ascending_south":
+		case vblkRailShapeAscSouth:
 			vz -= slopeAccel
 		}
 
 		// 2. Player passenger forward input nudge on rails.
-		if hasDriverInput && driverInput.Forward {
-			rad := float64(ent.Yaw) * math.Pi / 180.0
-			fx := -math.Sin(rad)
-			fz := math.Cos(rad)
+		if snap.hasDriver && snap.driverInput.Forward {
 			if vx*vx+vz*vz < 0.01 {
-				vx += fx * 0.01
-				vz += fz * 0.01
+				rad := float64(ent.Yaw) * math.Pi / 180.0
+				vx += -math.Sin(rad) * 0.01
+				vz += math.Cos(rad) * 0.01
 			}
 		}
 
 		// 3. Furnace minecart self-propulsion.
-		if typeName == EntityTypeFurnaceMinecart && (pushX != 0 || pushZ != 0) {
-			vx += pushX * FurnaceMinecartPushAccel
-			vz += pushZ * FurnaceMinecartPushAccel
+		if kind == vehicleKindFurnaceMinecart && (snap.pushX != 0 || snap.pushZ != 0) {
+			vx += snap.pushX * FurnaceMinecartPushAccel
+			vz += snap.pushZ * FurnaceMinecartPushAccel
 		}
 
 		// 4. Curve redirection and axis alignment.
-		vx, vz = alignVelocityAlongRailShape(shape, vx, vz, ent.X, ent.Z, bx, bz)
+		vx, vz = alignVelocityAlongRailShapeID(shape, vx, vz)
 
 		// 5. Powered rail boost or brake.
-		if railName == "minecraft:powered_rail" {
+		if railKind == vblkRailKindPowered {
 			if powered {
-				speed := math.Hypot(vx, vz)
-				if speed > 0.01 {
+				speedSq := vx*vx + vz*vz
+				if speedSq > 0.0001 {
+					speed := math.Sqrt(speedSq)
 					vx += (vx / speed) * MinecartPoweredRailBoost
 					vz += (vz / speed) * MinecartPoweredRailBoost
 				} else if cache != nil {
 					// Launch away from adjacent solid block along the rail axis.
 					switch shape {
-					case "east_west", "ascending_east", "ascending_west":
-						if !isPassableBlock(cache.GetBlock(bx-1, by, bz)) {
+					case vblkRailShapeEW, vblkRailShapeAscEast, vblkRailShapeAscWest:
+						if vehicleBlockTable[cache.GetBlock(bx-1, by, bz)]&vblkPassableBit == 0 {
 							vx = MinecartPoweredRailLaunch
-						} else if !isPassableBlock(cache.GetBlock(bx+1, by, bz)) {
+						} else if vehicleBlockTable[cache.GetBlock(bx+1, by, bz)]&vblkPassableBit == 0 {
 							vx = -MinecartPoweredRailLaunch
 						}
-					case "north_south", "ascending_north", "ascending_south":
-						if !isPassableBlock(cache.GetBlock(bx, by, bz-1)) {
+					case vblkRailShapeNS, vblkRailShapeAscNorth, vblkRailShapeAscSouth:
+						if vehicleBlockTable[cache.GetBlock(bx, by, bz-1)]&vblkPassableBit == 0 {
 							vz = MinecartPoweredRailLaunch
-						} else if !isPassableBlock(cache.GetBlock(bx, by, bz+1)) {
+						} else if vehicleBlockTable[cache.GetBlock(bx, by, bz+1)]&vblkPassableBit == 0 {
 							vz = -MinecartPoweredRailLaunch
 						}
 					}
@@ -806,7 +921,7 @@ func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
 			} else {
 				vx *= MinecartUnpoweredRailBrake
 				vz *= MinecartUnpoweredRailBrake
-				if math.Hypot(vx, vz) < 0.003 {
+				if vx*vx+vz*vz < 0.000009 {
 					vx, vz = 0, 0
 				}
 			}
@@ -827,32 +942,59 @@ func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
 		nextX += vx
 		nextZ += vz
 		nbx, nbz := int(math.Floor(nextX)), int(math.Floor(nextZ))
+		finalOnRail = true
 
 		// Check solid block collision at destination (and prime TNT minecart on high-speed impact).
 		if cache != nil && (nbx != bx || nbz != bz) {
-			destBlock := cache.GetBlock(nbx, by, nbz)
-			if !isRailBlock(destBlock) && !isPassableBlock(destBlock) {
+			var destCol [3]uint16
+			minQueryY := by - 1
+			if minQueryY < world.MinY {
+				minQueryY = world.MinY
+			}
+			loY, hiY := cache.GetColumnBlocks(nbx, nbz, minQueryY, by+1, destCol[:])
+			destBlock := vehicleColStateAt(destCol[:], loY, hiY, by)
+			destInfo := vehicleBlockTable[destBlock]
+			if destInfo&vblkRailKindMask == 0 && destInfo&vblkPassableBit == 0 {
 				// Ascending step onto raised rail at by+1?
-				if isRailBlock(cache.GetBlock(nbx, by+1, nbz)) {
+				upBlock := vehicleColStateAt(destCol[:], loY, hiY, by+1)
+				upInfo := vehicleBlockTable[upBlock]
+				if upInfo&vblkRailKindMask != 0 {
 					by++
-					railState = cache.GetBlock(nbx, by, nbz)
+					railState = upBlock
+					railInfo = upInfo
+					finalBX, finalBY, finalBZ = nbx, by, nbz
+					finalRailState, finalRailInfo = railState, railInfo
 				} else {
 					speedSq := vx*vx + vz*vz
 					vx, vz = 0, 0
 					nextX, nextZ = ent.X, ent.Z
-					if typeName == EntityTypeTNTMinecart && speedSq >= 0.01 {
+					if kind == vehicleKindTNTMinecart && speedSq >= 0.01 {
 						s.PrimeTNTMinecart(entityID, TNTMinecartDefaultFuseTicks)
 					}
 				}
-			} else if isRailBlock(destBlock) {
+			} else if destInfo&vblkRailKindMask != 0 {
 				railState = destBlock
-			} else if by > world.MinY && isRailBlock(cache.GetBlock(nbx, by-1, nbz)) {
-				by--
-				railState = cache.GetBlock(nbx, by, nbz)
+				railInfo = destInfo
+				finalBX, finalBY, finalBZ = nbx, by, nbz
+				finalRailState, finalRailInfo = railState, railInfo
+			} else if by > world.MinY {
+				downBlock := vehicleColStateAt(destCol[:], loY, hiY, by-1)
+				downInfo := vehicleBlockTable[downBlock]
+				if downInfo&vblkRailKindMask != 0 {
+					by--
+					railState = downBlock
+					railInfo = downInfo
+					finalBX, finalBY, finalBZ = nbx, by, nbz
+					finalRailState, finalRailInfo = railState, railInfo
+				} else {
+					finalOnRail = false
+				}
+			} else {
+				finalOnRail = false
 			}
 		}
 
-		nextY = railElevationAt(railState, nextX, by, nextZ)
+		nextY = railElevationAtShape(railInfo&vblkRailShapeMask, nextX, by, nextZ)
 		vy = 0
 		onGround = true
 
@@ -860,9 +1002,9 @@ func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
 		switch {
 		case hasPassengers:
 			drag = MinecartDragOccupied
-		case typeName == EntityTypeFurnaceMinecart:
+		case kind == vehicleKindFurnaceMinecart:
 			drag = MinecartDragFurnace
-		case typeName == EntityTypeChestMinecart || typeName == EntityTypeHopperMinecart:
+		case kind == vehicleKindChestMinecart || kind == vehicleKindHopperMinecart:
 			drag = MinecartDragContainer
 		}
 		vx *= drag
@@ -884,7 +1026,7 @@ func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
 		nextZ += vz
 		if cache != nil {
 			belowY := int(math.Floor(nextY - 0.05))
-			if belowY >= world.MinY && !isPassableBlock(cache.GetBlock(int(math.Floor(nextX)), belowY, int(math.Floor(nextZ)))) {
+			if belowY >= world.MinY && vehicleBlockTable[cache.GetBlock(int(math.Floor(nextX)), belowY, int(math.Floor(nextZ)))]&vblkPassableBit == 0 {
 				nextY = float64(belowY + 1)
 				vy = 0
 				onGround = true
@@ -914,107 +1056,186 @@ func (s *Server) tickSingleMinecart(entityID int32, ent *world.Entity) {
 			e.VelocityY = nvy
 			e.VelocityZ = nvz
 		})
-		s.syncVehiclePassengerPositions(entityID, nextX, nextY, nextZ)
-		if updated := s.entities.Get(entityID); updated != nil {
+		if snap.passCount > 0 || snap.passSessionCount > 0 {
+			s.syncVehiclePassengerPositionsFast(sc, snap, snap.passCount, snap.passSessionCount, nextX, nextY, nextZ)
+		}
+		if len(sc.players) > 0 {
+			updated := *ent
+			updated.X = nextX
+			updated.Y = nextY
+			updated.Z = nextZ
+			updated.Yaw = nextYaw
+			updated.HeadYaw = nextYaw
+			updated.OnGround = onGround
+			updated.VelocityX = nvx
+			updated.VelocityY = nvy
+			updated.VelocityZ = nvz
 			cp := updated.ChunkPos()
-			s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayTeleportEntity, encodeTeleportEntityPacket(nil, updated))
+			broadcastVehicleTeleport(sc, dim, cp.X, cp.Z, &updated)
 		}
 	}
 
-	// Evaluate detector/activator rail triggers at the new position.
-	s.evaluateMinecartRailTriggers(entityID)
+	// Evaluate detector/activator rail triggers at the new position without extra EntityManager.Get.
+	if cache != nil {
+		if finalOnRail && int(math.Floor(nextY)) == finalBY {
+			trigKind := finalRailInfo & vblkRailKindMask
+			if trigKind == vblkRailKindDetector || trigKind == vblkRailKindActivator {
+				if trigKind == vblkRailKindActivator && kind == vehicleKindHopperMinecart && snap.hopperEnabled == (finalRailInfo&vblkPoweredBit == 0) {
+					// HopperMinecart already matches activator_rail enabled state; skip lock.
+				} else {
+					s.applyMinecartRailTrigger(mgr, entityID, dim, cache, kind, finalBX, finalBY, finalBZ, finalRailState, finalRailInfo)
+				}
+			}
+		} else {
+			tbx, tby, tbz := int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))
+			tState := cache.GetBlock(tbx, tby, tbz)
+			tInfo := vehicleBlockTable[tState]
+			if tInfo&vblkRailKindMask == 0 && tby > world.MinY {
+				below := cache.GetBlock(tbx, tby-1, tbz)
+				belowInfo := vehicleBlockTable[below]
+				if belowInfo&vblkRailKindMask != 0 {
+					tby--
+					tState = below
+					tInfo = belowInfo
+				}
+			}
+			trigKind := tInfo & vblkRailKindMask
+			if trigKind == vblkRailKindDetector || trigKind == vblkRailKindActivator {
+				if trigKind == vblkRailKindActivator && kind == vehicleKindHopperMinecart && snap.hopperEnabled == (tInfo&vblkPoweredBit == 0) {
+					// HopperMinecart already matches activator_rail enabled state; skip lock.
+				} else {
+					s.applyMinecartRailTrigger(mgr, entityID, dim, cache, kind, tbx, tby, tbz, tState, tInfo)
+				}
+			}
+		}
+	}
 
 	// TNT minecart ignites when entering fire, soul_fire, or lava.
-	if typeName == EntityTypeTNTMinecart && cache != nil {
-		curName := world.BlockName(cache.GetBlock(int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))))
-		if curName == "minecraft:fire" || curName == "minecraft:soul_fire" || curName == "minecraft:lava" {
+	if kind == vehicleKindTNTMinecart && cache != nil {
+		if vehicleBlockTable[cache.GetBlock(int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ)))]&vblkSurfaceMask == vblkSurfaceTNTIgnite {
 			s.PrimeTNTMinecart(entityID, TNTMinecartDefaultFuseTicks)
 		}
 	}
 
 	// Empty moving rideable minecarts pick up nearby mobs on collision.
-	if typeName == EntityTypeMinecart && !hasPassengers && (vx*vx+vz*vz > 0.0025) {
-		s.tryPickupMobIntoVehicle(entityID, dim, nextX, nextY, nextZ)
+	if kind == vehicleKindMinecart && !hasPassengers && (vx*vx+vz*vz > 0.0025) {
+		s.tryPickupMobIntoVehicleWithScratch(sc, entityID, dim, nextX, nextY, nextZ)
 	}
 
 	// Hopper minecart item pickup and hopper transfer hook.
-	if typeName == EntityTypeHopperMinecart && hopperEnabled {
-		s.tickHopperMinecartItems(entityID, dim, nextX, nextY, nextZ, hopperHook)
+	if kind == vehicleKindHopperMinecart && snap.hopperEnabled {
+		s.tickHopperMinecartItemsWithScratch(sc, entityID, dim, nextX, nextY, nextZ, snap.hopperHook)
 	}
 }
 
+func alignVelocityAlongRailShapeID(shape uint16, vx, vz float64) (float64, float64) {
+	switch shape {
+	case vblkRailShapeNS, vblkRailShapeAscNorth, vblkRailShapeAscSouth:
+		return 0, vz
+	case vblkRailShapeEW, vblkRailShapeAscEast, vblkRailShapeAscWest:
+		return vx, 0
+	case vblkRailShapeSE:
+		// Connects South (+Z) and East (+X)
+		if vx < 0 {
+			return 0, math.Hypot(vx, vz)
+		}
+		if vz < 0 {
+			return math.Hypot(vx, vz), 0
+		}
+	case vblkRailShapeSW:
+		// Connects South (+Z) and West (-X)
+		if vx > 0 {
+			return 0, math.Hypot(vx, vz)
+		}
+		if vz < 0 {
+			return -math.Hypot(vx, vz), 0
+		}
+	case vblkRailShapeNW:
+		// Connects North (-Z) and West (-X)
+		if vx > 0 {
+			return 0, -math.Hypot(vx, vz)
+		}
+		if vz > 0 {
+			return -math.Hypot(vx, vz), 0
+		}
+	case vblkRailShapeNE:
+		// Connects North (-Z) and East (+X)
+		if vx < 0 {
+			return 0, -math.Hypot(vx, vz)
+		}
+		if vz > 0 {
+			return math.Hypot(vx, vz), 0
+		}
+	}
+	return vx, vz
+}
+
 func alignVelocityAlongRailShape(shape string, vx, vz, x, z float64, bx, bz int) (float64, float64) {
-	speed := math.Hypot(vx, vz)
 	switch shape {
 	case "north_south", "ascending_north", "ascending_south":
 		return 0, vz
 	case "east_west", "ascending_east", "ascending_west":
 		return vx, 0
 	case "south_east":
-		// Connects South (+Z) and East (+X)
-		if vx < 0 {
-			return 0, speed
-		}
-		if vz < 0 {
-			return speed, 0
-		}
+		return alignVelocityAlongRailShapeID(vblkRailShapeSE, vx, vz)
 	case "south_west":
-		// Connects South (+Z) and West (-X)
-		if vx > 0 {
-			return 0, speed
-		}
-		if vz < 0 {
-			return -speed, 0
-		}
+		return alignVelocityAlongRailShapeID(vblkRailShapeSW, vx, vz)
 	case "north_west":
-		// Connects North (-Z) and West (-X)
-		if vx > 0 {
-			return 0, -speed
-		}
-		if vz > 0 {
-			return -speed, 0
-		}
+		return alignVelocityAlongRailShapeID(vblkRailShapeNW, vx, vz)
 	case "north_east":
-		// Connects North (-Z) and East (+X)
-		if vx < 0 {
-			return 0, -speed
-		}
-		if vz > 0 {
-			return speed, 0
-		}
+		return alignVelocityAlongRailShapeID(vblkRailShapeNE, vx, vz)
 	}
 	return vx, vz
 }
 
-func (s *Server) tickHopperMinecartItems(entityID int32, dim string, x, y, z float64, hook HopperMinecartTransferHook) {
-	// 1. Pull dropped item entities within [x-0.75..x+0.75, y-0.5..y+1.5, z-0.75..z+0.75].
-	cx, cz := int32(int64(math.Floor(x))>>4), int32(int64(math.Floor(z))>>4)
-	nearby := s.entities.AppendInChunkRange(nil, cx, cz, 1)
-	for i := range nearby {
-		itemEnt := &nearby[i]
-		if !itemEnt.IsItem() || itemEnt.IsExperienceOrb() || itemEnt.Item.IsEmpty() || itemEnt.EffectiveDimension() != dim {
-			continue
-		}
-		if math.Abs(itemEnt.X-x) <= 0.85 && itemEnt.Y >= y-0.5 && itemEnt.Y <= y+1.75 && math.Abs(itemEnt.Z-z) <= 0.85 {
-			live := s.entities.Get(itemEnt.ID)
-			if live == nil || live.Item.IsEmpty() {
+func (s *Server) tickHopperMinecartItemsWithScratch(sc *vehicleTickScratch, entityID int32, dim string, x, y, z float64, hook HopperMinecartTransferHook) {
+	// 1. Pull dropped item entities within [x-0.85..x+0.85, y-0.5..y+1.75, z-0.85..z+0.85].
+	candidates := sc.pickupIDs[:0]
+	if sc.hasAllEntities && !sc.itemsDirty {
+		for _, idx := range sc.itemIdxs {
+			itemEnt := &sc.entities[idx]
+			if math.Abs(itemEnt.X-x) > 0.85 || itemEnt.Y < y-0.5 || itemEnt.Y > y+1.75 || math.Abs(itemEnt.Z-z) > 0.85 {
 				continue
 			}
-			added := s.AddItemToVehicleInventory(entityID, live.Item)
-			if added > 0 {
-				if added >= live.Item.Count {
-					s.entities.Remove(live.ID)
-					cp := live.ChunkPos()
-					s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayRemoveEntities,
-						encodeRemoveEntitiesPacket(nil, []int32{live.ID}))
-				} else {
-					rem := world.NewItemStack(live.Item.ResolvedItemID(), live.Item.Count-added)
-					s.entities.Update(live.ID, func(e *world.Entity) {
-						e.Item = rem
-					})
-				}
-				_ = s.syncVehicleContainerViewers(nil, entityID)
+			if itemEnt.EffectiveDimension() != dim {
+				continue
 			}
+			candidates = append(candidates, itemEnt.ID)
+		}
+	} else {
+		cx, cz := int32(int64(math.Floor(x))>>4), int32(int64(math.Floor(z))>>4)
+		s.entities.ForEachInChunkRange(cx, cz, 1, func(itemEnt world.Entity) {
+			if !itemEnt.IsItem() || itemEnt.IsExperienceOrb() || itemEnt.Item.IsEmpty() {
+				return
+			}
+			if math.Abs(itemEnt.X-x) > 0.85 || itemEnt.Y < y-0.5 || itemEnt.Y > y+1.75 || math.Abs(itemEnt.Z-z) > 0.85 {
+				return
+			}
+			if itemEnt.EffectiveDimension() != dim {
+				return
+			}
+			candidates = append(candidates, itemEnt.ID)
+		})
+	}
+	sc.pickupIDs = candidates
+	for _, itemID := range candidates {
+		live := s.entities.Get(itemID)
+		if live == nil || live.Item.IsEmpty() {
+			continue
+		}
+		added := s.AddItemToVehicleInventory(entityID, live.Item)
+		if added > 0 {
+			if added >= live.Item.Count {
+				s.entities.Remove(live.ID)
+				cp := live.ChunkPos()
+				broadcastVehicleRemoveEntity(sc, dim, cp.X, cp.Z, live.ID)
+			} else {
+				rem := world.NewItemStack(live.Item.ResolvedItemID(), live.Item.Count-added)
+				s.entities.Update(live.ID, func(e *world.Entity) {
+					e.Item = rem
+				})
+			}
+			_ = s.syncVehicleContainerViewers(nil, entityID)
 		}
 	}
 
