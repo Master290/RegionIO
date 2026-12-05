@@ -160,32 +160,33 @@ func (c *Cache) InteractRedstoneBlock(x, y, z int) (bool, BlockUpdateResult) {
 // redstone lamps, observers, target blocks, lightning rods, tripwires, pistons,
 // dispensers, droppers, and crafters.
 func (c *Cache) stepRedstoneUpdate(x, y, z int, res *BlockUpdateResult) {
+	ensureBlockUpdateTables()
 	if !c.inYBounds(y) {
 		return
 	}
-	state := c.GetBlock(x, y, z)
-	info, ok := stateByID(state)
-	if !ok {
+	c.stepRedstoneUpdateWithState(x, y, z, c.GetBlock(x, y, z), res)
+}
+
+func (c *Cache) stepRedstoneUpdateWithState(x, y, z int, state uint16, res *BlockUpdateResult) {
+	if int(state) >= totalBlockStates {
 		return
 	}
-	name := info.Name
-	props := info.Properties
-
-	switch {
-	case strings.HasSuffix(name, "_button"):
-		if props["powered"] == "true" {
-			if IsProjectileSensitiveButton(state) && c.hasProjectileInButton(x, y, z) {
-				c.RescheduleBlockUpdate(x, y, z, UpdateRedstone, ButtonTickDelay(state))
+	meta := buStateTable[state]
+	switch meta.redstoneTickKind {
+	case rsTickButton:
+		if meta.flags&buFlagPoweredOrLit != 0 {
+			if meta.flags&buFlagProjectileButton != 0 && c.hasProjectileInButton(x, y, z) {
+				c.RescheduleBlockUpdate(x, y, z, UpdateRedstone, int(meta.extraByte))
 				return
 			}
-			if nextState, ok := withStateProperty(state, "powered", "false"); ok {
+			if nextState := meta.toggleState; nextState != 0 {
 				if c.setBlockRecorded(x, y, z, nextState, res) {
 					c.propagateRedstoneAround(x, y, z, state, nextState, res)
 				}
 			}
 		}
 
-	case strings.HasSuffix(name, "_pressure_plate"):
+	case rsTickPressurePlate:
 		count := c.countEntitiesOnPlate(x, y, z)
 		if count > 0 {
 			// Entities are still standing on the plate; update level and reschedule.
@@ -196,82 +197,84 @@ func (c *Cache) stepRedstoneUpdate(x, y, z int, res *BlockUpdateResult) {
 			return
 		}
 		var nextState uint16
-		var valid bool
-		if name == "minecraft:light_weighted_pressure_plate" || name == "minecraft:heavy_weighted_pressure_plate" {
-			if props["power"] != "0" {
-				nextState, valid = withStateProperty(state, "power", "0")
+		if meta.flags&buFlagWeightedPlate != 0 {
+			if meta.rsPower != 0 {
+				nextState = meta.toggleState
 			}
-		} else if props["powered"] == "true" {
-			nextState, valid = withStateProperty(state, "powered", "false")
+		} else if meta.flags&buFlagPoweredOrLit != 0 {
+			nextState = meta.toggleState
 		}
-		if valid && c.setBlockRecorded(x, y, z, nextState, res) {
+		if nextState != 0 && nextState != state && c.setBlockRecorded(x, y, z, nextState, res) {
 			c.propagateRedstoneAround(x, y, z, state, nextState, res)
 		}
 
-	case name == "minecraft:redstone_lamp":
-		if props["lit"] == "true" && !c.IsBlockPowered(x, y, z) {
-			if nextState, ok := withStateProperty(state, "lit", "false"); ok {
+	case rsTickRedstoneLamp:
+		if meta.flags&buFlagPoweredOrLit != 0 && !c.IsBlockPowered(x, y, z) {
+			if nextState := meta.toggleState; nextState != 0 {
 				c.setBlockRecorded(x, y, z, nextState, res)
 			}
 		}
 
-	case name == "minecraft:observer":
-		c.stepObserverUpdate(x, y, z, state, info, res)
+	case rsTickObserver:
+		c.stepObserverUpdate(x, y, z, state, stateByIDTable[state], res)
 
-	case name == "minecraft:target":
-		if props["power"] != "0" {
-			if nextState, ok := withStateProperty(state, "power", "0"); ok {
-				if c.setBlockRecorded(x, y, z, nextState, res) {
-					c.propagateRedstoneAround(x, y, z, state, nextState, res)
-				}
+	case rsTickTarget:
+		if meta.rsPower != 0 && meta.toggleState != 0 {
+			if c.setBlockRecorded(x, y, z, meta.toggleState, res) {
+				c.propagateRedstoneAround(x, y, z, state, meta.toggleState, res)
 			}
 		}
 
-	case strings.HasSuffix(name, "lightning_rod"):
-		if props["powered"] == "true" {
-			if nextState, ok := withStateProperty(state, "powered", "false"); ok {
-				if c.setBlockRecorded(x, y, z, nextState, res) {
-					c.propagateRedstoneAround(x, y, z, state, nextState, res)
-				}
+	case rsTickLightningRod:
+		if meta.flags&buFlagPoweredOrLit != 0 && meta.toggleState != 0 {
+			if c.setBlockRecorded(x, y, z, meta.toggleState, res) {
+				c.propagateRedstoneAround(x, y, z, state, meta.toggleState, res)
 			}
 		}
 
-	case name == "minecraft:tripwire":
-		c.stepTripwireUpdate(x, y, z, state, info, res)
+	case rsTickTripwire:
+		c.stepTripwireUpdate(x, y, z, state, stateByIDTable[state], res)
 
-	case name == "minecraft:tripwire_hook":
-		c.stepTripwireHookUpdate(x, y, z, state, info, res)
+	case rsTickTripwireHook:
+		c.stepTripwireHookUpdate(x, y, z, state, stateByIDTable[state], res)
 
-	case name == "minecraft:piston" || name == "minecraft:sticky_piston":
-		c.stepPistonUpdate(x, y, z, state, info, res)
+	case rsTickPiston:
+		c.stepPistonUpdate(x, y, z, state, stateByIDTable[state], res)
 
-	case name == "minecraft:repeater":
-		locked := c.isRepeaterLockedAt(x, y, z, props["facing"])
-		wantLockedStr := "false"
-		if locked {
-			wantLockedStr = "true"
+	case rsTickRepeater:
+		outDX, outDZ := 0, 1
+		if meta.rsDir < 6 {
+			off := buDirOffsets[meta.rsDir]
+			outDX, outDZ = off[0], off[2]
 		}
+		r := c.newLocalBlockReader()
+		locked := c.isRepeaterLockedAtOffsetR(&r, x, y, z, outDX, outDZ)
+		var shouldTurnOn bool
+		if !locked {
+			shouldTurnOn = c.repeaterInputSignalOffsetR(&r, x, y, z, -outDX, -outDZ) > 0
+		}
+		r.release()
+		wasLocked := meta.flags&buFlagLockedOrSubtract != 0
 		curState := state
-		if props["locked"] != wantLockedStr {
-			if s2, ok := withStateProperty(curState, "locked", wantLockedStr); ok {
-				if c.setBlockRecorded(x, y, z, s2, res) {
-					curState = s2
-				}
+		curMeta := meta
+		if wasLocked != locked && curMeta.auxState != 0 {
+			if c.setBlockRecorded(x, y, z, curMeta.auxState, res) {
+				curState = curMeta.auxState
+				curMeta = buStateTable[curState]
 			}
 		}
 		if locked {
 			return
 		}
-		wasPowered := props["powered"] == "true"
-		shouldTurnOn := c.repeaterInputSignal(x, y, z, props["facing"]) > 0
+		wasPowered := curMeta.flags&buFlagPoweredOrLit != 0
 		if wasPowered && !shouldTurnOn {
-			if s2, ok := withStateProperty(curState, "powered", "false"); ok {
+			if s2 := curMeta.toggleState; s2 != 0 {
 				if c.setBlockRecorded(x, y, z, s2, res) {
 					c.propagateRedstoneAround(x, y, z, curState, s2, res)
 				}
 			}
 		} else if !wasPowered {
-			if s2, ok := withStateProperty(curState, "powered", "true"); ok {
+			if s2 := curMeta.toggleState; s2 != 0 {
 				if c.setBlockRecorded(x, y, z, s2, res) {
 					c.propagateRedstoneAround(x, y, z, curState, s2, res)
 				}
@@ -279,40 +282,36 @@ func (c *Cache) stepRedstoneUpdate(x, y, z int, res *BlockUpdateResult) {
 			// If the input pulse already ended before this tick fired, schedule the turn-off tick
 			// with TickPriorityVeryHigh (-2), matching DiodeBlock.tick in vanilla 26.1.2.
 			if !shouldTurnOn {
-				c.ScheduleBlockUpdateWithPriority(x, y, z, UpdateRedstone, RepeaterDelayTicks(curState), TickPriorityVeryHigh)
+				c.ScheduleBlockUpdateWithPriority(x, y, z, UpdateRedstone, int(curMeta.extraByte), TickPriorityVeryHigh)
 			}
 		}
 
-	case name == "minecraft:comparator":
-		out := c.computeComparatorOutput(x, y, z, info)
-		wantPowered := "false"
-		if out > 0 {
-			wantPowered = "true"
-		}
+	case rsTickComparator:
+		out := c.computeComparatorOutputFast(x, y, z, meta)
+		wantPowered := out > 0
+		curPowered := meta.flags&buFlagPoweredOrLit != 0
 		curState := state
-		if props["powered"] != wantPowered {
-			if s2, ok := withStateProperty(curState, "powered", wantPowered); ok {
-				if c.setBlockRecorded(x, y, z, s2, res) {
-					curState = s2
-				}
+		if curPowered != wantPowered && meta.toggleState != 0 {
+			if c.setBlockRecorded(x, y, z, meta.toggleState, res) {
+				curState = meta.toggleState
 			}
 		}
 		c.propagateRedstoneAround(x, y, z, state, curState, res)
 
-	case name == "minecraft:redstone_torch" || name == "minecraft:redstone_wall_torch":
-		if c.evaluateRedstoneTorchAt(x, y, z, state, info, res) {
+	case rsTickRedstoneTorch:
+		if c.evaluateRedstoneTorchFast(x, y, z, state, meta, res) {
 			newState := c.GetBlock(x, y, z)
 			c.propagateRedstoneAround(x, y, z, state, newState, res)
 		}
 
-	case name == "minecraft:dispenser" || name == "minecraft:dropper":
-		c.fireDispenserAt(x, y, z, name == "minecraft:dropper")
+	case rsTickDispenser:
+		c.fireDispenserAt(x, y, z, stateByIDTable[state].Name == "minecraft:dropper")
 
-	case name == "minecraft:crafter":
+	case rsTickCrafter:
 		c.fireCrafterAt(x, y, z)
 
-	case IsCommandBlockName(name):
-		c.stepCommandBlockUpdate(x, y, z, state, info, res)
+	case rsTickCommandBlock:
+		c.stepCommandBlockUpdate(x, y, z, state, stateByIDTable[state], res)
 	}
 }
 
@@ -415,132 +414,19 @@ func (c *Cache) evaluateTrapdoorRedstone(x, y, z int, state uint16, info stateNa
 }
 
 func isPistonDestroyOnPush(state uint16) bool {
-	if isAirState(state) {
-		return true
-	}
-	if _, _, isFluid := isStandaloneFluidBlock(state); isFluid || IsBubbleColumnBlock(state) {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	name := info.Name
-	if isPlantRequiringSoil(name) || isLeafBlock(state) || IsCopperGolemStatueBlock(state) {
-		return true
-	}
-	if strings.HasSuffix(name, "_button") || strings.HasSuffix(name, "_pressure_plate") ||
-		strings.HasSuffix(name, "_bed") ||
-		strings.HasSuffix(name, "_candle") || strings.HasSuffix(name, "_amethyst_bud") ||
-		strings.HasSuffix(name, "_coral_fan") || strings.HasSuffix(name, "_coral_wall_fan") ||
-		(strings.HasSuffix(name, "_head") && name != "minecraft:piston_head") ||
-		strings.HasSuffix(name, "_skull") ||
-		(strings.HasSuffix(name, "_door") && !strings.HasSuffix(name, "_trapdoor")) ||
-		strings.HasSuffix(name, "shulker_box") ||
-		strings.HasSuffix(name, "_lantern") ||
-		strings.HasPrefix(name, "minecraft:potted_") ||
-		IsCandleCakeBlockName(name) ||
-		IsCoralPlantOrFloorFanName(name) {
-		return true
-	}
-	switch name {
-	case "minecraft:fire", "minecraft:soul_fire", "minecraft:cobweb", "minecraft:snow",
-		"minecraft:moss_carpet", "minecraft:pale_moss_carpet",
-		"minecraft:torch", "minecraft:wall_torch", "minecraft:soul_torch", "minecraft:soul_wall_torch",
-		"minecraft:redstone_torch", "minecraft:redstone_wall_torch",
-		"minecraft:copper_torch", "minecraft:copper_wall_torch",
-		"minecraft:redstone_wire", "minecraft:repeater", "minecraft:comparator",
-		"minecraft:lever", "minecraft:tripwire", "minecraft:tripwire_hook",
-		"minecraft:ladder", "minecraft:vine", "minecraft:glow_lichen", "minecraft:sculk_vein", "minecraft:resin_clump",
-		"minecraft:tall_grass", "minecraft:large_fern", "minecraft:sunflower",
-		"minecraft:lilac", "minecraft:rose_bush", "minecraft:peony", "minecraft:pitcher_plant", "minecraft:pitcher_crop",
-		"minecraft:Chorus_plant", "minecraft:chorus_plant", "minecraft:chorus_flower",
-		"minecraft:pointed_dripstone", "minecraft:hanging_roots", "minecraft:spore_blossom",
-		"minecraft:cave_vines", "minecraft:cave_vines_plant",
-		"minecraft:weeping_vines", "minecraft:weeping_vines_plant",
-		"minecraft:twisting_vines", "minecraft:twisting_vines_plant",
-		"minecraft:sugar_cane", "minecraft:cactus", "minecraft:cactus_flower", "minecraft:kelp", "minecraft:kelp_plant",
-		"minecraft:seagrass", "minecraft:tall_seagrass",
-		"minecraft:bamboo", "minecraft:bamboo_sapling", "minecraft:mangrove_propagule", "minecraft:sea_pickle",
-		"minecraft:cocoa", "minecraft:nether_wart", "minecraft:golden_dandelion",
-		"minecraft:pumpkin", "minecraft:carved_pumpkin", "minecraft:jack_o_lantern", "minecraft:melon",
-		"minecraft:flower_pot", "minecraft:candle", "minecraft:bell", "minecraft:dragon_egg",
-		"minecraft:suspicious_sand", "minecraft:suspicious_gravel", "minecraft:structure_void",
-		"minecraft:moss_block", "minecraft:pale_moss_block", "minecraft:pale_hanging_moss",
-		"minecraft:azalea", "minecraft:flowering_azalea",
-		"minecraft:big_dripleaf", "minecraft:big_dripleaf_stem", "minecraft:small_dripleaf",
-		"minecraft:pink_petals", "minecraft:wildflowers", "minecraft:leaf_litter",
-		"minecraft:short_dry_grass", "minecraft:tall_dry_grass", "minecraft:bush", "minecraft:firefly_bush",
-		"minecraft:open_eyeblossom", "minecraft:closed_eyeblossom",
-		"minecraft:decorated_pot", "minecraft:amethyst_cluster", "minecraft:budding_amethyst",
-		"minecraft:lily_pad", "minecraft:lantern", "minecraft:soul_lantern",
-		"minecraft:scaffolding", "minecraft:cake",
-		"minecraft:frogspawn", "minecraft:turtle_egg":
-		return true
-	}
-	return false
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagPistonDestroyOnPush != 0
 }
 
 func canPistonPushBlock(state uint16) bool {
-	if isAirState(state) {
-		return false
-	}
-	if state == StateBedrock {
-		return false
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	name := info.Name
-	if strings.HasSuffix(name, "_door") && !strings.HasSuffix(name, "_trapdoor") {
-		return false
-	}
-	if strings.HasSuffix(name, "_sign") || strings.HasSuffix(name, "_banner") ||
-		strings.HasSuffix(name, "_hanging_sign") || strings.HasSuffix(name, "_shelf") ||
-		strings.HasSuffix(name, "shulker_box") {
-		return false
-	}
-	if IsCopperChestBlock(state) || IsCopperGolemStatueBlock(state) {
-		return false
-	}
-	switch name {
-	case "minecraft:bedrock", "minecraft:obsidian", "minecraft:crying_obsidian",
-		"minecraft:respawn_anchor", "minecraft:reinforced_deepslate",
-		"minecraft:barrier", "minecraft:light", "minecraft:structure_block",
-		"minecraft:test_block", "minecraft:test_instance_block",
-		"minecraft:command_block", "minecraft:chain_command_block", "minecraft:repeating_command_block",
-		"minecraft:jigsaw", "minecraft:end_portal_frame", "minecraft:end_portal",
-		"minecraft:end_gateway", "minecraft:nether_portal",
-		"minecraft:spawner", "minecraft:trial_spawner", "minecraft:vault",
-		"minecraft:enchanting_table", "minecraft:ender_chest", "minecraft:beacon",
-		"minecraft:conduit", "minecraft:lodestone", "minecraft:grindstone",
-		"minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil",
-		"minecraft:lectern", "minecraft:sculk_catalyst", "minecraft:sculk_shrieker",
-		"minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor", "minecraft:creaking_heart",
-		"minecraft:piston_head", "minecraft:moving_piston",
-		"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker",
-		"minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel",
-		"minecraft:hopper", "minecraft:dropper", "minecraft:dispenser",
-		"minecraft:brewing_stand", "minecraft:jukebox", "minecraft:campfire",
-		"minecraft:soul_campfire", "minecraft:chiseled_bookshelf", "minecraft:decorated_pot",
-		"minecraft:crafter", "minecraft:bell", "minecraft:daylight_detector",
-		"minecraft:beehive", "minecraft:bee_nest", "minecraft:Suspicious_sand",
-		"minecraft:suspicious_sand", "minecraft:suspicious_gravel":
-		return false
-	case "minecraft:piston", "minecraft:sticky_piston":
-		return info.Properties["extended"] != "true"
-	}
-	return true
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagCanPistonPush != 0
 }
 
 // IsDispenserOrDropper reports whether state is `minecraft:dispenser` or `minecraft:dropper`.
 func IsDispenserOrDropper(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	return info.Name == "minecraft:dispenser" || info.Name == "minecraft:dropper"
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagDispenserOrDropper != 0
 }
 
 // IsDispenserPowered reports whether a dispenser or dropper at (x, y, z)

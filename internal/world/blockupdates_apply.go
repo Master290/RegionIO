@@ -9,13 +9,112 @@ import (
 	"strings"
 )
 
+const (
+	reactObserver uint8 = 1 << iota
+	reactNoteBlock
+	reactTNT
+	reactCopperBulb
+	reactBell
+	reactFenceGate
+)
+
+// scanReactiveNeighbors performs a single chunk-cached scan over the 25 cells
+// within Manhattan distance 2 of (x, y, z) and returns a bitmask indicating
+// which reactive neighbor block classes are present.
+func (c *Cache) scanReactiveNeighbors(x, y, z int) uint8 {
+	r := c.newLocalBlockReader()
+	var found uint8
+	for dx := -2; dx <= 2; dx++ {
+		adx := dx
+		if adx < 0 {
+			adx = -adx
+		}
+		remX := 2 - adx
+		nx := x + dx
+		for dz := -remX; dz <= remX; dz++ {
+			adz := dz
+			if adz < 0 {
+				adz = -adz
+			}
+			remZ := remX - adz
+			nz := z + dz
+			for dy := -remZ; dy <= remZ; dy++ {
+				ny := y + dy
+				if ny < r.minY || ny >= r.maxY {
+					continue
+				}
+				st := r.get(nx, ny, nz)
+				if int(st) >= totalBlockStates {
+					continue
+				}
+				f := buStateTable[st].flags
+				if f&buFlagReactiveNeighborMask == 0 {
+					continue
+				}
+				ady := dy
+				if ady < 0 {
+					ady = -ady
+				}
+				dist := adx + ady + adz
+				if dist == 1 && f&buFlagObserver != 0 {
+					found |= reactObserver
+				}
+				if dx == 0 && dz == 0 && ady == 1 && f&buFlagNoteBlock != 0 {
+					found |= reactNoteBlock
+				}
+				if f&buFlagTNT != 0 {
+					found |= reactTNT
+				}
+				if f&buFlagCopperBulb != 0 {
+					found |= reactCopperBulb
+				}
+				if f&buFlagBell != 0 {
+					found |= reactBell
+				}
+				if f&buFlagFenceGate != 0 {
+					found |= reactFenceGate
+				}
+			}
+		}
+	}
+	r.release()
+	return found
+}
+
+// scanImmediateObserverAndNoteBlock scans only the 6 direct neighbors of (x, y, z).
+func (c *Cache) scanImmediateObserverAndNoteBlock(x, y, z int) uint8 {
+	r := c.newLocalBlockReader()
+	var found uint8
+	for _, off := range sixNeighborOffsets {
+		ny := y + off[1]
+		if ny < r.minY || ny >= r.maxY {
+			continue
+		}
+		st := r.get(x+off[0], ny, z+off[2])
+		if int(st) >= totalBlockStates {
+			continue
+		}
+		f := buStateTable[st].flags
+		if f&buFlagObserver != 0 {
+			found |= reactObserver
+		}
+		if off[0] == 0 && off[2] == 0 && f&buFlagNoteBlock != 0 {
+			found |= reactNoteBlock
+		}
+	}
+	r.release()
+	return found
+}
+
 // ApplyBlockWithUpdates sets the block at (x, y, z) to state, incrementally
 // updates lighting, runs immediate neighbor support/survival cascades and
 // contact reactions (concrete powder solidification, sponge absorption,
 // fluid mixing), and schedules delayed gravity and fluid ticks.
 func (c *Cache) ApplyBlockWithUpdates(x, y, z int, state uint16) (bool, BlockUpdateResult) {
+	ensureBlockUpdateTables()
 	var res BlockUpdateResult
-	if y < c.minY() || y >= c.maxY() {
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return false, res
 	}
 	oldState := c.GetBlock(x, y, z)
@@ -27,15 +126,25 @@ func (c *Cache) ApplyBlockWithUpdates(x, y, z int, state uint16) (bool, BlockUpd
 	}
 	if oldState != targetState {
 		res.appendChange(BlockPos{X: x, Y: y, Z: z}, oldState, targetState, lightChanged)
-		c.notifyObserversOfChangeAt(x, y, z, oldState, targetState)
-		if !isSameBlockType(oldState, targetState) {
-			if isBlockNamed(oldState, "minecraft:observer") {
+		near := c.scanImmediateObserverAndNoteBlock(x, y, z)
+		if near&reactObserver != 0 {
+			c.notifyObserversOfChangeAt(x, y, z, oldState, targetState)
+		}
+		var oldFlags, targetFlags uint64
+		if int(oldState) < totalBlockStates {
+			oldFlags = buStateTable[oldState].flags
+		}
+		if int(targetState) < totalBlockStates {
+			targetFlags = buStateTable[targetState].flags
+		}
+		if oldFlags&buFlagNeedsOldStateCleanup != 0 && !isSameBlockType(oldState, targetState) {
+			if oldFlags&buFlagObserver != 0 {
 				c.clearObserverStateAt(BlockPos{X: x, Y: y, Z: z})
 				c.CancelScheduledBlockUpdate(x, y, z, UpdateRedstone)
-			} else if isBlockNamed(oldState, "minecraft:piston") || isBlockNamed(oldState, "minecraft:sticky_piston") {
+			} else if oldFlags&buFlagPistonBase != 0 {
 				c.ClearPistonRuntimeAt(x, y, z)
 				c.CancelScheduledBlockUpdate(x, y, z, UpdateRedstone)
-			} else if isBlockNamed(oldState, "minecraft:redstone_torch") || isBlockNamed(oldState, "minecraft:redstone_wall_torch") {
+			} else if oldFlags&buFlagRedstoneTorch != 0 {
 				c.ResetRedstoneTorchBurnoutAt(x, y, z)
 				c.CancelScheduledBlockUpdate(x, y, z, UpdateRedstone)
 			} else if IsCommandBlock(oldState) && !IsCommandBlock(targetState) {
@@ -49,7 +158,7 @@ func (c *Cache) ApplyBlockWithUpdates(x, y, z int, state uint16) (bool, BlockUpd
 				c.ClearBrushableRuntimeAt(x, y, z, true)
 			}
 		}
-		if !IsNoteBlock(targetState) || !IsNoteBlock(oldState) {
+		if near&reactNoteBlock != 0 && (targetFlags&buFlagNoteBlock == 0 || oldFlags&buFlagNoteBlock == 0) {
 			c.syncVerticalNoteBlocksAt(x, y, z, &res)
 		}
 	}
@@ -89,7 +198,9 @@ func (c *Cache) UpdateNeighbors(x, y, z int) BlockUpdateResult {
 }
 
 func (c *Cache) setBlockRecorded(x, y, z int, newState uint16, res *BlockUpdateResult) bool {
-	if y < c.minY() || y >= c.maxY() {
+	ensureBlockUpdateTables()
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return false
 	}
 	oldState := c.GetBlock(x, y, z)
@@ -102,35 +213,51 @@ func (c *Cache) setBlockRecorded(x, y, z int, newState uint16, res *BlockUpdateR
 		return false
 	}
 	res.appendChange(BlockPos{X: x, Y: y, Z: z}, oldState, newState, light)
-	c.notifyObserversOfChangeAt(x, y, z, oldState, newState)
-	if !isSameBlockType(oldState, newState) {
-		if isBlockNamed(oldState, "minecraft:observer") {
+	found := c.scanReactiveNeighbors(x, y, z)
+	if found&reactObserver != 0 {
+		c.notifyObserversOfChangeAt(x, y, z, oldState, newState)
+	}
+	var oldFlags, newFlags uint64
+	if int(oldState) < totalBlockStates {
+		oldFlags = buStateTable[oldState].flags
+	}
+	if int(newState) < totalBlockStates {
+		newFlags = buStateTable[newState].flags
+	}
+	if (oldFlags&buFlagNeedsOldStateCleanup != 0 || newFlags&buFlagNetherPortal != 0) && !isSameBlockType(oldState, newState) {
+		if oldFlags&buFlagObserver != 0 {
 			c.clearObserverStateAt(BlockPos{X: x, Y: y, Z: z})
 			c.CancelScheduledBlockUpdate(x, y, z, UpdateRedstone)
-		} else if isBlockNamed(oldState, "minecraft:piston") || isBlockNamed(oldState, "minecraft:sticky_piston") {
+		} else if oldFlags&buFlagPistonBase != 0 {
 			c.ClearPistonRuntimeAt(x, y, z)
 			c.CancelScheduledBlockUpdate(x, y, z, UpdateRedstone)
-		} else if isBlockNamed(oldState, "minecraft:redstone_torch") || isBlockNamed(oldState, "minecraft:redstone_wall_torch") {
+		} else if oldFlags&buFlagRedstoneTorch != 0 {
 			c.ResetRedstoneTorchBurnoutAt(x, y, z)
 			c.CancelScheduledBlockUpdate(x, y, z, UpdateRedstone)
-		} else if isBlockNamed(oldState, "minecraft:nether_portal") {
+		} else if oldFlags&buFlagNetherPortal != 0 {
 			c.UnregisterPortalPOI(BlockPos{X: x, Y: y, Z: z})
 		} else if IsBrushableBlock(oldState) && !IsBrushableBlock(newState) {
 			c.ClearBrushableRuntimeAt(x, y, z, true)
 		}
-		if isBlockNamed(newState, "minecraft:nether_portal") {
+		if newFlags&buFlagNetherPortal != 0 {
 			c.RegisterPortalPOI(BlockPos{X: x, Y: y, Z: z}, BlockProperties(newState)["axis"])
 		}
 	}
-	if !IsNoteBlock(newState) || !IsNoteBlock(oldState) {
+	if found&reactNoteBlock != 0 && (newFlags&buFlagNoteBlock == 0 || oldFlags&buFlagNoteBlock == 0) {
 		c.syncVerticalNoteBlocksAt(x, y, z, res)
 	}
-	if newState != StateAir {
+	if found&reactTNT != 0 && newState != StateAir {
 		c.checkPoweredTNTAround(x, y, z, res)
 	}
-	c.checkCopperBulbsAround(x, y, z, res)
-	c.checkBellsAround(x, y, z, res)
-	c.checkFenceGatesAround(x, y, z, res)
+	if found&reactCopperBulb != 0 {
+		c.checkCopperBulbsAround(x, y, z, res)
+	}
+	if found&reactBell != 0 {
+		c.checkBellsAround(x, y, z, res)
+	}
+	if found&reactFenceGate != 0 {
+		c.checkFenceGatesAround(x, y, z, res)
+	}
 	return true
 }
 
@@ -138,6 +265,10 @@ func (c *Cache) setBlockRecorded(x, y, z int, newState uint16, res *BlockUpdateR
 // is placed (e.g. concrete powder placed directly touching water solidifies
 // immediately into concrete).
 func (c *Cache) resolvePlacementReaction(x, y, z int, state uint16) uint16 {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates || buStateTable[state].flags&buFlagNeedsPlacementReaction == 0 {
+		return state
+	}
 	if concrete, ok := concretePowderToConcrete(state); ok {
 		if c.touchesWater(x, y, z) {
 			return concrete
@@ -325,101 +456,117 @@ func (c *Cache) touchesWater(x, y, z int) bool {
 }
 
 func (c *Cache) applyImmediatePostPlacement(x, y, z int, oldState, newState uint16, res *BlockUpdateResult) {
+	ensureBlockUpdateTables()
 	if !c.enterChainedNeighborUpdatePass() {
 		return
 	}
 	defer c.exitChainedNeighborUpdatePass()
 
-	// BaseFireBlock.onPlace: placing fire or soul_fire inside a valid unlit obsidian
-	// frame in the Overworld or Nether immediately lights the Nether portal.
-	if IsAnyFireBlock(newState) && !IsAnyFireBlock(oldState) {
-		c.tryLightNetherPortalFromFireAt(x, y, z, res)
+	var oldFlags, newFlags uint64
+	if int(oldState) < totalBlockStates {
+		oldFlags = buStateTable[oldState].flags
 	}
-	// FrostedIceBlock: schedule initial 20..40 tick melt update when frosted_ice is placed.
-	if IsFrostedIceBlock(newState) && !IsFrostedIceBlock(oldState) {
-		c.ScheduleFrostedIceTickAt(x, y, z, nil)
+	if int(newState) < totalBlockStates {
+		newFlags = buStateTable[newState].flags
 	}
-	// WetSpongeBlock.onPlace: wet_sponge placed in a water-evaporating (ultrawarm)
-	// dimension immediately dries into minecraft:sponge.
-	if isBlockNamed(newState, "minecraft:wet_sponge") && c.IsWaterEvaporatingDimension() {
-		if drySponge, ok := nameToStateID("minecraft:sponge", nil); ok {
-			if c.setBlockRecorded(x, y, z, drySponge, res) {
-				newState = drySponge
-			}
+	combinedSpecial := (oldFlags | newFlags) & buFlagPostPlacementSpecial
+
+	if combinedSpecial != 0 {
+		// BaseFireBlock.onPlace: placing fire or soul_fire inside a valid unlit obsidian
+		// frame in the Overworld or Nether immediately lights the Nether portal.
+		if IsAnyFireBlock(newState) && !IsAnyFireBlock(oldState) {
+			c.tryLightNetherPortalFromFireAt(x, y, z, res)
 		}
-	}
-	// Dry sponge absorbs nearby water on placement or when water touches it.
-	if isBlockNamed(newState, "minecraft:sponge") {
-		c.tryAbsorbWaterWithSponge(x, y, z, res)
-	}
-	// If water was placed, solidify any adjacent concrete powder (except above,
-	// since ConcretePowderBlock.touchesLiquid excludes Direction.DOWN so powder
-	// above water falls into the water cell first) or wet any adjacent sponge.
-	if hasWaterFluid(newState) {
-		for _, off := range sixNeighborOffsets {
-			nx, ny, nz := x+off[0], y+off[1], z+off[2]
-			if ny < c.minY() || ny >= c.maxY() {
-				continue
-			}
-			nState := c.GetBlock(nx, ny, nz)
-			if off[1] <= 0 {
-				if concrete, ok := concretePowderToConcrete(nState); ok && c.touchesWater(nx, ny, nz) {
-					if c.setBlockRecorded(nx, ny, nz, concrete, res) {
-						c.scheduleAround(nx, ny, nz)
-					}
-					continue
+		// FrostedIceBlock: schedule initial 20..40 tick melt update when frosted_ice is placed.
+		if newFlags&buFlagFrostedIce != 0 && oldFlags&buFlagFrostedIce == 0 {
+			c.ScheduleFrostedIceTickAt(x, y, z, nil)
+		}
+		// WetSpongeBlock.onPlace: wet_sponge placed in a water-evaporating (ultrawarm)
+		// dimension immediately dries into minecraft:sponge.
+		if newFlags&buFlagWetSponge != 0 && c.IsWaterEvaporatingDimension() {
+			if stateDrySponge != StateAir {
+				if c.setBlockRecorded(x, y, z, stateDrySponge, res) {
+					newState = stateDrySponge
+					newFlags = buStateTable[newState].flags
 				}
 			}
-			if isBlockNamed(nState, "minecraft:sponge") {
-				c.tryAbsorbWaterWithSponge(nx, ny, nz, res)
+		}
+		// Dry sponge absorbs nearby water on placement or when water touches it.
+		if newFlags&buFlagSponge != 0 {
+			c.tryAbsorbWaterWithSponge(x, y, z, res)
+		}
+		// If water was placed, solidify any adjacent concrete powder (except above,
+		// since ConcretePowderBlock.touchesLiquid excludes Direction.DOWN so powder
+		// above water falls into the water cell first) or wet any adjacent sponge.
+		if hasWaterFluid(newState) {
+			minY, maxY := c.yBounds()
+			for _, off := range sixNeighborOffsets {
+				nx, ny, nz := x+off[0], y+off[1], z+off[2]
+				if ny < minY || ny >= maxY {
+					continue
+				}
+				nState := c.GetBlock(nx, ny, nz)
+				if off[1] <= 0 {
+					if concrete, ok := concretePowderToConcrete(nState); ok && c.touchesWater(nx, ny, nz) {
+						if c.setBlockRecorded(nx, ny, nz, concrete, res) {
+							c.scheduleAround(nx, ny, nz)
+						}
+						continue
+					}
+				}
+				if int(nState) < totalBlockStates && buStateTable[nState].flags&buFlagSponge != 0 {
+					c.tryAbsorbWaterWithSponge(nx, ny, nz, res)
+				}
 			}
 		}
-	}
-	// Check immediate water/lava/basalt contact reactions at and around (x, y, z).
-	if isLavaBlock(newState) || hasWaterFluid(newState) {
-		c.checkFluidContactReactions(x, y, z, res)
-	} else if isBlockNamed(newState, "minecraft:blue_ice") || isBlockNamed(newState, "minecraft:soul_soil") {
-		for _, off := range sixNeighborOffsets {
-			nx, ny, nz := x+off[0], y+off[1], z+off[2]
-			if ny < c.minY() || ny >= c.maxY() {
-				continue
-			}
-			if isLavaBlock(c.GetBlock(nx, ny, nz)) {
-				c.checkFluidContactReactions(nx, ny, nz, res)
+		// Check immediate water/lava/basalt contact reactions at and around (x, y, z).
+		if isLavaBlock(newState) || hasWaterFluid(newState) {
+			c.checkFluidContactReactions(x, y, z, res)
+		} else if isBlockNamed(newState, "minecraft:blue_ice") || isBlockNamed(newState, "minecraft:soul_soil") {
+			minY, maxY := c.yBounds()
+			for _, off := range sixNeighborOffsets {
+				nx, ny, nz := x+off[0], y+off[1], z+off[2]
+				if ny < minY || ny >= maxY {
+					continue
+				}
+				if isLavaBlock(c.GetBlock(nx, ny, nz)) {
+					c.checkFluidContactReactions(nx, ny, nz, res)
+				}
 			}
 		}
-	}
 
-	// Break double-block partner (doors, tall plants, extended pistons/heads) when one half is removed,
-	// or synchronize the partner half when a copper door or double copper chest is oxidized/waxed/scraped.
-	if !isSameBlockType(oldState, newState) {
-		if IsCopperDoorBlock(oldState) && IsCopperDoorBlock(newState) {
-			c.syncCopperDoorPartner(x, y, z, newState, res)
-		} else if IsCopperChestBlock(oldState) && IsCopperChestBlock(newState) {
-			c.syncCopperChestPartner(x, y, z, newState, res)
-		} else {
-			c.propagateMultiBlockPartnerBreak(x, y, z, oldState, res)
+		// Break double-block partner (doors, tall plants, extended pistons/heads) when one half is removed,
+		// or synchronize the partner half when a copper door or double copper chest is oxidized/waxed/scraped.
+		if !isSameBlockType(oldState, newState) {
+			if IsCopperDoorBlock(oldState) && IsCopperDoorBlock(newState) {
+				c.syncCopperDoorPartner(x, y, z, newState, res)
+			} else if IsCopperChestBlock(oldState) && IsCopperChestBlock(newState) {
+				c.syncCopperChestPartner(x, y, z, newState, res)
+			} else if oldFlags&buFlagHasPartnerBreak != 0 {
+				c.propagateMultiBlockPartnerBreak(x, y, z, oldState, res)
+			}
 		}
-	}
 
-	// Update tripwire horizontal connections and hook-to-hook attachment when tripwire or tripwire_hook changes.
-	if isBlockNamed(oldState, "minecraft:tripwire") || isBlockNamed(oldState, "minecraft:tripwire_hook") ||
-		isBlockNamed(newState, "minecraft:tripwire") || isBlockNamed(newState, "minecraft:tripwire_hook") {
-		c.recalculateTripwireAround(x, y, z, oldState, newState, res)
+		// Update tripwire horizontal connections and hook-to-hook attachment when tripwire or tripwire_hook changes.
+		if (oldFlags|newFlags)&buFlagTripwireOrHook != 0 {
+			c.recalculateTripwireAround(x, y, z, oldState, newState, res)
+		}
 	}
 
 	// Propagate support/survival checks across neighbors (and chains like cacti,
 	// sugar cane, bamboo, kelp, torches, carpets, wall attachments, hanging vines).
 	c.runNeighborSupportPass(x, y, z, res)
 
-	// Recompute pointed_dripstone column thickness around (x, y, z) when a dripstone segment is placed or broken.
-	if IsPointedDripstoneBlock(oldState) || IsPointedDripstoneBlock(newState) {
-		c.RecalculatePointedDripstoneColumnAround(x, y, z, res)
-	}
+	if combinedSpecial != 0 {
+		// Recompute pointed_dripstone column thickness around (x, y, z) when a dripstone segment is placed or broken.
+		if (oldFlags|newFlags)&buFlagPointedDripstone != 0 {
+			c.RecalculatePointedDripstoneColumnAround(x, y, z, res)
+		}
 
-	// Recompute nearby leaf distances when a log or leaf block changes.
-	if isLogOrStemBlock(oldState) || isLogOrStemBlock(newState) || isLeafBlock(oldState) || isLeafBlock(newState) {
-		c.updateLeafDistancesAround(x, y, z, res)
+		// Recompute nearby leaf distances when a log or leaf block changes.
+		if isLogOrStemBlock(oldState) || isLogOrStemBlock(newState) || isLeafBlock(oldState) || isLeafBlock(newState) {
+			c.updateLeafDistancesAround(x, y, z, res)
+		}
 	}
 
 	// Schedule falling ticks and fluid ticks at (x, y, z) and its 6 neighbors.
@@ -428,47 +575,105 @@ func (c *Cache) applyImmediatePostPlacement(x, y, z int, oldState, newState uint
 	// Propagate redstone dust power, connection shapes, torches, repeaters, doors, trapdoors, and pistons.
 	c.propagateRedstoneAround(x, y, z, oldState, newState, res)
 
-	// Update copper bulbs and comparators reading copper blocks around (x, y, z).
-	c.checkCopperBulbsAround(x, y, z, res)
-	if IsCopperBulbBlock(newState) || IsCopperGolemStatueBlock(newState) || IsCopperBulbBlock(oldState) || IsCopperGolemStatueBlock(oldState) {
+	// Single fused scan for copper bulbs, bells, fence gates, and TNT around (x, y, z).
+	found := c.scanReactiveNeighbors(x, y, z)
+	if found&reactCopperBulb != 0 {
+		c.checkCopperBulbsAround(x, y, z, res)
+	}
+	if combinedSpecial != 0 && (IsCopperBulbBlock(newState) || IsCopperGolemStatueBlock(newState) || IsCopperBulbBlock(oldState) || IsCopperGolemStatueBlock(oldState)) {
 		c.syncComparatorsAroundCopperBlock(x, y, z, res)
 	}
+	if found&reactBell != 0 {
+		c.checkBellsAround(x, y, z, res)
+	}
+	if found&reactFenceGate != 0 {
+		c.checkFenceGatesAround(x, y, z, res)
+	}
+	if found&reactTNT != 0 {
+		c.checkPoweredTNTAround(x, y, z, res)
+	}
+}
 
-	// Update bells and fence gates around (x, y, z) on redstone edges.
-	c.checkBellsAround(x, y, z, res)
-	c.checkFenceGatesAround(x, y, z, res)
-
-	// Check whether any TNT block at or near (x, y, z) is now powered by redstone.
-	c.checkPoweredTNTAround(x, y, z, res)
+type scheduleCandidate struct {
+	x, y, z int
+	state   uint16
 }
 
 func (c *Cache) scheduleAround(x, y, z int) {
-	c.scheduleCellIfNeeded(x, y, z)
-	c.scheduleNeighborsOnly(x, y, z)
+	ensureBlockUpdateTables()
+	var cands [7]scheduleCandidate
+	n := 0
+	r := c.newLocalBlockReader()
+	if y >= r.minY && y < r.maxY {
+		st := r.get(x, y, z)
+		if int(st) < totalBlockStates && buStateTable[st].flags&buFlagScheduleCandidate != 0 {
+			cands[n] = scheduleCandidate{x: x, y: y, z: z, state: st}
+			n++
+		}
+	}
+	for _, off := range sixNeighborOffsets {
+		nx, ny, nz := x+off[0], y+off[1], z+off[2]
+		if ny < r.minY || ny >= r.maxY {
+			continue
+		}
+		st := r.get(nx, ny, nz)
+		if int(st) < totalBlockStates && buStateTable[st].flags&buFlagScheduleCandidate != 0 {
+			cands[n] = scheduleCandidate{x: nx, y: ny, z: nz, state: st}
+			n++
+		}
+	}
+	r.release()
+	for i := 0; i < n; i++ {
+		c.scheduleCellWithState(cands[i].x, cands[i].y, cands[i].z, cands[i].state)
+	}
 }
 
 func (c *Cache) scheduleNeighborsOnly(x, y, z int) {
+	ensureBlockUpdateTables()
+	var cands [6]scheduleCandidate
+	n := 0
+	r := c.newLocalBlockReader()
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < c.minY() || ny >= c.maxY() {
+		if ny < r.minY || ny >= r.maxY {
 			continue
 		}
-		c.scheduleCellIfNeeded(nx, ny, nz)
+		st := r.get(nx, ny, nz)
+		if int(st) < totalBlockStates && buStateTable[st].flags&buFlagScheduleCandidate != 0 {
+			cands[n] = scheduleCandidate{x: nx, y: ny, z: nz, state: st}
+			n++
+		}
+	}
+	r.release()
+	for i := 0; i < n; i++ {
+		c.scheduleCellWithState(cands[i].x, cands[i].y, cands[i].z, cands[i].state)
 	}
 }
 
 func (c *Cache) scheduleCellIfNeeded(x, y, z int) {
-	if y < c.minY() || y >= c.maxY() {
+	ensureBlockUpdateTables()
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return
 	}
 	state := c.GetBlock(x, y, z)
-	if IsFallingBlock(state) && (y == c.minY() || (y > c.minY() && (isFreeToFallThrough(c.GetBlock(x, y-1, z)) || c.HasPendingBlockUpdate(x, y-1, z, UpdateFalling)))) {
+	if int(state) >= totalBlockStates || buStateTable[state].flags&buFlagScheduleCandidate == 0 {
+		return
+	}
+	c.scheduleCellWithState(x, y, z, state)
+}
+
+func (c *Cache) scheduleCellWithState(x, y, z int, state uint16) {
+	m := buStateTable[state]
+	flags := m.flags
+	minY, maxY := c.yBounds()
+	if flags&buFlagFallingBlock != 0 && (y == minY || (y > minY && (isFreeToFallThrough(c.GetBlock(x, y-1, z)) || c.HasPendingBlockUpdate(x, y-1, z, UpdateFalling)))) {
 		c.ScheduleBlockUpdate(x, y, z, UpdateFalling, FallingBlockDelayFor(state))
 	}
-	if c.needsScaffoldingTickAt(x, y, z, state) {
+	if IsScaffoldingBlock(state) && c.needsScaffoldingTickAt(x, y, z, state) {
 		c.ScheduleBlockUpdate(x, y, z, UpdateFalling, ScaffoldingTickDelay)
 	}
-	if IsPointedDripstoneBlock(state) {
+	if flags&buFlagPointedDripstone != 0 {
 		dir := PointedDripstoneDirection(state)
 		if dir == "down" && !c.CanPointedDripstoneSurviveAt(x, y, z, "down") {
 			c.ScheduleBlockUpdate(x, y, z, UpdateFalling, DripstoneFallingDelayTicks)
@@ -476,23 +681,25 @@ func (c *Cache) scheduleCellIfNeeded(x, y, z int) {
 			c.ScheduleBlockUpdate(x, y, z, UpdateFalling, DripstoneStalagmiteBreakDelayTicks)
 		}
 	}
-	if isBlockNamed(state, "minecraft:farmland") && !c.CanFarmlandSurviveAt(x, y, z) {
+	if m.supportKind == supportFarmland && !c.CanFarmlandSurviveAt(x, y, z) {
 		c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, 1)
 	}
-	if lvl, ok := ComposterLevel(state); ok && lvl == ComposterMaxFillLevel {
-		c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, ComposterReadyTickDelay)
+	if m.redstoneTickKind == rsTickComposter {
+		if lvl, ok := ComposterLevel(state); ok && lvl == ComposterMaxFillLevel {
+			c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, ComposterReadyTickDelay)
+		}
 	}
-	if c.needsCoralDeathTickAt(x, y, z, state) {
+	if flags&buFlagLiveCoral != 0 && c.needsCoralDeathTickAt(x, y, z, state) {
 		c.ScheduleBlockUpdate(x, y, z, UpdateFluid, c.coralDeathDelay())
-	} else if c.needsBubbleColumnTickAt(x, y, z) {
+	} else if (state == StateWater || flags&buFlagBubbleColumn != 0) && c.needsBubbleColumnTickAt(x, y, z) {
 		c.ScheduleBlockUpdate(x, y, z, UpdateFluid, BubbleColumnTickDelay)
-	} else if kind, _, ok := classifyFluidState(state); ok {
-		c.ScheduleBlockUpdate(x, y, z, UpdateFluid, c.fluidTickDelayFor(kind))
+	} else if fk := fluidKind(m.fluidInfo & buFluidKindMask); fk != fluidNone {
+		c.ScheduleBlockUpdate(x, y, z, UpdateFluid, c.fluidTickDelayFor(fk))
 	}
-	if (isBlockNamed(state, "minecraft:soul_sand") || isBlockNamed(state, "minecraft:magma_block")) && y+1 < c.maxY() && c.needsBubbleColumnTickAt(x, y+1, z) {
+	if (isBlockNamed(state, "minecraft:soul_sand") || isBlockNamed(state, "minecraft:magma_block")) && y+1 < maxY && c.needsBubbleColumnTickAt(x, y+1, z) {
 		c.ScheduleBlockUpdate(x, y+1, z, UpdateFluid, BubbleColumnTickDelay)
 	}
-	if IsFireBlock(state) && c.DoFireTick() {
+	if m.supportKind == supportFire && c.DoFireTick() {
 		c.ScheduleBlockUpdate(x, y, z, UpdateFire, FireTickDelay)
 	}
 }
@@ -501,21 +708,8 @@ func (c *Cache) scheduleCellIfNeeded(x, y, z int) {
 // Minecraft (FallingBlock subclasses: sand, red_sand, gravel, suspicious sand/
 // gravel, concrete_powder, anvils, dragon_egg).
 func IsFallingBlock(state uint16) bool {
-	if state == StateSand || state == StateGravel || state == StateRedSand {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
-		"minecraft:suspicious_sand", "minecraft:suspicious_gravel",
-		"minecraft:dragon_egg",
-		"minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil":
-		return true
-	}
-	return strings.HasSuffix(info.Name, "_concrete_powder")
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagFallingBlock != 0
 }
 
 // IsDragonEggBlock reports whether state is `minecraft:dragon_egg`.
@@ -533,16 +727,8 @@ func isFreeToFallThrough(state uint16) bool {
 // IsAnvilBlockState reports whether state is any anvil variant
 // (minecraft:anvil, minecraft:chipped_anvil, minecraft:damaged_anvil).
 func IsAnvilBlockState(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil":
-		return true
-	default:
-		return false
-	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagAnvil != 0
 }
 
 // StepAnvilDamageBlockState advances an anvil block state to its next damage
@@ -616,32 +802,42 @@ func (c *Cache) stepFallingBlock(x, y, z int, res *BlockUpdateResult) {
 }
 
 func concretePowderToConcrete(state uint16) (uint16, bool) {
-	info, ok := stateByID(state)
-	if !ok || !strings.HasSuffix(info.Name, "_concrete_powder") {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates || buStateTable[state].flags&buFlagConcretePowder == 0 {
 		return 0, false
 	}
-	concreteName := strings.TrimSuffix(info.Name, "_powder")
-	return nameToStateID(concreteName, nil)
+	target := buStateTable[state].toggleState
+	return target, target != 0
 }
 
 func isSameBlockType(a, b uint16) bool {
 	if a == b {
 		return true
 	}
-	sa, oka := stateByID(a)
-	sb, okb := stateByID(b)
-	return oka && okb && sa.Name == sb.Name
+	ensureBlockUpdateTables()
+	if int(a) >= totalBlockStates || int(b) >= totalBlockStates {
+		return false
+	}
+	ta := buStateTable[a].blockTypeID
+	return ta != 0 && ta == buStateTable[b].blockTypeID
 }
 
 func withStateProperty(state uint16, key, value string) (uint16, bool) {
-	info, ok := stateByID(state)
-	if !ok {
+	stateByIDOnce.Do(buildStateTable)
+	if int(state) >= totalBlockStates {
 		return state, false
 	}
-	props := make(map[string]string, len(info.Properties)+1)
-	for k, v := range info.Properties {
-		props[k] = v
+	info := stateByIDTable[state]
+	if info.Name == "" {
+		return state, false
 	}
-	props[key] = value
-	return nameToStateID(info.Name, props)
+	lookup := blockLookupByName[info.Name]
+	if lookup == nil {
+		defaultID, ok := defaultByName[info.Name]
+		if !ok {
+			return StateAir, false
+		}
+		return defaultID, true
+	}
+	return lookupSinglePropOverride(lookup, info.Properties, key, value)
 }

@@ -78,18 +78,11 @@ func RepeaterOutputOffset(facing string) (dx, dz int) {
 
 // RepeaterDelayTicks returns the tick delay (1..4) for a repeater state.
 func RepeaterDelayTicks(state uint16) int {
-	info, ok := stateByID(state)
-	if !ok || info.Name != "minecraft:repeater" {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates || buStateTable[state].flags&buFlagRepeater == 0 {
 		return 1
 	}
-	d, err := strconv.Atoi(info.Properties["delay"])
-	if err != nil || d < 1 {
-		return 1
-	}
-	if d > 4 {
-		return 4
-	}
-	return d
+	return int(buStateTable[state].extraByte)
 }
 
 // CycleRepeaterDelay cycles the delay property of a minecraft:repeater at
@@ -192,15 +185,15 @@ func (c *Cache) UpdateComparatorsAround(x, y, z int) BlockUpdateResult {
 // ComparatorOutputSignalAt returns the active analog redstone signal (0..15)
 // emitted by a minecraft:comparator at (x, y, z).
 func (c *Cache) ComparatorOutputSignalAt(x, y, z int) int {
+	ensureBlockUpdateTables()
 	if !c.inYBounds(y) {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
-	info, ok := stateByID(state)
-	if !ok || info.Name != "minecraft:comparator" {
+	if int(state) >= totalBlockStates || buStateTable[state].flags&buFlagComparator == 0 {
 		return 0
 	}
-	out := c.computeComparatorOutput(x, y, z, info)
+	out := c.computeComparatorOutputFast(x, y, z, buStateTable[state])
 	if out > 0 {
 		return out
 	}
@@ -223,33 +216,39 @@ func (c *Cache) computeComparatorOutput(x, y, z int, info stateName) int {
 	return 0
 }
 
+func (c *Cache) computeComparatorOutputFast(x, y, z int, meta buStateMeta) int {
+	outDX, outDZ := 0, 1
+	if meta.rsDir < 6 {
+		off := buDirOffsets[meta.rsDir]
+		outDX, outDZ = off[0], off[2]
+	}
+	inDX, inDZ := -outDX, -outDZ
+	rear := c.comparatorRearSignalOffset(x, y, z, inDX, inDZ)
+	if rear <= 0 {
+		return 0
+	}
+	side := c.comparatorSideSignalOffset(x, y, z, outDX, outDZ)
+	if meta.flags&buFlagLockedOrSubtract != 0 {
+		return clampPower(rear - side)
+	}
+	if rear >= side {
+		return clampPower(rear)
+	}
+	return 0
+}
+
 func hasAnalogOutputSignal(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:jukebox", "minecraft:lectern", "minecraft:composter",
-		"minecraft:cauldron", "minecraft:water_cauldron", "minecraft:lava_cauldron", "minecraft:powder_snow_cauldron",
-		"minecraft:cake", "minecraft:end_portal_frame", "minecraft:respawn_anchor",
-		"minecraft:beehive", "minecraft:bee_nest", "minecraft:brewing_stand",
-		"minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor",
-		"minecraft:dispenser", "minecraft:dropper", "minecraft:hopper",
-		"minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel",
-		"minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker",
-		"minecraft:chiseled_bookshelf", "minecraft:decorated_pot", "minecraft:crafter",
-		"minecraft:command_block", "minecraft:repeating_command_block", "minecraft:chain_command_block",
-		"minecraft:detector_rail":
-		return true
-	}
-	if IsCandleCakeBlockName(info.Name) || IsCopperBulbBlock(state) || IsCopperGolemStatueBlock(state) || IsCopperChestBlock(state) {
-		return true
-	}
-	return strings.HasSuffix(info.Name, "shulker_box")
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagHasAnalogOutput != 0
 }
 
 func (c *Cache) comparatorRearSignal(x, y, z int, facing string) int {
 	inDX, inDZ := RepeaterInputOffset(facing)
+	return c.comparatorRearSignalOffset(x, y, z, inDX, inDZ)
+}
+
+func (c *Cache) comparatorRearSignalOffset(x, y, z, inDX, inDZ int) int {
+	ensureBlockUpdateTables()
 	ix, iy, iz := x+inDX, y, z+inDZ
 	if !c.inYBounds(iy) {
 		return 0
@@ -258,7 +257,7 @@ func (c *Cache) comparatorRearSignal(x, y, z int, facing string) int {
 	if hasAnalogOutputSignal(inState) {
 		return clampPower(c.analogSignalAt(ix, iy, iz))
 	}
-	sig := c.repeaterInputSignal(x, y, z, facing)
+	sig := c.repeaterInputSignalOffset(x, y, z, inDX, inDZ)
 	if analog := c.analogSignalAt(ix, iy, iz); analog > sig {
 		sig = analog
 	}
@@ -279,42 +278,54 @@ func (c *Cache) comparatorRearSignal(x, y, z int, facing string) int {
 }
 
 func (c *Cache) comparatorSideSignal(x, y, z int, facing string) int {
+	outDX, outDZ := RepeaterOutputOffset(facing)
+	return c.comparatorSideSignalOffset(x, y, z, outDX, outDZ)
+}
+
+func (c *Cache) comparatorSideSignalOffset(x, y, z, outDX, outDZ int) int {
+	ensureBlockUpdateTables()
+	var sides [2][2]int
+	if outDX != 0 {
+		sides = [2][2]int{{0, -1}, {0, 1}}
+	} else {
+		sides = [2][2]int{{-1, 0}, {1, 0}}
+	}
 	best := 0
-	for _, d := range cardinalDirs {
-		// Check only the two sides perpendicular to the comparator's facing axis.
-		if d.name == facing || d.opposite == facing {
+	r := c.newLocalBlockReader()
+	for _, sd := range sides {
+		sx, sz := x+sd[0], z+sd[1]
+		sState := r.get(sx, y, sz)
+		if int(sState) >= totalBlockStates {
 			continue
 		}
-		sx, sz := x+d.dx, z+d.dz
-		sState := c.GetBlock(sx, y, sz)
-		sInfo, ok := stateByID(sState)
-		if !ok {
-			continue
-		}
+		sm := buStateTable[sState]
 		var sig int
-		switch sInfo.Name {
-		case "minecraft:redstone_wire":
-			p, _ := strconv.Atoi(sInfo.Properties["power"])
-			sig = clampPower(p)
-		case "minecraft:redstone_block":
+		switch {
+		case sm.flags&buFlagRedstoneWire != 0:
+			sig = int(sm.rsPower)
+		case sm.rsSourceKind == rsSourceWeakOnly && sm.rsPower == MaxRedstonePower && stateByIDTable[sState].Name == "minecraft:redstone_block":
 			sig = MaxRedstonePower
-		case "minecraft:repeater":
-			if sInfo.Properties["powered"] == "true" {
-				outDX, outDZ := RepeaterOutputOffset(sInfo.Properties["facing"])
-				if sx+outDX == x && sz+outDZ == z {
+		case sm.flags&buFlagRepeater != 0:
+			if sm.flags&buFlagPoweredOrLit != 0 && sm.rsDir < 6 {
+				off := buDirOffsets[sm.rsDir]
+				if sx+off[0] == x && sz+off[2] == z {
 					sig = MaxRedstonePower
 				}
 			}
-		case "minecraft:comparator":
-			outDX, outDZ := RepeaterOutputOffset(sInfo.Properties["facing"])
-			if sx+outDX == x && sz+outDZ == z {
-				sig = c.ComparatorOutputSignalAt(sx, y, sz)
+		case sm.flags&buFlagComparator != 0:
+			if sm.rsDir < 6 {
+				off := buDirOffsets[sm.rsDir]
+				if sx+off[0] == x && sz+off[2] == z {
+					r.release()
+					sig = c.ComparatorOutputSignalAt(sx, y, sz)
+				}
 			}
 		}
 		if sig > best {
 			best = sig
 		}
 	}
+	r.release()
 	return best
 }
 
@@ -406,21 +417,54 @@ func (c *Cache) isTorchSupportPowered(x, y, z int, info stateName) bool {
 	} else {
 		sup = BlockPos{X: x, Y: y - 1, Z: z}
 	}
-	if !c.inYBounds(sup.Y) {
+	return c.isTorchSupportPoweredAtPos(x, y, z, sup)
+}
+
+func (c *Cache) isTorchSupportPoweredFast(x, y, z int, meta buStateMeta) bool {
+	var sup BlockPos
+	if meta.flags&buFlagRedstoneWallTorch != 0 {
+		if meta.supportDir >= 6 {
+			return false
+		}
+		off := buDirOffsets[meta.supportDir]
+		sup = BlockPos{X: x + off[0], Y: y + off[1], Z: z + off[2]}
+	} else {
+		sup = BlockPos{X: x, Y: y - 1, Z: z}
+	}
+	return c.isTorchSupportPoweredAtPos(x, y, z, sup)
+}
+
+func (c *Cache) isTorchSupportPoweredAtPos(x, y, z int, sup BlockPos) bool {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	if sup.Y < r.minY || sup.Y >= r.maxY {
+		r.release()
 		return false
 	}
 	// If the support block itself emits signal into the torch (e.g. a target block,
 	// daylight detector, or jukebox), the torch is inverted.
-	if c.emittedSignalFromSource(sup.X, sup.Y, sup.Z, x, y, z, false, false) > 0 {
+	supState := r.get(sup.X, sup.Y, sup.Z)
+	if c.emittedSignalFromStateR(&r, supState, sup.X, sup.Y, sup.Z, x, y, z, false, false) > 0 {
+		r.release()
 		return true
 	}
 	// Check if the support block receives power from any neighbor OTHER than this torch.
-	return c.bestNeighborSignalExcluding(sup.X, sup.Y, sup.Z, BlockPos{X: x, Y: y, Z: z}, true) > 0
+	powered := c.bestNeighborSignalExcludingR(&r, sup.X, sup.Y, sup.Z, BlockPos{X: x, Y: y, Z: z}, true) > 0
+	r.release()
+	return powered
 }
 
 func (c *Cache) evaluateRedstoneTorchAt(x, y, z int, state uint16, info stateName, res *BlockUpdateResult) bool {
-	wantLit := !c.isTorchSupportPowered(x, y, z, info)
-	curLit := info.Properties["lit"] == "true"
+	ensureBlockUpdateTables()
+	if int(state) < totalBlockStates {
+		return c.evaluateRedstoneTorchFast(x, y, z, state, buStateTable[state], res)
+	}
+	return false
+}
+
+func (c *Cache) evaluateRedstoneTorchFast(x, y, z int, state uint16, meta buStateMeta, res *BlockUpdateResult) bool {
+	wantLit := !c.isTorchSupportPoweredFast(x, y, z, meta)
+	curLit := meta.flags&buFlagPoweredOrLit != 0
 	if wantLit == curLit {
 		return false
 	}
@@ -430,12 +474,8 @@ func (c *Cache) evaluateRedstoneTorchAt(x, y, z int, state uint16, info stateNam
 		}
 		return false
 	}
-	litStr := "false"
-	if wantLit {
-		litStr = "true"
-	}
-	nextState, ok := withStateProperty(state, "lit", litStr)
-	if !ok {
+	nextState := meta.toggleState
+	if nextState == 0 {
 		return false
 	}
 	if !c.setBlockRecorded(x, y, z, nextState, res) {
@@ -451,65 +491,103 @@ func (c *Cache) evaluateRedstoneTorchAt(x, y, z int, state uint16, info stateNam
 
 func (c *Cache) repeaterInputSignal(x, y, z int, facing string) int {
 	inDX, inDZ := RepeaterInputOffset(facing)
+	return c.repeaterInputSignalOffset(x, y, z, inDX, inDZ)
+}
+
+func (c *Cache) repeaterInputSignalOffset(x, y, z, inDX, inDZ int) int {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	sig := c.repeaterInputSignalOffsetR(&r, x, y, z, inDX, inDZ)
+	r.release()
+	return sig
+}
+
+func (c *Cache) repeaterInputSignalOffsetR(r *localBlockReader, x, y, z, inDX, inDZ int) int {
 	ix, iy, iz := x+inDX, y, z+inDZ
-	if !c.inYBounds(iy) {
+	if iy < r.minY || iy >= r.maxY {
 		return 0
 	}
-	inState := c.GetBlock(ix, iy, iz)
-	if isBlockNamed(inState, "minecraft:redstone_wire") {
-		if info, ok := stateByID(inState); ok {
-			p, _ := strconv.Atoi(info.Properties["power"])
-			return clampPower(p)
-		}
+	inState := r.get(ix, iy, iz)
+	if int(inState) < totalBlockStates && buStateTable[inState].flags&buFlagRedstoneWire != 0 {
+		return int(buStateTable[inState].rsPower)
 	}
-	return c.signalFromNeighborExcluding(ix, iy, iz, x, y, z, BlockPos{X: x, Y: y, Z: z}, true)
+	return c.signalFromNeighborExcludingR(r, ix, iy, iz, x, y, z, BlockPos{X: x, Y: y, Z: z}, true)
 }
 
 func (c *Cache) isRepeaterLockedAt(x, y, z int, facing string) bool {
-	for _, d := range cardinalDirs {
-		// Check only the two sides perpendicular to the repeater's facing axis.
-		if d.name == facing || d.opposite == facing {
+	outDX, outDZ := RepeaterOutputOffset(facing)
+	return c.isRepeaterLockedAtOffset(x, y, z, outDX, outDZ)
+}
+
+func (c *Cache) isRepeaterLockedAtOffset(x, y, z, outDX, outDZ int) bool {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	locked := c.isRepeaterLockedAtOffsetR(&r, x, y, z, outDX, outDZ)
+	r.release()
+	return locked
+}
+
+func (c *Cache) isRepeaterLockedAtOffsetR(r *localBlockReader, x, y, z, outDX, outDZ int) bool {
+	var sides [2][2]int
+	if outDX != 0 {
+		sides = [2][2]int{{0, -1}, {0, 1}}
+	} else {
+		sides = [2][2]int{{-1, 0}, {1, 0}}
+	}
+	for _, sd := range sides {
+		sx, sz := x+sd[0], z+sd[1]
+		sState := r.get(sx, y, sz)
+		if int(sState) >= totalBlockStates {
 			continue
 		}
-		sx, sz := x+d.dx, z+d.dz
-		sState := c.GetBlock(sx, y, sz)
-		sInfo, ok := stateByID(sState)
-		if !ok || (sInfo.Name != "minecraft:repeater" && sInfo.Name != "minecraft:comparator") {
+		sm := buStateTable[sState]
+		if sm.flags&(buFlagRepeater|buFlagComparator) == 0 || sm.flags&buFlagPoweredOrLit == 0 {
 			continue
 		}
-		if sInfo.Properties["powered"] != "true" {
-			continue
-		}
-		outDX, outDZ := RepeaterOutputOffset(sInfo.Properties["facing"])
-		if sx+outDX == x && sz+outDZ == z {
-			return true
+		if sm.rsDir < 6 {
+			off := buDirOffsets[sm.rsDir]
+			if sx+off[0] == x && sz+off[2] == z {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func (c *Cache) evaluateRepeaterOnNeighbor(x, y, z int, state uint16, info stateName, res *BlockUpdateResult) {
-	facing := info.Properties["facing"]
-	locked := c.isRepeaterLockedAt(x, y, z, facing)
-	wantLocked := "false"
-	if locked {
-		wantLocked = "true"
+	ensureBlockUpdateTables()
+	if int(state) < totalBlockStates {
+		c.evaluateRepeaterOnNeighborFast(x, y, z, state, buStateTable[state], res)
 	}
+}
+
+func (c *Cache) evaluateRepeaterOnNeighborFast(x, y, z int, state uint16, meta buStateMeta, res *BlockUpdateResult) {
+	outDX, outDZ := 0, 1
+	if meta.rsDir < 6 {
+		off := buDirOffsets[meta.rsDir]
+		outDX, outDZ = off[0], off[2]
+	}
+	r := c.newLocalBlockReader()
+	locked := c.isRepeaterLockedAtOffsetR(&r, x, y, z, outDX, outDZ)
+	var shouldTurnOn bool
+	if !locked {
+		shouldTurnOn = c.repeaterInputSignalOffsetR(&r, x, y, z, -outDX, -outDZ) > 0
+	}
+	r.release()
+
+	wasLocked := meta.flags&buFlagLockedOrSubtract != 0
 	curState := state
-	if info.Properties["locked"] != wantLocked {
-		if nextSt, ok := withStateProperty(curState, "locked", wantLocked); ok {
-			if c.setBlockRecorded(x, y, z, nextSt, res) {
-				curState = nextSt
-			}
+	if wasLocked != locked && meta.auxState != 0 {
+		if c.setBlockRecorded(x, y, z, meta.auxState, res) {
+			curState = meta.auxState
 		}
 	}
 	if locked {
 		return
 	}
-	isPowered := info.Properties["powered"] == "true"
-	shouldTurnOn := c.repeaterInputSignal(x, y, z, facing) > 0
+	isPowered := meta.flags&buFlagPoweredOrLit != 0
 	if isPowered != shouldTurnOn {
-		c.ScheduleBlockUpdateWithPriority(x, y, z, UpdateRedstone, RepeaterDelayTicks(curState), c.RepeaterTickPriority(x, y, z, curState))
+		c.ScheduleBlockUpdateWithPriority(x, y, z, UpdateRedstone, int(meta.extraByte), c.RepeaterTickPriority(x, y, z, curState))
 	}
 }
 

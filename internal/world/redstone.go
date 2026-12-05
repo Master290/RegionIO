@@ -4,7 +4,7 @@
 package world
 
 import (
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -132,11 +132,8 @@ func directionOffset3D(dir string) (dx, dy, dz int, ok bool) {
 // IsRedstoneComponent reports whether state is a redstone wire, power source,
 // diode, or redstone-controlled mechanism (door, trapdoor, piston, lamp).
 func IsRedstoneComponent(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	return isRedstoneComponentName(info.Name)
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagRedstoneComponent != 0
 }
 
 func isRedstoneComponentName(name string) bool {
@@ -167,54 +164,8 @@ func isRedstoneComponentName(name string) bool {
 // isConductiveSolidBlock reports whether state is an opaque/solid full block
 // that conducts redstone power when powered by a source or wire.
 func isConductiveSolidBlock(state uint16) bool {
-	if isAirState(state) {
-		return false
-	}
-	if _, _, isFluid := classifyFluidState(state); isFluid {
-		return false
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	name := info.Name
-	if isRedstoneComponentName(name) &&
-		name != "minecraft:note_block" &&
-		name != "minecraft:dispenser" &&
-		name != "minecraft:dropper" &&
-		name != "minecraft:crafter" &&
-		name != "minecraft:redstone_lamp" &&
-		name != "minecraft:target" &&
-		!IsCommandBlockName(name) &&
-		name != "minecraft:structure_block" {
-		return false
-	}
-	if strings.HasSuffix(name, "_glass") || strings.HasSuffix(name, "_stained_glass") ||
-		strings.HasSuffix(name, "_glass_pane") || strings.HasSuffix(name, "_leaves") ||
-		strings.HasSuffix(name, "_slab") || strings.HasSuffix(name, "_stairs") ||
-		strings.HasSuffix(name, "_fence") || strings.HasSuffix(name, "_fence_gate") ||
-		strings.HasSuffix(name, "_wall") || strings.HasSuffix(name, "_carpet") ||
-		strings.HasSuffix(name, "_sign") || strings.HasSuffix(name, "_banner") ||
-		strings.HasSuffix(name, "_bed") || strings.HasSuffix(name, "_candle") ||
-		strings.HasSuffix(name, "_amethyst_bud") {
-		return false
-	}
-	switch name {
-	case "minecraft:glowstone", "minecraft:sea_lantern", "minecraft:ice",
-		"minecraft:frosted_ice", "minecraft:beacon", "minecraft:conduit",
-		"minecraft:TNT", "minecraft:tnt", "minecraft:Hopper", "minecraft:hopper",
-		"minecraft:cauldron", "minecraft:water_cauldron", "minecraft:lava_cauldron",
-		"minecraft:powder_snow_cauldron", "minecraft:scaffolding", "minecraft:ladder",
-		"minecraft:cobweb", "minecraft:snow", "minecraft:Azalea", "minecraft:azalea",
-		"minecraft:flowering_azalea", "minecraft:spawner", "minecraft:trial_spawner",
-		"minecraft:vault", "minecraft:end_portal_frame", "minecraft:enchanting_table",
-		"minecraft:lectern", "minecraft:composter", "minecraft:bamboo",
-		"minecraft:cactus", "minecraft:sugar_cane", "minecraft:anvil",
-		"minecraft:chipped_anvil", "minecraft:damaged_anvil", "minecraft:farmland",
-		"minecraft:dirt_path", "minecraft:sculk_shrieker", "minecraft:decorated_pot":
-		return false
-	}
-	return isSolidState(state)
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagConductiveSolid != 0
 }
 
 // RedstonePowerAt returns the redstone signal level (0..15) at (x, y, z).
@@ -222,57 +173,55 @@ func isConductiveSolidBlock(state uint16) bool {
 // returns their active output level; for other blocks it returns the strongest
 // signal received from adjacent blocks.
 func (c *Cache) RedstonePowerAt(x, y, z int) int {
+	ensureBlockUpdateTables()
 	if !c.inYBounds(y) {
 		return 0
 	}
 	state := c.GetBlock(x, y, z)
-	info, ok := stateByID(state)
-	if !ok {
+	if int(state) >= totalBlockStates {
 		return 0
 	}
-	switch info.Name {
-	case "minecraft:redstone_wire":
-		p, _ := strconv.Atoi(info.Properties["power"])
-		return clampPower(p)
-	case "minecraft:redstone_block":
-		return MaxRedstonePower
-	case "minecraft:lever", "minecraft:detector_rail", "minecraft:observer",
-		"minecraft:lightning_rod", "minecraft:tripwire_hook":
-		if info.Properties["powered"] == "true" {
-			return MaxRedstonePower
-		}
-		return 0
-	case "minecraft:redstone_torch", "minecraft:redstone_wall_torch":
-		if info.Properties["lit"] == "true" {
-			return MaxRedstonePower
-		}
-		return 0
-	case "minecraft:repeater", "minecraft:lectern":
-		if info.Properties["powered"] == "true" {
-			return MaxRedstonePower
-		}
-		return 0
-	case "minecraft:jukebox":
-		return c.jukeboxRedstoneSignalAt(x, y, z, info.Properties)
-	case "minecraft:comparator":
+	meta := buStateTable[state]
+	if meta.flags&buFlagRedstoneWire != 0 {
+		return int(meta.rsPower)
+	}
+	if meta.flags&buFlagComparator != 0 {
 		return c.ComparatorOutputSignalAt(x, y, z)
-	case "minecraft:target":
-		p, _ := strconv.Atoi(info.Properties["power"])
-		p = clampPower(p)
-		if nb := c.BestNeighborSignal(x, y, z); nb > p {
-			return nb
-		}
-		return p
-	case "minecraft:light_weighted_pressure_plate", "minecraft:heavy_weighted_pressure_plate",
-		"minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor", "minecraft:daylight_detector":
-		p, _ := strconv.Atoi(info.Properties["power"])
-		return clampPower(p)
 	}
-	if strings.HasSuffix(info.Name, "_button") || strings.HasSuffix(info.Name, "_pressure_plate") || strings.HasSuffix(info.Name, "lightning_rod") {
-		if info.Properties["powered"] == "true" {
+	if meta.flags&buFlagRedstoneComponent != 0 {
+		info := stateByIDTable[state]
+		switch info.Name {
+		case "minecraft:redstone_block":
 			return MaxRedstonePower
+		case "minecraft:lever", "minecraft:detector_rail", "minecraft:observer",
+			"minecraft:lightning_rod", "minecraft:tripwire_hook", "minecraft:repeater", "minecraft:lectern":
+			if meta.rsSourceKind != rsSourceNone {
+				return MaxRedstonePower
+			}
+			return 0
+		case "minecraft:redstone_torch", "minecraft:redstone_wall_torch":
+			if meta.flags&buFlagPoweredOrLit != 0 {
+				return MaxRedstonePower
+			}
+			return 0
+		case "minecraft:jukebox":
+			return c.jukeboxRedstoneSignalAt(x, y, z, info.Properties)
+		case "minecraft:target":
+			p := int(meta.rsPower)
+			if nb := c.BestNeighborSignal(x, y, z); nb > p {
+				return nb
+			}
+			return p
+		case "minecraft:light_weighted_pressure_plate", "minecraft:heavy_weighted_pressure_plate",
+			"minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor", "minecraft:daylight_detector":
+			return int(meta.rsPower)
 		}
-		return 0
+		if meta.flags&(buFlagButton|buFlagPressurePlate|buFlagLightningRod) != 0 {
+			if meta.flags&buFlagPoweredOrLit != 0 {
+				return MaxRedstonePower
+			}
+			return 0
+		}
 	}
 	return c.BestNeighborSignal(x, y, z)
 }
@@ -300,30 +249,35 @@ func (c *Cache) DirectSignalTo(sx, sy, sz, tx, ty, tz int) int {
 // (sx, sy, sz) into adjacent target (tx, ty, tz), including power conducted
 // through solid blocks.
 func (c *Cache) WeakSignalTo(sx, sy, sz, tx, ty, tz int) int {
+	ensureBlockUpdateTables()
 	if !c.inYBounds(sy) {
 		return 0
 	}
-	sState := c.GetBlock(sx, sy, sz)
-	sig := c.emittedSignalFromSource(sx, sy, sz, tx, ty, tz, false, false)
-	if isConductiveSolidBlock(sState) {
-		if sp := c.strongPowerToSolidBlock(sx, sy, sz, BlockPos{X: tx, Y: ty, Z: tz}, true, false); sp > sig {
-			sig = sp
-		}
-	}
+	r := c.newLocalBlockReader()
+	sig := c.signalFromNeighborExcludingR(&r, sx, sy, sz, tx, ty, tz, BlockPos{X: tx, Y: ty, Z: tz}, true)
+	r.release()
 	return sig
 }
 
 func (c *Cache) bestNeighborSignalExcluding(x, y, z int, excludePos BlockPos, hasExclude bool) int {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	sig := c.bestNeighborSignalExcludingR(&r, x, y, z, excludePos, hasExclude)
+	r.release()
+	return sig
+}
+
+func (c *Cache) bestNeighborSignalExcludingR(r *localBlockReader, x, y, z int, excludePos BlockPos, hasExclude bool) int {
 	best := 0
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if !c.inYBounds(ny) {
+		if ny < r.minY || ny >= r.maxY {
 			continue
 		}
 		if hasExclude && nx == excludePos.X && ny == excludePos.Y && nz == excludePos.Z {
 			continue
 		}
-		sig := c.signalFromNeighborExcluding(nx, ny, nz, x, y, z, excludePos, hasExclude)
+		sig := c.signalFromNeighborExcludingR(r, nx, ny, nz, x, y, z, excludePos, hasExclude)
 		if sig > best {
 			best = sig
 			if best >= MaxRedstonePower {
@@ -335,10 +289,18 @@ func (c *Cache) bestNeighborSignalExcluding(x, y, z int, excludePos BlockPos, ha
 }
 
 func (c *Cache) signalFromNeighborExcluding(sx, sy, sz, tx, ty, tz int, excludePos BlockPos, hasExclude bool) int {
-	sState := c.GetBlock(sx, sy, sz)
-	sig := c.emittedSignalFromSource(sx, sy, sz, tx, ty, tz, false, false)
-	if isConductiveSolidBlock(sState) {
-		if sp := c.strongPowerToSolidBlock(sx, sy, sz, excludePos, hasExclude, false); sp > sig {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	sig := c.signalFromNeighborExcludingR(&r, sx, sy, sz, tx, ty, tz, excludePos, hasExclude)
+	r.release()
+	return sig
+}
+
+func (c *Cache) signalFromNeighborExcludingR(r *localBlockReader, sx, sy, sz, tx, ty, tz int, excludePos BlockPos, hasExclude bool) int {
+	sState := r.get(sx, sy, sz)
+	sig := c.emittedSignalFromStateR(r, sState, sx, sy, sz, tx, ty, tz, false, false)
+	if int(sState) < totalBlockStates && buStateTable[sState].flags&buFlagConductiveSolid != 0 {
+		if sp := c.strongPowerToSolidBlockR(r, sx, sy, sz, excludePos, hasExclude, false); sp > sig {
 			sig = sp
 		}
 	}
@@ -354,16 +316,25 @@ func (c *Cache) signalFromNeighborExcluding(sx, sy, sz, tx, ty, tz int, excludeP
 // torches, or repeaters check if an adjacent solid block is powered), a wire
 // sitting on top of or pointing into the solid block also powers it.
 func (c *Cache) strongPowerToSolidBlock(bx, by, bz int, excludePos BlockPos, hasExclude, ignoreWire bool) int {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	sig := c.strongPowerToSolidBlockR(&r, bx, by, bz, excludePos, hasExclude, ignoreWire)
+	r.release()
+	return sig
+}
+
+func (c *Cache) strongPowerToSolidBlockR(r *localBlockReader, bx, by, bz int, excludePos BlockPos, hasExclude, ignoreWire bool) int {
 	best := 0
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := bx+off[0], by+off[1], bz+off[2]
-		if !c.inYBounds(ny) {
+		if ny < r.minY || ny >= r.maxY {
 			continue
 		}
 		if hasExclude && nx == excludePos.X && ny == excludePos.Y && nz == excludePos.Z {
 			continue
 		}
-		sig := c.emittedSignalFromSource(nx, ny, nz, bx, by, bz, true, ignoreWire)
+		nState := r.get(nx, ny, nz)
+		sig := c.emittedSignalFromStateR(r, nState, nx, ny, nz, bx, by, bz, true, ignoreWire)
 		if sig > best {
 			best = sig
 			if best >= MaxRedstonePower {
@@ -377,92 +348,131 @@ func (c *Cache) strongPowerToSolidBlock(bx, by, bz int, excludePos BlockPos, has
 // emittedSignalFromSource returns the signal (0..15) emitted directly by the
 // block at (sx, sy, sz) into adjacent cell (tx, ty, tz).
 func (c *Cache) emittedSignalFromSource(sx, sy, sz, tx, ty, tz int, directOnly, ignoreWire bool) int {
+	ensureBlockUpdateTables()
 	if !c.inYBounds(sy) {
 		return 0
 	}
-	state := c.GetBlock(sx, sy, sz)
-	info, ok := stateByID(state)
-	if !ok {
+	r := c.newLocalBlockReader()
+	state := r.get(sx, sy, sz)
+	sig := c.emittedSignalFromStateR(&r, state, sx, sy, sz, tx, ty, tz, directOnly, ignoreWire)
+	r.release()
+	return sig
+}
+
+func (c *Cache) emittedSignalFromStateR(r *localBlockReader, state uint16, sx, sy, sz, tx, ty, tz int, directOnly, ignoreWire bool) int {
+	if int(state) >= totalBlockStates {
 		return 0
 	}
-	name := info.Name
-	props := info.Properties
-
-	switch name {
-	case "minecraft:redstone_block":
-		if directOnly {
-			return 0
-		}
-		return MaxRedstonePower
-
-	case "minecraft:jukebox":
-		if directOnly {
-			return 0
-		}
-		return c.jukeboxRedstoneSignalAt(sx, sy, sz, props)
-
-	case "minecraft:target", "minecraft:daylight_detector":
-		if directOnly {
-			return 0
-		}
-		p, _ := strconv.Atoi(props["power"])
-		return clampPower(p)
-
-	case "minecraft:observer":
-		if props["powered"] != "true" {
-			return 0
-		}
-		bx, by, bz := ObserverOutputPos(sx, sy, sz, props["facing"])
-		if tx == bx && ty == by && tz == bz {
-			return MaxRedstonePower
-		}
+	meta := buStateTable[state]
+	switch meta.rsSourceKind {
+	case rsSourceNone:
 		return 0
 
-	case "minecraft:lightning_rod":
-		if props["powered"] != "true" {
+	case rsSourceWeakOnly:
+		if directOnly {
 			return 0
 		}
-		if !directOnly {
-			return MaxRedstonePower
-		}
-		if dx, dy, dz, ok := directionOffset3D(oppositeDirection(props["facing"])); ok {
-			if tx == sx+dx && ty == sy+dy && tz == sz+dz {
-				return MaxRedstonePower
+		return int(meta.rsPower)
+
+	case rsSourceDirOnly:
+		if meta.rsDir < 6 {
+			off := buDirOffsets[meta.rsDir]
+			if tx == sx+off[0] && ty == sy+off[1] && tz == sz+off[2] {
+				return int(meta.rsPower)
 			}
 		}
 		return 0
 
-	case "minecraft:tripwire_hook":
-		if props["powered"] != "true" {
-			return 0
-		}
+	case rsSourceAttached:
 		if !directOnly {
-			return MaxRedstonePower
+			return int(meta.rsPower)
 		}
-		if sup, ok := wallSupportPos(sx, sy, sz, name, props); ok && sup.X == tx && sup.Y == ty && sup.Z == tz {
-			return MaxRedstonePower
+		if meta.rsDir < 6 {
+			off := buDirOffsets[meta.rsDir]
+			if tx == sx+off[0] && ty == sy+off[1] && tz == sz+off[2] {
+				return int(meta.rsPower)
+			}
 		}
 		return 0
 
-	case "minecraft:lectern":
-		if props["powered"] != "true" {
+	case rsSourceTorch:
+		if meta.rsDir < 6 {
+			off := buDirOffsets[meta.rsDir]
+			if tx == sx+off[0] && ty == sy+off[1] && tz == sz+off[2] {
+				return 0
+			}
+		}
+		if directOnly {
+			if tx == sx && ty == sy+1 && tz == sz {
+				return int(meta.rsPower)
+			}
 			return 0
 		}
-		if !directOnly || (tx == sx && ty == sy-1 && tz == sz) {
-			return MaxRedstonePower
-		}
-		return 0
+		return int(meta.rsPower)
 
-	case "minecraft:detector_rail":
-		if props["powered"] != "true" {
+	case rsSourceWire:
+		if ignoreWire {
 			return 0
 		}
-		if !directOnly || (tx == sx && ty == sy-1 && tz == sz) {
-			return MaxRedstonePower
+		// Wire powers the block directly beneath it.
+		if tx == sx && ty == sy-1 && tz == sz {
+			return int(meta.rsPower)
+		}
+		// Wire never powers the block above it.
+		if ty != sy {
+			return 0
+		}
+		dx := tx - sx
+		dz := tz - sz
+		var bit uint8
+		switch {
+		case dx == 0 && dz == -1: // north
+			bit = 1 << 4
+		case dx == 0 && dz == 1: // south
+			bit = 1 << 5
+		case dx == -1 && dz == 0: // west
+			bit = 1 << 6
+		case dx == 1 && dz == 0: // east
+			bit = 1 << 7
+		default:
+			return 0
+		}
+		if meta.wireMasks&bit != 0 {
+			return int(meta.rsPower)
 		}
 		return 0
 
-	case "minecraft:trapped_chest":
+	case rsSourceCalibSculk:
+		if meta.rsDir < 6 {
+			off := buDirOffsets[meta.rsDir]
+			if tx == sx+off[0] && ty == sy+off[1] && tz == sz+off[2] {
+				return 0
+			}
+		}
+		if !directOnly || (tx == sx && ty == sy-1 && tz == sz) {
+			return int(meta.rsPower)
+		}
+		return 0
+
+	case rsSourceComparator:
+		if meta.rsDir < 6 {
+			off := buDirOffsets[meta.rsDir]
+			if tx == sx+off[0] && ty == sy+off[1] && tz == sz+off[2] {
+				r.release()
+				return c.ComparatorOutputSignalAt(sx, sy, sz)
+			}
+		}
+		return 0
+
+	case rsSourceJukebox:
+		if directOnly {
+			return 0
+		}
+		r.release()
+		return c.jukeboxRedstoneSignalAt(sx, sy, sz, stateByIDTable[state].Properties)
+
+	case rsSourceTrappedChest:
+		r.release()
 		sig := clampPower(c.TrappedChestOpenCountAt(sx, sy, sz))
 		if sig <= 0 {
 			return 0
@@ -471,161 +481,7 @@ func (c *Cache) emittedSignalFromSource(sx, sy, sz, tx, ty, tz int, directOnly, 
 			return sig
 		}
 		return 0
-
-	case "minecraft:lever":
-		if props["powered"] != "true" {
-			return 0
-		}
-		if !directOnly {
-			return MaxRedstonePower
-		}
-		if sup, ok := attachedSupportPos(sx, sy, sz, props); ok && sup.X == tx && sup.Y == ty && sup.Z == tz {
-			return MaxRedstonePower
-		}
-		return 0
-
-	case "minecraft:redstone_torch":
-		if props["lit"] != "true" {
-			return 0
-		}
-		// Standing redstone torch does not power the block below it.
-		if tx == sx && ty == sy-1 && tz == sz {
-			return 0
-		}
-		if directOnly {
-			if tx == sx && ty == sy+1 && tz == sz {
-				return MaxRedstonePower
-			}
-			return 0
-		}
-		return MaxRedstonePower
-
-	case "minecraft:redstone_wall_torch":
-		if props["lit"] != "true" {
-			return 0
-		}
-		if sup, ok := wallSupportPos(sx, sy, sz, name, props); ok && sup.X == tx && sup.Y == ty && sup.Z == tz {
-			return 0
-		}
-		if directOnly {
-			if tx == sx && ty == sy+1 && tz == sz {
-				return MaxRedstonePower
-			}
-			return 0
-		}
-		return MaxRedstonePower
-
-	case "minecraft:repeater":
-		if props["powered"] != "true" {
-			return 0
-		}
-		outDX, outDZ := RepeaterOutputOffset(props["facing"])
-		if tx == sx+outDX && ty == sy && tz == sz+outDZ {
-			return MaxRedstonePower
-		}
-		return 0
-
-	case "minecraft:comparator":
-		outDX, outDZ := RepeaterOutputOffset(props["facing"])
-		if tx == sx+outDX && ty == sy && tz == sz+outDZ {
-			return c.ComparatorOutputSignalAt(sx, sy, sz)
-		}
-		return 0
-
-	case "minecraft:light_weighted_pressure_plate", "minecraft:heavy_weighted_pressure_plate",
-		"minecraft:sculk_sensor":
-		p, _ := strconv.Atoi(props["power"])
-		p = clampPower(p)
-		if p <= 0 {
-			return 0
-		}
-		if !directOnly || (tx == sx && ty == sy-1 && tz == sz) {
-			return p
-		}
-		return 0
-
-	case "minecraft:calibrated_sculk_sensor":
-		p, _ := strconv.Atoi(props["power"])
-		p = clampPower(p)
-		if p <= 0 {
-			return 0
-		}
-		// Calibrated sculk sensor does not emit redstone power out of its amethyst calibration input side (facing.getOpposite()).
-		inDX, inDZ := RepeaterOutputOffset(props["facing"])
-		if tx == sx+inDX && ty == sy && tz == sz+inDZ {
-			return 0
-		}
-		if !directOnly || (tx == sx && ty == sy-1 && tz == sz) {
-			return p
-		}
-		return 0
-
-	case "minecraft:redstone_wire":
-		if ignoreWire {
-			return 0
-		}
-		p, _ := strconv.Atoi(props["power"])
-		p = clampPower(p)
-		if p <= 0 {
-			return 0
-		}
-		// Wire powers the block directly beneath it.
-		if tx == sx && ty == sy-1 && tz == sz {
-			return p
-		}
-		// Wire never powers the block above it.
-		if ty != sy {
-			return 0
-		}
-		for _, d := range cardinalDirs {
-			if tx == sx+d.dx && tz == sz+d.dz {
-				if isWirePointingToward(props, d.name, d.opposite) {
-					return p
-				}
-				return 0
-			}
-		}
-		return 0
 	}
-
-	if strings.HasSuffix(name, "lightning_rod") {
-		if props["powered"] != "true" {
-			return 0
-		}
-		if !directOnly {
-			return MaxRedstonePower
-		}
-		if dx, dy, dz, ok := directionOffset3D(oppositeDirection(props["facing"])); ok {
-			if tx == sx+dx && ty == sy+dy && tz == sz+dz {
-				return MaxRedstonePower
-			}
-		}
-		return 0
-	}
-
-	if strings.HasSuffix(name, "_button") {
-		if props["powered"] != "true" {
-			return 0
-		}
-		if !directOnly {
-			return MaxRedstonePower
-		}
-		if sup, ok := attachedSupportPos(sx, sy, sz, props); ok && sup.X == tx && sup.Y == ty && sup.Z == tz {
-			return MaxRedstonePower
-		}
-		return 0
-	}
-
-	if strings.HasSuffix(name, "_pressure_plate") {
-		if props["powered"] != "true" {
-			return 0
-		}
-		if !directOnly || (tx == sx && ty == sy-1 && tz == sz) {
-			return MaxRedstonePower
-		}
-		return 0
-	}
-
 	return 0
 }
 
@@ -678,61 +534,150 @@ func clampPower(p int) int {
 	return p
 }
 
+type redstoneScratch struct {
+	toggledTorches       posSet
+	evaluatedComparators posIntMap
+	lastComparatorOutput posIntMap
+	seeds                []BlockPos
+	seedSeen             posSet
+	allSeeds             []BlockPos
+	allSeedSeen          posSet
+	nextSeeds            []BlockPos
+	candidates           []BlockPos
+	candSeen             posSet
+	wireSet              posSet
+	wireQueue            []BlockPos
+	wirePower            posIntMap
+	wireBuckets          [MaxRedstonePower + 1][]BlockPos
+	wireChanged          []BlockPos
+}
+
+var redstoneScratchPool = sync.Pool{
+	New: func() any {
+		sc := &redstoneScratch{
+			seeds:       make([]BlockPos, 0, 16),
+			allSeeds:    make([]BlockPos, 0, 32),
+			nextSeeds:   make([]BlockPos, 0, 16),
+			candidates:  make([]BlockPos, 0, 32),
+			wireQueue:   make([]BlockPos, 0, 32),
+			wireChanged: make([]BlockPos, 0, 32),
+		}
+		sc.toggledTorches.initCap(64)
+		sc.evaluatedComparators.initCap(64)
+		sc.lastComparatorOutput.initCap(64)
+		sc.seedSeen.initCap(64)
+		sc.allSeedSeen.initCap(64)
+		sc.candSeen.initCap(256)
+		sc.wireSet.initCap(64)
+		sc.wirePower.initCap(64)
+		return sc
+	},
+}
+
+func getRedstoneScratch() *redstoneScratch {
+	sc := redstoneScratchPool.Get().(*redstoneScratch)
+	sc.toggledTorches.reset()
+	sc.evaluatedComparators.reset()
+	sc.lastComparatorOutput.reset()
+	sc.seeds = sc.seeds[:0]
+	sc.seedSeen.reset()
+	sc.allSeeds = sc.allSeeds[:0]
+	sc.allSeedSeen.reset()
+	sc.nextSeeds = sc.nextSeeds[:0]
+	sc.candidates = sc.candidates[:0]
+	sc.candSeen.reset()
+	sc.wireSet.reset()
+	sc.wireQueue = sc.wireQueue[:0]
+	sc.wirePower.reset()
+	for i := range sc.wireBuckets {
+		sc.wireBuckets[i] = sc.wireBuckets[i][:0]
+	}
+	sc.wireChanged = sc.wireChanged[:0]
+	return sc
+}
+
+func putRedstoneScratch(sc *redstoneScratch) {
+	if cap(sc.candidates) <= 4096 && cap(sc.wireQueue) <= 4096 && len(sc.candSeen.keys) <= 8192 {
+		redstoneScratchPool.Put(sc)
+	}
+}
+
 // propagateRedstoneAround recalculates redstone dust connection shapes and
 // power levels (0..15 with decay), evaluates redstone torch inversions and
 // comparators, schedules repeater delays, and updates doors, trapdoors, lamps,
 // note blocks, dispensers, droppers, crafters, and pistons affected by a change at (x, y, z).
 func (c *Cache) propagateRedstoneAround(x, y, z int, oldState, newState uint16, res *BlockUpdateResult) {
+	ensureBlockUpdateTables()
 	if !c.allowChainedNeighborUpdate() {
 		return
 	}
-	toggledTorches := make(map[BlockPos]bool)
-	evaluatedComparators := make(map[BlockPos]int)
-	lastComparatorOutput := make(map[BlockPos]int)
-	seeds := []BlockPos{{X: x, Y: y, Z: z}}
+	sc := getRedstoneScratch()
+	defer putRedstoneScratch(sc)
+
+	addSeed := func(p BlockPos) {
+		if sc.seedSeen.add(p) {
+			sc.seeds = append(sc.seeds, p)
+		}
+	}
+	addSeed(BlockPos{X: x, Y: y, Z: z})
 	if sup, ok := redstoneSupportOf(x, y, z, oldState); ok {
-		seeds = append(seeds, sup)
+		addSeed(sup)
 	}
 	if sup, ok := redstoneSupportOf(x, y, z, newState); ok {
-		seeds = append(seeds, sup)
+		addSeed(sup)
 	}
 	if res != nil {
 		for _, ch := range res.Changes {
-			seeds = append(seeds, ch.Pos)
+			addSeed(ch.Pos)
 			if sup, ok := redstoneSupportOf(ch.Pos.X, ch.Pos.Y, ch.Pos.Z, ch.OldState); ok {
-				seeds = append(seeds, sup)
+				addSeed(sup)
 			}
 		}
 	}
 
-	for pass := 0; pass < 8 && len(seeds) > 0; pass++ {
-		wireChanged := c.recalculateWireNetworksAround(seeds, res)
-		allSeeds := make([]BlockPos, 0, len(seeds)+len(wireChanged)*2)
-		allSeeds = append(allSeeds, seeds...)
-		minY, maxY := c.yBounds()
+	minY, maxY := c.yBounds()
+
+	for pass := 0; pass < 8 && len(sc.seeds) > 0; pass++ {
+		wireChanged := c.recalculateWireNetworksAroundScratch(sc, sc.seeds, res)
+
+		sc.allSeeds = sc.allSeeds[:0]
+		sc.allSeedSeen.reset()
+		for _, p := range sc.seeds {
+			if sc.allSeedSeen.add(p) {
+				sc.allSeeds = append(sc.allSeeds, p)
+			}
+		}
 		for _, wp := range wireChanged {
-			allSeeds = append(allSeeds, wp)
+			if sc.allSeedSeen.add(wp) {
+				sc.allSeeds = append(sc.allSeeds, wp)
+			}
 			if wp.Y > minY {
-				allSeeds = append(allSeeds, BlockPos{X: wp.X, Y: wp.Y - 1, Z: wp.Z})
+				below := BlockPos{X: wp.X, Y: wp.Y - 1, Z: wp.Z}
+				if sc.allSeedSeen.add(below) {
+					sc.allSeeds = append(sc.allSeeds, below)
+				}
 			}
 		}
 
-		candidates := c.collectMechanismCandidates(allSeeds)
-		var nextSeeds []BlockPos
+		c.collectMechanismCandidatesScratch(sc, sc.allSeeds)
+		sc.nextSeeds = sc.nextSeeds[:0]
 
-		for _, pos := range candidates {
+		for _, pos := range sc.candidates {
 			if pos.Y < minY || pos.Y >= maxY {
 				continue
 			}
 			st := c.GetBlock(pos.X, pos.Y, pos.Z)
-			info, ok := stateByID(st)
-			if !ok {
+			if int(st) >= totalBlockStates {
 				continue
 			}
-			switch {
-			case info.Name == "minecraft:redstone_torch" || info.Name == "minecraft:redstone_wall_torch":
-				wantLit := !c.isTorchSupportPowered(pos.X, pos.Y, pos.Z, info)
-				curLit := info.Properties["lit"] == "true"
+			meta := buStateTable[st]
+			if meta.mechKind == mechNone {
+				continue
+			}
+			switch meta.mechKind {
+			case mechRedstoneTorch:
+				wantLit := !c.isTorchSupportPoweredFast(pos.X, pos.Y, pos.Z, meta)
+				curLit := meta.flags&buFlagPoweredOrLit != 0
 				if wantLit != curLit {
 					if wantLit && c.IsRedstoneTorchBurnedOutAt(pos.X, pos.Y, pos.Z) {
 						if !c.HasPendingBlockUpdate(pos.X, pos.Y, pos.Z, UpdateRedstone) {
@@ -740,309 +685,335 @@ func (c *Cache) propagateRedstoneAround(x, y, z int, oldState, newState uint16, 
 						}
 						continue
 					}
-					if toggledTorches[pos] {
+					if sc.toggledTorches.has(pos) {
 						// Prevent infinite combinational oscillation; schedule delayed flip.
 						c.ScheduleBlockUpdate(pos.X, pos.Y, pos.Z, UpdateRedstone, RedstoneTorchTickDelay)
 						continue
 					}
-					toggledTorches[pos] = true
-					litStr := "false"
-					if wantLit {
-						litStr = "true"
-					}
-					if nextSt, ok := withStateProperty(st, "lit", litStr); ok {
+					sc.toggledTorches.add(pos)
+					if nextSt := meta.toggleState; nextSt != 0 {
 						if c.setBlockRecorded(pos.X, pos.Y, pos.Z, nextSt, res) {
 							if !wantLit {
 								if _, burnedOut := c.RecordRedstoneTorchToggleAt(pos.X, pos.Y, pos.Z); burnedOut {
 									c.RescheduleBlockUpdateWithPriority(pos.X, pos.Y, pos.Z, UpdateRedstone, RedstoneTorchBurnoutRestartDelay, TickPriorityNormal)
 								}
 							}
-							nextSeeds = append(nextSeeds, pos)
-							nextSeeds = append(nextSeeds, BlockPos{X: pos.X, Y: pos.Y + 1, Z: pos.Z})
+							sc.nextSeeds = append(sc.nextSeeds, pos)
+							sc.nextSeeds = append(sc.nextSeeds, BlockPos{X: pos.X, Y: pos.Y + 1, Z: pos.Z})
 						}
 					}
 				}
 
-			case info.Name == "minecraft:repeater":
-				c.evaluateRepeaterOnNeighbor(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechRepeater:
+				c.evaluateRepeaterOnNeighborFast(pos.X, pos.Y, pos.Z, st, meta, res)
 
-			case info.Name == "minecraft:comparator":
-				out := c.computeComparatorOutput(pos.X, pos.Y, pos.Z, info)
-				wantPowered := "false"
-				if out > 0 {
-					wantPowered = "true"
-				}
-				prevOut, seenOut := lastComparatorOutput[pos]
+			case mechComparator:
+				out := c.computeComparatorOutputFast(pos.X, pos.Y, pos.Z, meta)
+				wantPowered := out > 0
+				curPowered := meta.flags&buFlagPoweredOrLit != 0
+				prevOut, seenOut := sc.lastComparatorOutput.get(pos)
 				outputChanged := !seenOut || prevOut != out
+				evalCount, _ := sc.evaluatedComparators.get(pos)
 				stateChanged := false
-				if info.Properties["powered"] != wantPowered {
-					if evaluatedComparators[pos] >= 2 {
+				if curPowered != wantPowered {
+					if evalCount >= 2 {
 						c.ScheduleBlockUpdateWithPriority(pos.X, pos.Y, pos.Z, UpdateRedstone, ComparatorTickDelay, c.ComparatorTickPriority(pos.X, pos.Y, pos.Z, st))
 						continue
 					}
-					if nextSt, ok := withStateProperty(st, "powered", wantPowered); ok {
+					if nextSt := meta.toggleState; nextSt != 0 {
 						if c.setBlockRecorded(pos.X, pos.Y, pos.Z, nextSt, res) {
 							stateChanged = true
 						}
 					}
-				} else if seenOut && prevOut != out && evaluatedComparators[pos] >= 2 {
+				} else if seenOut && prevOut != out && evalCount >= 2 {
 					c.ScheduleBlockUpdateWithPriority(pos.X, pos.Y, pos.Z, UpdateRedstone, ComparatorTickDelay, c.ComparatorTickPriority(pos.X, pos.Y, pos.Z, st))
 					continue
 				}
-				lastComparatorOutput[pos] = out
-				if stateChanged || outputChanged || evaluatedComparators[pos] == 0 {
-					evaluatedComparators[pos]++
-					outDX, outDZ := RepeaterOutputOffset(info.Properties["facing"])
-					nextSeeds = append(nextSeeds, pos)
-					nextSeeds = append(nextSeeds, BlockPos{X: pos.X + outDX, Y: pos.Y, Z: pos.Z + outDZ})
+				sc.lastComparatorOutput.set(pos, out)
+				if stateChanged || outputChanged || evalCount == 0 {
+					sc.evaluatedComparators.set(pos, evalCount+1)
+					sc.nextSeeds = append(sc.nextSeeds, pos)
+					if meta.rsDir < 6 {
+						off := buDirOffsets[meta.rsDir]
+						sc.nextSeeds = append(sc.nextSeeds, BlockPos{X: pos.X + off[0], Y: pos.Y, Z: pos.Z + off[2]})
+					}
 				}
 
-			case strings.HasSuffix(info.Name, "_door") && !strings.HasSuffix(info.Name, "_trapdoor"):
-				c.evaluateDoorRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechDoor:
+				c.evaluateDoorRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case strings.HasSuffix(info.Name, "_trapdoor"):
-				c.evaluateTrapdoorRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechTrapdoor:
+				c.evaluateTrapdoorRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case strings.HasSuffix(info.Name, "_fence_gate"):
-				c.evaluateFenceGateRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechFenceGate:
+				c.evaluateFenceGateRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case info.Name == "minecraft:redstone_lamp":
+			case mechRedstoneLamp:
 				if c.IsBlockPowered(pos.X, pos.Y, pos.Z) {
-					if info.Properties["lit"] != "true" {
-						if nextSt, ok := withStateProperty(st, "lit", "true"); ok {
-							c.setBlockRecorded(pos.X, pos.Y, pos.Z, nextSt, res)
-						}
+					if meta.flags&buFlagPoweredOrLit == 0 && meta.toggleState != 0 {
+						c.setBlockRecorded(pos.X, pos.Y, pos.Z, meta.toggleState, res)
 					}
-				} else if info.Properties["lit"] == "true" {
+				} else if meta.flags&buFlagPoweredOrLit != 0 {
 					// Vanilla RedstoneLampBlock: turns ON immediately, but turns OFF after 4 game ticks (2 redstone ticks).
 					c.ScheduleBlockUpdate(pos.X, pos.Y, pos.Z, UpdateRedstone, RedstoneLampTurnOffDelay)
 				}
 
-			case info.Name == "minecraft:note_block":
-				c.evaluateNoteBlockRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechNoteBlock:
+				c.evaluateNoteBlockRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case info.Name == "minecraft:dispenser" || info.Name == "minecraft:dropper":
-				c.evaluateDispenserRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechDispenser:
+				c.evaluateDispenserRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case info.Name == "minecraft:crafter":
-				c.evaluateCrafterRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechCrafter:
+				c.evaluateCrafterRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case IsCommandBlockName(info.Name):
-				c.evaluateCommandBlockRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechCommandBlock:
+				c.evaluateCommandBlockRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case info.Name == "minecraft:structure_block":
-				c.evaluateStructureBlockRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechStructureBlock:
+				c.evaluateStructureBlockRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case info.Name == "minecraft:hopper":
-				c.evaluateHopperRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechHopper:
+				c.evaluateHopperRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 
-			case info.Name == "minecraft:powered_rail" || info.Name == "minecraft:activator_rail":
-				if c.isRailAffectedBySeeds(pos, allSeeds) {
-					c.evaluateRailRedstone(pos.X, pos.Y, pos.Z, st, info, res)
+			case mechRail:
+				if c.isRailAffectedBySeeds(pos, sc.allSeeds) {
+					c.evaluateRailRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
 				}
 
-			case info.Name == "minecraft:piston" || info.Name == "minecraft:sticky_piston":
-				pistonChanged := c.evaluatePistonRedstone(pos.X, pos.Y, pos.Z, st, info, res)
-				nextSeeds = append(nextSeeds, pistonChanged...)
+			case mechPiston:
+				pistonChanged := c.evaluatePistonRedstone(pos.X, pos.Y, pos.Z, st, stateByIDTable[st], res)
+				sc.nextSeeds = append(sc.nextSeeds, pistonChanged...)
 
-			case IsSkullOrHeadBlockName(info.Name):
-				wantPowered := boolToProp(c.IsBlockPowered(pos.X, pos.Y, pos.Z))
-				if info.Properties["powered"] != wantPowered {
-					if nextSt, ok := withStateProperty(st, "powered", wantPowered); ok {
-						c.setBlockRecorded(pos.X, pos.Y, pos.Z, nextSt, res)
-					}
+			case mechSkull:
+				wantPowered := c.IsBlockPowered(pos.X, pos.Y, pos.Z)
+				curPowered := meta.flags&buFlagPoweredOrLit != 0
+				if curPowered != wantPowered && meta.toggleState != 0 {
+					c.setBlockRecorded(pos.X, pos.Y, pos.Z, meta.toggleState, res)
 				}
 			}
 		}
 
-		seeds = nextSeeds
+		// Deduplicate nextSeeds into sc.seeds for the next pass.
+		sc.seeds = sc.seeds[:0]
+		if len(sc.nextSeeds) > 0 {
+			sc.seedSeen.reset()
+			for _, np := range sc.nextSeeds {
+				if sc.seedSeen.add(np) {
+					sc.seeds = append(sc.seeds, np)
+				}
+			}
+		}
 	}
 }
 
 func redstoneSupportOf(x, y, z int, state uint16) (BlockPos, bool) {
-	info, ok := stateByID(state)
-	if !ok {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates {
 		return BlockPos{}, false
 	}
-	if info.Name == "minecraft:lever" || strings.HasSuffix(info.Name, "_button") {
-		return attachedSupportPos(x, y, z, info.Properties)
+	meta := buStateTable[state]
+	if meta.flags&buFlagHasRedstoneSupport == 0 {
+		return BlockPos{}, false
 	}
-	if info.Name == "minecraft:tripwire_hook" {
-		return wallSupportPos(x, y, z, info.Name, info.Properties)
-	}
-	if info.Name == "minecraft:observer" {
-		bx, by, bz := ObserverOutputPos(x, y, z, info.Properties["facing"])
-		return BlockPos{X: bx, Y: by, Z: bz}, true
-	}
-	if strings.HasSuffix(info.Name, "lightning_rod") {
-		if dx, dy, dz, ok := directionOffset3D(oppositeDirection(info.Properties["facing"])); ok {
-			return BlockPos{X: x + dx, Y: y + dy, Z: z + dz}, true
-		}
-	}
-	if strings.HasSuffix(info.Name, "_pressure_plate") || info.Name == "minecraft:detector_rail" ||
-		info.Name == "minecraft:lectern" || info.Name == "minecraft:sculk_sensor" || info.Name == "minecraft:calibrated_sculk_sensor" {
-		return BlockPos{X: x, Y: y - 1, Z: z}, true
-	}
-	if info.Name == "minecraft:repeater" || info.Name == "minecraft:comparator" {
-		dx, dz := RepeaterOutputOffset(info.Properties["facing"])
-		return BlockPos{X: x + dx, Y: y, Z: z + dz}, true
-	}
-	if info.Name == "minecraft:redstone_torch" || info.Name == "minecraft:redstone_wall_torch" {
+	if meta.flags&buFlagRedstoneWallTorch != 0 {
 		return BlockPos{X: x, Y: y + 1, Z: z}, true
+	}
+	if meta.supportDir < 6 {
+		off := buDirOffsets[meta.supportDir]
+		return BlockPos{X: x + off[0], Y: y + off[1], Z: z + off[2]}, true
 	}
 	return BlockPos{}, false
 }
 
-// recalculateWireNetworksAround discovers all connected redstone_wire blocks
+// recalculateWireNetworksAroundScratch discovers all connected redstone_wire blocks
 // near seeds, recomputes their connection shapes (north/south/east/west) and
 // power levels (0..15 with 1-per-block decay), updates changed wires in the
 // chunk cache, and returns the positions of wires whose state changed.
-func (c *Cache) recalculateWireNetworksAround(seeds []BlockPos, res *BlockUpdateResult) []BlockPos {
-	wireSet := make(map[BlockPos]bool)
-	queue := make([]BlockPos, 0, 16)
+func (c *Cache) recalculateWireNetworksAroundScratch(sc *redstoneScratch, seeds []BlockPos, res *BlockUpdateResult) []BlockPos {
+	sc.wireSet.reset()
+	sc.wireQueue = sc.wireQueue[:0]
+	sc.wireChanged = sc.wireChanged[:0]
 
+	r := c.newLocalBlockReader()
 	for _, s := range seeds {
-		for dy := -1; dy <= 1; dy++ {
-			ny := s.Y + dy
-			if !c.inYBounds(ny) {
-				continue
+		for dx := -1; dx <= 1; dx++ {
+			adx := dx
+			if adx < 0 {
+				adx = -adx
 			}
+			remX := 2 - adx
+			nx := s.X + dx
 			for dz := -1; dz <= 1; dz++ {
-				for dx := -1; dx <= 1; dx++ {
-					if absInt(dx)+absInt(dy)+absInt(dz) > 2 {
+				adz := dz
+				if adz < 0 {
+					adz = -adz
+				}
+				remZ := remX - adz
+				if remZ < 0 {
+					continue
+				}
+				dyLim := 1
+				if remZ < dyLim {
+					dyLim = remZ
+				}
+				nz := s.Z + dz
+				for dy := -dyLim; dy <= dyLim; dy++ {
+					ny := s.Y + dy
+					if ny < r.minY || ny >= r.maxY {
 						continue
 					}
-					p := BlockPos{X: s.X + dx, Y: ny, Z: s.Z + dz}
-					if !wireSet[p] && isBlockNamed(c.GetBlock(p.X, p.Y, p.Z), "minecraft:redstone_wire") {
-						wireSet[p] = true
-						queue = append(queue, p)
+					st := r.get(nx, ny, nz)
+					if int(st) < totalBlockStates && buStateTable[st].flags&buFlagRedstoneWire != 0 {
+						p := BlockPos{X: nx, Y: ny, Z: nz}
+						if sc.wireSet.add(p) {
+							sc.wireQueue = append(sc.wireQueue, p)
+						}
 					}
 				}
 			}
 		}
 	}
 
-	if len(queue) == 0 {
+	if len(sc.wireQueue) == 0 {
+		r.release()
 		return nil
 	}
 
 	// BFS to collect the entire connected redstone_wire component(s).
-	for head := 0; head < len(queue); head++ {
-		cur := queue[head]
-		for _, nb := range c.connectedWireNeighbors(cur.X, cur.Y, cur.Z) {
-			if !wireSet[nb] {
-				wireSet[nb] = true
-				queue = append(queue, nb)
+	var nbBuf [8]BlockPos
+	for head := 0; head < len(sc.wireQueue); head++ {
+		cur := sc.wireQueue[head]
+		n := c.connectedWireNeighborsR(&r, cur.X, cur.Y, cur.Z, &nbBuf)
+		for i := 0; i < n; i++ {
+			nb := nbBuf[i]
+			if sc.wireSet.add(nb) {
+				sc.wireQueue = append(sc.wireQueue, nb)
 			}
 		}
 	}
 
 	// 1. Compute external (non-wire) power for every wire in wireSet.
-	power := make(map[BlockPos]int, len(wireSet))
-	var buckets [MaxRedstonePower + 1][]BlockPos
-	for _, wp := range queue {
-		ext := c.externalPowerForWire(wp.X, wp.Y, wp.Z)
-		power[wp] = ext
+	sc.wirePower.reset()
+	for i := range sc.wireBuckets {
+		sc.wireBuckets[i] = sc.wireBuckets[i][:0]
+	}
+	for _, wp := range sc.wireQueue {
+		ext := c.externalPowerForWireR(&r, wp.X, wp.Y, wp.Z)
+		sc.wirePower.set(wp, ext)
 		if ext > 0 {
-			buckets[ext] = append(buckets[ext], wp)
+			sc.wireBuckets[ext] = append(sc.wireBuckets[ext], wp)
 		}
 	}
 
 	// 2. Propagate wire-to-wire power with -1 decay per step from 15 down to 2.
 	for lvl := MaxRedstonePower; lvl >= 2; lvl-- {
-		for i := 0; i < len(buckets[lvl]); i++ {
-			u := buckets[lvl][i]
-			if power[u] != lvl {
+		for i := 0; i < len(sc.wireBuckets[lvl]); i++ {
+			u := sc.wireBuckets[lvl][i]
+			if curPwr, _ := sc.wirePower.get(u); curPwr != lvl {
 				continue
 			}
 			nextLvl := lvl - 1
-			for _, v := range c.connectedWireNeighbors(u.X, u.Y, u.Z) {
-				if !wireSet[v] {
+			n := c.connectedWireNeighborsR(&r, u.X, u.Y, u.Z, &nbBuf)
+			for j := 0; j < n; j++ {
+				v := nbBuf[j]
+				if !sc.wireSet.has(v) {
 					continue
 				}
-				if nextLvl > power[v] {
-					power[v] = nextLvl
-					buckets[nextLvl] = append(buckets[nextLvl], v)
+				if vPwr, _ := sc.wirePower.get(v); nextLvl > vPwr {
+					sc.wirePower.set(v, nextLvl)
+					sc.wireBuckets[nextLvl] = append(sc.wireBuckets[nextLvl], v)
 				}
 			}
 		}
 	}
 
 	// 3. Apply updated power and connection shapes (north/south/east/west) to each wire.
-	var changed []BlockPos
-	for _, wp := range queue {
-		curState := c.GetBlock(wp.X, wp.Y, wp.Z)
-		north, south, east, west := c.computeWireConnections(wp.X, wp.Y, wp.Z)
-		newState, ok := nameToStateID("minecraft:redstone_wire", map[string]string{
-			"north": north,
-			"south": south,
-			"east":  east,
-			"west":  west,
-			"power": strconv.Itoa(power[wp]),
-		})
-		if !ok {
+	grewChanges := false
+	for i, wp := range sc.wireQueue {
+		curState := r.get(wp.X, wp.Y, wp.Z)
+		n, s, e, w := c.computeWireConnectionsR(&r, wp.X, wp.Y, wp.Z)
+		pwr, _ := sc.wirePower.get(wp)
+		newState := wireStateTable[n][s][e][w][pwr]
+		if newState == 0 {
 			continue
 		}
 		if curState != newState {
+			r.release()
+			if !grewChanges && res != nil {
+				res.Changes = slices.Grow(res.Changes, len(sc.wireQueue)-i)
+				grewChanges = true
+			}
 			if c.setBlockRecorded(wp.X, wp.Y, wp.Z, newState, res) {
-				changed = append(changed, wp)
+				sc.wireChanged = append(sc.wireChanged, wp)
 			}
 		}
 	}
-	return changed
+	r.release()
+	return sc.wireChanged
 }
 
-// connectedWireNeighbors returns adjacent redstone_wire positions that share a
-// conductive edge with the wire at (x, y, z) (same Y, Y+1 if (x,y+1,z) is not
-// a solid conductive block that cuts the wire, or Y-1 if (nx,y,nz) is not a
-// solid conductive block that cuts the wire).
-func (c *Cache) connectedWireNeighbors(x, y, z int) []BlockPos {
-	var out [8]BlockPos
+// connectedWireNeighborsR populates out with adjacent redstone_wire positions
+// that share a conductive edge with the wire at (x, y, z) and returns the count.
+func (c *Cache) connectedWireNeighborsR(r *localBlockReader, x, y, z int, out *[8]BlockPos) int {
 	n := 0
-	minY, maxY := c.yBounds()
-	aboveBlocked := y+1 < maxY && isConductiveSolidBlock(c.GetBlock(x, y+1, z))
+	aboveBlocked := false
+	if y+1 < r.maxY {
+		aboveSt := r.get(x, y+1, z)
+		aboveBlocked = int(aboveSt) < totalBlockStates && buStateTable[aboveSt].flags&buFlagConductiveSolid != 0
+	}
 
 	for _, d := range cardinalDirs {
 		nx, nz := x+d.dx, z+d.dz
-		horizState := c.GetBlock(nx, y, nz)
-		if isBlockNamed(horizState, "minecraft:redstone_wire") {
+		horizState := r.get(nx, y, nz)
+		var hf uint64
+		if int(horizState) < totalBlockStates {
+			hf = buStateTable[horizState].flags
+		}
+		if hf&buFlagRedstoneWire != 0 {
 			out[n] = BlockPos{X: nx, Y: y, Z: nz}
 			n++
 		}
 		// Step up to (nx, y+1, nz) if not blocked above (x, y, z).
-		if !aboveBlocked && y+1 < maxY {
-			if isBlockNamed(c.GetBlock(nx, y+1, nz), "minecraft:redstone_wire") {
+		if !aboveBlocked && y+1 < r.maxY {
+			upSt := r.get(nx, y+1, nz)
+			if int(upSt) < totalBlockStates && buStateTable[upSt].flags&buFlagRedstoneWire != 0 {
 				out[n] = BlockPos{X: nx, Y: y + 1, Z: nz}
 				n++
 			}
 		}
 		// Step down to (nx, y-1, nz) if (nx, y, nz) is not a solid conductive block.
-		if y > minY && !isConductiveSolidBlock(horizState) {
-			if isBlockNamed(c.GetBlock(nx, y-1, nz), "minecraft:redstone_wire") {
+		if y > r.minY && hf&buFlagConductiveSolid == 0 {
+			downSt := r.get(nx, y-1, nz)
+			if int(downSt) < totalBlockStates && buStateTable[downSt].flags&buFlagRedstoneWire != 0 {
 				out[n] = BlockPos{X: nx, Y: y - 1, Z: nz}
 				n++
 			}
 		}
 	}
-	return out[:n]
+	return n
 }
 
-// externalPowerForWire returns the strongest non-wire redstone signal (0..15)
+// externalPowerForWireR returns the strongest non-wire redstone signal (0..15)
 // powering the redstone_wire at (x, y, z).
-func (c *Cache) externalPowerForWire(x, y, z int) int {
+func (c *Cache) externalPowerForWireR(r *localBlockReader, x, y, z int) int {
 	best := 0
 	for _, off := range sixNeighborOffsets {
 		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if !c.inYBounds(ny) {
+		if ny < r.minY || ny >= r.maxY {
 			continue
 		}
-		nState := c.GetBlock(nx, ny, nz)
-		if isBlockNamed(nState, "minecraft:redstone_wire") {
+		nState := r.get(nx, ny, nz)
+		if int(nState) >= totalBlockStates {
 			continue
 		}
-		sig := c.emittedSignalFromSource(nx, ny, nz, x, y, z, false, true)
-		if isConductiveSolidBlock(nState) {
-			if sp := c.strongPowerToSolidBlock(nx, ny, nz, BlockPos{X: x, Y: y, Z: z}, true, true); sp > sig {
+		nf := buStateTable[nState].flags
+		if nf&buFlagRedstoneWire != 0 {
+			continue
+		}
+		sig := c.emittedSignalFromStateR(r, nState, nx, ny, nz, x, y, z, false, true)
+		if nf&buFlagConductiveSolid != 0 {
+			if sp := c.strongPowerToSolidBlockR(r, nx, ny, nz, BlockPos{X: x, Y: y, Z: z}, true, true); sp > sig {
 				sig = sp
 			}
 		}
@@ -1056,105 +1027,110 @@ func (c *Cache) externalPowerForWire(x, y, z int) int {
 	return best
 }
 
-// computeWireConnections computes the north, south, east, west connection
-// properties ("none", "side", or "up") for a redstone_wire at (x, y, z).
-func (c *Cache) computeWireConnections(x, y, z int) (north, south, east, west string) {
-	minY, maxY := c.yBounds()
-	aboveBlocked := y+1 < maxY && isConductiveSolidBlock(c.GetBlock(x, y+1, z))
-	conns := [4]string{"none", "none", "none", "none"}
+// computeWireConnectionsR computes the north, south, east, west connection
+// indices (wireConnNone/wireConnSide/wireConnUp) for a redstone_wire at (x, y, z).
+func (c *Cache) computeWireConnectionsR(r *localBlockReader, x, y, z int) (north, south, east, west uint8) {
+	aboveBlocked := false
+	if y+1 < r.maxY {
+		aboveSt := r.get(x, y+1, z)
+		aboveBlocked = int(aboveSt) < totalBlockStates && buStateTable[aboveSt].flags&buFlagConductiveSolid != 0
+	}
+	var conns [4]uint8
 
 	for i, d := range cardinalDirs {
 		nx, nz := x+d.dx, z+d.dz
-		horizState := c.GetBlock(nx, y, nz)
+		horizState := r.get(nx, y, nz)
+		var hm buStateMeta
+		if int(horizState) < totalBlockStates {
+			hm = buStateTable[horizState]
+		}
 
-		if !aboveBlocked && y+1 < maxY && isBlockNamed(c.GetBlock(nx, y+1, nz), "minecraft:redstone_wire") {
-			if isSturdySupportBlock(horizState) {
-				conns[i] = "up"
-			} else {
-				conns[i] = "side"
+		if !aboveBlocked && y+1 < r.maxY {
+			upSt := r.get(nx, y+1, nz)
+			if int(upSt) < totalBlockStates && buStateTable[upSt].flags&buFlagRedstoneWire != 0 {
+				if hm.flags&buFlagSturdySupport != 0 {
+					conns[i] = wireConnUp
+				} else {
+					conns[i] = wireConnSide
+				}
+				continue
 			}
+		}
+		if hm.wireMasks&(1<<uint(i)) != 0 {
+			conns[i] = wireConnSide
 			continue
 		}
-		if canWireConnectHorizontally(horizState, d.name) {
-			conns[i] = "side"
-			continue
-		}
-		if !isConductiveSolidBlock(horizState) && y > minY && isBlockNamed(c.GetBlock(nx, y-1, nz), "minecraft:redstone_wire") {
-			conns[i] = "side"
+		if hm.flags&buFlagConductiveSolid == 0 && y > r.minY {
+			downSt := r.get(nx, y-1, nz)
+			if int(downSt) < totalBlockStates && buStateTable[downSt].flags&buFlagRedstoneWire != 0 {
+				conns[i] = wireConnSide
+			}
 		}
 	}
 
 	// Vanilla straight-line rule: if a wire connects on only 1 side, extend
 	// the opposite side to "side" so it forms a line along that axis.
 	north, south, west, east = conns[0], conns[1], conns[2], conns[3]
-	nConnected := north != "none"
-	sConnected := south != "none"
-	wConnected := west != "none"
-	eConnected := east != "none"
+	nConnected := north != wireConnNone
+	sConnected := south != wireConnNone
+	wConnected := west != wireConnNone
+	eConnected := east != wireConnNone
 
 	if !wConnected && !eConnected {
 		if nConnected && !sConnected {
-			south = "side"
+			south = wireConnSide
 		} else if sConnected && !nConnected {
-			north = "side"
+			north = wireConnSide
 		}
 	}
 	if !nConnected && !sConnected {
 		if wConnected && !eConnected {
-			east = "side"
+			east = wireConnSide
 		} else if eConnected && !wConnected {
-			west = "side"
+			west = wireConnSide
 		}
 	}
 	return north, south, east, west
 }
 
-func canWireConnectHorizontally(neighborState uint16, dirFromWireToNeighbor string) bool {
-	info, ok := stateByID(neighborState)
-	if !ok {
-		return false
-	}
-	name := info.Name
-	switch name {
-	case "minecraft:redstone_wire", "minecraft:redstone_block",
-		"minecraft:lever", "minecraft:redstone_torch", "minecraft:redstone_wall_torch",
-		"minecraft:comparator", "minecraft:jukebox", "minecraft:target", "minecraft:daylight_detector",
-		"minecraft:trapped_chest", "minecraft:lectern", "minecraft:tripwire_hook",
-		"minecraft:lightning_rod", "minecraft:sculk_sensor", "minecraft:calibrated_sculk_sensor",
-		"minecraft:detector_rail":
-		return true
-	case "minecraft:repeater":
-		facing := info.Properties["facing"]
-		return facing == dirFromWireToNeighbor || oppositeDirection(facing) == dirFromWireToNeighbor
-	case "minecraft:observer":
-		return info.Properties["facing"] == dirFromWireToNeighbor
-	}
-	return strings.HasSuffix(name, "_button") || strings.HasSuffix(name, "_pressure_plate") || strings.HasSuffix(name, "lightning_rod")
-}
+func (c *Cache) collectMechanismCandidatesScratch(sc *redstoneScratch, seeds []BlockPos) {
+	sc.candSeen.reset()
+	sc.candidates = sc.candidates[:0]
 
-func (c *Cache) collectMechanismCandidates(seeds []BlockPos) []BlockPos {
-	seen := make(map[BlockPos]bool, len(seeds)*16)
-	var out []BlockPos
-	minY, maxY := c.yBounds()
-	add := func(p BlockPos) {
-		if p.Y < minY || p.Y >= maxY || seen[p] {
-			return
-		}
-		seen[p] = true
-		out = append(out, p)
-	}
+	r := c.newLocalBlockReader()
 	for _, s := range seeds {
-		for dy := -2; dy <= 2; dy++ {
-			for dz := -2; dz <= 2; dz++ {
-				for dx := -2; dx <= 2; dx++ {
-					if absInt(dx)+absInt(dy)+absInt(dz) <= 2 {
-						add(BlockPos{X: s.X + dx, Y: s.Y + dy, Z: s.Z + dz})
+		for dx := -2; dx <= 2; dx++ {
+			adx := dx
+			if adx < 0 {
+				adx = -adx
+			}
+			remX := 2 - adx
+			nx := s.X + dx
+			for dz := -remX; dz <= remX; dz++ {
+				adz := dz
+				if adz < 0 {
+					adz = -adz
+				}
+				remZ := remX - adz
+				nz := s.Z + dz
+				for dy := -remZ; dy <= remZ; dy++ {
+					ny := s.Y + dy
+					if ny < r.minY || ny >= r.maxY {
+						continue
+					}
+					st := r.get(nx, ny, nz)
+					if int(st) >= totalBlockStates || buStateTable[st].mechKind == mechNone {
+						continue
+					}
+					p := BlockPos{X: nx, Y: ny, Z: nz}
+					if sc.candSeen.add(p) {
+						sc.candidates = append(sc.candidates, p)
 					}
 				}
 			}
 		}
 	}
-	return out
+	r.release()
 }
 
 // BlockStateIDByProperties resolves a block name and property map to its

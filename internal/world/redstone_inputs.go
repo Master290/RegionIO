@@ -54,32 +54,25 @@ func (c *Cache) hasProjectileInButton(x, y, z int) bool {
 // ButtonTickDelay returns the pulse duration in game ticks for a button state
 // (20 ticks for stone/polished_blackstone buttons, 30 ticks for wooden/nether/bamboo buttons).
 func ButtonTickDelay(state uint16) int {
-	info, ok := stateByID(state)
-	if !ok {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates {
 		return StoneButtonTickDelay
 	}
-	switch info.Name {
-	case "minecraft:stone_button", "minecraft:polished_blackstone_button":
-		return StoneButtonTickDelay
-	default:
-		return WoodButtonTickDelay
+	if d := buStateTable[state].extraByte; d != 0 && buStateTable[state].flags&buFlagButton != 0 {
+		return int(d)
 	}
+	if stateByIDTable[state].Name == "" {
+		return StoneButtonTickDelay
+	}
+	return WoodButtonTickDelay
 }
 
 // IsProjectileSensitiveButton reports whether state is a wooden, bamboo, or
 // nether button that can be activated and held down by arrows / tridents
 // (stone and polished_blackstone buttons ignore projectiles).
 func IsProjectileSensitiveButton(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok || !strings.HasSuffix(info.Name, "_button") {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:stone_button", "minecraft:polished_blackstone_button":
-		return false
-	default:
-		return true
-	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagProjectileButton != 0
 }
 
 // IsMobOnlyPressurePlate reports whether state is a stone or polished_blackstone
@@ -87,36 +80,24 @@ func IsProjectileSensitiveButton(state uint16) bool {
 // armor stands (ignoring dropped items and arrows), whereas wooden and weighted
 // pressure plates count all entities including dropped items.
 func IsMobOnlyPressurePlate(state uint16) bool {
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:stone_pressure_plate", "minecraft:polished_blackstone_pressure_plate":
-		return true
-	default:
-		return false
-	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagMobOnlyPlate != 0
 }
 
 // ToggleLever flips the "powered" state of a minecraft:lever at (x, y, z) and
 // propagates redstone power to connected dust and mechanisms.
 func (c *Cache) ToggleLever(x, y, z int) (bool, BlockUpdateResult) {
+	ensureBlockUpdateTables()
 	var res BlockUpdateResult
 	if !c.inYBounds(y) {
 		return false, res
 	}
 	state := c.GetBlock(x, y, z)
-	info, ok := stateByID(state)
-	if !ok || info.Name != "minecraft:lever" {
+	if int(state) >= totalBlockStates || stateByIDTable[state].Name != "minecraft:lever" {
 		return false, res
 	}
-	nextPowered := "true"
-	if info.Properties["powered"] == "true" {
-		nextPowered = "false"
-	}
-	nextState, ok := withStateProperty(state, "powered", nextPowered)
-	if !ok {
+	nextState := buStateTable[state].toggleState
+	if nextState == 0 {
 		return false, res
 	}
 	if c.setBlockRecorded(x, y, z, nextState, &res) {
@@ -587,28 +568,27 @@ var trappedChestOpenCounts sync.Map // map[trappedChestOpenKey]int
 
 // IsTrappedChestBlock reports whether state is a minecraft:trapped_chest.
 func IsTrappedChestBlock(state uint16) bool {
-	return BlockName(state) == "minecraft:trapped_chest"
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagTrappedChest != 0
 }
 
 // IsBarrelBlock reports whether state is a minecraft:barrel.
 func IsBarrelBlock(state uint16) bool {
-	return BlockName(state) == "minecraft:barrel"
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagBarrel != 0
 }
 
 // IsEnderChestBlock reports whether state is a minecraft:ender_chest.
 func IsEnderChestBlock(state uint16) bool {
-	return BlockName(state) == "minecraft:ender_chest"
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagEnderChest != 0
 }
 
 // IsPairableChestBlock reports whether state is a chest block that can form a
 // double chest (minecraft:chest, minecraft:trapped_chest, or a copper_chest).
 func IsPairableChestBlock(state uint16) bool {
-	switch BlockName(state) {
-	case "minecraft:chest", "minecraft:trapped_chest":
-		return true
-	default:
-		return IsCopperChestBlock(state)
-	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagPairableChest != 0
 }
 
 func sameChestFamily(a, b uint16) bool {

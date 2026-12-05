@@ -4,11 +4,6 @@
 
 package world
 
-import (
-	"strconv"
-	"strings"
-)
-
 // classifyFluidState returns the fluid kind and its block-state level (0 =
 // source, 1..7 = flowing, 8..15 = falling). Waterlogged blocks act as stationary
 // water sources (level 0).
@@ -19,61 +14,48 @@ func classifyFluidState(state uint16) (fluidKind, int, bool) {
 	if state == StateLava {
 		return fluidLava, 0, true
 	}
-	info, ok := stateByID(state)
-	if !ok {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates {
 		return fluidNone, 0, false
 	}
-	switch info.Name {
-	case "minecraft:water":
-		lvl, err := strconv.Atoi(info.Properties["level"])
-		if err != nil {
-			lvl = 0
-		}
-		return fluidWater, lvl, true
-	case "minecraft:lava":
-		lvl, err := strconv.Atoi(info.Properties["level"])
-		if err != nil {
-			lvl = 0
-		}
-		return fluidLava, lvl, true
-	case "minecraft:bubble_column", "minecraft:kelp", "minecraft:kelp_plant",
-		"minecraft:seagrass", "minecraft:tall_seagrass":
-		return fluidWater, 0, true
+	fi := buStateTable[state].fluidInfo
+	fk := fluidKind(fi & buFluidKindMask)
+	if fk == fluidNone {
+		return fluidNone, 0, false
 	}
-	if info.Properties["waterlogged"] == "true" {
-		return fluidWater, 0, true
-	}
-	return fluidNone, 0, false
+	return fk, int((fi >> buFluidLevelShift) & buFluidLevelMask), true
 }
 
 func isWaterloggedState(state uint16) bool {
-	info, ok := stateByID(state)
-	return ok && info.Properties["waterlogged"] == "true"
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].fluidInfo&buFluidWaterlog != 0
 }
 
 func hasWaterFluid(state uint16) bool {
-	kind, _, ok := classifyFluidState(state)
-	return ok && kind == fluidWater
+	if state == StateWater {
+		return true
+	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && fluidKind(buStateTable[state].fluidInfo&buFluidKindMask) == fluidWater
 }
 
 func isLavaBlock(state uint16) bool {
-	kind, _, ok := classifyFluidState(state)
-	return ok && kind == fluidLava
+	if state == StateLava {
+		return true
+	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && fluidKind(buStateTable[state].fluidInfo&buFluidKindMask) == fluidLava
 }
 
 func fluidStateForLevel(kind fluidKind, level int) uint16 {
 	if level < 0 || level > 15 {
 		return StateAir
 	}
-	name := "minecraft:water"
+	ensureBlockUpdateTables()
 	if kind == fluidLava {
-		name = "minecraft:lava"
+		return lavaLevelStates[level]
 	}
-	id, ok := nameToStateID(name, map[string]string{"level": strconv.Itoa(level)})
-	if !ok {
-		return StateAir
-	}
-	return id
+	return waterLevelStates[level]
 }
 
 func fluidSlopeDistance(kind fluidKind) int {
@@ -90,19 +72,15 @@ func isStandaloneFluidBlock(state uint16) (fluidKind, int, bool) {
 	if state == StateLava {
 		return fluidLava, 0, true
 	}
-	info, ok := stateByID(state)
-	if !ok {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates {
 		return fluidNone, 0, false
 	}
-	if info.Name == "minecraft:water" {
-		lvl, _ := strconv.Atoi(info.Properties["level"])
-		return fluidWater, lvl, true
+	fi := buStateTable[state].fluidInfo
+	if fi&buFluidStandalone == 0 {
+		return fluidNone, 0, false
 	}
-	if info.Name == "minecraft:lava" {
-		lvl, _ := strconv.Atoi(info.Properties["level"])
-		return fluidLava, lvl, true
-	}
-	return fluidNone, 0, false
+	return fluidKind(fi & buFluidKindMask), int((fi >> buFluidLevelShift) & buFluidLevelMask), true
 }
 
 // stepFluid executes one runtime fluid tick at (x, y, z), matching Vanilla
@@ -111,22 +89,35 @@ func isStandaloneFluidBlock(state uint16) (fluidKind, int, bool) {
 // waterfall (`level=8`) spread, slope-guided horizontal spread, infinite source
 // conversion, and `WaterFluid.beforeDestroyingBlock` item drops.
 func (c *Cache) stepFluid(x, y, z int, res *BlockUpdateResult) {
-	if y < c.minY() || y >= c.maxY() {
+	ensureBlockUpdateTables()
+	minY, maxY := c.yBounds()
+	if y < minY || y >= maxY {
 		return
 	}
-	if c.needsBubbleColumnTickAt(x, y, z) {
-		c.UpdateBubbleColumnFrom(x, y, z, res)
-	}
 	state := c.GetBlock(x, y, z)
-	if IsLiveCoralAny(state) && !c.HasWaterForCoralAt(x, y, z, state) {
+	if int(state) >= totalBlockStates {
+		return
+	}
+	meta := buStateTable[state]
+	if (state == StateWater || meta.flags&buFlagBubbleColumn != 0) && c.needsBubbleColumnTickAt(x, y, z) {
+		c.UpdateBubbleColumnFrom(x, y, z, res)
+		state = c.GetBlock(x, y, z)
+		if int(state) >= totalBlockStates {
+			return
+		}
+		meta = buStateTable[state]
+	}
+	if meta.flags&buFlagLiveCoral != 0 && !c.HasWaterForCoralAt(x, y, z, state) {
 		c.stepCoralUpdate(x, y, z, res)
 		return
 	}
-	kind, level, ok := classifyFluidState(state)
-	if !ok {
+	fi := meta.fluidInfo
+	kind := fluidKind(fi & buFluidKindMask)
+	if kind == fluidNone {
 		return
 	}
-	_, _, standalone := isStandaloneFluidBlock(state)
+	level := int((fi >> buFluidLevelShift) & buFluidLevelMask)
+	standalone := fi&buFluidStandalone != 0
 
 	// 1. For non-source standalone fluid blocks (level > 0), recalculate their
 	// level from upstream neighbors (FlowingFluid.getNewLiquid).
@@ -167,7 +158,7 @@ func (c *Cache) stepFluid(x, y, z int, res *BlockUpdateResult) {
 	}
 
 	// 3. Downward spread into (x, y-1, z) (FlowingFluid.spread).
-	if y > c.minY() {
+	if y > minY {
 		below := c.GetBlock(x, y-1, z)
 		if c.tryFlowDownwardFrom(x, y, z, state, kind, below, res) {
 			// In vanilla FlowingFluid.spread, ANY fluid block (including a
@@ -195,21 +186,28 @@ func (c *Cache) stepFluid(x, y, z int, res *BlockUpdateResult) {
 		return
 	}
 
-	dirs := c.chooseHorizontalSpreadDirs(x, y, z, state, kind)
-	for _, off := range dirs {
+	dirs, dirCount := c.chooseHorizontalSpreadDirs(x, y, z, state, kind)
+	for i := 0; i < dirCount; i++ {
+		off := dirs[i]
 		nx, nz := x+off[0], z+off[2]
 		target := c.GetBlock(nx, y, nz)
 		if c.tryInteractOppositeFluidHorizontally(nx, y, nz, kind, target, res) {
 			continue
 		}
+		var tFlags uint64
+		if int(target) < totalBlockStates {
+			tFlags = buStateTable[target].flags
+		}
 		if kind == fluidWater {
-			if concrete, ok := concretePowderToConcrete(target); ok && c.touchesWater(nx, y, nz) {
-				if c.setBlockRecorded(nx, y, nz, concrete, res) {
-					c.scheduleAround(nx, y, nz)
+			if tFlags&buFlagConcretePowder != 0 {
+				if concrete := buStateTable[target].toggleState; concrete != 0 && c.touchesWater(nx, y, nz) {
+					if c.setBlockRecorded(nx, y, nz, concrete, res) {
+						c.scheduleAround(nx, y, nz)
+					}
+					continue
 				}
-				continue
 			}
-			if isBlockNamed(target, "minecraft:sponge") {
+			if tFlags&buFlagSponge != 0 {
 				c.tryAbsorbWaterWithSponge(nx, y, nz, res)
 				return
 			}
@@ -221,19 +219,21 @@ func (c *Cache) stepFluid(x, y, z int, res *BlockUpdateResult) {
 		if !c.canFluidSpreadHorizontallyInto(nx, y, nz, kind, nextLevel, target) {
 			continue
 		}
-		if !isAirState(target) {
-			if _, _, isFluid := isStandaloneFluidBlock(target); !isFluid {
+		if tFlags&buFlagAir == 0 {
+			if int(target) >= totalBlockStates || buStateTable[target].fluidInfo&buFluidStandalone == 0 {
 				c.recordFluidWashDrops(nx, y, nz, kind, target, res)
 			}
-			c.propagateMultiBlockPartnerBreak(nx, y, nz, target, res)
+			if tFlags&buFlagHasPartnerBreak != 0 {
+				c.propagateMultiBlockPartnerBreak(nx, y, nz, target, res)
+			}
 		}
 		nextState := fluidStateForLevel(kind, nextLevel)
 		if c.setBlockRecorded(nx, y, nz, nextState, res) {
-			if isBlockNamed(target, "minecraft:tripwire") || isBlockNamed(target, "minecraft:tripwire_hook") {
+			if tFlags&buFlagTripwireOrHook != 0 {
 				c.recalculateTripwireAround(nx, y, nz, target, nextState, res)
 			}
 			c.runNeighborSupportPass(nx, y, nz, res)
-			if IsRedstoneComponent(target) {
+			if tFlags&buFlagRedstoneComponent != 0 {
 				c.propagateRedstoneAround(nx, y, nz, target, nextState, res)
 			}
 			if !c.onFluidPlacedAt(nx, y, nz, nextState, res) {
@@ -244,21 +244,44 @@ func (c *Cache) stepFluid(x, y, z int, res *BlockUpdateResult) {
 }
 
 func (c *Cache) checkAdjacentWaterAbsorbersOrPowder(x, y, z int, res *BlockUpdateResult) bool {
-	for _, off := range sixNeighborOffsets {
-		nx, ny, nz := x+off[0], y+off[1], z+off[2]
-		if ny < c.minY() || ny >= c.maxY() {
+	r := c.newLocalBlockReader()
+	var hitMask uint8
+	var hitStates [6]uint16
+	for i, off := range sixNeighborOffsets {
+		ny := y + off[1]
+		if ny < r.minY || ny >= r.maxY {
 			continue
 		}
-		nState := c.GetBlock(nx, ny, nz)
-		if off[1] <= 0 {
-			if concrete, ok := concretePowderToConcrete(nState); ok && c.touchesWater(nx, ny, nz) {
+		nState := r.get(x+off[0], ny, z+off[2])
+		if int(nState) >= totalBlockStates {
+			continue
+		}
+		f := buStateTable[nState].flags
+		if (off[1] <= 0 && f&buFlagConcretePowder != 0) || f&buFlagSponge != 0 {
+			hitMask |= 1 << uint(i)
+			hitStates[i] = nState
+		}
+	}
+	r.release()
+	if hitMask == 0 {
+		return false
+	}
+	for i, off := range sixNeighborOffsets {
+		if hitMask&(1<<uint(i)) == 0 {
+			continue
+		}
+		nx, ny, nz := x+off[0], y+off[1], z+off[2]
+		nState := hitStates[i]
+		f := buStateTable[nState].flags
+		if off[1] <= 0 && f&buFlagConcretePowder != 0 {
+			if concrete := buStateTable[nState].toggleState; concrete != 0 && c.touchesWater(nx, ny, nz) {
 				if c.setBlockRecorded(nx, ny, nz, concrete, res) {
 					c.scheduleAround(nx, ny, nz)
 				}
 				continue
 			}
 		}
-		if isBlockNamed(nState, "minecraft:sponge") {
+		if f&buFlagSponge != 0 {
 			if c.tryAbsorbWaterWithSponge(nx, ny, nz, res) && !hasWaterFluid(c.GetBlock(x, y, z)) {
 				return true
 			}
@@ -323,13 +346,19 @@ func (c *Cache) recordFluidWashDrops(x, y, z int, kind fluidKind, oldState uint1
 }
 
 func (c *Cache) countHorizontalFluidSources(x, y, z int, kind fluidKind) int {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
 	sources := 0
 	for _, off := range horizontalOffsets {
-		nKind, nLevel, ok := classifyFluidState(c.GetBlock(x+off[0], y, z+off[2]))
-		if ok && nKind == kind && nLevel == 0 {
-			sources++
+		st := r.get(x+off[0], y, z+off[2])
+		if int(st) < totalBlockStates {
+			fi := buStateTable[st].fluidInfo
+			if fluidKind(fi&buFluidKindMask) == kind && (fi>>buFluidLevelShift)&buFluidLevelMask == 0 {
+				sources++
+			}
 		}
 	}
+	r.release()
 	return sources
 }
 
@@ -338,19 +367,25 @@ func (c *Cache) computeFlowingFluidLevel(x, y, z int, kind fluidKind) int {
 }
 
 func (c *Cache) computeFlowingFluidLevelForState(x, y, z int, curState uint16, kind fluidKind) int {
+	ensureBlockUpdateTables()
 	drop := c.fluidDropOffFor(kind)
 	maxNeighborAmount := 0
 	sourceNeighbors := 0
+	r := c.newLocalBlockReader()
 	for _, off := range horizontalOffsets {
 		nx, nz := x+off[0], z+off[2]
-		nState := c.GetBlock(nx, y, nz)
-		nKind, nLevel, ok := classifyFluidState(nState)
-		if !ok || nKind != kind {
+		nState := r.get(nx, y, nz)
+		if int(nState) >= totalBlockStates {
+			continue
+		}
+		fi := buStateTable[nState].fluidInfo
+		if fluidKind(fi&buFluidKindMask) != kind {
 			continue
 		}
 		if !canFluidPassThroughWall(off[0], 0, off[2], curState, nState) {
 			continue
 		}
+		nLevel := int((fi >> buFluidLevelShift) & buFluidLevelMask)
 		if nLevel == 0 {
 			sourceNeighbors++
 		}
@@ -366,28 +401,37 @@ func (c *Cache) computeFlowingFluidLevelForState(x, y, z int, curState uint16, k
 	// Infinite fluid source rule (FlowingFluid.getNewLiquid + waterSourceConversion / lavaSourceConversion):
 	// >= 2 horizontal sources of the same fluid (reachable via canPassThroughWall) over a solid block
 	// or another source of the same fluid.
-	canConvertToSource := (kind == fluidWater && c.WaterSourceConversion()) ||
-		(kind == fluidLava && c.LavaSourceConversion())
-	if canConvertToSource && sourceNeighbors >= 2 && y > c.minY() {
-		below := c.GetBlock(x, y-1, z)
-		if isSolidState(below) {
-			return 0
-		}
-		if bKind, bLevel, ok := classifyFluidState(below); ok && bKind == kind && bLevel == 0 {
-			return 0
+	if sourceNeighbors >= 2 && y > r.minY {
+		canConvertToSource := (kind == fluidWater && c.WaterSourceConversion()) ||
+			(kind == fluidLava && c.LavaSourceConversion())
+		if canConvertToSource {
+			below := r.get(x, y-1, z)
+			if isSolidState(below) {
+				r.release()
+				return 0
+			}
+			if int(below) < totalBlockStates {
+				bfi := buStateTable[below].fluidInfo
+				if fluidKind(bfi&buFluidKindMask) == kind && (bfi>>buFluidLevelShift)&buFluidLevelMask == 0 {
+					r.release()
+					return 0
+				}
+			}
 		}
 	}
 
 	// If the cell above holds the same fluid and can pass through the ceiling boundary,
 	// this cell becomes falling fluid (level 8, FALLING=true, amount=8).
-	if y+1 < c.maxY() {
-		aboveState := c.GetBlock(x, y+1, z)
-		if upKind, _, ok := classifyFluidState(aboveState); ok && upKind == kind {
+	if y+1 < r.maxY {
+		aboveState := r.get(x, y+1, z)
+		if int(aboveState) < totalBlockStates && fluidKind(buStateTable[aboveState].fluidInfo&buFluidKindMask) == kind {
 			if canFluidPassThroughWall(0, 1, 0, curState, aboveState) {
+				r.release()
 				return 8
 			}
 		}
 	}
+	r.release()
 
 	newAmount := maxNeighborAmount - drop
 	if newAmount <= 0 {
@@ -478,170 +522,263 @@ func (c *Cache) tryFlowDownwardFrom(fromX, fromY, fromZ int, fromState uint16, k
 }
 
 func (c *Cache) canFluidReplace(x, y, z int, kind fluidKind, target uint16) bool {
-	if isAirState(target) || IsPowderSnowBlock(target) || IsSnowLayerBlock(target) {
-		return true
+	ensureBlockUpdateTables()
+	return canFluidReplaceFast(kind, target)
+}
+
+func canFluidReplaceFast(kind fluidKind, target uint16) bool {
+	if int(target) >= totalBlockStates {
+		return false
 	}
-	if tKind, tLevel, ok := isStandaloneFluidBlock(target); ok {
+	m := buStateTable[target]
+	if m.fluidInfo&buFluidStandalone != 0 {
+		tKind := fluidKind(m.fluidInfo & buFluidKindMask)
+		tLevel := int((m.fluidInfo >> buFluidLevelShift) & buFluidLevelMask)
 		return tKind == kind && tLevel > 0
 	}
-	if stateFlags(target)&flagBlocksMotion != 0 {
-		return false
-	}
-	info, ok := stateByID(target)
-	if !ok {
-		return false
-	}
-	// In vanilla FlowingFluid.canHoldFluid / canHoldSpecificFluid, any
-	// SimpleWaterloggedBlock / LiquidBlockContainer with the `waterlogged`
-	// property cannot be washed away or auto-waterlogged by external flowing fluid.
-	if info.Properties["waterlogged"] != "" {
-		return false
-	}
-	// DoorBlock, #signs, ladder, sugar_cane, bubble_column, portals, and structure_void
-	// explicitly return false in FlowingFluid.canHoldAnyFluid.
-	if strings.HasSuffix(info.Name, "_door") || strings.HasSuffix(info.Name, "_sign") ||
-		strings.HasSuffix(info.Name, "_banner") {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:ladder", "minecraft:sugar_cane", "minecraft:bubble_column",
-		"minecraft:nether_portal", "minecraft:end_portal", "minecraft:end_gateway",
-		"minecraft:structure_void",
-		"minecraft:cactus", "minecraft:kelp", "minecraft:kelp_plant",
-		"minecraft:seagrass", "minecraft:tall_seagrass":
-		return false
-	}
-	return true
+	return m.flags&buFlagCanFluidReplaceNonFluid != 0
 }
 
 func (c *Cache) canFluidSpreadHorizontallyInto(x, y, z int, kind fluidKind, nextLevel int, target uint16) bool {
-	if tKind, tLevel, ok := isStandaloneFluidBlock(target); ok {
+	ensureBlockUpdateTables()
+	if int(target) >= totalBlockStates {
+		return false
+	}
+	m := buStateTable[target]
+	if m.fluidInfo&buFluidStandalone != 0 {
+		tKind := fluidKind(m.fluidInfo & buFluidKindMask)
 		if tKind != kind {
 			return false
 		}
+		tLevel := int((m.fluidInfo >> buFluidLevelShift) & buFluidLevelMask)
 		if tLevel == 0 || tLevel >= 8 {
 			return false
 		}
 		return nextLevel < tLevel
 	}
-	if _, _, hasFluid := classifyFluidState(target); hasFluid {
+	if fluidKind(m.fluidInfo&buFluidKindMask) != fluidNone {
 		return false
 	}
-	return c.canFluidReplace(x, y, z, kind, target)
+	return m.flags&buFlagCanFluidReplaceNonFluid != 0
 }
 
 func (c *Cache) isFluidHole(x, y, z int, kind fluidKind, stateAtPos uint16) bool {
+	ensureBlockUpdateTables()
 	if y <= c.minY() {
 		return false
 	}
 	below := c.GetBlock(x, y-1, z)
+	return isFluidHoleWithBelow(kind, stateAtPos, below)
+}
+
+func isFluidHoleWithBelow(kind fluidKind, stateAtPos, below uint16) bool {
 	if !canFluidPassThroughWall(0, -1, 0, stateAtPos, below) {
 		return false
 	}
-	if bKind, _, ok := classifyFluidState(below); ok && bKind == kind {
+	if int(below) < totalBlockStates && fluidKind(buStateTable[below].fluidInfo&buFluidKindMask) == kind {
 		return true
 	}
-	return c.canFluidReplace(x, y-1, z, kind, below)
+	return canFluidReplaceFast(kind, below)
 }
 
-func (c *Cache) canPassThroughForSlope(x, y, z, dx, dz int, kind fluidKind, fromState, toState uint16) bool {
-	if tKind, tLevel, ok := classifyFluidState(toState); ok && tKind == kind && tLevel == 0 {
+func isOppositeFluidFast(kind fluidKind, state uint16) bool {
+	if int(state) >= totalBlockStates {
 		return false
 	}
-	if !c.canFluidReplace(x+dx, y, z+dz, kind, toState) && !c.isOppositeFluid(kind, toState) {
+	fk := fluidKind(buStateTable[state].fluidInfo & buFluidKindMask)
+	return fk != fluidNone && fk != kind
+}
+
+func canPassThroughForSlopeFast(dx, dz int, kind fluidKind, fromState, toState uint16) bool {
+	if int(toState) < totalBlockStates {
+		fi := buStateTable[toState].fluidInfo
+		if fluidKind(fi&buFluidKindMask) == kind && (fi>>buFluidLevelShift)&buFluidLevelMask == 0 {
+			return false
+		}
+	}
+	if !canFluidReplaceFast(kind, toState) && !isOppositeFluidFast(kind, toState) {
 		return false
 	}
 	return canFluidPassThroughWall(dx, 0, dz, fromState, toState)
 }
 
-func (c *Cache) chooseHorizontalSpreadDirs(x, y, z int, fromState uint16, kind fluidKind) [][3]int {
-	maxDist := c.fluidSlopeDistanceFor(kind)
-	bestDist := 1000
-	var dirs [][3]int
-	for _, off := range horizontalOffsets {
-		nx, nz := x+off[0], z+off[2]
-		target := c.GetBlock(nx, y, nz)
-		if !canFluidPassThroughWall(off[0], 0, off[2], fromState, target) {
-			if isConcretePowderOrSponge(target) && kind == fluidWater && bestDist == 1000 {
-				dirs = append(dirs, off)
-			}
-			continue
-		}
-		if !c.canFluidReplace(nx, y, nz, kind, target) && !c.isOppositeFluid(kind, target) && !isConcretePowderOrSponge(target) {
-			continue
-		}
-		dist := 1000
-		if c.isFluidHole(nx, y, nz, kind, target) {
-			dist = 0
-		} else {
-			dist = c.slopeDistanceFrom(nx, y, nz, kind, target, 1, maxDist, [2]int{-off[0], -off[2]})
-		}
-		if dist < bestDist {
-			bestDist = dist
-			dirs = dirs[:0]
-		}
-		if dist <= bestDist {
-			dirs = append(dirs, off)
-		}
-	}
-	return dirs
+// slopeSearchCache holds stack-allocated per-cell state and hole memoization
+// for a fluid slope search up to radius 5 (maxDist <= 4 -> max offset 5).
+type slopeSearchCache struct {
+	r          *localBlockReader
+	originX    int
+	originY    int
+	originZ    int
+	kind       fluidKind
+	stateValid [121]uint8
+	states     [121]uint16
+	holeStatus [121]uint8 // 0=unknown, 1=false, 2=true
 }
 
-func (c *Cache) slopeDistanceFrom(x, y, z int, kind fluidKind, curState uint16, step, maxSteps int, exclude [2]int) int {
+func (sc *slopeSearchCache) getState(x, z int) uint16 {
+	dx := x - sc.originX + 5
+	dz := z - sc.originZ + 5
+	if uint(dx) < 11 && uint(dz) < 11 {
+		idx := dx*11 + dz
+		if sc.stateValid[idx] != 0 {
+			return sc.states[idx]
+		}
+		st := sc.r.get(x, sc.originY, z)
+		sc.states[idx] = st
+		sc.stateValid[idx] = 1
+		return st
+	}
+	return sc.r.get(x, sc.originY, z)
+}
+
+func (sc *slopeSearchCache) isHole(x, z int, stateAtPos uint16) bool {
+	if sc.originY <= sc.r.minY {
+		return false
+	}
+	dx := x - sc.originX + 5
+	dz := z - sc.originZ + 5
+	if uint(dx) < 11 && uint(dz) < 11 {
+		idx := dx*11 + dz
+		if hs := sc.holeStatus[idx]; hs != 0 {
+			return hs == 2
+		}
+		below := sc.r.get(x, sc.originY-1, z)
+		res := isFluidHoleWithBelow(sc.kind, stateAtPos, below)
+		if res {
+			sc.holeStatus[idx] = 2
+		} else {
+			sc.holeStatus[idx] = 1
+		}
+		return res
+	}
+	below := sc.r.get(x, sc.originY-1, z)
+	return isFluidHoleWithBelow(sc.kind, stateAtPos, below)
+}
+
+func (sc *slopeSearchCache) slopeDistanceFrom(x, z int, curState uint16, step, maxSteps int, excludeX, excludeZ int) int {
 	best := 1000
+	limit := maxSteps
 	for _, off := range horizontalOffsets {
-		if off[0] == exclude[0] && off[2] == exclude[1] {
+		if off[0] == excludeX && off[2] == excludeZ {
 			continue
 		}
 		nx, nz := x+off[0], z+off[2]
-		target := c.GetBlock(nx, y, nz)
-		if !c.canPassThroughForSlope(x, y, z, off[0], off[2], kind, curState, target) {
+		target := sc.getState(nx, nz)
+		if !canPassThroughForSlopeFast(off[0], off[2], sc.kind, curState, target) {
 			continue
 		}
-		if c.isFluidHole(nx, y, nz, kind, target) {
+		if sc.isHole(nx, nz, target) {
 			return step
 		}
-		if step < maxSteps {
-			d := c.slopeDistanceFrom(nx, y, nz, kind, target, step+1, maxSteps, [2]int{-off[0], -off[2]})
+		if step < limit {
+			d := sc.slopeDistanceFrom(nx, nz, target, step+1, limit, -off[0], -off[2])
 			if d < best {
 				best = d
+				if best-1 < limit {
+					limit = best - 1
+				}
 			}
 		}
 	}
 	return best
 }
 
+func (c *Cache) chooseHorizontalSpreadDirs(x, y, z int, fromState uint16, kind fluidKind) ([4][3]int, int) {
+	ensureBlockUpdateTables()
+	maxDist := c.fluidSlopeDistanceFor(kind)
+	bestDist := 1000
+	var dirs [4][3]int
+	dirCount := 0
+
+	r := c.newLocalBlockReader()
+	sc := slopeSearchCache{
+		r:       &r,
+		originX: x,
+		originY: y,
+		originZ: z,
+		kind:    kind,
+	}
+
+	for _, off := range horizontalOffsets {
+		nx, nz := x+off[0], z+off[2]
+		target := sc.getState(nx, nz)
+		if !canFluidPassThroughWall(off[0], 0, off[2], fromState, target) {
+			if isConcretePowderOrSponge(target) && kind == fluidWater && bestDist == 1000 {
+				dirs[dirCount] = off
+				dirCount++
+			}
+			continue
+		}
+		if !canFluidReplaceFast(kind, target) && !isOppositeFluidFast(kind, target) && !isConcretePowderOrSponge(target) {
+			continue
+		}
+		dist := 1000
+		if sc.isHole(nx, nz, target) {
+			dist = 0
+		} else if bestDist > 0 {
+			limit := maxDist
+			if bestDist < limit {
+				limit = bestDist
+			}
+			dist = sc.slopeDistanceFrom(nx, nz, target, 1, limit, -off[0], -off[2])
+		}
+		if dist < bestDist {
+			bestDist = dist
+			dirCount = 0
+		}
+		if dist <= bestDist {
+			dirs[dirCount] = off
+			dirCount++
+		}
+	}
+	r.release()
+	return dirs, dirCount
+}
+
 func (c *Cache) isOppositeFluid(kind fluidKind, state uint16) bool {
-	tKind, _, ok := classifyFluidState(state)
-	return ok && tKind != kind
+	ensureBlockUpdateTables()
+	return isOppositeFluidFast(kind, state)
 }
 
 func isConcretePowderOrSponge(state uint16) bool {
-	if _, ok := concretePowderToConcrete(state); ok {
-		return true
-	}
-	return isBlockNamed(state, "minecraft:sponge")
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&(buFlagConcretePowder|buFlagSponge) != 0
 }
 
 func (c *Cache) checkFluidContactReactions(x, y, z int, res *BlockUpdateResult) bool {
-	state := c.GetBlock(x, y, z)
-	kind, level, ok := classifyFluidState(state)
-	if !ok {
+	ensureBlockUpdateTables()
+	r := c.newLocalBlockReader()
+	state := r.get(x, y, z)
+	if int(state) >= totalBlockStates {
+		r.release()
 		return false
 	}
+	fi := buStateTable[state].fluidInfo
+	kind := fluidKind(fi & buFluidKindMask)
+	if kind == fluidNone {
+		r.release()
+		return false
+	}
+	level := int((fi >> buFluidLevelShift) & buFluidLevelMask)
+
 	if kind == fluidLava {
 		// Lava touching water on any horizontal face or from above turns into
 		// obsidian (if source lava) or cobblestone (if flowing lava).
 		touchesWater := false
 		for _, off := range horizontalOffsets {
-			if hasWaterFluid(c.GetBlock(x+off[0], y, z+off[2])) {
+			st := r.get(x+off[0], y, z+off[2])
+			if int(st) < totalBlockStates && fluidKind(buStateTable[st].fluidInfo&buFluidKindMask) == fluidWater {
 				touchesWater = true
 				break
 			}
 		}
-		if !touchesWater && y+1 < c.maxY() && hasWaterFluid(c.GetBlock(x, y+1, z)) {
-			touchesWater = true
+		if !touchesWater && y+1 < r.maxY {
+			st := r.get(x, y+1, z)
+			if int(st) < totalBlockStates && fluidKind(buStateTable[st].fluidInfo&buFluidKindMask) == fluidWater {
+				touchesWater = true
+			}
 		}
+		r.release()
 		if touchesWater {
 			solid := c.obsidianOrCobblestone(level)
 			if c.setBlockRecorded(x, y, z, solid, res) {
@@ -655,35 +792,63 @@ func (c *Cache) checkFluidContactReactions(x, y, z int, res *BlockUpdateResult) 
 		}
 	} else if kind == fluidWater {
 		// Water touching adjacent lava converts that lava cell.
+		var lavaHits [5]struct {
+			x, y, z int
+			level   int
+		}
+		hitCount := 0
 		for _, off := range horizontalOffsets {
 			nx, nz := x+off[0], z+off[2]
-			nState := c.GetBlock(nx, y, nz)
-			if nKind, nLevel, ok := classifyFluidState(nState); ok && nKind == fluidLava {
-				solid := c.obsidianOrCobblestone(nLevel)
-				if c.setBlockRecorded(nx, y, nz, solid, res) {
-					c.scheduleAround(nx, y, nz)
+			nState := r.get(nx, y, nz)
+			if int(nState) < totalBlockStates {
+				nfi := buStateTable[nState].fluidInfo
+				if fluidKind(nfi&buFluidKindMask) == fluidLava {
+					lavaHits[hitCount] = struct {
+						x, y, z int
+						level   int
+					}{nx, y, nz, int((nfi >> buFluidLevelShift) & buFluidLevelMask)}
+					hitCount++
 				}
 			}
 		}
-		if y > c.minY() {
-			below := c.GetBlock(x, y-1, z)
-			if bKind, bLevel, ok := classifyFluidState(below); ok && bKind == fluidLava {
-				solid := c.obsidianOrCobblestone(bLevel)
-				if c.setBlockRecorded(x, y-1, z, solid, res) {
-					c.scheduleAround(x, y-1, z)
+		if y > r.minY {
+			below := r.get(x, y-1, z)
+			if int(below) < totalBlockStates {
+				bfi := buStateTable[below].fluidInfo
+				if fluidKind(bfi&buFluidKindMask) == fluidLava {
+					lavaHits[hitCount] = struct {
+						x, y, z int
+						level   int
+					}{x, y - 1, z, int((bfi >> buFluidLevelShift) & buFluidLevelMask)}
+					hitCount++
 				}
 			}
 		}
+		r.release()
+		for i := 0; i < hitCount; i++ {
+			h := lavaHits[i]
+			solid := c.obsidianOrCobblestone(h.level)
+			if c.setBlockRecorded(h.x, h.y, h.z, solid, res) {
+				c.scheduleAround(h.x, h.y, h.z)
+			}
+		}
+	} else {
+		r.release()
 	}
 	return false
 }
 
 func (c *Cache) tryInteractOppositeFluidHorizontally(nx, y, nz int, kind fluidKind, target uint16, res *BlockUpdateResult) bool {
-	tKind, tLevel, ok := classifyFluidState(target)
-	if !ok || tKind == kind {
+	if int(target) >= totalBlockStates {
+		return false
+	}
+	fi := buStateTable[target].fluidInfo
+	tKind := fluidKind(fi & buFluidKindMask)
+	if tKind == fluidNone || tKind == kind {
 		return false
 	}
 	if kind == fluidWater && tKind == fluidLava {
+		tLevel := int((fi >> buFluidLevelShift) & buFluidLevelMask)
 		solid := c.obsidianOrCobblestone(tLevel)
 		if c.setBlockRecorded(nx, y, nz, solid, res) {
 			c.scheduleAround(nx, y, nz)
@@ -699,13 +864,12 @@ func (c *Cache) tryInteractOppositeFluidHorizontally(nx, y, nz int, kind fluidKi
 }
 
 func (c *Cache) obsidianOrCobblestone(lavaLevel int) uint16 {
-	if lavaLevel == 0 {
-		if id, ok := nameToStateID("minecraft:obsidian", nil); ok {
-			return id
-		}
+	ensureBlockUpdateTables()
+	if lavaLevel == 0 && stateObsidian != 0 {
+		return stateObsidian
 	}
-	if id, ok := nameToStateID("minecraft:cobblestone", nil); ok {
-		return id
+	if stateCobblestone != 0 {
+		return stateCobblestone
 	}
 	return StateStone
 }
@@ -730,8 +894,9 @@ var spongeAllDirections = [6][3]int{
 }
 
 func (c *Cache) absorbWaterWithSpongeCount(x, y, z int, res *BlockUpdateResult) int {
-	wetSponge, ok := nameToStateID("minecraft:wet_sponge", nil)
-	if !ok {
+	ensureBlockUpdateTables()
+	wetSponge := stateWetSponge
+	if wetSponge == 0 {
 		return 0
 	}
 	type node struct {

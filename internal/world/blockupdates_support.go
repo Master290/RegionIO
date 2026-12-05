@@ -7,11 +7,45 @@ package world
 import (
 	"strconv"
 	"strings"
+	"sync"
 )
+
+type supportScratch struct {
+	queue []BlockPos
+	seen  posSet
+}
+
+var supportScratchPool = sync.Pool{
+	New: func() any {
+		sc := &supportScratch{
+			queue: make([]BlockPos, 0, 32),
+		}
+		sc.seen.initCap(64)
+		return sc
+	},
+}
+
+func getSupportScratch() *supportScratch {
+	sc := supportScratchPool.Get().(*supportScratch)
+	sc.queue = sc.queue[:0]
+	sc.seen.reset()
+	return sc
+}
+
+func putSupportScratch(sc *supportScratch) {
+	if cap(sc.queue) <= 4096 && len(sc.seen.keys) <= 8192 {
+		sc.queue = sc.queue[:0]
+		supportScratchPool.Put(sc)
+	}
+}
 
 // propagateMultiBlockPartnerBreak removes the other half of a two-block-tall
 // plant, door, or extended piston/piston_head when one half is broken.
 func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16, res *BlockUpdateResult) {
+	ensureBlockUpdateTables()
+	if int(brokenState) >= totalBlockStates || buStateTable[brokenState].flags&buFlagHasPartnerBreak == 0 {
+		return
+	}
 	info, ok := stateByID(brokenState)
 	if !ok {
 		return
@@ -139,65 +173,85 @@ func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16,
 // runNeighborSupportPass iteratively checks the 6 neighbors of (x, y, z) and
 // any further blocks cascaded by their removal.
 func (c *Cache) runNeighborSupportPass(x, y, z int, res *BlockUpdateResult) {
-	queue := make([]BlockPos, 0, 8)
-	seen := make(map[BlockPos]bool, 16)
+	ensureBlockUpdateTables()
+	sc := getSupportScratch()
+	defer putSupportScratch(sc)
+
+	minY, maxY := c.yBounds()
 	enqueueAround := func(px, py, pz int) {
 		for _, off := range sixNeighborOffsets {
 			np := BlockPos{X: px + off[0], Y: py + off[1], Z: pz + off[2]}
-			if !c.inYBounds(np.Y) {
+			if np.Y < minY || np.Y >= maxY {
 				continue
 			}
-			if !seen[np] {
-				seen[np] = true
-				queue = append(queue, np)
+			if sc.seen.add(np) {
+				sc.queue = append(sc.queue, np)
 			}
 		}
 	}
 	self := BlockPos{X: x, Y: y, Z: z}
-	seen[self] = true
-	queue = append(queue, self)
+	sc.seen.add(self)
+	sc.queue = append(sc.queue, self)
 	enqueueAround(x, y, z)
 
-	for len(queue) > 0 && len(res.Changes) < maxUpdatesPerTick {
-		cur := queue[0]
-		queue = queue[1:]
-		delete(seen, cur)
+	r := c.newLocalBlockReader()
+	defer r.release()
+
+	for head := 0; head < len(sc.queue) && len(res.Changes) < maxUpdatesPerTick; head++ {
+		cur := sc.queue[head]
+		sc.seen.delete(cur)
 		if cur != self && !c.allowChainedNeighborUpdate() {
 			break
 		}
 
-		state := c.GetBlock(cur.X, cur.Y, cur.Z)
-		if isAirState(state) {
+		state := r.get(cur.X, cur.Y, cur.Z)
+		if int(state) >= totalBlockStates {
 			continue
 		}
-		if concrete, ok := concretePowderToConcrete(state); ok && c.touchesWater(cur.X, cur.Y, cur.Z) {
-			if c.setBlockRecorded(cur.X, cur.Y, cur.Z, concrete, res) {
+		meta := buStateTable[state]
+		if meta.flags&buFlagAir != 0 {
+			continue
+		}
+		if meta.supportKind == supportNone && meta.flags&buFlagConcretePowder == 0 {
+			continue
+		}
+
+		// Release read lock before evaluating/mutating.
+		r.release()
+
+		if meta.flags&buFlagConcretePowder != 0 && meta.toggleState != 0 && c.touchesWater(cur.X, cur.Y, cur.Z) {
+			if c.setBlockRecorded(cur.X, cur.Y, cur.Z, meta.toggleState, res) {
 				c.scheduleAround(cur.X, cur.Y, cur.Z)
 				enqueueAround(cur.X, cur.Y, cur.Z)
 			}
 			continue
 		}
+		if meta.supportKind == supportNone {
+			continue
+		}
 		if newState, stays := c.evaluateBlockSurvival(cur.X, cur.Y, cur.Z, state); !stays {
 			if c.setBlockRecorded(cur.X, cur.Y, cur.Z, newState, res) {
-				if IsPointedDripstoneBlock(state) && PointedDripstoneDirection(state) == "down" {
-					landY := c.findFallingLandingY(cur.X, cur.Y, cur.Z)
-					fallDist := cur.Y - landY
-					if fallDist < 1 {
-						fallDist = 1
+				if meta.flags&buFlagPointedDripstone != 0 {
+					if PointedDripstoneDirection(state) == "down" {
+						landY := c.findFallingLandingY(cur.X, cur.Y, cur.Z)
+						fallDist := cur.Y - landY
+						if fallDist < 1 {
+							fallDist = 1
+						}
+						res.Landings = append(res.Landings, FallingBlockLanding{
+							Pos:          BlockPos{X: cur.X, Y: landY, Z: cur.Z},
+							State:        state,
+							FallDistance: fallDist,
+						})
 					}
-					res.Landings = append(res.Landings, FallingBlockLanding{
-						Pos:          BlockPos{X: cur.X, Y: landY, Z: cur.Z},
-						State:        state,
-						FallDistance: fallDist,
-					})
-				}
-				if IsPointedDripstoneBlock(state) {
 					c.RecalculatePointedDripstoneColumnAround(cur.X, cur.Y, cur.Z, res)
 				}
-				if isBlockNamed(state, "minecraft:tripwire") || isBlockNamed(state, "minecraft:tripwire_hook") {
+				if meta.flags&buFlagTripwireOrHook != 0 {
 					c.recalculateTripwireAround(cur.X, cur.Y, cur.Z, state, newState, res)
 				}
-				c.propagateMultiBlockPartnerBreak(cur.X, cur.Y, cur.Z, state, res)
+				if meta.flags&buFlagHasPartnerBreak != 0 {
+					c.propagateMultiBlockPartnerBreak(cur.X, cur.Y, cur.Z, state, res)
+				}
 				c.scheduleAround(cur.X, cur.Y, cur.Z)
 				enqueueAround(cur.X, cur.Y, cur.Z)
 			}
@@ -214,31 +268,134 @@ func (c *Cache) runNeighborSupportPass(x, y, z int, res *BlockUpdateResult) {
 // if its state transforms (e.g. kelp_plant becoming kelp tip when the block
 // above is broken, or snowy grass losing snowy=true when snow above is removed).
 func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement uint16, survives bool) {
-	info, ok := stateByID(state)
-	if !ok {
+	ensureBlockUpdateTables()
+	if int(state) >= totalBlockStates {
 		return state, true
 	}
-	name := info.Name
-	props := info.Properties
+	meta := buStateTable[state]
+	if meta.supportKind == supportNone {
+		return state, true
+	}
 
 	replacement = StateAir
-	if isWaterloggedState(state) || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
-		name == "minecraft:kelp" || name == "minecraft:kelp_plant" {
+	if meta.flags&buFlagWaterReplacement != 0 {
 		replacement = StateWater
 	}
-	if name == "minecraft:nether_portal" {
-		if !c.isCompletePortalAt(x, y, z, props["axis"]) {
+	minY, maxY := c.yBounds()
+
+	switch meta.supportKind {
+	case supportSnowy:
+		above := c.GetBlock(x, y+1, z)
+		wantSnowy := int(above) < totalBlockStates && buStateTable[above].flags&buFlagSnowBlockOrLayer != 0
+		curSnowy := meta.flags&buFlagPoweredOrLit != 0
+		if curSnowy != wantSnowy && meta.toggleState != 0 {
+			return meta.toggleState, true
+		}
+		return state, true
+
+	case supportWallMounted:
+		if meta.supportDir >= 6 {
+			return state, true
+		}
+		off := buDirOffsets[meta.supportDir]
+		sy := y + off[1]
+		if sy < minY || sy >= maxY {
+			return replacement, false
+		}
+		support := c.GetBlock(x+off[0], sy, z+off[2])
+		if !isSturdySupportBlock(support) {
+			return replacement, false
+		}
+		return state, true
+
+	case supportSugarCane:
+		if y <= minY {
+			return StateAir, false
+		}
+		r := c.newLocalBlockReader()
+		below := r.get(x, y-1, z)
+		if int(below) < totalBlockStates {
+			bf := buStateTable[below].flags
+			if bf&buFlagSugarCane != 0 {
+				r.release()
+				return state, true
+			}
+			if bf&buFlagSugarCaneSoil == 0 {
+				r.release()
+				return StateAir, false
+			}
+		} else {
+			r.release()
+			return StateAir, false
+		}
+		for _, off := range horizontalOffsets {
+			adj := r.get(x+off[0], y-1, z+off[2])
+			if int(adj) < totalBlockStates {
+				am := buStateTable[adj]
+				if fluidKind(am.fluidInfo&buFluidKindMask) == fluidWater || am.flags&buFlagFrostedIce != 0 {
+					r.release()
+					return state, true
+				}
+			}
+		}
+		r.release()
+		return StateAir, false
+
+	case supportCactus:
+		if y <= minY {
+			return StateAir, false
+		}
+		r := c.newLocalBlockReader()
+		below := r.get(x, y-1, z)
+		if int(below) >= totalBlockStates || buStateTable[below].flags&(buFlagCactus|buFlagSandOrRedSand) == 0 {
+			r.release()
+			return StateAir, false
+		}
+		for _, off := range horizontalOffsets {
+			h := r.get(x+off[0], y, z+off[2])
+			if isSolidState(h) || (int(h) < totalBlockStates && (buStateTable[h].flags&buFlagCactus != 0 || fluidKind(buStateTable[h].fluidInfo&buFluidKindMask) == fluidLava)) {
+				r.release()
+				return StateAir, false
+			}
+		}
+		r.release()
+		return state, true
+
+	case supportKelp:
+		if y <= minY {
+			return StateWater, false
+		}
+		below := c.GetBlock(x, y-1, z)
+		if !isBlockNamed(below, "minecraft:kelp") && !isBlockNamed(below, "minecraft:kelp_plant") &&
+			(!isSturdySupportBlock(below) || isBlockNamed(below, "minecraft:magma_block")) {
+			return StateWater, false
+		}
+		if stateByIDTable[state].Name == "minecraft:kelp_plant" {
+			above := c.GetBlock(x, y+1, z)
+			if !isBlockNamed(above, "minecraft:kelp") && !isBlockNamed(above, "minecraft:kelp_plant") {
+				if stateKelpTip != 0 {
+					return stateKelpTip, true
+				}
+			}
+		}
+		return state, true
+
+	case supportNetherPortal:
+		info := stateByIDTable[state]
+		if !c.isCompletePortalAt(x, y, z, info.Properties["axis"]) {
 			return StateAir, false
 		}
 		return state, true
-	}
-	if name == "minecraft:piston_head" {
+
+	case supportPistonHead:
+		info := stateByIDTable[state]
+		props := info.Properties
 		dx, dy, dz, ok := directionOffset3D(props["facing"])
 		if !ok {
 			return StateAir, false
 		}
 		bx, by, bz := x-dx, y-dy, z-dz
-		if by < c.minY() || by >= c.maxY() {
+		if by < minY || by >= maxY {
 			return StateAir, false
 		}
 		bInfo, ok := stateByID(c.GetBlock(bx, by, bz))
@@ -256,39 +413,23 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			return StateAir, false
 		}
 		return state, true
-	}
 
-	// Update snowy property on grass_block / podzol / mycelium when the block above changes.
-	if snowy, hasSnowy := props["snowy"]; hasSnowy {
-		above := c.GetBlock(x, y+1, z)
-		wantSnowy := "false"
-		if isSnowBlockOrLayer(above) {
-			wantSnowy = "true"
-		}
-		if snowy != wantSnowy {
-			if updated, ok := withStateProperty(state, "snowy", wantSnowy); ok {
-				return updated, true
-			}
-		}
-	}
-
-	// Update instrument property on minecraft:note_block when block below (y-1) or head above (y+1) changes.
-	if name == "minecraft:note_block" {
+	case supportNoteBlock:
+		info := stateByIDTable[state]
 		wantInst := c.ResolveNoteBlockInstrumentAt(x, y, z)
-		if props["instrument"] != wantInst {
+		if info.Properties["instrument"] != wantInst {
 			if updated, ok := withStateProperty(state, "instrument", wantInst); ok {
 				return updated, true
 			}
 		}
 		return state, true
-	}
 
-	// Update signal_fire property on minecraft:campfire / minecraft:soul_campfire when hay_block below changes,
-	// and ensure waterlogged campfires are extinguished (lit=false).
-	if name == "minecraft:campfire" || name == "minecraft:soul_campfire" {
+	case supportCampfire:
+		info := stateByIDTable[state]
+		props := info.Properties
 		cur := state
 		wantSignal := "false"
-		if y > c.minY() && isBlockNamed(c.GetBlock(x, y-1, z), "minecraft:hay_block") {
+		if y > minY && isBlockNamed(c.GetBlock(x, y-1, z), "minecraft:hay_block") {
 			wantSignal = "true"
 		}
 		if props["signal_fire"] != wantSignal {
@@ -302,80 +443,68 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			}
 		}
 		return cur, true
-	}
 
-	if IsCandleBlockName(name) && props["waterlogged"] == "true" && props["lit"] == "true" {
-		if updated, ok := withStateProperty(state, "lit", "false"); ok {
-			state = updated
+	case supportCandle:
+		if meta.toggleState != 0 {
+			state = meta.toggleState
 		}
-	}
+		if y <= minY {
+			return replacement, false
+		}
+		if !isSturdySupportBlock(c.GetBlock(x, y-1, z)) {
+			return replacement, false
+		}
+		return state, true
 
-	if name == "minecraft:soul_fire" {
+	case supportSoulFire:
 		if !c.CanSoulFireSurviveAt(x, y, z) {
 			return StateAir, false
 		}
 		return state, true
-	}
 
-	if name == "minecraft:fire" {
+	case supportFire:
 		if !c.CanFireSurviveAt(x, y, z) {
 			return StateAir, false
 		}
-		resolved := c.ResolveFireBlockStateAt(x, y, z, FireAge(state))
-		return resolved, true
-	}
+		return c.ResolveFireBlockStateAt(x, y, z, FireAge(state)), true
 
-	if IsStairsBlock(state) {
+	case supportStairs:
 		return c.ResolveStairsStateAt(x, y, z, state), true
-	}
 
-	if IsFenceBlock(state) {
+	case supportFence:
 		return c.ResolveFenceStateAt(x, y, z, state), true
-	}
 
-	if IsPaneOrBarsBlock(state) {
+	case supportPaneOrBars:
 		return c.ResolvePaneOrBarsStateAt(x, y, z, state), true
-	}
 
-	if IsWallBlock(state) {
+	case supportWall:
 		return c.ResolveWallStateAt(x, y, z, state), true
-	}
 
-	if IsFenceGateBlock(state) {
+	case supportFenceGate:
 		return c.ResolveFenceGateStateAt(x, y, z, state), true
-	}
 
-	if name == "minecraft:bell" {
+	case supportBell:
 		return c.EvaluateBellSurvivalAt(x, y, z, state)
-	}
 
-	if name == "minecraft:vine" {
+	case supportVine:
 		return c.EvaluateVineSupportAt(x, y, z, state)
-	}
 
-	if name == "minecraft:glow_lichen" {
+	case supportGlowLichen:
 		return c.EvaluateGlowLichenSupportAt(x, y, z, state)
-	}
 
-	if name == "minecraft:sculk_vein" || name == "minecraft:resin_clump" {
+	case supportSculkVein:
 		return c.EvaluateSculkVeinSupportAt(x, y, z, state)
-	}
 
-	if name == "minecraft:pale_hanging_moss" {
+	case supportPaleHangingMoss:
 		return c.EvaluatePaleHangingMossAt(x, y, z, state)
-	}
 
-	if IsAmethystBudOrClusterBlock(state) {
+	case supportAmethyst:
 		return c.EvaluateAmethystClusterSupportAt(x, y, z, state)
-	}
 
-	if IsChorusPlantBlock(state) || IsChorusFlowerBlock(state) {
+	case supportChorus:
 		return c.EvaluateChorusBlockAt(x, y, z, state)
-	}
 
-	// Pointed dripstone uses vanilla scheduled ticks on lost support
-	// (2 ticks for downward stalactites, 1 tick for upward stalagmites).
-	if name == "minecraft:pointed_dripstone" {
+	case supportPointedDripstone:
 		dir := PointedDripstoneDirection(state)
 		if dir == "down" && !c.CanPointedDripstoneSurviveAt(x, y, z, "down") {
 			c.ScheduleBlockUpdate(x, y, z, UpdateFalling, DripstoneFallingDelayTicks)
@@ -386,113 +515,42 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			return state, true
 		}
 		return state, true
-	}
 
-	minY, maxY := c.yBounds()
-
-	// 1. Wall-mounted blocks (wall_torch, ladder, wall_sign, wall_banner, button/lever on wall, etc.)
-	if supportPos, isWallMounted := wallSupportPos(x, y, z, name, props); isWallMounted {
-		if supportPos.Y < minY || supportPos.Y >= maxY {
-			return replacement, false
-		}
-		support := c.GetBlock(supportPos.X, supportPos.Y, supportPos.Z)
-		if !isSturdySupportBlock(support) {
-			return replacement, false
-		}
-		return state, true
-	}
-
-	// 2. Ceiling-mounted blocks (hanging lantern, hanging_roots, spore_blossom, cave_vines, weeping_vines, ceiling button/pointed_dripstone)
-	if requiresCeilingSupport(name, props) {
+	case supportCeiling:
 		if y+1 >= maxY {
 			return replacement, false
 		}
+		info := stateByIDTable[state]
+		name := info.Name
 		above := c.GetBlock(x, y+1, z)
 		if !canSupportHangingBlock(name, above) {
 			return replacement, false
 		}
-		// If cave_vines_plant or weeping_vines_plant lost its lower continuation, convert it to the tip block.
 		if name == "minecraft:cave_vines_plant" {
 			below := c.GetBlock(x, y-1, z)
 			if !isBlockNamed(below, "minecraft:cave_vines") && !isBlockNamed(below, "minecraft:cave_vines_plant") {
-				if tip, ok := nameToStateID("minecraft:cave_vines", map[string]string{"berries": props["berries"]}); ok {
+				tipIdx := 0
+				if info.Properties["berries"] == "true" {
+					tipIdx = 1
+				}
+				if tip := stateCaveVinesTip[tipIdx]; tip != 0 {
 					return tip, true
 				}
 			}
-		}
-		if name == "minecraft:weeping_vines_plant" {
+		} else if name == "minecraft:weeping_vines_plant" {
 			below := c.GetBlock(x, y-1, z)
 			if !isBlockNamed(below, "minecraft:weeping_vines") && !isBlockNamed(below, "minecraft:weeping_vines_plant") {
-				if tip, ok := nameToStateID("minecraft:weeping_vines", nil); ok {
-					return tip, true
+				if stateWeepingVinesTip != 0 {
+					return stateWeepingVinesTip, true
 				}
 			}
 		}
 		return state, true
-	}
 
-	// 3. Cactus: requires sand/red_sand/cactus below and no solid/lava horizontal neighbors.
-	if name == "minecraft:cactus" {
-		if y <= minY {
-			return StateAir, false
-		}
-		below := c.GetBlock(x, y-1, z)
-		if !isBlockNamed(below, "minecraft:cactus") && !isBlockNamed(below, "minecraft:sand") && !isBlockNamed(below, "minecraft:red_sand") {
-			return StateAir, false
-		}
-		for _, off := range horizontalOffsets {
-			h := c.GetBlock(x+off[0], y, z+off[2])
-			if isSolidState(h) || isBlockNamed(h, "minecraft:cactus") || isLavaBlock(h) {
-				return StateAir, false
-			}
-		}
-		return state, true
-	}
-
-	// 4. Sugar cane: requires sugar_cane below, or grass/dirt/sand/podzol/mud with adjacent water/frosted_ice at y-1.
-	if name == "minecraft:sugar_cane" {
-		if y <= minY {
-			return StateAir, false
-		}
-		below := c.GetBlock(x, y-1, z)
-		if isBlockNamed(below, "minecraft:sugar_cane") {
-			return state, true
-		}
-		if !isSugarCaneSoil(below) {
-			return StateAir, false
-		}
-		for _, off := range horizontalOffsets {
-			adj := c.GetBlock(x+off[0], y-1, z+off[2])
-			if hasWaterFluid(adj) || isBlockNamed(adj, "minecraft:frosted_ice") {
-				return state, true
-			}
-		}
-		return StateAir, false
-	}
-
-	// 5. Kelp / Kelp plant: requires water/solid below; kelp_plant converts to kelp tip if block above is not kelp.
-	if name == "minecraft:kelp" || name == "minecraft:kelp_plant" {
-		if y <= minY {
-			return StateWater, false
-		}
-		below := c.GetBlock(x, y-1, z)
-		if !isBlockNamed(below, "minecraft:kelp") && !isBlockNamed(below, "minecraft:kelp_plant") &&
-			(!isSturdySupportBlock(below) || isBlockNamed(below, "minecraft:magma_block")) {
-			return StateWater, false
-		}
-		if name == "minecraft:kelp_plant" {
-			above := c.GetBlock(x, y+1, z)
-			if !isBlockNamed(above, "minecraft:kelp") && !isBlockNamed(above, "minecraft:kelp_plant") {
-				if tip, ok := nameToStateID("minecraft:kelp", nil); ok {
-					return tip, true
-				}
-			}
-		}
-		return state, true
-	}
-
-	// 6. Double-height blocks (tall_grass, large_fern, sunflower, lilac, rose_bush, peony, pitcher_plant, tall_seagrass, doors).
-	if isDoubleHeightBlock(name) {
+	case supportDoubleHeight:
+		info := stateByIDTable[state]
+		name := info.Name
+		props := info.Properties
 		half := props["half"]
 		if half == "upper" {
 			if y <= minY {
@@ -518,7 +576,7 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 				return replacement, false
 			}
 			below := c.GetBlock(x, y-1, z)
-			if strings.HasSuffix(name, "_door") {
+			if meta.flags&buFlagDoor != 0 {
 				if !isSturdySupportBlock(below) {
 					return replacement, false
 				}
@@ -527,10 +585,11 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			}
 			return state, true
 		}
-	}
+		return state, true
 
-	// 6b. Pitcher crop (single-block at age 0..2 with half=lower on farmland; double-height at age 3..4 with lower+upper).
-	if name == "minecraft:pitcher_crop" {
+	case supportPitcherCrop:
+		info := stateByIDTable[state]
+		props := info.Properties
 		half := props["half"]
 		age, _ := strconv.Atoi(props["age"])
 		if half == "upper" {
@@ -556,56 +615,50 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 			}
 		}
 		return state, true
-	}
 
-	// 7. Floor-supported plants & flora (short_grass, fern, flowers, saplings, mushrooms, crops, dead_bush, lily_pad, bamboo, etc.).
-	if isPlantRequiringSoil(name) {
+	case supportPlant:
 		if y <= minY {
 			return replacement, false
 		}
+		info := stateByIDTable[state]
+		name := info.Name
 		below := c.GetBlock(x, y-1, z)
 		if !canPlantSurviveOn(name, below) {
 			return replacement, false
 		}
-		// Attached melon/pumpkin stem reverts to mature stem[age=7] when its fruit is broken or carved.
 		if name == "minecraft:attached_melon_stem" || name == "minecraft:attached_pumpkin_stem" {
-			dx, dz := facingOffset(props["facing"])
+			dx, dz := facingOffset(info.Properties["facing"])
 			fruit := c.GetBlock(x+dx, y, z+dz)
 			if name == "minecraft:attached_melon_stem" && !isBlockNamed(fruit, "minecraft:melon") {
-				if stem, ok := nameToStateID("minecraft:melon_stem", map[string]string{"age": "7"}); ok {
-					return stem, true
+				if stateMelonStem7 != 0 {
+					return stateMelonStem7, true
 				}
 			}
 			if name == "minecraft:attached_pumpkin_stem" && !isBlockNamed(fruit, "minecraft:pumpkin") {
-				if stem, ok := nameToStateID("minecraft:pumpkin_stem", map[string]string{"age": "7"}); ok {
-					return stem, true
+				if statePumpkinStem7 != 0 {
+					return statePumpkinStem7, true
 				}
 			}
 		}
 		return state, true
-	}
 
-	// 7b. Cocoa pods require an adjacent jungle log/wood on their facing side.
-	if name == "minecraft:cocoa" {
-		if !c.canCocoaSurviveAt(x, y, z, props["facing"]) {
+	case supportCocoa:
+		if !c.canCocoaSurviveAt(x, y, z, stateByIDTable[state].Properties["facing"]) {
 			return StateAir, false
 		}
 		return state, true
-	}
 
-	// 7c. Farmland schedules a 1-tick turnToDirt update when covered by a solid block not in #minecraft:maintains_farmland.
-	if name == "minecraft:farmland" {
+	case supportFarmland:
 		if !c.CanFarmlandSurviveAt(x, y, z) {
 			c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, 1)
 		}
 		return state, true
-	}
 
-	// 8. Floor-supported non-plant blocks (torches, standing signs/banners, carpets, snow layers, rails, pressure plates, redstone wire/diodes, floor buttons, upright pointed_dripstone, twisting_vines).
-	if requiresFloorSupport(name, props) {
+	case supportFloor:
 		if y <= minY {
 			return replacement, false
 		}
+		name := stateByIDTable[state].Name
 		below := c.GetBlock(x, y-1, z)
 		if !canSupportFloorBlock(name, below) {
 			return replacement, false
@@ -613,8 +666,8 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 		if name == "minecraft:twisting_vines_plant" {
 			above := c.GetBlock(x, y+1, z)
 			if !isBlockNamed(above, "minecraft:twisting_vines") && !isBlockNamed(above, "minecraft:twisting_vines_plant") {
-				if tip, ok := nameToStateID("minecraft:twisting_vines", nil); ok {
-					return tip, true
+				if stateTwistingVinesTip != 0 {
+					return stateTwistingVinesTip, true
 				}
 			}
 		}
@@ -625,38 +678,13 @@ func (c *Cache) evaluateBlockSurvival(x, y, z int, state uint16) (replacement ui
 }
 
 func isSnowBlockOrLayer(state uint16) bool {
-	if state == StateSnow || state == StateSnowBlock || state == StatePowderSnow {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:snow", "minecraft:snow_block", "minecraft:powder_snow":
-		return true
-	}
-	return false
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagSnowBlockOrLayer != 0
 }
 
 func isSturdySupportBlock(state uint16) bool {
-	if isAirState(state) {
-		return false
-	}
-	if _, _, isFluid := isStandaloneFluidBlock(state); isFluid {
-		return false
-	}
-	if isFaceSturdy(state) || isSolidState(state) {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	if strings.HasSuffix(info.Name, "_leaves") || strings.HasSuffix(info.Name, "_glass") {
-		return true
-	}
-	return false
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagSturdySupport != 0
 }
 
 func wallSupportPos(x, y, z int, name string, props map[string]string) (BlockPos, bool) {
@@ -758,37 +786,13 @@ func isDoubleHeightBlock(name string) bool {
 }
 
 func isSoilOrFarmland(state uint16) bool {
-	if state == StateGrass || state == StateDirt || state == StateCoarseDirt ||
-		state == StatePodzol || state == StateMycelium {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt",
-		"minecraft:podzol", "minecraft:rooted_dirt", "minecraft:mycelium",
-		"minecraft:farmland", "minecraft:mud", "minecraft:muddy_mangrove_roots",
-		"minecraft:moss_block", "minecraft:pale_moss_block":
-		return true
-	}
-	return false
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagSoilOrFarmland != 0
 }
 
 func isSugarCaneSoil(state uint16) bool {
-	if isSoilOrFarmland(state) || state == StateSand || state == StateRedSand {
-		return true
-	}
-	info, ok := stateByID(state)
-	if !ok {
-		return false
-	}
-	switch info.Name {
-	case "minecraft:sand", "minecraft:red_sand", "minecraft:suspicious_sand":
-		return true
-	}
-	return false
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagSugarCaneSoil != 0
 }
 
 func isPlantRequiringSoil(name string) bool {
