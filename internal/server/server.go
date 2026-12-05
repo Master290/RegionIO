@@ -376,6 +376,7 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		ws.mu.Unlock()
 	}
 	s.RegisterWardenSummonHook()
+	s.EnableTrialSpawnerEntityIntegration()
 	if store != nil {
 		_ = s.LoadShowcaseBlockEntitiesFromStore()
 	}
