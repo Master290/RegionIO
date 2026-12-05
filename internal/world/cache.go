@@ -89,13 +89,23 @@ func (c *Cache) SetPersistGenerated(enabled bool) {
 
 // SetDimensionType configures the dimension type for this world cache.
 func (c *Cache) SetDimensionType(dt DimensionType) {
-	dtCopy := dt
+	if c == nil {
+		return
+	}
+	if cur := c.dimTypeAtomic.Load(); cur != nil && *cur == dt {
+		return
+	}
 	c.mu.Lock()
+	if cur := c.dimType; cur != nil && *cur == dt {
+		c.mu.Unlock()
+		return
+	}
+	dtCopy := dt
 	c.dimType = &dtCopy
-	c.dimTypeAtomic.Store(&dtCopy)
 	if c.store != nil {
 		c.store.dimType = &dtCopy
 	}
+	c.dimTypeAtomic.Store(&dtCopy)
 	c.mu.Unlock()
 }
 
@@ -372,14 +382,13 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 
 	key := [2]int32{cx, cz}
 
-	if c.maxChunks == 0 {
-		c.mu.RLock()
-		ch := c.chunks[key]
+	c.mu.RLock()
+	if ch := c.chunks[key]; ch != nil {
+		c.markReadLocked(key)
 		c.mu.RUnlock()
-		if ch != nil {
-			return ch, nil
-		}
+		return ch, nil
 	}
+	c.mu.RUnlock()
 
 	c.mu.Lock()
 	for {
@@ -421,10 +430,14 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 		}
 	}
 	if ch == nil && loadErr == nil {
-		c.mu.Lock()
-		batchGen := c.batchGen
-		filteredBatch := c.filteredBatch
-		c.mu.Unlock()
+		var batchGen BatchGenerator
+		var filteredBatch filteredBatchGenerator
+		if c.hasBatchGen.Load() {
+			c.mu.RLock()
+			batchGen = c.batchGen
+			filteredBatch = c.filteredBatch
+			c.mu.RUnlock()
+		}
 		if batchGen != nil {
 			var batch map[[2]int32]*Chunk
 			var err error
@@ -542,14 +555,14 @@ func validateCanonicalBatch(anchor [2]int32, batch map[[2]int32]*Chunk) error {
 
 func (c *Cache) chunkAtCanonicalErr(cx, cz int32) (*Chunk, error) {
 	key := [2]int32{cx, cz}
-	if c.maxChunks == 0 {
-		c.mu.RLock()
-		chunk := c.chunks[key]
+	c.mu.RLock()
+	chunk := c.chunks[key]
+	if chunk != nil {
+		c.markReadLocked(key)
 		c.mu.RUnlock()
-		if chunk != nil {
-			return chunk, nil
-		}
+		return chunk, nil
 	}
+	c.mu.RUnlock()
 	c.mu.Lock()
 	if chunk := c.chunks[key]; chunk != nil {
 		c.touch(key)
@@ -700,38 +713,14 @@ func (c *Cache) FrameErrContext(ctx context.Context, cx, cz int32) ([]byte, erro
 	}
 	key := [2]int32{cx, cz}
 	for {
-		if c.maxChunks == 0 {
-			c.mu.RLock()
-			if f, ok := c.frames[key]; ok {
-				c.mu.RUnlock()
-				return f, nil
-			}
-			fl := c.frameLoads[key]
-			c.mu.RUnlock()
-			if fl == nil {
-				break
-			}
-			select {
-			case <-fl.done:
-				if fl.err != nil {
-					return nil, fl.err
-				}
-				if !fl.stale && fl.frame != nil {
-					return fl.frame, nil
-				}
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			continue
-		}
-		c.mu.Lock()
+		c.mu.RLock()
 		if f, ok := c.frames[key]; ok {
-			c.touch(key)
-			c.mu.Unlock()
+			c.markReadLocked(key)
+			c.mu.RUnlock()
 			return f, nil
 		}
 		fl := c.frameLoads[key]
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		if fl == nil {
 			break
 		}
@@ -768,39 +757,10 @@ func (c *Cache) PreloadErrContext(ctx context.Context, cx, cz int32) error {
 	}
 	key := [2]int32{cx, cz}
 	for {
-		if c.maxChunks == 0 {
-			c.mu.RLock()
-			if _, ok := c.chunks[key]; ok {
-				c.mu.RUnlock()
-				return nil
-			}
-			var waitCh <-chan struct{}
-			if c.batchAnchor != nil {
-				if pending := c.batchLoads[c.batchAnchor(cx, cz)]; pending != nil {
-					waitCh = pending.done
-				}
-			} else if pending := c.loads[key]; pending != nil {
-				waitCh = pending.done
-			} else if c.batchGen != nil {
-				if neighbor := c.adjacentBatchLoadLocked(cx, cz); neighbor != nil {
-					waitCh = neighbor.done
-				}
-			}
-			c.mu.RUnlock()
-			if waitCh == nil {
-				break
-			}
-			select {
-			case <-waitCh:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			continue
-		}
-		c.mu.Lock()
+		c.mu.RLock()
 		if _, ok := c.chunks[key]; ok {
-			c.touch(key)
-			c.mu.Unlock()
+			c.markReadLocked(key)
+			c.mu.RUnlock()
 			return nil
 		}
 		var waitCh <-chan struct{}
@@ -815,7 +775,7 @@ func (c *Cache) PreloadErrContext(ctx context.Context, cx, cz int32) error {
 				waitCh = neighbor.done
 			}
 		}
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		if waitCh == nil {
 			break
 		}
@@ -1211,6 +1171,68 @@ func (c *Cache) getBlockSlow(x, y, z int, cx, cz int32) uint16 {
 		return StateAir
 	}
 	return ch.GetBlock(x, y, z)
+}
+
+// IsPressurePlateBlock reports whether state is any pressure plate block.
+func IsPressurePlateBlock(state uint16) bool {
+	if state == StateAir {
+		return false
+	}
+	ensureBlockUpdateTables()
+	return int(state) < totalBlockStates && buStateTable[state].flags&buFlagPressurePlate != 0
+}
+
+// GetColumnBlocks populates dst[y-loY] with block states at (x, y, z) for y in
+// the clamped inclusive range [loY, hiY] intersecting [minY, maxY] and the
+// cache's Y bounds, using a single cache and chunk read-lock acquisition on
+// cache hit. Returns (0, -1) if the clamped range is empty or dst is too small.
+func (c *Cache) GetColumnBlocks(x, z, minY, maxY int, dst []uint16) (loY, hiY int) {
+	if c == nil {
+		return 0, -1
+	}
+	cMinY, cMaxY := c.yBounds()
+	if minY < cMinY {
+		minY = cMinY
+	}
+	if maxY >= cMaxY {
+		maxY = cMaxY - 1
+	}
+	if minY > maxY || len(dst) < maxY-minY+1 {
+		return 0, -1
+	}
+	cx := int32(x >> 4)
+	cz := int32(z >> 4)
+	key := [2]int32{cx, cz}
+
+	c.mu.RLock()
+	ch := c.chunks[key]
+	if ch != nil {
+		c.markReadLocked(key)
+		c.mu.RUnlock()
+		ch.mu.RLock()
+		for y := minY; y <= maxY; y++ {
+			dst[y-minY] = ch.getBlock(x, y, z)
+		}
+		ch.mu.RUnlock()
+		return minY, maxY
+	}
+	c.mu.RUnlock()
+
+	c.startUse(key)
+	defer c.endUse(key)
+	ch, err := c.chunkAtErr(cx, cz)
+	if err != nil || ch == nil {
+		for y := minY; y <= maxY; y++ {
+			dst[y-minY] = StateAir
+		}
+		return minY, maxY
+	}
+	ch.mu.RLock()
+	for y := minY; y <= maxY; y++ {
+		dst[y-minY] = ch.getBlock(x, y, z)
+	}
+	ch.mu.RUnlock()
+	return minY, maxY
 }
 
 // SafeSpawnY returns a feet-level Y with a supporting floor and two air blocks

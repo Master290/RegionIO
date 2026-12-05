@@ -8,11 +8,55 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 
 	"regionio/internal/nbt"
 	"regionio/internal/world"
 )
+
+func (s *Server) dimensionChunksFast(normDim string) *world.Cache {
+	if normDim == world.DimensionOverworld && s.chunks != nil {
+		s.chunks.SetDimensionType(world.OverworldDimensionType)
+		return s.chunks
+	}
+	return s.DimensionChunks(normDim)
+}
+
+type splitMix64Source uint64
+
+func (s *splitMix64Source) Seed(seed int64) {
+	*s = splitMix64Source(seed)
+}
+
+func (s *splitMix64Source) Uint64() uint64 {
+	*s += 0x9e3779b97f4a7c15
+	z := uint64(*s)
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+func (s *splitMix64Source) Int63() int64 {
+	return int64(s.Uint64() &^ (1 << 63))
+}
+
+var tickRandPool = sync.Pool{
+	New: func() any {
+		return rand.New(new(splitMix64Source))
+	},
+}
+
+func getTickRand(seed int64) *rand.Rand {
+	r := tickRandPool.Get().(*rand.Rand)
+	r.Seed(seed)
+	return r
+}
+
+func putTickRand(r *rand.Rand) {
+	if r != nil {
+		tickRandPool.Put(r)
+	}
+}
 
 // CountEntitiesAtBlock returns the total number of living players and active
 // entities occupying block (x, y, z) in dim (used for pressure plate activation
@@ -21,31 +65,58 @@ func (s *Server) CountEntitiesAtBlock(dim string, x, y, z int) int {
 	if s == nil {
 		return 0
 	}
-	dim = world.NormalizeDimension(dim)
+	dim = fastNormalizeDim(dim)
 	count := 0
-	for _, snap := range s.PlayerSnapshots() {
-		if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+	var playerBuf [32]*PlayerSession
+	s.playersMu.RLock()
+	nPlayers := len(s.players)
+	var players []*PlayerSession
+	if nPlayers > 0 {
+		if nPlayers <= len(playerBuf) {
+			players = playerBuf[:0]
+		} else {
+			players = make([]*PlayerSession, 0, nPlayers)
+		}
+		for _, p := range s.players {
+			if p != nil && p.joined.Load() {
+				players = append(players, p)
+			}
+		}
+	}
+	s.playersMu.RUnlock()
+
+	minY := float64(y) - 0.25
+	maxY := float64(y) + 1.0
+	for _, p := range players {
+		p.mu.RLock()
+		gm := p.gameMode
+		health := p.health
+		pos := p.position
+		p.mu.RUnlock()
+		if gm == GameModeSpectator || health <= 0 {
 			continue
 		}
-		if world.NormalizeDimension(snap.Dimension) != dim {
+		if int(math.Floor(pos[0])) != x || int(math.Floor(pos[2])) != z ||
+			pos[1] < minY || pos[1] >= maxY {
 			continue
 		}
-		if int(math.Floor(snap.X)) == x && int(math.Floor(snap.Z)) == z &&
-			snap.Y >= float64(y)-0.25 && snap.Y < float64(y)+1.0 {
-			count++
+		if fastNormalizeDim(p.Dimension()) != dim {
+			continue
 		}
+		count++
 	}
 	if s.entities != nil {
 		cx := int32(x >> 4)
 		cz := int32(z >> 4)
 		s.entities.ForEachInChunkRange(cx, cz, 0, func(e world.Entity) {
+			if int(math.Floor(e.X)) != x || int(math.Floor(e.Z)) != z ||
+				e.Y < minY || e.Y >= maxY {
+				return
+			}
 			if e.EffectiveDimension() != dim {
 				return
 			}
-			if int(math.Floor(e.X)) == x && int(math.Floor(e.Z)) == z &&
-				e.Y >= float64(y)-0.25 && e.Y < float64(y)+1.0 {
-				count++
-			}
+			count++
 		})
 	}
 	return count
@@ -57,13 +128,13 @@ func (s *Server) StepPressurePlateAt(dim string, x, y, z int) {
 	if s == nil {
 		return
 	}
-	dim = world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(dim)
+	dim = fastNormalizeDim(dim)
+	cache := s.dimensionChunksFast(dim)
 	if cache == nil {
 		return
 	}
 	state := cache.GetBlock(x, y, z)
-	if !strings.HasSuffix(world.BlockName(state), "_pressure_plate") {
+	if !world.IsPressurePlateBlock(state) {
 		return
 	}
 	count := s.CountEntitiesAtBlock(dim, x, y, z)
@@ -401,22 +472,33 @@ func (s *Server) TickCauldrons(rng *rand.Rand) {
 	if s == nil {
 		return
 	}
+	var playerBuf [32]*PlayerSession
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
+	nPlayers := len(s.players)
+	if nPlayers == 0 {
+		s.playersMu.RUnlock()
+		return
+	}
+	var players []*PlayerSession
+	if nPlayers <= len(playerBuf) {
+		players = playerBuf[:0]
+	} else {
+		players = make([]*PlayerSession, 0, nPlayers)
+	}
 	for _, p := range s.players {
 		players = append(players, p)
 	}
 	s.playersMu.RUnlock()
 
-	if len(players) == 0 {
-		return
-	}
-	if rng == nil {
-		gameTime, _ := s.WorldTime()
-		rng = rand.New(rand.NewSource(gameTime + 0x5CA01D))
-	}
+	var pooledRNG *rand.Rand
+	defer func() {
+		if pooledRNG != nil {
+			putTickRand(pooledRNG)
+		}
+	}()
 
 	raining := s.IsRaining()
+	var colBuf [17]uint16
 	for _, p := range players {
 		if p == nil || p.IsDead() {
 			continue
@@ -424,14 +506,24 @@ func (s *Server) TickCauldrons(rng *rand.Rand) {
 		if ft := s.PlayerFireTicks(p); ft > 0 {
 			s.SetPlayerFireTicks(p, ft-1)
 		}
-		snap := p.Snapshot()
-		dim := world.NormalizeDimension(snap.Dimension)
-		cache := s.DimensionChunks(dim)
+		dim := fastNormalizeDim(p.Dimension())
+		cache := s.dimensionChunksFast(dim)
 		if cache == nil {
 			continue
 		}
-		bx, by, bz := int(math.Floor(snap.X)), int(math.Floor(snap.Y)), int(math.Floor(snap.Z))
-		s.HandlePlayerInsideCauldron(p, bx, by, bz, false)
+		p.mu.RLock()
+		px, py, pz := p.position[0], p.position[1], p.position[2]
+		p.mu.RUnlock()
+		bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
+		if feetState := cache.GetBlock(bx, by, bz); feetState != world.StateAir && IsCauldronBlock(feetState) {
+			s.HandlePlayerInsideCauldron(p, bx, by, bz, false)
+		}
+
+		if rng == nil {
+			gameTime, _ := s.WorldTime()
+			pooledRNG = getTickRand(gameTime + 0x5CA01D)
+			rng = pooledRNG
+		}
 
 		// Sample one random column in the player's chunk for precipitation & dripstone cauldron filling.
 		cx := (bx >> 4) << 4
@@ -446,9 +538,10 @@ func (s *Server) TickCauldrons(rng *rand.Rand) {
 		if maxY > BeaconDefaultMaxBuild {
 			maxY = BeaconDefaultMaxBuild
 		}
-		for cy := maxY; cy >= minY; cy-- {
-			st := cache.GetBlock(rx, cy, rz)
-			if !IsCauldronBlock(st) {
+		loY, hiY := cache.GetColumnBlocks(rx, rz, minY, maxY, colBuf[:])
+		for cy := hiY; cy >= loY; cy-- {
+			st := colBuf[cy-loY]
+			if st == world.StateAir || !IsCauldronBlock(st) {
 				continue
 			}
 			if raining && dim == world.DimensionOverworld {
@@ -633,12 +726,15 @@ func (s *Server) EmitPlayerMovementVibration(session *PlayerSession, event strin
 	if s == nil || session == nil {
 		return 0
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+	session.mu.RLock()
+	gm := session.gameMode
+	health := session.health
+	session.mu.RUnlock()
+	if gm == GameModeSpectator || health <= 0 {
 		return 0
 	}
 	return s.EmitVibration(VibrationEvent{
-		Dimension: world.NormalizeDimension(snap.Dimension),
+		Dimension: fastNormalizeDim(session.Dimension()),
 		Type:      event,
 		X:         x,
 		Y:         y,
@@ -654,22 +750,27 @@ func (s *Server) HandlePlayerStepOnSculkShrieker(session *PlayerSession, x, y, z
 	if s == nil || session == nil || session.IsSneaking() {
 		return false
 	}
-	snap := session.Snapshot()
-	if snap.GameMode == GameModeSpectator || snap.Health <= 0 {
+	session.mu.RLock()
+	gm := session.gameMode
+	health := session.health
+	session.mu.RUnlock()
+	if gm == GameModeSpectator || health <= 0 {
 		return false
 	}
-	cache := s.DimensionChunks(world.NormalizeDimension(snap.Dimension))
+	cache := s.dimensionChunksFast(fastNormalizeDim(session.Dimension()))
 	if cache == nil {
 		return false
 	}
 	bx := int(math.Floor(x))
 	by := int(math.Floor(y))
 	bz := int(math.Floor(z))
-	if IsSculkShriekerBlock(cache.GetBlock(bx, by, bz)) {
+	if st := cache.GetBlock(bx, by, bz); st != world.StateAir && IsSculkShriekerBlock(st) {
 		return s.StepOnSculkShrieker(session, bx, by, bz)
 	}
-	if by > world.MinY && IsSculkShriekerBlock(cache.GetBlock(bx, by-1, bz)) {
-		return s.StepOnSculkShrieker(session, bx, by-1, bz)
+	if by > world.MinY {
+		if st := cache.GetBlock(bx, by-1, bz); st != world.StateAir && IsSculkShriekerBlock(st) {
+			return s.StepOnSculkShrieker(session, bx, by-1, bz)
+		}
 	}
 	return false
 }
@@ -830,11 +931,15 @@ func (s *Server) TickDimensionBlockUpdates(dim string) world.BlockUpdateResult {
 	if s == nil {
 		return world.BlockUpdateResult{}
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.dimensionChunksFast(normDim)
 	if cache == nil {
 		return world.BlockUpdateResult{}
 	}
+	return s.tickDimensionBlockUpdatesWithCache(normDim, cache)
+}
+
+func (s *Server) tickDimensionBlockUpdatesWithCache(normDim string, cache *world.Cache) world.BlockUpdateResult {
 	res := cache.TickBlockUpdates()
 	if len(res.EntityPushUps) > 0 {
 		s.ApplyEntityPushUps(normDim, res.EntityPushUps)
@@ -842,7 +947,10 @@ func (s *Server) TickDimensionBlockUpdates(dim string) world.BlockUpdateResult {
 	if len(res.Changes) > 0 || len(res.LightChanged) > 0 {
 		s.broadcastDimensionBlockChanges(normDim, cache, res.Changes, res.LightChanged)
 	}
-	suppressedDrops := s.ProcessFallingBlockLandingsWithDrops(normDim, res.Landings, res.Drops, nil)
+	var suppressedDrops map[int]bool
+	if len(res.Landings) > 0 {
+		suppressedDrops = s.ProcessFallingBlockLandingsWithDrops(normDim, res.Landings, res.Drops, nil)
+	}
 	if len(res.Drops) > 0 {
 		tileDrops := s.DoTileDrops()
 		for i, d := range res.Drops {
@@ -873,15 +981,29 @@ func (s *Server) TickAllBlockUpdates() {
 	if s == nil {
 		return
 	}
-	for _, dim := range []string{world.DimensionOverworld, world.DimensionNether, world.DimensionEnd} {
-		ds := s.dimState()
-		ds.mu.Lock()
-		cache := ds.caches[dim]
-		ds.mu.Unlock()
-		if dim == world.DimensionOverworld || cache != nil {
-			s.TickDimensionBlockUpdates(dim)
-			s.TickDimensionRandomBlocks(dim, nil)
-		}
+	ds := s.dimState()
+	ds.mu.Lock()
+	ovCache := ds.caches[world.DimensionOverworld]
+	nethCache := ds.caches[world.DimensionNether]
+	endCache := ds.caches[world.DimensionEnd]
+	ds.mu.Unlock()
+
+	if ovCache == nil {
+		ovCache = s.dimensionChunksFast(world.DimensionOverworld)
+	} else {
+		ovCache.SetDimensionType(world.OverworldDimensionType)
+	}
+	if ovCache != nil {
+		s.tickDimensionBlockUpdatesWithCache(world.DimensionOverworld, ovCache)
+		s.tickDimensionRandomBlocksWithCache(world.DimensionOverworld, ovCache, nil)
+	}
+	if nethCache != nil {
+		s.tickDimensionBlockUpdatesWithCache(world.DimensionNether, nethCache)
+		s.tickDimensionRandomBlocksWithCache(world.DimensionNether, nethCache, nil)
+	}
+	if endCache != nil {
+		s.tickDimensionBlockUpdatesWithCache(world.DimensionEnd, endCache)
+		s.tickDimensionRandomBlocksWithCache(world.DimensionEnd, endCache, nil)
 	}
 }
 
@@ -891,23 +1013,30 @@ func (s *Server) RandomTickBlockAtInDimension(dimension string, x, y, z int, rng
 	if s == nil || y < world.MinY || y >= world.MinY+world.WorldHeight {
 		return false
 	}
-	normDim := world.NormalizeDimension(dimension)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dimension)
+	cache := s.dimensionChunksFast(normDim)
 	if cache == nil {
+		return false
+	}
+	return s.randomTickBlockAtWithCache(normDim, cache, x, y, z, rng)
+}
+
+func (s *Server) randomTickBlockAtWithCache(normDim string, cache *world.Cache, x, y, z int, rng *rand.Rand) bool {
+	if y < world.MinY || y >= world.MinY+world.WorldHeight {
 		return false
 	}
 	state := cache.GetBlock(x, y, z)
 	if state == world.StateAir {
 		return false
 	}
-	if world.CanCopperBlockOxidize(state) {
+	name := world.BlockName(state)
+	if _, stage, waxed, ok := world.ClassifyCopperBlockName(name); ok && !waxed && stage < world.CopperStageOxidized {
 		return s.RandomTickCopperBlockAt(normDim, x, y, z)
 	}
-	switch world.BlockName(state) {
+	switch name {
 	case "minecraft:vine", "minecraft:cave_vines", "minecraft:weeping_vines", "minecraft:twisting_vines":
 		return s.RandomTickVinesAndFloraInDimension(normDim, x, y, z, rng)
-	}
-	if world.IsSnowLayerBlock(state) || world.IsIceBlock(state) || world.IsFrostedIceBlock(state) {
+	case "minecraft:snow", "minecraft:ice", "minecraft:frosted_ice":
 		return s.RandomTickSnowOrIceInDimension(normDim, x, y, z, rng)
 	}
 	if world.IsRandomTickableBlock(state) {
@@ -929,37 +1058,60 @@ func (s *Server) TickDimensionRandomBlocks(dim string, rng *rand.Rand) {
 	if s == nil {
 		return
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.dimensionChunksFast(normDim)
 	if cache == nil {
 		return
 	}
+	s.tickDimensionRandomBlocksWithCache(normDim, cache, rng)
+}
+
+func (s *Server) tickDimensionRandomBlocksWithCache(normDim string, cache *world.Cache, rng *rand.Rand) {
 	speed := cache.RandomTickSpeed()
 	if speed <= 0 {
 		return
 	}
+	var playerBuf [32]*PlayerSession
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
+	nPlayers := len(s.players)
+	if nPlayers == 0 {
+		s.playersMu.RUnlock()
+		return
+	}
+	var players []*PlayerSession
+	if nPlayers <= len(playerBuf) {
+		players = playerBuf[:0]
+	} else {
+		players = make([]*PlayerSession, 0, nPlayers)
+	}
 	for _, p := range s.players {
 		players = append(players, p)
 	}
 	s.playersMu.RUnlock()
-	if len(players) == 0 {
-		return
-	}
-	if rng == nil {
-		gt, _ := s.WorldTime()
-		rng = rand.New(rand.NewSource(gt + 0xC099E2))
-	}
+
+	var pooledRNG *rand.Rand
+	defer func() {
+		if pooledRNG != nil {
+			putTickRand(pooledRNG)
+		}
+	}()
+
 	for _, p := range players {
 		if p == nil || p.IsDead() {
 			continue
 		}
-		snap := p.Snapshot()
-		if world.NormalizeDimension(snap.Dimension) != normDim {
+		if fastNormalizeDim(p.Dimension()) != normDim {
 			continue
 		}
-		bx, by, bz := int(math.Floor(snap.X)), int(math.Floor(snap.Y)), int(math.Floor(snap.Z))
+		if rng == nil {
+			gt, _ := s.WorldTime()
+			pooledRNG = getTickRand(gt + 0xC099E2)
+			rng = pooledRNG
+		}
+		p.mu.RLock()
+		px, py, pz := p.position[0], p.position[1], p.position[2]
+		p.mu.RUnlock()
+		bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
 		cx := (bx >> 4) << 4
 		cz := (bz >> 4) << 4
 		baseY := (by >> 4) << 4
@@ -967,7 +1119,7 @@ func (s *Server) TickDimensionRandomBlocks(dim string, rng *rand.Rand) {
 			rx := cx + rng.Intn(16)
 			ry := baseY + rng.Intn(16)
 			rz := cz + rng.Intn(16)
-			s.RandomTickBlockAtInDimension(normDim, rx, ry, rz, rng)
+			s.randomTickBlockAtWithCache(normDim, cache, rx, ry, rz, rng)
 		}
 	}
 }

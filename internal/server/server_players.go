@@ -758,7 +758,6 @@ func (s *Server) SetSpectatorCamera(session *PlayerSession, targetEntityID int32
 	if s == nil || session == nil {
 		return false
 	}
-	snap := session.Snapshot()
 	if targetEntityID == 0 || targetEntityID == session.EntityID {
 		session.SetCameraEntityID(session.EntityID)
 		if session.send != nil {
@@ -766,27 +765,41 @@ func (s *Server) SetSpectatorCamera(session *PlayerSession, targetEntityID int32
 		}
 		return true
 	}
-	if snap.GameMode != GameModeSpectator {
+	session.mu.RLock()
+	gm := session.gameMode
+	session.mu.RUnlock()
+	if gm != GameModeSpectator {
 		return false
 	}
+	normDim := fastNormalizeDim(session.Dimension())
 
 	var targetX, targetY, targetZ float64
 	var targetYaw, targetPitch float32
 	found := false
 
+	var playerBuf [32]*PlayerSession
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
-	for _, p := range s.players {
-		players = append(players, p)
+	n := len(s.players)
+	var players []*PlayerSession
+	if n > 0 {
+		if n <= len(playerBuf) {
+			players = playerBuf[:0]
+		} else {
+			players = make([]*PlayerSession, 0, n)
+		}
+		for _, p := range s.players {
+			players = append(players, p)
+		}
 	}
 	s.playersMu.RUnlock()
 
 	for _, p := range players {
 		if p != nil && p.EntityID == targetEntityID {
-			ps := p.Snapshot()
-			if world.NormalizeDimension(ps.Dimension) == world.NormalizeDimension(snap.Dimension) {
-				targetX, targetY, targetZ = ps.X, ps.Y, ps.Z
-				targetYaw, targetPitch = ps.Yaw, ps.Pitch
+			if fastNormalizeDim(p.Dimension()) == normDim {
+				p.mu.RLock()
+				targetX, targetY, targetZ = p.position[0], p.position[1], p.position[2]
+				targetYaw, targetPitch = p.yaw, p.pitch
+				p.mu.RUnlock()
 				found = true
 			}
 			break
@@ -794,7 +807,7 @@ func (s *Server) SetSpectatorCamera(session *PlayerSession, targetEntityID int32
 	}
 	if !found && s.entities != nil {
 		if ent := s.entities.Get(targetEntityID); ent != nil && !ent.IsItem() && !ent.IsExperienceOrb() {
-			if ent.EffectiveDimension() == world.NormalizeDimension(snap.Dimension) {
+			if ent.EffectiveDimension() == normDim {
 				targetX, targetY, targetZ = ent.X, ent.Y, ent.Z
 				targetYaw, targetPitch = ent.Yaw, ent.Pitch
 				found = true
@@ -821,11 +834,14 @@ func (s *Server) TickSpectatorCamera(session *PlayerSession) {
 	if s == nil || session == nil {
 		return
 	}
-	snap := session.Snapshot()
-	if snap.GameMode != GameModeSpectator {
+	session.mu.RLock()
+	gm := session.gameMode
+	camID := session.cameraEntityID
+	sx, sy, sz := session.position[0], session.position[1], session.position[2]
+	session.mu.RUnlock()
+	if gm != GameModeSpectator {
 		return
 	}
-	camID := session.CameraEntityID()
 	if camID == 0 || camID == session.EntityID {
 		return
 	}
@@ -834,17 +850,36 @@ func (s *Server) TickSpectatorCamera(session *PlayerSession) {
 		return
 	}
 
-	normDim := world.NormalizeDimension(snap.Dimension)
+	normDim := fastNormalizeDim(session.Dimension())
 	var targetX, targetY, targetZ float64
 	var targetYaw, targetPitch float32
 	alive := false
 
-	for _, p := range s.onlinePlayersSnapshot() {
-		if p != nil && p.EntityID == camID {
-			ps := p.Snapshot()
-			if !p.IsDead() && world.NormalizeDimension(ps.Dimension) == normDim {
-				targetX, targetY, targetZ = ps.X, ps.Y, ps.Z
-				targetYaw, targetPitch = ps.Yaw, ps.Pitch
+	var playerBuf [32]*PlayerSession
+	s.playersMu.RLock()
+	n := len(s.players)
+	var players []*PlayerSession
+	if n > 0 {
+		if n <= len(playerBuf) {
+			players = playerBuf[:0]
+		} else {
+			players = make([]*PlayerSession, 0, n)
+		}
+		for _, p := range s.players {
+			if p != nil && p.joined.Load() {
+				players = append(players, p)
+			}
+		}
+	}
+	s.playersMu.RUnlock()
+
+	for _, p := range players {
+		if p.EntityID == camID {
+			if !p.IsDead() && fastNormalizeDim(p.Dimension()) == normDim {
+				p.mu.RLock()
+				targetX, targetY, targetZ = p.position[0], p.position[1], p.position[2]
+				targetYaw, targetPitch = p.yaw, p.pitch
+				p.mu.RUnlock()
 				alive = true
 			}
 			break
@@ -861,7 +896,7 @@ func (s *Server) TickSpectatorCamera(session *PlayerSession) {
 		s.SetSpectatorCamera(session, session.EntityID)
 		return
 	}
-	if math.Abs(snap.X-targetX) > 1e-4 || math.Abs(snap.Y-targetY) > 1e-4 || math.Abs(snap.Z-targetZ) > 1e-4 {
+	if math.Abs(sx-targetX) > 1e-4 || math.Abs(sy-targetY) > 1e-4 || math.Abs(sz-targetZ) > 1e-4 {
 		_ = s.TeleportPlayer(session, targetX, targetY, targetZ, targetYaw, targetPitch)
 	}
 }
@@ -876,32 +911,34 @@ func (s *Server) HandleTeleportToEntityPacket(session *PlayerSession, r *protoco
 	if err != nil {
 		return err
 	}
-	snap := session.Snapshot()
-	if snap.GameMode != GameModeSpectator {
+	session.mu.RLock()
+	gm := session.gameMode
+	session.mu.RUnlock()
+	if gm != GameModeSpectator {
 		return nil
 	}
+	normDim := fastNormalizeDim(session.Dimension())
+
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
-	for _, p := range s.players {
-		players = append(players, p)
-	}
+	target := s.players[targetUUID]
 	s.playersMu.RUnlock()
 
-	for _, p := range players {
-		if p != nil && p.Profile.UUID == targetUUID {
-			ps := p.Snapshot()
-			targetDim := world.NormalizeDimension(ps.Dimension)
-			if targetDim != world.NormalizeDimension(snap.Dimension) {
-				return s.ChangePlayerDimension(session, targetDim, ps.X, ps.Y, ps.Z, ps.Yaw, ps.Pitch)
-			}
-			return s.TeleportPlayer(session, ps.X, ps.Y, ps.Z, ps.Yaw, ps.Pitch)
+	if target != nil {
+		target.mu.RLock()
+		tx, ty, tz := target.position[0], target.position[1], target.position[2]
+		tyaw, tpitch := target.yaw, target.pitch
+		target.mu.RUnlock()
+		targetDim := fastNormalizeDim(target.Dimension())
+		if targetDim != normDim {
+			return s.ChangePlayerDimension(session, targetDim, tx, ty, tz, tyaw, tpitch)
 		}
+		return s.TeleportPlayer(session, tx, ty, tz, tyaw, tpitch)
 	}
 	if s.entities != nil {
 		for _, ent := range s.entities.All() {
 			if ent.UUID == targetUUID {
 				targetDim := ent.EffectiveDimension()
-				if targetDim != world.NormalizeDimension(snap.Dimension) {
+				if targetDim != normDim {
 					return s.ChangePlayerDimension(session, targetDim, ent.X, ent.Y, ent.Z, ent.Yaw, ent.Pitch)
 				}
 				return s.TeleportPlayer(session, ent.X, ent.Y, ent.Z, ent.Yaw, ent.Pitch)
@@ -975,15 +1012,32 @@ func (s *Server) SetPlayerGameMode(session *PlayerSession, mode uint8) error {
 
 // PlayerSnapshots returns consistent copies of all active play sessions.
 func (s *Server) PlayerSnapshots() []PlayerSnapshot {
+	if s == nil {
+		return nil
+	}
+	var playerBuf [32]*PlayerSession
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return nil
+	}
+	var players []*PlayerSession
+	if n <= len(playerBuf) {
+		players = playerBuf[:0]
+	} else {
+		players = make([]*PlayerSession, 0, n)
+	}
 	for _, player := range s.players {
-		if player != nil && player.IsJoined() {
+		if player != nil && player.joined.Load() {
 			players = append(players, player)
 		}
 	}
 	s.playersMu.RUnlock()
 
+	if len(players) == 0 {
+		return nil
+	}
 	snapshots := make([]PlayerSnapshot, 0, len(players))
 	for _, player := range players {
 		snapshots = append(snapshots, player.Snapshot())
@@ -993,46 +1047,79 @@ func (s *Server) PlayerSnapshots() []PlayerSnapshot {
 
 // PlayerCount returns the number of tracked players.
 func (s *Server) PlayerCount() int {
+	if s == nil {
+		return 0
+	}
 	s.playersMu.RLock()
-	defer s.playersMu.RUnlock()
-	return len(s.players)
+	n := len(s.players)
+	s.playersMu.RUnlock()
+	return n
 }
 
 // Broadcast sends one already-encoded packet body to every active player. A
 // failed recipient cannot make another player's gameplay handler fail.
 func (s *Server) Broadcast(id int32, body []byte) {
+	if s == nil {
+		return
+	}
+	var senderBuf [32]PacketSender
 	s.playersMu.RLock()
-	senders := make([]PacketSender, 0, len(s.players))
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return
+	}
+	var senders []PacketSender
+	if n <= len(senderBuf) {
+		senders = senderBuf[:0]
+	} else {
+		senders = make([]PacketSender, 0, n)
+	}
 	for _, player := range s.players {
-		if player != nil && player.IsJoined() {
+		if player != nil && player.joined.Load() && player.send != nil {
 			senders = append(senders, player.send)
 		}
 	}
 	s.playersMu.RUnlock()
 	for _, send := range senders {
-		if send != nil {
-			_ = send(id, body)
-		}
+		_ = send(id, body)
 	}
 }
 
 // BroadcastChunk sends a packet only to players whose chunk view contains the
 // target chunk. It is used for block and light changes.
 func (s *Server) BroadcastChunk(cx, cz int32, id int32, body []byte) {
+	if s == nil {
+		return
+	}
+	var playerBuf [32]*PlayerSession
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return
+	}
+	var players []*PlayerSession
+	if n <= len(playerBuf) {
+		players = playerBuf[:0]
+	} else {
+		players = make([]*PlayerSession, 0, n)
+	}
 	for _, player := range s.players {
-		if player != nil && player.IsJoined() {
+		if player != nil && player.joined.Load() && player.send != nil {
 			players = append(players, player)
 		}
 	}
 	s.playersMu.RUnlock()
 
 	for _, player := range players {
-		snapshot := player.Snapshot()
-		pcx := int32(int64(math.Floor(snapshot.X)) >> 4)
-		pcz := int32(int64(math.Floor(snapshot.Z)) >> 4)
-		if chunkDistance(pcx, pcz, cx, cz) <= int32(snapshot.ViewDistance) && player.send != nil {
+		player.mu.RLock()
+		px, pz := player.position[0], player.position[2]
+		viewDist := player.viewDist
+		player.mu.RUnlock()
+		pcx := int32(int64(math.Floor(px)) >> 4)
+		pcz := int32(int64(math.Floor(pz)) >> 4)
+		if chunkDistance(pcx, pcz, cx, cz) <= int32(viewDist) {
 			_ = player.send(id, body)
 		}
 	}
@@ -1056,11 +1143,25 @@ func chunkDistance(ax, az, bx, bz int32) int32 {
 // NearestPlayer returns the position of the nearest player to (x, y, z).
 // Returns false if no players are online.
 func (s *Server) NearestPlayer(x, y, z float64) (pos [3]float64, ok bool) {
+	if s == nil {
+		return [3]float64{}, false
+	}
 	minDist := float64(-1)
+	var playerBuf [32]*PlayerSession
 	s.playersMu.RLock()
-	players := make([]*PlayerSession, 0, len(s.players))
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return [3]float64{}, false
+	}
+	var players []*PlayerSession
+	if n <= len(playerBuf) {
+		players = playerBuf[:0]
+	} else {
+		players = make([]*PlayerSession, 0, n)
+	}
 	for _, player := range s.players {
-		if player != nil && player.IsJoined() {
+		if player != nil && player.joined.Load() {
 			players = append(players, player)
 		}
 	}
