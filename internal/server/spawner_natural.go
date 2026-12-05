@@ -814,10 +814,13 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 				continue
 			}
 
-			// Fast path: with noActionTicks=0, EvaluateMobDespawn2612 only despawns
-			// monsters on Peaceful (except EnderDragon) or non-persistent mobs strictly
-			// beyond cat.DespawnDistance(). Skipping EntityMountedVehicle/IsMobTamed/
-			// IsEntityLeashed locks and math.Sqrt when despawn is impossible is exact.
+			// Despawn check (vanilla 26.1.2 Mob.checkDespawn via EvaluateMobDespawn2612):
+			//   - Peaceful: hostile monsters (except Ender Dragon) despawn immediately.
+			//   - <= 32 blocks: reset idle noActionTicks to 0.
+			//   - > 32 blocks: check real persistence, CustomName, tamed, leashed, and
+			//     riding/ridden flags; increment noActionTicks and roll vanilla 1/800
+			//     random despawn once noActionTicks > 600, or despawn immediately > 128
+			//     (64 for WATER_AMBIENT) if not persistent.
 			despawned := false
 			if diff == DifficultyPeaceful && cat == MobCategoryMonster {
 				if norm != MobTypeEnderDragon {
@@ -825,22 +828,30 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 				}
 			} else if !cat.IsPersistent() {
 				distSq := nearestSpawnPlayerDistSq(dimPlayers, e.X, e.Y, e.Z)
-				despawnDist := float64(cat.DespawnDistance())
-				if distSq > despawnDist*despawnDist {
-					isPassenger := s.EntityMountedVehicle(e.ID) > 0
-					tamed := s.IsMobTamed(e.ID)
-					leashed := s.IsEntityLeashed(e.ID)
-					if shouldDespawn, _ := EvaluateMobDespawn2612(
-						norm, math.Sqrt(distSq), 0,
-						false, false, tamed, leashed, isPassenger,
+				noDespawnDist := float64(cat.NoDespawnDistance())
+				if distSq <= noDespawnDist*noDespawnDist {
+					s.resetMobNoActionTicksFast(e.ID)
+				} else {
+					persistent, hasCustomName := s.mobDespawnPersistenceFlags(e.ID, norm)
+					tamed := s.isMobTamedFast(e.ID)
+					leashed := s.isEntityLeashedFast(e.ID)
+					isRidingOrRidden := s.isMobRidingOrRiddenFast(e.ID, norm)
+					curNoAction := s.MobNoActionTicks(e.ID)
+					shouldDespawn, nextNoAction := EvaluateMobDespawn2612(
+						norm, math.Sqrt(distSq), curNoAction,
+						persistent, hasCustomName, tamed, leashed, isRidingOrRidden,
 						diff, rng,
-					); shouldDespawn {
+					)
+					if shouldDespawn {
 						despawned = true
+					} else if nextNoAction != curNoAction {
+						s.SetMobNoActionTicks(e.ID, nextNoAction)
 					}
 				}
 			}
 			if despawned {
 				s.entities.Remove(e.ID)
+				s.deleteMobNoActionState(e.ID)
 				continue
 			}
 
@@ -1016,4 +1027,262 @@ func (s *Server) TickNaturalMobSpawning(rng *rand.Rand) int {
 
 func (s *Server) spawnRandomMobNearPlayer(rng *rand.Rand) bool {
 	return s.TickNaturalMobSpawning(rng) > 0
+}
+
+// MobNoActionTicks returns the accumulated idle ticks (vanilla `LivingEntity.noActionTime`)
+// spent by entityID beyond 32 blocks from the nearest player.
+func (s *Server) MobNoActionTicks(entityID int32) int {
+	if s == nil || entityID <= 0 {
+		return 0
+	}
+	raw, ok := mobSystemsManagers.Load(s)
+	if !ok {
+		return 0
+	}
+	mgr := raw.(*serverMobSystemsManager)
+	mgr.mu.RLock()
+	st := mgr.meta[entityID]
+	var ticks int
+	if st != nil {
+		ticks = st.NoActionTicks
+	}
+	mgr.mu.RUnlock()
+	return ticks
+}
+
+// SetMobNoActionTicks updates the idle `NoActionTicks` counter for entityID.
+func (s *Server) SetMobNoActionTicks(entityID int32, ticks int) {
+	if s == nil || entityID <= 0 {
+		return
+	}
+	if ticks <= 0 {
+		s.resetMobNoActionTicksFast(entityID)
+		return
+	}
+	mgr := s.mobSystemsMgr()
+	mgr.mu.Lock()
+	st := mgr.getOrCreate(entityID)
+	st.NoActionTicks = ticks
+	mgr.mu.Unlock()
+}
+
+func (s *Server) resetMobNoActionTicksFast(entityID int32) {
+	if s == nil || entityID <= 0 {
+		return
+	}
+	raw, ok := mobSystemsManagers.Load(s)
+	if !ok {
+		return
+	}
+	mgr := raw.(*serverMobSystemsManager)
+	mgr.mu.RLock()
+	st := mgr.meta[entityID]
+	needsReset := st != nil && st.NoActionTicks != 0
+	mgr.mu.RUnlock()
+	if !needsReset {
+		return
+	}
+	mgr.mu.Lock()
+	if cur := mgr.meta[entityID]; cur != nil {
+		cur.NoActionTicks = 0
+	}
+	mgr.mu.Unlock()
+}
+
+func (s *Server) deleteMobNoActionState(entityID int32) {
+	if s == nil || entityID <= 0 {
+		return
+	}
+	raw, ok := mobSystemsManagers.Load(s)
+	if !ok {
+		return
+	}
+	mgr := raw.(*serverMobSystemsManager)
+	mgr.mu.Lock()
+	delete(mgr.meta, entityID)
+	mgr.mu.Unlock()
+}
+
+func (s *Server) mobDespawnPersistenceFlags(entityID int32, norm string) (persistent, hasCustomName bool) {
+	if s == nil || entityID <= 0 {
+		return false, false
+	}
+	if raw, ok := mobSystemsManagers.Load(s); ok {
+		mgr := raw.(*serverMobSystemsManager)
+		mgr.mu.RLock()
+		if st := mgr.meta[entityID]; st != nil {
+			persistent = st.PersistenceRequired
+			hasCustomName = st.CustomName != ""
+		}
+		mgr.mu.RUnlock()
+	}
+	if persistent && hasCustomName {
+		return true, true
+	}
+	switch norm {
+	case MobTypeGuardian, MobTypeElderGuardian:
+		if _, ok := aquaticManagers.Load(s); ok {
+			if st, found := s.GetGuardianState(entityID); found && st.PersistenceRequired {
+				persistent = true
+			}
+		}
+	case MobTypeEndermite:
+		if _, ok := serverEndermanManagers.Load(s); ok {
+			if st, found := s.GetEndermiteState(entityID); found && st.PersistenceRequired {
+				persistent = true
+			}
+		}
+	case MobTypeCamelHusk:
+		if _, ok := happyGhastParchedManagers.Load(s); ok {
+			if st, found := s.GetCamelHuskState(entityID); found && st.PersistenceRequired {
+				persistent = true
+			}
+		}
+	case MobTypeWarden:
+		if _, ok := serverWardens.Load(s); ok {
+			if st, found := s.GetWardenState(entityID); found && st.PersistenceRequired {
+				persistent = true
+			}
+		}
+	case MobTypeCreaking:
+		if st, found := s.GetCreakingState(entityID); found && st.PersistenceRequired {
+			persistent = true
+		}
+	case MobTypeBee:
+		if !hasCustomName && s.BeeCustomName(entityID) != "" {
+			hasCustomName = true
+		}
+	case MobTypeRabbit:
+		if !hasCustomName {
+			if st, found := s.GetRabbitState(entityID); found && st.CustomName != "" {
+				hasCustomName = true
+			}
+		}
+	case MobTypeVindicator:
+		if !hasCustomName {
+			if raw, ok := illagerManagers.Load(s); ok {
+				mgr := raw.(*serverIllagerManager)
+				mgr.mu.RLock()
+				if st := mgr.illagers[entityID]; st != nil && st.CustomName != "" {
+					hasCustomName = true
+				}
+				mgr.mu.RUnlock()
+			}
+		}
+	}
+	return persistent, hasCustomName
+}
+
+func (s *Server) isMobTamedFast(entityID int32) bool {
+	if s == nil || entityID <= 0 {
+		return false
+	}
+	if _, ok := serverTamedManagers.Load(s); !ok {
+		return false
+	}
+	return s.IsMobTamed(entityID)
+}
+
+func (s *Server) isEntityLeashedFast(entityID int32) bool {
+	if s == nil || entityID <= 0 {
+		return false
+	}
+	if _, ok := leashManagers.Load(s); !ok {
+		return false
+	}
+	return s.IsEntityLeashed(entityID)
+}
+
+// isMobRidingOrRiddenFast reports whether entityID is currently riding a vehicle/mount
+// or carrying a passenger/rider (protecting both riders and mounts from natural despawn).
+func (s *Server) isMobRidingOrRiddenFast(entityID int32, norm string) bool {
+	if s == nil || entityID <= 0 {
+		return false
+	}
+	if raw, ok := serverVehicleManagers.Load(s); ok {
+		vm := raw.(*serverVehicleManager)
+		vm.mu.Lock()
+		riding := vm.byPassengerEntity[entityID] > 0
+		ridden := false
+		if !riding {
+			if vst := vm.vehicles[entityID]; vst != nil && len(vst.Passengers) > 0 {
+				ridden = true
+			}
+		}
+		vm.mu.Unlock()
+		if riding || ridden {
+			return true
+		}
+	}
+	if raw, ok := equineManagers.Load(s); ok {
+		em := raw.(*serverEquineManager)
+		em.mu.RLock()
+		mounted := false
+		if est := em.equines[entityID]; est != nil && est.RiderEntityID > 0 {
+			mounted = true
+		} else {
+			for _, est := range em.equines {
+				if est != nil && est.RiderEntityID == entityID {
+					mounted = true
+					break
+				}
+			}
+		}
+		em.mu.RUnlock()
+		if mounted {
+			return true
+		}
+	}
+	if raw, ok := camelManagers.Load(s); ok {
+		cm := raw.(*serverCamelManager)
+		cm.mu.RLock()
+		mounted := false
+		if cst := cm.camels[entityID]; cst != nil && len(cst.Passengers) > 0 {
+			mounted = true
+		} else {
+			for _, cst := range cm.camels {
+				if cst == nil {
+					continue
+				}
+				for _, pid := range cst.Passengers {
+					if pid == entityID {
+						mounted = true
+						break
+					}
+				}
+				if mounted {
+					break
+				}
+			}
+		}
+		cm.mu.RUnlock()
+		if mounted {
+			return true
+		}
+	}
+	if raw, ok := illagerManagers.Load(s); ok {
+		im := raw.(*serverIllagerManager)
+		im.mu.RLock()
+		mounted := false
+		if rst := im.ravagers[entityID]; rst != nil && rst.RiderEntityID > 0 {
+			mounted = true
+		} else {
+			for _, rst := range im.ravagers {
+				if rst != nil && rst.RiderEntityID == entityID {
+					mounted = true
+					break
+				}
+			}
+		}
+		im.mu.RUnlock()
+		if mounted {
+			return true
+		}
+	}
+	if norm == MobTypeStrider {
+		if st, ok := s.GetStriderState(entityID); ok && st.RiderEntityID > 0 {
+			return true
+		}
+	}
+	return false
 }

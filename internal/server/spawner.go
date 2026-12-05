@@ -60,20 +60,16 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
-	saveOnStop := func() {
+	saveAll := func(reason string) {
 		if s.closed.Load() {
 			return
 		}
-		_ = s.SaveFurnaces()
-		_ = s.SaveBrewingStands()
-		_ = s.SaveDecorationsFile()
-		_ = s.SaveAllMaps()
-		_ = s.SaveScoreboardFile()
-		_ = s.SaveBossBarsFile()
-		_ = s.SaveSignsAndLecternsFile()
-		_ = s.SaveBannersFile()
-		_ = s.SaveDragonFightFile()
-		_ = s.SaveRaids()
+		if err := s.SaveAll(); err != nil && log != nil {
+			log.Warn(reason, "err", err)
+		}
+	}
+	saveOnStop := func() {
+		saveAll("saving world on stop")
 	}
 	select {
 	case <-ctxDone:
@@ -103,19 +99,9 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			// The world clock, weather cycle, and sleep check ride this 20 TPS loop.
 			if gameTime, _ := s.advanceWorldTime(); gameTime%timeSyncTicks == 0 {
 				s.Broadcast(protocol.PlaySetTime, s.SetTimePacket())
+				s.TickAllPlayerLodestoneCompasses()
 				if gameTime%timePersistTicks == 0 {
-					if err := s.SaveWorldTime(); err != nil && log != nil {
-						log.Warn("saving world clock", "err", err)
-					}
-					_ = s.SaveBrewingStands()
-					_ = s.SaveDecorationsFile()
-					_ = s.SaveAllMaps()
-					_ = s.SaveScoreboardFile()
-					_ = s.SaveBossBarsFile()
-					_ = s.SaveSignsAndLecternsFile()
-					_ = s.SaveBannersFile()
-					_ = s.SaveDragonFightFile()
-					_ = s.SaveRaids()
+					saveAll("periodic autosave")
 				}
 			}
 			s.TickWeather(rng)
@@ -123,6 +109,9 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			s.TickAllPlayersHunger()
 			s.TickAllPlayersEnvironment()
 			s.TickAllPlayersBlockBreaking()
+			if s.PlayerCount() > 0 {
+				s.TickElytraPlayers()
+			}
 			s.TickBrewingStands()
 			s.TickLingeringClouds()
 			s.TickVillagers()
@@ -130,9 +119,130 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			s.TickMaps()
 			s.TickExperienceOrbs()
 			s.TickTrialSpawnersAndVaults()
+			if _, ok := serverBells.Load(s); ok {
+				s.TickBells("")
+			}
+			if _, ok := serverBrushables.Load(s); ok {
+				s.TickBrushableBlocks()
+			}
+			if _, ok := lecternStores.Load(s); ok {
+				s.TickLecterns()
+			}
+			s.TickAllMobSpawners(rng)
+			if _, ok := serverChunkTickets.Load(s); ok {
+				s.TickChunkTickets()
+			}
+			if s.IsRaining() && s.IsThundering() {
+				s.tickThunderstormLightning(rng)
+			}
+			if s.PlayerCount() > 0 {
+				s.StepWanderingTraderSpawner2612(rng, 1)
+			} else if _, ok := happyGhastParchedManagers.Load(s); ok {
+				s.StepWanderingTraderSpawner2612(rng, 1)
+			}
+			s.TickDriedGhasts()
+			// Note: TickMobsInCauldrons is executed via the pooled fast-path
+			// s.tickMobsInCauldronsFast() inside tracker.TickAndBroadcast.
 			tracker.TickAndBroadcast(s, rng)
 		}
 	}
+}
+
+// TickAllMobSpawners advances all registered active `minecraft:spawner` block
+// entities near online players by one server tick via TickMobSpawnerAt.
+func (s *Server) TickAllMobSpawners(rng *rand.Rand) int {
+	if s == nil || s.PlayerCount() == 0 {
+		return 0
+	}
+	raw, ok := serverMobSpawnerStores.Load(s)
+	if !ok {
+		return 0
+	}
+	st := raw.(*mobSpawnerRuntimeStore)
+	st.mu.Lock()
+	if len(st.spawners) == 0 {
+		st.mu.Unlock()
+		return 0
+	}
+	keys := make([]hopperBlockKey, 0, len(st.spawners))
+	for k := range st.spawners {
+		keys = append(keys, k)
+	}
+	st.mu.Unlock()
+
+	ticked := 0
+	for _, k := range keys {
+		if _, ok := s.TickMobSpawnerAt(k.dim, k.x, k.y, k.z, rng); ok {
+			ticked++
+		}
+	}
+	return ticked
+}
+
+// TickAllPlayerLodestoneCompasses ticks tracked lodestone compasses for all
+// online players that currently hold at least one tracked compass.
+func (s *Server) TickAllPlayerLodestoneCompasses() int {
+	if s == nil || s.PlayerCount() == 0 {
+		return 0
+	}
+	players := s.onlinePlayersSnapshot()
+	updated := 0
+	for _, p := range players {
+		if p == nil {
+			continue
+		}
+		if _, ok := playerLodestoneSlots.Load(p); ok {
+			updated += s.TickPlayerLodestoneCompasses(p)
+		}
+	}
+	return updated
+}
+
+// tickThunderstormLightning rolls vanilla's 1/100000 per-chunk lightning strike
+// chance across active ticketed Overworld chunks and online Overworld players'
+// chunks whenever it is raining and thundering.
+func (s *Server) tickThunderstormLightning(rng *rand.Rand) int {
+	if s == nil || !s.IsRaining() || !s.IsThundering() {
+		return 0
+	}
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	seen := make(map[[2]int32]struct{}, 16)
+	var chunks [][2]int32
+	if _, ok := serverChunkTickets.Load(s); ok {
+		for _, c := range s.ActiveTicketedChunks(world.DimensionOverworld) {
+			if _, dup := seen[c]; !dup {
+				seen[c] = struct{}{}
+				chunks = append(chunks, c)
+			}
+		}
+	}
+	if s.PlayerCount() > 0 {
+		for _, p := range s.onlinePlayersSnapshot() {
+			if p == nil || p.IsDead() {
+				continue
+			}
+			snap := p.Snapshot()
+			if world.NormalizeDimension(snap.Dimension) != world.DimensionOverworld {
+				continue
+			}
+			c := [2]int32{int32(int64(math.Floor(snap.X)) >> 4), int32(int64(math.Floor(snap.Z)) >> 4)}
+			if _, dup := seen[c]; !dup {
+				seen[c] = struct{}{}
+				chunks = append(chunks, c)
+			}
+		}
+	}
+	strikes := 0
+	for _, c := range chunks {
+		if rng.Intn(100000) == 0 {
+			if _, _, struck := s.TickThunderstormChunkLightning(c[0], c[1], rng); struck {
+				strikes++
+			}
+		}
+	}
+	return strikes
 }
 
 // TickEntities advances entity physics/AI by one tick and broadcasts visibility
@@ -310,11 +420,157 @@ func (t *EntityTracker) TickAndBroadcast(s *Server, rng *rand.Rand) {
 		s.TickEndermenAndEndermites(rng)
 		s.TickBlazesGhastsAndMagmaCubes(rng)
 		s.tickMobsInCauldronsFast()
+		s.tickMobEnvironmentAndBehaviorFast(present)
 	}
 
 	t.mu.Lock()
 	t.syncLocked(s)
 	t.mu.Unlock()
+}
+
+// tickMobEnvironmentAndBehaviorFast dispatches per-mob vanilla environment and
+// behavior ticks (powder snow freezing/melting, snow golem biome heat/trail,
+// spider wall-climbing, wolf water-shaking, pig carrot-on-a-stick boost, and
+// goat ram preparation) using pooled snapshots and O(1) fast-path skips.
+func (s *Server) tickMobEnvironmentAndBehaviorFast(present uint32) {
+	if s == nil || s.entities == nil {
+		return
+	}
+	// 1. O(1) active-map ticks for Pig boosts and Goat ram preparation.
+	if raw, ok := serverFarmPolishManagers.Load(s); ok {
+		fm := raw.(*farmMobPolishManager)
+		var pigBuf [8]int32
+		var goatBuf [8]int32
+		pigs := pigBuf[:0]
+		goats := goatBuf[:0]
+		fm.mu.RLock()
+		for id, st := range fm.farmAnimals {
+			if st != nil && st.pigBoostTotal > 0 {
+				pigs = append(pigs, id)
+			}
+		}
+		for id, st := range fm.goats {
+			if st != nil && (st.preparingRam || st.lowerHeadTick > 0) {
+				goats = append(goats, id)
+			}
+		}
+		fm.mu.RUnlock()
+		for _, id := range pigs {
+			s.TickPigBoost(id)
+		}
+		for _, id := range goats {
+			s.TickGoatPrepareRam(id)
+		}
+	}
+
+	// 2. Single pooled entity pass for Powder Snow, Snow Golem biome heat/trail,
+	// Spider climbing, and Wolf water shaking.
+	bufPtr := cauldronEntitiesPool.Get().(*[]world.Entity)
+	allEnts := s.entities.AppendAll((*bufPtr)[:0])
+	defer func() {
+		clear(allEnts)
+		*bufPtr = allEnts[:0]
+		cauldronEntitiesPool.Put(bufPtr)
+	}()
+	if len(allEnts) == 0 {
+		return
+	}
+
+	var fm *farmMobPolishManager
+	if raw, ok := serverFarmPolishManagers.Load(s); ok {
+		fm = raw.(*farmMobPolishManager)
+	}
+
+	for i := range allEnts {
+		mob := &allEnts[i]
+		if mob.IsItem() || mob.IsExperienceOrb() || mob.TypeName == EntityTypeFishingBobber ||
+			IsDecorationEntity(mob.TypeName) || IsStandardProjectileEntityType(mob.TypeName) ||
+			IsWindChargeEntityType(mob.TypeName) || mob.TypeName == EntityTypeLlamaSpit ||
+			mob.TypeName == EntityTypeLightning || IsVehicleEntity(mob.TypeName) {
+			continue
+		}
+		dim := mob.EffectiveDimension()
+		cache := s.chunksForDim(dim)
+		bx := int(math.Floor(mob.X))
+		by := int(math.Floor(mob.Y))
+		bz := int(math.Floor(mob.Z))
+
+		// Powder snow freezing/damage/extinguish: O(1) skip unless inside powder snow
+		// or already thawing from non-zero freeze ticks.
+		inPowderSnow := cache != nil && by >= world.MinY && by < world.MinY+world.WorldHeight &&
+			cache.GetBlock(bx, by, bz) == world.StatePowderSnow
+		hasFreezeState := false
+		if !inPowderSnow {
+			if raw, ok := serverEntityPowderSnowStates.Load(serverEntityKey{srv: s, entityID: mob.ID}); ok {
+				ps := raw.(*entityPowderSnowState)
+				ps.mu.Lock()
+				hasFreezeState = ps.ticksFrozen > 0
+				ps.mu.Unlock()
+			}
+		}
+		if inPowderSnow || hasFreezeState {
+			s.StepEntityPowderSnow(mob.ID, false)
+		}
+
+		norm := canonicalNameFast(mob.TypeName)
+		switch norm {
+		case MobTypeSnowGolem:
+			// TickSnowGolems already applies Nether melt damage; invoke
+			// StepSnowGolemTrailAndHeat for real Overworld/End biome heat & snow trails.
+			if present&tickPresSnowGolem != 0 && dim != world.DimensionNether {
+				biomeName := s.naturalSpawnBiomeNameAt(dim, cache, bx, by, bz)
+				s.StepSnowGolemTrailAndHeat(mob.ID, biomeName)
+			}
+		case MobTypeSpider, MobTypeCaveSpider:
+			horizontalCollision := false
+			if cache != nil && by >= world.MinY && by < world.MinY+world.WorldHeight {
+				rad := float64(mob.Yaw) * math.Pi / 180.0
+				wx := int(math.Floor(mob.X - math.Sin(rad)*0.8))
+				wz := int(math.Floor(mob.Z + math.Cos(rad)*0.8))
+				if (wx != bx || wz != bz) && !isPassableBlock(cache.GetBlock(wx, by, wz)) {
+					horizontalCollision = true
+				}
+			}
+			if horizontalCollision || s.IsSpiderClimbing(mob.ID) {
+				vx := float64(mob.VelocityX) / 8000.0
+				vy := float64(mob.VelocityY) / 8000.0
+				vz := float64(mob.VelocityZ) / 8000.0
+				ovx, ovy, ovz, climbing := s.StepSpiderClimbMovement2612(mob.ID, vx, vy, vz, horizontalCollision, false)
+				if climbing {
+					canAscend := cache == nil
+					if cache != nil {
+						nextHeadY := int(math.Floor(mob.Y + ovy + 0.9))
+						if nextHeadY >= world.MinY && nextHeadY < world.MinY+world.WorldHeight {
+							canAscend = isPassableBlock(cache.GetBlock(bx, nextHeadY, bz))
+						}
+					}
+					s.entities.Update(mob.ID, func(e *world.Entity) {
+						e.VelocityX = clampVelocityShort(ovx)
+						e.VelocityY = clampVelocityShort(ovy)
+						e.VelocityZ = clampVelocityShort(ovz)
+						if canAscend {
+							e.Y += ovy
+							e.OnGround = false
+						}
+					})
+				}
+			}
+		case MobTypeWolf:
+			inFluid := cache != nil && by >= world.MinY && by < world.MinY+world.WorldHeight &&
+				cache.FluidHeightAt(bx, by, bz) > 0
+			wetOrShaking := false
+			if !inFluid && fm != nil {
+				fm.mu.RLock()
+				if ws := fm.wolves[mob.ID]; ws != nil && (ws.isWet || ws.isShaking) {
+					wetOrShaking = true
+				}
+				fm.mu.RUnlock()
+			}
+			if inFluid || wetOrShaking {
+				s.TickWolfWaterShake(mob.ID)
+			}
+		}
+	}
 }
 
 func (s *Server) mobSpawnLoop(ctx context.Context) {

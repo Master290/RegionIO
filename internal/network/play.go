@@ -639,6 +639,7 @@ func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone 
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	var fallbackTick uint64
 	for {
 		select {
 		case <-ctrl.stopCh:
@@ -653,6 +654,7 @@ func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone 
 				return
 			default:
 			}
+			fallbackTick++
 			if srv.Difficulty() == server.DifficultyPeaceful {
 				srv.DespawnHostileMobs()
 			}
@@ -675,15 +677,18 @@ func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone 
 			srv.TickAllPlayerStats()
 			srv.TickAllPlayerDeaths()
 			srv.TickAllBlockUpdates()
-			if res := srv.TickRandomBlocks(); len(res.Changes) > 0 || len(res.LightChanged) > 0 {
-				broadcastServerBlockChanges(srv, world.DimensionOverworld, srv.Chunks(), res)
-			}
+			// TickRandomBlocks ticks all active dimensions (Overworld, Nether, End)
+			// and broadcasts each dimension's block and light updates to its own
+			// players via ApplyBlockUpdateResult.
+			_ = srv.TickRandomBlocks()
 			if !srv.IsSpawningActive() {
 				// StartSpawning is not running its 20 TPS entityTickLoop;
 				// tick player hunger/eating/regen/effects/elytra, lingering clouds,
 				// brewing stands, maps, block breaking, raids, XP orbs,
-				// trial spawners/vaults, and boss/entity loops here.
+				// trial spawners/vaults, bells, brushables, lecterns, mob spawners,
+				// chunk tickets, dried ghasts, wandering trader, and boss/entity loops here.
 				srv.TickAllPlayersHunger()
+				srv.TickElytraPlayers()
 				srv.TickLingeringClouds()
 				srv.TickBrewingStands()
 				srv.TickMaps()
@@ -698,6 +703,17 @@ func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone 
 				srv.TickExperienceOrbs()
 				srv.TickTrialSpawnersAndVaults()
 				srv.TickFireworkRockets()
+				srv.TickBells("")
+				srv.TickBrushableBlocks()
+				srv.TickLecterns()
+				srv.TickAllMobSpawners(nil)
+				srv.TickChunkTickets()
+				srv.TickDriedGhasts()
+				srv.TickMobsInCauldrons()
+				srv.StepWanderingTraderSpawner2612(nil, 1)
+				if fallbackTick%20 == 0 {
+					srv.TickAllPlayerLodestoneCompasses()
+				}
 			}
 		}
 	}

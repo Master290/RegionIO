@@ -56,6 +56,14 @@ func (h *handler) onPlayerMove(x, y, z float64, yaw, pitch float32, onGround boo
 		bx, by, bz := int(math.Floor(x)), int(math.Floor(y)), int(math.Floor(z))
 		if !prev.OnGround && onGround {
 			h.srv.EmitPlayerMovementVibration(h.session, server.GameEventHitGround, x, y, z)
+			// Survival/Adventure falls are handled by HandlePlayerFall above; also
+			// trample farmland on Creative/Elytra landings from > 0.5 blocks.
+			if fallDist := prev.Y - y; fallDist > 0.5 && !h.session.IsFlying() &&
+				(prev.GameMode == server.GameModeCreative || h.session.IsFallFlying()) {
+				if trampled, res := h.srv.CheckPlayerFarmlandTrample(h.session, fallDist, nil); trampled && len(res.Changes) > 0 {
+					h.broadcastBlockChanges(h.session.Dimension(), h.srv.PlayerChunks(h.session), res)
+				}
+			}
 		}
 		if (x-prev.X)*(x-prev.X)+(z-prev.Z)*(z-prev.Z) > 1e-4 {
 			if !inWater {
@@ -72,12 +80,24 @@ func (h *handler) onPlayerMove(x, y, z float64, yaw, pitch float32, onGround boo
 			}
 		}
 		h.srv.HandlePlayerStepOnSculkShrieker(h.session, x, y, z)
+		if prev.GameMode != server.GameModeSpectator {
+			if cache := h.srv.PlayerChunks(h.session); cache != nil {
+				if st := cache.GetBlock(bx, by, bz); st != world.StateAir && server.IsSculkSensorBlock(st) {
+					h.srv.StepOnSculkSensor(h.session, h.session.EntityID, bx, by, bz, h.session.IsSneaking())
+				} else if by > world.MinY {
+					if stBelow := cache.GetBlock(bx, by-1, bz); stBelow != world.StateAir && server.IsSculkSensorBlock(stBelow) {
+						h.srv.StepOnSculkSensor(h.session, h.session.EntityID, bx, by-1, bz, h.session.IsSneaking())
+					}
+				}
+			}
+		}
 		h.srv.StepPressurePlateAt(h.session.Dimension(), bx, by, bz)
 		h.srv.OnEntityStepTripwire(h.session.Dimension(), bx, by, bz)
 		h.srv.ApplyCampfireContactDamageToPlayer(h.session)
 		h.srv.HandlePlayerInsideCauldron(h.session, bx, by, bz, false)
 		if onGround {
 			h.srv.ApplyPlayerFrostWalker(h.session, bx, by, bz)
+			h.srv.CheckPlayerWalkOnPowderSnowWithLeatherBoots(h.session)
 		}
 		h.srv.StepPlayerPowderSnow(h.session)
 		res, err := h.srv.HandlePlayerMovePortal(h.session)

@@ -1478,6 +1478,117 @@ type serverResilienceState struct {
 	corruptedChunksRecovered atomic.Int64
 	chunkPanicsRecovered     atomic.Int64
 	statusDisabled           atomic.Bool
+	driedGhastMu             sync.Mutex
+	driedGhasts              map[hopperBlockKey]int
+}
+
+// RegisterDriedGhastAt registers a `minecraft:dried_ghast` block at (dim, x, y, z)
+// for scheduled hydration ticking via TickDriedGhasts -> TickDriedGhastHydration2612.
+// When delayTicks <= 0, defaults to DriedGhastHydrationTickDelay (5000 ticks).
+func (s *Server) RegisterDriedGhastAt(dim string, x, y, z int, delayTicks int) {
+	if s == nil || y < world.MinY || y >= world.MinY+world.WorldHeight {
+		return
+	}
+	if delayTicks <= 0 {
+		delayTicks = DriedGhastHydrationTickDelay
+	}
+	key := hopperBlockKey{dim: world.NormalizeDimension(dim), x: x, y: y, z: z}
+	st := s.resilienceState()
+	st.driedGhastMu.Lock()
+	if st.driedGhasts == nil {
+		st.driedGhasts = make(map[hopperBlockKey]int)
+	}
+	st.driedGhasts[key] = delayTicks
+	st.driedGhastMu.Unlock()
+}
+
+// TickDriedGhasts advances all registered `minecraft:dried_ghast` blocks by 1
+// server tick, invoking TickDriedGhastHydration2612 whenever a block's hydration
+// interval expires and updating the world block state (or clearing the entry
+// once a baby Happy Ghast spawns or the block is removed/fully dried).
+func (s *Server) TickDriedGhasts() int {
+	if s == nil {
+		return 0
+	}
+	raw, ok := serverResilienceMap.Load(s)
+	if !ok {
+		return 0
+	}
+	st := raw.(*serverResilienceState)
+	st.driedGhastMu.Lock()
+	if len(st.driedGhasts) == 0 {
+		st.driedGhastMu.Unlock()
+		return 0
+	}
+	var due []hopperBlockKey
+	for k, rem := range st.driedGhasts {
+		rem--
+		if rem <= 0 {
+			due = append(due, k)
+		} else {
+			st.driedGhasts[k] = rem
+		}
+	}
+	st.driedGhastMu.Unlock()
+
+	if len(due) == 0 {
+		return 0
+	}
+	ticked := 0
+	for _, k := range due {
+		cache := s.DimensionChunks(k.dim)
+		if cache == nil {
+			continue
+		}
+		blk := cache.GetBlock(k.x, k.y, k.z)
+		name, props, ok := world.BlockStateProperties(blk)
+		if !ok || name != DriedGhastBlockName {
+			st.driedGhastMu.Lock()
+			delete(st.driedGhasts, k)
+			st.driedGhastMu.Unlock()
+			continue
+		}
+		waterlogged := props["waterlogged"] == "true"
+		hydration, _ := strconv.Atoi(props["hydration"])
+		facing := props["facing"]
+		if facing == "" {
+			facing = "north"
+		}
+		nextHyd, ghastlingID, _ := s.TickDriedGhastHydration2612(k.dim, k.x, k.y, k.z, waterlogged, hydration, facing)
+		ticked++
+		if ghastlingID > 0 {
+			st.driedGhastMu.Lock()
+			delete(st.driedGhasts, k)
+			st.driedGhastMu.Unlock()
+			continue
+		}
+		if nextHyd != hydration {
+			wlStr := "false"
+			if waterlogged {
+				wlStr = "true"
+			}
+			if nextState, ok := world.BlockStateByName(DriedGhastBlockName, map[string]string{
+				"facing":      facing,
+				"hydration":   strconv.Itoa(nextHyd),
+				"waterlogged": wlStr,
+			}); ok {
+				cache.SetBlock(k.x, k.y, k.z, nextState)
+				s.broadcastMobBlockUpdate(k.dim, k.x, k.y, k.z, nextState)
+			}
+		}
+		if !waterlogged && nextHyd <= 0 {
+			st.driedGhastMu.Lock()
+			delete(st.driedGhasts, k)
+			st.driedGhastMu.Unlock()
+		} else {
+			st.driedGhastMu.Lock()
+			if _, stillTracked := st.driedGhasts[k]; stillTracked {
+				st.driedGhasts[k] = DriedGhastHydrationTickDelay
+			}
+			st.driedGhastMu.Unlock()
+		}
+	}
+	return ticked
 }
 
 // StatusEnabled reports whether the server responds to Server List Ping status requests.
@@ -1877,7 +1988,89 @@ func (s *Server) TickThunderstormChunkLightning(cx, cz int32, rng *rand.Rand) (b
 	if id <= 0 {
 		return 0, [3]float64{}, false
 	}
+	var boltUUID [16]byte
+	if s.entities != nil {
+		if bolt := s.entities.Get(id); bolt != nil {
+			boltUUID = bolt.UUID
+		}
+	}
+	s.ApplyLightningEntityConversions(world.DimensionOverworld, sx, sy, sz, boltUUID)
 	return id, [3]float64{sx, sy, sz}, true
+}
+
+// StrikeLightning spawns a lightning bolt at (dimension, x, y, z) via
+// SpawnLightningBolt and applies all vanilla 26.1.2 lightning mob conversions
+// (Creeper -> Charged, Villager -> Witch, Pig -> Zombified Piglin, Mooshroom
+// red/brown toggle, Copper Golem deoxidize) to entities near the strike point.
+func (s *Server) StrikeLightning(dimension string, x, y, z float64, rng *rand.Rand) (boltID int32, strikePos [3]float64, struck bool) {
+	if s == nil {
+		return 0, [3]float64{}, false
+	}
+	normDim := world.NormalizeDimension(dimension)
+	id, sx, sy, sz, _ := s.SpawnLightningBolt(normDim, x, y, z, rng)
+	if id <= 0 {
+		return 0, [3]float64{}, false
+	}
+	var boltUUID [16]byte
+	if s.entities != nil {
+		if bolt := s.entities.Get(id); bolt != nil {
+			boltUUID = bolt.UUID
+		}
+	}
+	s.ApplyLightningEntityConversions(normDim, sx, sy, sz, boltUUID)
+	return id, [3]float64{sx, sy, sz}, true
+}
+
+// ApplyLightningEntityConversions scans entities near a lightning bolt strike at
+// (strikeX, strikeY, strikeZ) in dimension and applies vanilla 26.1.2 lightning
+// conversions:
+//   - Creeper -> Charged Creeper (`OnLightningStrikeCreeper`)
+//   - Villager -> Witch (`OnVillagerStruckByLightning`)
+//   - Pig -> Zombified Piglin (`OnPigStruckByLightning`)
+//   - Mooshroom -> Red/Brown toggle (`OnMooshroomStruckByLightning`, deduplicated by boltUUID)
+//   - Copper Golem -> Deoxidize one stage (`OnCopperGolemStruckByLightning`)
+func (s *Server) ApplyLightningEntityConversions(dimension string, strikeX, strikeY, strikeZ float64, boltUUID [16]byte) int {
+	if s == nil || s.entities == nil {
+		return 0
+	}
+	normDim := world.NormalizeDimension(dimension)
+	allEnts := s.entities.AppendAll(nil)
+	converted := 0
+	for i := range allEnts {
+		ent := &allEnts[i]
+		if ent.EffectiveDimension() != normDim || ent.IsItem() || ent.IsExperienceOrb() {
+			continue
+		}
+		dx := math.Abs(ent.X - strikeX)
+		dy := ent.Y - strikeY
+		dz := math.Abs(ent.Z - strikeZ)
+		if dx > CreeperLightningStrikeRadius || dz > CreeperLightningStrikeRadius || dy < -3.0 || dy > 6.0 {
+			continue
+		}
+		switch canonicalNameFast(ent.TypeName) {
+		case MobTypeCreeper:
+			if s.OnLightningStrikeCreeper(ent.ID) {
+				converted++
+			}
+		case MobTypeVillager:
+			if _, ok := s.OnVillagerStruckByLightning(ent.ID); ok {
+				converted++
+			}
+		case MobTypePig:
+			if _, ok := s.OnPigStruckByLightning(ent.ID); ok {
+				converted++
+			}
+		case MobTypeMooshroom:
+			if _, ok := s.OnMooshroomStruckByLightning(ent.ID, boltUUID); ok {
+				converted++
+			}
+		case MobTypeCopperGolem:
+			if _, ok := s.OnCopperGolemStruckByLightning(ent.ID); ok {
+				converted++
+			}
+		}
+	}
+	return converted
 }
 
 func biomeResourceNameByID(id uint16) string {
