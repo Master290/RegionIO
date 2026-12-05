@@ -769,7 +769,7 @@ func (c *Cache) stepAllMovingPistons(now uint64, res *BlockUpdateResult) {
 			}
 		} else {
 			sc.toFinalize = append(sc.toFinalize, be)
-			if moveListener != nil {
+			if moveListener != nil && be.LastTicked == 0 {
 				sc.entityNotices = append(sc.entityNotices, pistonEntityMoveNotice{
 					pos:        pos,
 					dir:        be.MovementDirection(),
@@ -807,9 +807,44 @@ func (c *Cache) stepAllMovingPistons(now uint64, res *BlockUpdateResult) {
 		}
 	}
 
-	if moveListener != nil {
-		for _, n := range sc.entityNotices {
-			moveListener(n.pos, n.dir, n.extending, []BlockPos{n.pos}, []uint16{n.movedState})
+	if moveListener != nil && len(sc.entityNotices) > 0 {
+		// Group notices by (dir, extending) so PushEntitiesWithPiston deduplicates
+		// each entity across all simultaneously moving blocks in the same piston push.
+		n := len(sc.entityNotices)
+		if n == 1 {
+			first := sc.entityNotices[0]
+			var posArr [1]BlockPos
+			var stArr [1]uint16
+			posArr[0] = first.pos
+			stArr[0] = first.movedState
+			moveListener(first.pos, first.dir, first.extending, posArr[:], stArr[:])
+		} else {
+			var usedBuf [32]bool
+			var used []bool
+			if n <= len(usedBuf) {
+				used = usedBuf[:n]
+			} else {
+				used = make([]bool, n)
+			}
+			var posBuf [32]BlockPos
+			var stBuf [32]uint16
+			for i := 0; i < n; i++ {
+				if used[i] {
+					continue
+				}
+				used[i] = true
+				base := sc.entityNotices[i]
+				positions := append(posBuf[:0], base.pos)
+				states := append(stBuf[:0], base.movedState)
+				for j := i + 1; j < n; j++ {
+					if !used[j] && sc.entityNotices[j].dir == base.dir && sc.entityNotices[j].extending == base.extending {
+						used[j] = true
+						positions = append(positions, sc.entityNotices[j].pos)
+						states = append(states, sc.entityNotices[j].movedState)
+					}
+				}
+				moveListener(base.pos, base.dir, base.extending, positions, states)
+			}
 		}
 	}
 

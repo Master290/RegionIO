@@ -18,6 +18,7 @@ const (
 	BoatMediumUnderWater
 	BoatMediumOnIce
 	BoatMediumOnBlueIce
+	BoatMediumOnSlime
 	BoatMediumOnLand
 )
 
@@ -217,6 +218,9 @@ func classifyBoatMediumWithCache(cache *world.Cache, x, y, z float64) (medium Bo
 	case vblkSurfaceIce:
 		return BoatMediumOnIce, curInfo, belowInfo, bx, by, belowY, bz
 	}
+	if belowInfo&vblkSlimeBit != 0 {
+		return BoatMediumOnSlime, curInfo, belowInfo, bx, by, belowY, bz
+	}
 	if belowInfo&vblkPassableBit == 0 {
 		return BoatMediumOnLand, curInfo, belowInfo, bx, by, belowY, bz
 	}
@@ -239,14 +243,16 @@ func (s *Server) ClassifyBoatMedium(dim string, x, y, z float64) BoatMedium {
 }
 
 // BoatFrictionForMedium returns the horizontal velocity retention factor per
-// tick for a boat in medium (`0.9` in water, `0.98` on ice, `0.989` on blue ice,
-// `0.6` on land, `0.9` in air).
+// tick for a boat in medium (`0.9` in water, `0.98` on ice/packed_ice, `0.989`
+// on blue_ice, `0.8` on slime_block, `0.45` on regular land, `0.9` in air).
 func BoatFrictionForMedium(medium BoatMedium) float64 {
 	switch medium {
 	case BoatMediumOnBlueIce:
 		return BoatFrictionBlueIce
 	case BoatMediumOnIce:
 		return BoatFrictionIce
+	case BoatMediumOnSlime:
+		return BoatFrictionSlime
 	case BoatMediumInWater, BoatMediumUnderWater:
 		return BoatFrictionWater
 	case BoatMediumOnLand:
@@ -339,7 +345,7 @@ func (s *Server) tickSingleBoatWithCtx(mgr *serverVehicleManager, sc *vehicleTic
 			waterY = math.Floor(ent.Y-0.05) + 0.9
 		}
 		vy = (waterY - ent.Y) * 0.2
-	case BoatMediumOnIce, BoatMediumOnBlueIce, BoatMediumOnLand:
+	case BoatMediumOnIce, BoatMediumOnBlueIce, BoatMediumOnSlime, BoatMediumOnLand:
 		submerged = 0
 		vy = 0
 	default:
@@ -354,6 +360,9 @@ func (s *Server) tickSingleBoatWithCtx(mgr *serverVehicleManager, sc *vehicleTic
 		if !isBoatBubbleInfo(colInfo) {
 			colInfo = origBelowInfo
 		}
+		if !isBoatBubbleInfo(colInfo) && by > world.MinY && ent.Y-float64(by) < 0.35 {
+			colInfo = vehicleBlockTable[cache.GetBlock(bx, by-1, bz)]
+		}
 		if isBoatBubbleInfo(colInfo) {
 			bubbleTime++
 			bubbleMetaChanged = true
@@ -363,11 +372,20 @@ func (s *Server) tickSingleBoatWithCtx(mgr *serverVehicleManager, sc *vehicleTic
 					s.DismountAllVehiclePassengers(entityID)
 					passCount = 0
 					passSessionCount = 0
-					vy -= 0.06
+					if vy > -0.06 {
+						vy = -0.06
+					} else {
+						vy -= 0.06
+					}
 				}
 			} else {
-				if vy < 0.06 {
+				if isBoatWaterOrBubbleInfo(curInfo) && vy < 0.06 {
 					vy = 0.06
+				}
+				if bubbleTime >= 60 {
+					s.DismountAllVehiclePassengers(entityID)
+					passCount = 0
+					passSessionCount = 0
 				}
 			}
 		} else if bubbleTime > 0 {
@@ -375,6 +393,12 @@ func (s *Server) tickSingleBoatWithCtx(mgr *serverVehicleManager, sc *vehicleTic
 			bubbleMetaChanged = true
 		}
 	}
+
+	// Apply horizontal medium friction BEFORE driver acceleration (matching vanilla
+	// AbstractBoat.floatBoat() -> controlBoat()) so terminal speed equals accel/(1-friction):
+	// ice/packed_ice (0.98) -> ~40 m/s, blue_ice (0.989) -> ~72.7 m/s, water (0.90) -> 8 m/s.
+	vx *= friction
+	vz *= friction
 
 	// Apply driver steering input when mounted.
 	if snap.hasDriver {
@@ -406,8 +430,6 @@ func (s *Server) tickSingleBoatWithCtx(mgr *serverVehicleManager, sc *vehicleTic
 		deltaRot = 0
 	}
 
-	vx *= friction
-	vz *= friction
 	if math.Abs(vx) < 1e-4 {
 		vx = 0
 	}

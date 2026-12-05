@@ -41,6 +41,7 @@ const (
 	TicketTypePlayer       = "player"
 	TicketTypeForced       = "forced"
 	TicketTypePortal       = "portal"
+	TicketTypeEnderPearl   = "ender_pearl"
 	TicketTypePostTeleport = "post_teleport"
 	TicketTypeUnknown      = "unknown"
 
@@ -49,13 +50,17 @@ const (
 	TicketLevelPortal       = 30
 	TicketLevelPlayer       = 31
 	TicketLevelForced       = 31
+	TicketLevelEnderPearl   = 31
 	TicketLevelPostTeleport = 33
 	TicketLevelUnknown      = 33
 	TicketLevelMax          = 44
 
 	TicketPortalTTLTicks       int64 = 300
+	TicketEnderPearlTTLTicks   int64 = 40
 	TicketPostTeleportTTLTicks int64 = 5
 	TicketUnknownTTLTicks      int64 = 1
+
+	TicketPortalChunkRadius int32 = 1 // 3x3 chunks around portal destination
 )
 
 // Deterministic server tick phases in execution order.
@@ -967,9 +972,18 @@ type ChunkTicket struct {
 	RemainingTicks int64
 }
 
+type inFlightEnderPearl struct {
+	entityID   int32
+	ownerUUID  [16]byte
+	dim        string
+	vx, vy, vz float64
+	age        int
+}
+
 type chunkTicketManager struct {
-	mu      sync.RWMutex
-	tickets map[string]map[[2]int32][]ChunkTicket // dim -> [cx, cz] -> tickets
+	mu          sync.RWMutex
+	tickets     map[string]map[[2]int32][]ChunkTicket // dim -> [cx, cz] -> tickets
+	enderPearls map[int32]*inFlightEnderPearl
 }
 
 var serverChunkTickets sync.Map // map[*Server]*chunkTicketManager
@@ -982,7 +996,8 @@ func (s *Server) ticketManager() *chunkTicketManager {
 		return v.(*chunkTicketManager)
 	}
 	created := &chunkTicketManager{
-		tickets: make(map[string]map[[2]int32][]ChunkTicket),
+		tickets:     make(map[string]map[[2]int32][]ChunkTicket),
+		enderPearls: make(map[int32]*inFlightEnderPearl),
 	}
 	actual, _ := serverChunkTickets.LoadOrStore(s, created)
 	return actual.(*chunkTicketManager)
@@ -1000,6 +1015,8 @@ func defaultTicketLevelAndTTL(ticketType string) (level int, ttl int64) {
 		return TicketLevelPlayer, 0
 	case TicketTypeForced:
 		return TicketLevelForced, 0
+	case TicketTypeEnderPearl:
+		return TicketLevelEnderPearl, TicketEnderPearlTTLTicks
 	case TicketTypePostTeleport:
 		return TicketLevelPostTeleport, TicketPostTeleportTTLTicks
 	case TicketTypeUnknown:
@@ -1007,6 +1024,46 @@ func defaultTicketLevelAndTTL(ticketType string) (level int, ttl int64) {
 	default:
 		return TicketLevelPlayer, 0
 	}
+}
+
+func ticketChunkRadius(ticketType string, level int) int32 {
+	if ticketType == TicketTypePortal && level <= TicketLevelPortal {
+		return TicketPortalChunkRadius
+	}
+	return 0
+}
+
+func (s *Server) loadTicketedChunkRadius(dim string, cx, cz, radius int32) {
+	if s == nil {
+		return
+	}
+	cache := s.DimensionChunks(world.NormalizeDimension(dim))
+	if cache == nil {
+		return
+	}
+	for dz := -radius; dz <= radius; dz++ {
+		for dx := -radius; dx <= radius; dx++ {
+			_ = cache.GetBlock(int(cx+dx)*16, 64, int(cz+dz)*16)
+		}
+	}
+}
+
+// AddPortalChunkTicket registers a vanilla level-30, 300-tick (15s) 3x3 portal
+// chunk ticket centered on world coordinates (x, z) in dim and actively loads
+// the 3x3 chunk neighborhood in dim's chunk cache.
+func (s *Server) AddPortalChunkTicket(dim string, x, z float64) ChunkTicket {
+	cx := int32(int64(math.Floor(x)) >> 4)
+	cz := int32(int64(math.Floor(z)) >> 4)
+	return s.AddChunkTicket(dim, cx, cz, TicketTypePortal, TicketLevelPortal, TicketPortalTTLTicks)
+}
+
+// RegisterEnderPearlChunkTicket registers or refreshes an MC 26.1.2 ender_pearl
+// chunk ticket (level 31, 40 ticks) at world coordinates (x, z) in dim and
+// actively loads the chunk in dim's chunk cache.
+func (s *Server) RegisterEnderPearlChunkTicket(dim string, x, z float64) ChunkTicket {
+	cx := int32(int64(math.Floor(x)) >> 4)
+	cz := int32(int64(math.Floor(z)) >> 4)
+	return s.AddChunkTicket(dim, cx, cz, TicketTypeEnderPearl, TicketLevelEnderPearl, TicketEnderPearlTTLTicks)
 }
 
 // AddChunkTicket registers or refreshes a chunk ticket at (dim, cx, cz). If
@@ -1064,9 +1121,7 @@ func (s *Server) AddChunkTicket(dim string, cx, cz int32, ticketType string, lev
 	dimMap[key] = list
 	mgr.mu.Unlock()
 
-	if cache := s.DimensionChunks(normDim); cache != nil {
-		_ = cache.GetBlock(int(cx)*16, 64, int(cz)*16)
-	}
+	s.loadTicketedChunkRadius(normDim, cx, cz, ticketChunkRadius(normType, level))
 	return ticket
 }
 
@@ -1134,7 +1189,8 @@ func (s *Server) ChunkTicketsAt(dim string, cx, cz int32) []ChunkTicket {
 }
 
 // EffectiveChunkTicketLevel returns the minimum (strongest) ticket level at
-// (dim, cx, cz), or TicketLevelMax+1 if the chunk has no active tickets.
+// (dim, cx, cz), including 3x3 radius propagation from level-30 portal tickets,
+// or TicketLevelMax+1 if the chunk has no active tickets.
 func (s *Server) EffectiveChunkTicketLevel(dim string, cx, cz int32) int {
 	if s == nil {
 		return TicketLevelMax + 1
@@ -1144,11 +1200,31 @@ func (s *Server) EffectiveChunkTicketLevel(dim string, cx, cz int32) int {
 	if s.IsChunkForceLoaded(normDim, cx, cz) {
 		best = TicketLevelForced
 	}
-	for _, t := range s.ChunkTicketsAt(normDim, cx, cz) {
-		if t.Level < best {
-			best = t.Level
+	mgr := s.ticketManager()
+	mgr.mu.RLock()
+	if dimMap := mgr.tickets[normDim]; dimMap != nil {
+		for _, t := range dimMap[[2]int32{cx, cz}] {
+			if t.Level < best {
+				best = t.Level
+			}
+		}
+		for dz := -TicketPortalChunkRadius; dz <= TicketPortalChunkRadius; dz++ {
+			for dx := -TicketPortalChunkRadius; dx <= TicketPortalChunkRadius; dx++ {
+				if dx == 0 && dz == 0 {
+					continue
+				}
+				dist := int(chunkDistance(cx, cz, cx+dx, cz+dz))
+				for _, t := range dimMap[[2]int32{cx + dx, cz + dz}] {
+					if int32(dist) <= ticketChunkRadius(t.Type, t.Level) {
+						if eff := t.Level + dist; eff < best {
+							best = eff
+						}
+					}
+				}
+			}
 		}
 	}
+	mgr.mu.RUnlock()
 	return best
 }
 
@@ -1196,8 +1272,19 @@ func (s *Server) ActiveTicketedChunks(dim string) [][2]int32 {
 	mgr.mu.RLock()
 	if dimMap := mgr.tickets[normDim]; dimMap != nil {
 		for k, list := range dimMap {
-			if len(list) > 0 {
-				seen[k] = true
+			if len(list) == 0 {
+				continue
+			}
+			maxRad := int32(0)
+			for _, t := range list {
+				if r := ticketChunkRadius(t.Type, t.Level); r > maxRad {
+					maxRad = r
+				}
+			}
+			for dz := -maxRad; dz <= maxRad; dz++ {
+				for dx := -maxRad; dx <= maxRad; dx++ {
+					seen[[2]int32{k[0] + dx, k[1] + dz}] = true
+				}
 			}
 		}
 	}
@@ -1215,19 +1302,33 @@ func (s *Server) ActiveTicketedChunks(dim string) [][2]int32 {
 	return out
 }
 
-// TickChunkTickets advances all timed chunk tickets by 1 tick and expires any
-// tickets whose RemainingTicks reaches 0, returning the number of expired tickets.
+// TickChunkTickets advances all timed chunk tickets by 1 tick, expires any
+// tickets whose RemainingTicks reaches 0, refreshes active in-flight ender
+// pearl chunk tickets (level 31, 40 ticks), and keeps all ticketed chunk radii
+// actively loaded in their dimension caches. Returns the number of expired tickets.
 func (s *Server) TickChunkTickets() int {
 	if s == nil {
 		return 0
 	}
+	type ticketLoadReq struct {
+		dim    string
+		cx, cz int32
+		radius int32
+	}
+	type pearlRefreshReq struct {
+		dim  string
+		x, z float64
+	}
+	var toKeepLoaded []ticketLoadReq
+	var pearlsToRefresh []pearlRefreshReq
+
 	mgr := s.ticketManager()
 	mgr.mu.Lock()
-	defer mgr.mu.Unlock()
 	expired := 0
-	for _, dimMap := range mgr.tickets {
+	for dim, dimMap := range mgr.tickets {
 		for key, list := range dimMap {
 			kept := list[:0]
+			maxRad := int32(0)
 			for _, t := range list {
 				if t.TTLTicks > 0 {
 					t.RemainingTicks--
@@ -1236,16 +1337,281 @@ func (s *Server) TickChunkTickets() int {
 						continue
 					}
 				}
+				if r := ticketChunkRadius(t.Type, t.Level); r > maxRad {
+					maxRad = r
+				}
 				kept = append(kept, t)
 			}
 			if len(kept) == 0 {
 				delete(dimMap, key)
 			} else {
 				dimMap[key] = kept
+				toKeepLoaded = append(toKeepLoaded, ticketLoadReq{
+					dim:    dim,
+					cx:     key[0],
+					cz:     key[1],
+					radius: maxRad,
+				})
 			}
 		}
 	}
+	if len(mgr.enderPearls) > 0 && s.entities != nil {
+		for id, ep := range mgr.enderPearls {
+			ent := s.entities.Get(id)
+			if ent == nil {
+				delete(mgr.enderPearls, id)
+				continue
+			}
+			pearlsToRefresh = append(pearlsToRefresh, pearlRefreshReq{
+				dim: ent.EffectiveDimension(),
+				x:   ent.X,
+				z:   ent.Z,
+			})
+			ep.dim = ent.EffectiveDimension()
+		}
+	}
+	mgr.mu.Unlock()
+
+	for _, req := range toKeepLoaded {
+		s.loadTicketedChunkRadius(req.dim, req.cx, req.cz, req.radius)
+	}
+	for _, pr := range pearlsToRefresh {
+		s.RegisterEnderPearlChunkTicket(pr.dim, pr.x, pr.z)
+	}
 	return expired
+}
+
+// SpawnEnderPearlProjectile spawns an in-flight `minecraft:ender_pearl` entity
+// thrown by owner in dim at (x, y, z) with velocity (vx, vy, vz) blocks/tick,
+// registers an MC 26.1.2 `ender_pearl` chunk ticket (level 31, 40 ticks) at its
+// chunk, and tracks it for per-tick cross-chunk flight & landing via
+// TickInFlightEnderPearls.
+func (s *Server) SpawnEnderPearlProjectile(owner *PlayerSession, dim string, x, y, z, vx, vy, vz float64) int32 {
+	if s == nil || s.entities == nil {
+		return 0
+	}
+	normDim := world.NormalizeDimension(dim)
+	typeID := registry.EntityTypeIndex("minecraft:ender_pearl")
+	if typeID < 0 {
+		typeID = 0
+	}
+	ent := &world.Entity{
+		TypeID:    typeID,
+		TypeName:  "minecraft:ender_pearl",
+		Dimension: normDim,
+		X:         x,
+		Y:         y,
+		Z:         z,
+	}
+	id := s.entities.Add(ent)
+	var ownerUUID [16]byte
+	if owner != nil {
+		ownerUUID = owner.Profile.UUID
+		s.RegisterPlayerEnderPearl(owner, id)
+	}
+	mgr := s.ticketManager()
+	mgr.mu.Lock()
+	if mgr.enderPearls == nil {
+		mgr.enderPearls = make(map[int32]*inFlightEnderPearl)
+	}
+	mgr.enderPearls[id] = &inFlightEnderPearl{
+		entityID:  id,
+		ownerUUID: ownerUUID,
+		dim:       normDim,
+		vx:        vx,
+		vy:        vy,
+		vz:        vz,
+	}
+	mgr.mu.Unlock()
+
+	s.RegisterEnderPearlChunkTicket(normDim, x, z)
+	if saved := s.entities.Get(id); saved != nil && s.hasConnectedPlayers() {
+		wireEnt := *saved
+		wireEnt.VelocityX = clampVelocityShort(vx)
+		wireEnt.VelocityY = clampVelocityShort(vy)
+		wireEnt.VelocityZ = clampVelocityShort(vz)
+		cp := wireEnt.ChunkPos()
+		s.BroadcastDimensionChunk(normDim, cp.X, cp.Z, protocol.PlayAddEntity, encodeAddEntityPacket(nil, &wireEnt))
+	}
+	return id
+}
+
+func (s *Server) playerSessionByUUID(uuid [16]byte) *PlayerSession {
+	if s == nil || uuid == ([16]byte{}) {
+		return nil
+	}
+	s.playersMu.RLock()
+	sess := s.players[uuid]
+	s.playersMu.RUnlock()
+	return sess
+}
+
+// TickInFlightEnderPearls advances all tracked in-flight `minecraft:ender_pearl`
+// projectiles by one game tick, refreshing their MC 26.1.2 `ender_pearl` chunk
+// tickets (level 31, 40 ticks) along their trajectory so pearls travelling into
+// unloaded chunks load the target chunks, land, and teleport their owner.
+// Returns the number of pearls that landed this tick.
+func (s *Server) TickInFlightEnderPearls() int {
+	if s == nil || s.entities == nil {
+		return 0
+	}
+	mgr := s.ticketManager()
+	mgr.mu.Lock()
+	if len(mgr.enderPearls) == 0 {
+		mgr.mu.Unlock()
+		return 0
+	}
+	pearls := make([]inFlightEnderPearl, 0, len(mgr.enderPearls))
+	for _, ep := range mgr.enderPearls {
+		if ep != nil {
+			pearls = append(pearls, *ep)
+		}
+	}
+	mgr.mu.Unlock()
+
+	landed := 0
+	for _, ep := range pearls {
+		ent := s.entities.Get(ep.entityID)
+		if ent == nil {
+			mgr.mu.Lock()
+			delete(mgr.enderPearls, ep.entityID)
+			mgr.mu.Unlock()
+			continue
+		}
+		owner := s.playerSessionByUUID(ep.ownerUUID)
+		if owner != nil && owner.IsDead() && s.EnderPearlsVanishOnDeath() {
+			s.entities.Remove(ep.entityID)
+			mgr.mu.Lock()
+			delete(mgr.enderPearls, ep.entityID)
+			mgr.mu.Unlock()
+			continue
+		}
+
+		dim := ent.EffectiveDimension()
+		curX, curY, curZ := ent.X, ent.Y, ent.Z
+		nextX := curX + ep.vx
+		nextY := curY + ep.vy
+		nextZ := curZ + ep.vz
+
+		// Refresh MC 26.1.2 ender_pearl chunk ticket (level 31, 40 ticks) at destination chunk
+		// BEFORE querying blocks so unloaded target chunks are actively loaded.
+		s.RegisterEnderPearlChunkTicket(dim, nextX, nextZ)
+		cache := s.DimensionChunks(dim)
+
+		hit := false
+		hitGateway := false
+		landX, landY, landZ := nextX, nextY, nextZ
+		if cache != nil {
+			const substeps = 4
+			for step := 1; step <= substeps; step++ {
+				t := float64(step) / float64(substeps)
+				rx := curX + (nextX-curX)*t
+				ry := curY + (nextY-curY)*t
+				rz := curZ + (nextZ-curZ)*t
+				bx, by, bz := int(math.Floor(rx)), int(math.Floor(ry)), int(math.Floor(rz))
+				if by < world.MinY {
+					hit = true
+					landX, landY, landZ = rx, float64(world.MinY), rz
+					break
+				}
+				if by >= world.MinY+world.WorldHeight {
+					continue
+				}
+				st := cache.GetBlock(bx, by, bz)
+				if world.IsEndGatewayState(st) {
+					hit = true
+					hitGateway = true
+					landX, landY, landZ = rx, ry, rz
+					break
+				}
+				if !isPassableBlock(st) {
+					hit = true
+					// Place landing point cleanly just before impact / above floor block.
+					prevT := float64(step-1) / float64(substeps)
+					landX = curX + (nextX-curX)*prevT
+					landY = curY + (nextY-curY)*prevT
+					landZ = curZ + (nextZ-curZ)*prevT
+					if ep.vy < 0 && int(math.Floor(landY)) > by {
+						landY = float64(by + 1)
+					}
+					break
+				}
+			}
+		}
+
+		ep.age++
+		if !hit && ep.age < 600 {
+			// Apply vanilla thrown-pearl drag (0.99 air, 0.8 water) and gravity (0.03).
+			drag := 0.99
+			if cache != nil {
+				st := cache.GetBlock(int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ)))
+				if st == world.StateWater || world.IsBubbleColumnBlock(st) {
+					drag = 0.8
+				}
+			}
+			nvx := ep.vx * drag
+			nvy := ep.vy*drag - 0.03
+			nvz := ep.vz * drag
+			s.entities.Update(ep.entityID, func(e *world.Entity) {
+				e.X = nextX
+				e.Y = nextY
+				e.Z = nextZ
+			})
+			mgr.mu.Lock()
+			if live := mgr.enderPearls[ep.entityID]; live != nil {
+				live.dim = dim
+				live.vx = nvx
+				live.vy = nvy
+				live.vz = nvz
+				live.age = ep.age
+			}
+			mgr.mu.Unlock()
+			continue
+		}
+
+		// Pearl landed (or expired max age): remove entity, refresh landing chunk ticket, teleport owner.
+		landed++
+		s.RegisterEnderPearlChunkTicket(dim, landX, landZ)
+		cp := ent.ChunkPos()
+		s.entities.Remove(ep.entityID)
+		if s.hasConnectedPlayers() {
+			s.BroadcastDimensionChunk(dim, cp.X, cp.Z, protocol.PlayRemoveEntities,
+				encodeRemoveEntitiesPacket(nil, []int32{ep.entityID}))
+		}
+		mgr.mu.Lock()
+		delete(mgr.enderPearls, ep.entityID)
+		mgr.mu.Unlock()
+
+		if owner != nil && !(owner.IsDead() && s.EnderPearlsVanishOnDeath()) {
+			snap := owner.Snapshot()
+			travelled := false
+			if hitGateway {
+				_, travelled = s.CheckEnderPearlGateway(owner, dim, landX, landY, landZ)
+			}
+			if !travelled {
+				if world.NormalizeDimension(snap.Dimension) != dim {
+					_ = s.ChangePlayerDimension(owner, dim, landX, landY, landZ, snap.Yaw, snap.Pitch)
+				} else {
+					_ = s.TeleportPlayer(owner, landX, landY, landZ, snap.Yaw, snap.Pitch)
+				}
+				if snap.GameMode != GameModeCreative && snap.GameMode != GameModeSpectator {
+					s.DamagePlayerWithEffects(owner, 5.0, "fall")
+				}
+			}
+			s.EmitVibration(VibrationEvent{
+				Dimension:          dim,
+				Type:               GameEventProjectileLand,
+				X:                  landX,
+				Y:                  landY,
+				Z:                  landZ,
+				SourceEntityID:     snap.EntityID,
+				ProjectileEntityID: ep.entityID,
+				Player:             owner,
+				BlockOrItemID:      "minecraft:ender_pearl",
+			})
+		}
+	}
+	return landed
 }
 
 // MigrateVanillaChunkNBT upgrades a vanilla chunk NBT compound (including pre-1.18
@@ -1871,6 +2237,7 @@ func (s *Server) StepServerTick(rng *rand.Rand) TickMetricsSnapshot {
 	s.TickMaps()
 	s.TickExperienceOrbs()
 	s.TickEntities(rng)
+	s.TickInFlightEnderPearls()
 	phases.Entities = time.Since(t4)
 
 	// Phase 6: world_border

@@ -200,6 +200,7 @@ func (s *Server) RefuelFurnaceMinecart(session *PlayerSession, entityID int32) b
 	}
 	session.mu.RLock()
 	gameMode := session.gameMode
+	playerX, playerZ := session.position[0], session.position[2]
 	yaw := session.yaw
 	session.mu.RUnlock()
 	if gameMode == GameModeSpectator {
@@ -215,11 +216,20 @@ func (s *Server) RefuelFurnaceMinecart(session *PlayerSession, entityID int32) b
 	if st == nil {
 		return false
 	}
-	lx, _, lz := ElytraLookVector(yaw, 0)
+	// Vanilla MinecartFurnace: push vector points away from player (cartPos - playerPos).
+	lx := ent.X - playerX
+	lz := ent.Z - playerZ
 	horizLen := math.Hypot(lx, lz)
 	if horizLen > 1e-6 {
 		lx /= horizLen
 		lz /= horizLen
+	} else {
+		lx, _, lz = ElytraLookVector(yaw, 0)
+		horizLen = math.Hypot(lx, lz)
+		if horizLen > 1e-6 {
+			lx /= horizLen
+			lz /= horizLen
+		}
 	}
 
 	mgr := s.vehicleManager()
@@ -281,10 +291,50 @@ func (s *Server) PrimeTNTMinecart(entityID int32, fuseTicks int) bool {
 	return true
 }
 
-// DetonateTNTMinecart explodes a `minecraft:tnt_minecart`, damaging nearby
-// players, mobs, and decorations, destroying nearby non-rail blocks (when
-// griefing is enabled), removing the minecart entity, and emitting GameEventExplode.
+// TNTMinecartExplosionRadiusForSpeed computes the vanilla speed-scaled blast
+// radius (`4.0 + min(speed, 5.0) * 1.5`, matching `MinecartTNT.explode`).
+func TNTMinecartExplosionRadiusForSpeed(speed float64) float64 {
+	if speed < 0 {
+		speed = 0
+	}
+	if speed > 5.0 {
+		speed = 5.0
+	}
+	return TNTMinecartExplosionRadius + speed*1.5
+}
+
+// IgniteTNTMinecartByProjectile handles a projectile hitting a `minecraft:tnt_minecart`:
+// burning projectiles (flame arrows, on-fire spectral arrows) and fireballs immediately
+// detonate the cart with speed-scaled blast radius via DetonateTNTMinecartWithSpeed.
+func (s *Server) IgniteTNTMinecartByProjectile(entityID int32, projectileType string, onFire bool) (detonated bool) {
+	if s == nil || s.entities == nil || entityID <= 0 {
+		return false
+	}
+	ent := s.entities.Get(entityID)
+	if ent == nil || canonicalResourceName(ent.TypeName) != EntityTypeTNTMinecart {
+		return false
+	}
+	pType := canonicalResourceName(projectileType)
+	if !onFire && pType != "minecraft:fireball" && pType != "minecraft:small_fireball" {
+		return false
+	}
+	vx := float64(ent.VelocityX) / 8000.0
+	vy := float64(ent.VelocityY) / 8000.0
+	vz := float64(ent.VelocityZ) / 8000.0
+	s.DetonateTNTMinecartWithSpeed(entityID, math.Sqrt(vx*vx+vy*vy+vz*vz))
+	return true
+}
+
+// DetonateTNTMinecart explodes a `minecraft:tnt_minecart` via DetonateExplosion
+// using its current velocity (or recorded impact speed) for the speed-scaled
+// vanilla blast radius (`4.0 + min(speed, 5.0) * 1.5`).
 func (s *Server) DetonateTNTMinecart(entityID int32) (playersDamaged, blocksDestroyed int) {
+	return s.DetonateTNTMinecartWithSpeed(entityID, 0)
+}
+
+// DetonateTNTMinecartWithSpeed explodes a `minecraft:tnt_minecart` via
+// DetonateExplosion with speed-scaled blast radius `4.0 + min(speed, 5.0) * 1.5`.
+func (s *Server) DetonateTNTMinecartWithSpeed(entityID int32, speed float64) (playersDamaged, blocksDestroyed int) {
 	if s == nil || s.entities == nil || entityID <= 0 {
 		return 0, 0
 	}
@@ -294,115 +344,36 @@ func (s *Server) DetonateTNTMinecart(entityID int32) (playersDamaged, blocksDest
 	}
 	dim := ent.EffectiveDimension()
 	ex, ey, ez := ent.X, ent.Y, ent.Z
-	cp := ent.ChunkPos()
+
+	vx := float64(ent.VelocityX) / 8000.0
+	vy := float64(ent.VelocityY) / 8000.0
+	vz := float64(ent.VelocityZ) / 8000.0
+	if curSpeed := math.Sqrt(vx*vx + vy*vy + vz*vz); curSpeed > speed {
+		speed = curSpeed
+	}
+	if st, ok := s.VehicleStateByID(entityID); ok && st.LastImpactSpeed > speed {
+		speed = st.LastImpactSpeed
+	}
 
 	s.RemoveVehicle(entityID)
+	if !s.TNTExplodes() {
+		return 0, 0
+	}
 
-	s.BroadcastDimensionChunk(dim, cp.X, cp.Z, PlaySoundPacketID,
-		EncodeSoundPacket("minecraft:entity.generic.explode", SoundSourceBlocks, ex, ey, ez, 4.0, 0.8, 0))
-	s.DamageDecorationsInRadius(dim, ex, ey, ez, TNTMinecartExplosionRadius*2.0, 28.0, "explosion")
-	s.EmitVibration(VibrationEvent{
+	radius := TNTMinecartExplosionRadiusForSpeed(speed)
+	breakBlocks := s.CreeperBlockGriefing()
+	res := s.DetonateExplosion(ExplosionOptions{
 		Dimension:      dim,
-		Type:           GameEventExplode,
 		X:              ex,
 		Y:              ey,
 		Z:              ez,
+		Radius:         radius,
+		Category:       ExplosionSourceTNT,
+		DamageCause:    "explosion",
 		SourceEntityID: entityID,
+		BreakBlocks:    &breakBlocks,
 	})
-
-	// Damage nearby players and mobs within radius 8.0.
-	maxDist := TNTMinecartExplosionRadius * 2.0
-	for _, p := range s.onlinePlayersSnapshot() {
-		if p == nil || p.IsDead() {
-			continue
-		}
-		ps := p.Snapshot()
-		if world.NormalizeDimension(ps.Dimension) != dim || ps.GameMode == GameModeSpectator || ps.GameMode == GameModeCreative {
-			continue
-		}
-		dist := math.Sqrt(sqFloat(ps.X-ex) + sqFloat(ps.Y-ey) + sqFloat(ps.Z-ez))
-		if dist > maxDist {
-			continue
-		}
-		impact := 1.0 - (dist / maxDist)
-		dmg := float32((impact*impact+impact)*0.5*7.0*maxDist + 1.0)
-		if s.DamagePlayerWithArmor(p, dmg, "explosion") > 0 {
-			playersDamaged++
-		}
-	}
-
-	nearby := s.entities.AppendInChunkRange(nil, cp.X, cp.Z, 1)
-	for i := range nearby {
-		other := &nearby[i]
-		if other.ID == entityID || other.IsItem() || other.IsExperienceOrb() ||
-			other.EffectiveDimension() != dim || IsDecorationEntity(other.TypeName) {
-			continue
-		}
-		dist := math.Sqrt(sqFloat(other.X-ex) + sqFloat(other.Y-ey) + sqFloat(other.Z-ez))
-		if dist > maxDist {
-			continue
-		}
-		impact := 1.0 - (dist / maxDist)
-		dmg := float32((impact*impact+impact)*0.5*7.0*maxDist + 1.0)
-		if IsVehicleEntity(other.TypeName) {
-			s.DamageVehicle(other.ID, dmg*10.0, nil)
-			continue
-		}
-		s.applyDamageToMob(other, dmg, nil, 0.4, false, false)
-	}
-
-	// Destroy nearby blocks (Vanilla: TNT minecart explosions do NOT destroy rails or blocks directly under rails).
-	if cache := s.DimensionChunks(dim); cache != nil && s.CreeperBlockGriefing() {
-		bx0, by0, bz0 := int(math.Floor(ex)), int(math.Floor(ey)), int(math.Floor(ez))
-		var changes []world.BlockChange
-		var lightChunks []world.ChunkPos
-		seenLight := make(map[world.ChunkPos]bool)
-		for dy := -2; dy <= 2; dy++ {
-			ty := by0 + dy
-			if ty <= world.MinY || ty >= world.MinY+world.WorldHeight-1 {
-				continue
-			}
-			for dx := -2; dx <= 2; dx++ {
-				for dz := -2; dz <= 2; dz++ {
-					if dx*dx+dy*dy+dz*dz > 6 {
-						continue
-					}
-					tx, tz := bx0+dx, bz0+dz
-					st := cache.GetBlock(tx, ty, tz)
-					if st == world.StateAir || st == world.StateBedrock || st == world.StateWater || st == world.StateLava ||
-						isRailBlock(st) || isRailBlock(cache.GetBlock(tx, ty+1, tz)) {
-						continue
-					}
-					name := world.BlockName(st)
-					if name == "minecraft:obsidian" || name == "minecraft:crying_obsidian" ||
-						name == "minecraft:end_portal_frame" || name == "minecraft:end_portal" ||
-						name == "minecraft:nether_portal" || name == "minecraft:barrier" ||
-						name == "minecraft:ancient_debris" {
-						continue
-					}
-					if valid, lc := cache.SetBlockWithLight(tx, ty, tz, world.StateAir); valid {
-						blocksDestroyed++
-						s.OnWorkstationBlockBroken(dim, tx, ty, tz)
-						changes = append(changes, world.BlockChange{
-							Pos:      world.BlockPos{X: tx, Y: ty, Z: tz},
-							OldState: st,
-							NewState: world.StateAir,
-						})
-						for _, lcp := range lc {
-							if !seenLight[lcp] {
-								seenLight[lcp] = true
-								lightChunks = append(lightChunks, lcp)
-							}
-						}
-					}
-				}
-			}
-		}
-		if len(changes) > 0 || len(lightChunks) > 0 {
-			s.broadcastDimensionBlockChanges(dim, cache, changes, lightChunks)
-		}
-	}
-	return playersDamaged, blocksDestroyed
+	return res.PlayersDamaged, len(res.DestroyedBlocks)
 }
 
 // IsHopperMinecartEnabled reports whether a `minecraft:hopper_minecart` is
@@ -857,7 +828,17 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 	finalBX, finalBY, finalBZ := bx, by, bz
 	finalRailState, finalRailInfo := railState, railInfo
 
+	fallDist := snap.fallDistance
+	tntImmediateDetonate := false
+	tntDetonateSpeed := 0.0
+	hopperEnabled := snap.hopperEnabled
+
 	if onRail {
+		if kind == vehicleKindTNTMinecart && fallDist > 3.0 {
+			tntImmediateDetonate = true
+			tntDetonateSpeed = math.Max(math.Hypot(vx, vz), math.Max(math.Abs(vy), fallDist/10.0))
+		}
+		fallDist = 0
 		shape := railInfo & vblkRailShapeMask
 		railKind := railInfo & vblkRailKindMask
 		powered := railInfo&vblkPoweredBit != 0
@@ -892,6 +873,21 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 
 		// 4. Curve redirection and axis alignment.
 		vx, vz = alignVelocityAlongRailShapeID(shape, vx, vz)
+
+		// Align furnace minecart push vector with rail velocity after curves.
+		if kind == vehicleKindFurnaceMinecart && snap.furnaceFueled {
+			if spd := math.Hypot(vx, vz); spd > 1e-3 {
+				nx, nz := vx/spd, vz/spd
+				if math.Abs(nx-snap.pushX) > 0.05 || math.Abs(nz-snap.pushZ) > 0.05 {
+					mgr.mu.Lock()
+					if st := mgr.vehicles[entityID]; st != nil && st.Fuel > 0 {
+						st.PushX = nx
+						st.PushZ = nz
+					}
+					mgr.mu.Unlock()
+				}
+			}
+		}
 
 		// 5. Powered rail boost or brake.
 		if railKind == vblkRailKindPowered {
@@ -944,7 +940,7 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 		nbx, nbz := int(math.Floor(nextX)), int(math.Floor(nextZ))
 		finalOnRail = true
 
-		// Check solid block collision at destination (and prime TNT minecart on high-speed impact).
+		// Check solid block collision or derailment at destination (and prime/detonate TNT minecart on high-speed impact/derail).
 		if cache != nil && (nbx != bx || nbz != bz) {
 			var destCol [3]uint16
 			minQueryY := by - 1
@@ -969,7 +965,18 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 					vx, vz = 0, 0
 					nextX, nextZ = ent.X, ent.Z
 					if kind == vehicleKindTNTMinecart && speedSq >= 0.01 {
-						s.PrimeTNTMinecart(entityID, TNTMinecartDefaultFuseTicks)
+						impSpd := math.Sqrt(speedSq)
+						if speedSq >= 0.12 {
+							tntImmediateDetonate = true
+							tntDetonateSpeed = impSpd
+						} else {
+							mgr.mu.Lock()
+							if st := mgr.vehicles[entityID]; st != nil && impSpd > st.LastImpactSpeed {
+								st.LastImpactSpeed = impSpd
+							}
+							mgr.mu.Unlock()
+							s.PrimeTNTMinecart(entityID, TNTMinecartDefaultFuseTicks)
+						}
 					}
 				}
 			} else if destInfo&vblkRailKindMask != 0 {
@@ -991,6 +998,22 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 				}
 			} else {
 				finalOnRail = false
+			}
+			// High-speed derail off the end of a rail triggers TNT minecart ignition or detonation.
+			if !finalOnRail && kind == vehicleKindTNTMinecart {
+				speedSq := vx*vx + vz*vz
+				if speedSq >= 0.12 {
+					tntImmediateDetonate = true
+					tntDetonateSpeed = math.Sqrt(speedSq)
+				} else if speedSq >= 0.01 {
+					impSpd := math.Sqrt(speedSq)
+					mgr.mu.Lock()
+					if st := mgr.vehicles[entityID]; st != nil && impSpd > st.LastImpactSpeed {
+						st.LastImpactSpeed = impSpd
+					}
+					mgr.mu.Unlock()
+					s.PrimeTNTMinecart(entityID, TNTMinecartDefaultFuseTicks)
+				}
 			}
 		}
 
@@ -1020,6 +1043,7 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 		}
 	} else {
 		// Off-rail physics.
+		prevVY := vy
 		vy -= MinecartOffRailGravity
 		nextX += vx
 		nextY += vy
@@ -1028,17 +1052,42 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 			belowY := int(math.Floor(nextY - 0.05))
 			if belowY >= world.MinY && vehicleBlockTable[cache.GetBlock(int(math.Floor(nextX)), belowY, int(math.Floor(nextZ)))]&vblkPassableBit == 0 {
 				nextY = float64(belowY + 1)
+				if nextY < ent.Y {
+					fallDist += ent.Y - nextY
+				}
+				if kind == vehicleKindTNTMinecart && fallDist > 3.0 {
+					tntImmediateDetonate = true
+					tntDetonateSpeed = math.Max(math.Hypot(vx, vz), math.Max(math.Abs(prevVY), fallDist/10.0))
+				}
+				fallDist = 0
 				vy = 0
 				onGround = true
 				vx *= MinecartOffRailGroundFriction
 				vz *= MinecartOffRailGroundFriction
 			} else {
+				if nextY < ent.Y {
+					fallDist += ent.Y - nextY
+				}
 				onGround = false
 				vx *= MinecartOffRailAirDrag
 				vy *= MinecartOffRailAirDrag
 				vz *= MinecartOffRailAirDrag
 			}
 		}
+	}
+
+	if kind == vehicleKindTNTMinecart && fallDist != snap.fallDistance {
+		mgr.mu.Lock()
+		if st := mgr.vehicles[entityID]; st != nil {
+			st.FallDistance = fallDist
+		}
+		mgr.mu.Unlock()
+	}
+
+	if tntImmediateDetonate {
+		sc.itemsDirty = true
+		s.DetonateTNTMinecartWithSpeed(entityID, tntDetonateSpeed)
+		return
 	}
 
 	nvx, nvy, nvz := clampVelocityShort(vx), clampVelocityShort(vy), clampVelocityShort(vz)
@@ -1080,8 +1129,11 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 		if finalOnRail && int(math.Floor(nextY)) == finalBY {
 			trigKind := finalRailInfo & vblkRailKindMask
 			if trigKind == vblkRailKindDetector || trigKind == vblkRailKindActivator {
-				if trigKind == vblkRailKindActivator && kind == vehicleKindHopperMinecart && snap.hopperEnabled == (finalRailInfo&vblkPoweredBit == 0) {
-					// HopperMinecart already matches activator_rail enabled state; skip lock.
+				if trigKind == vblkRailKindActivator && kind == vehicleKindHopperMinecart {
+					hopperEnabled = finalRailInfo&vblkPoweredBit == 0
+					if snap.hopperEnabled != hopperEnabled {
+						s.applyMinecartRailTrigger(mgr, entityID, dim, cache, kind, finalBX, finalBY, finalBZ, finalRailState, finalRailInfo)
+					}
 				} else {
 					s.applyMinecartRailTrigger(mgr, entityID, dim, cache, kind, finalBX, finalBY, finalBZ, finalRailState, finalRailInfo)
 				}
@@ -1101,8 +1153,11 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 			}
 			trigKind := tInfo & vblkRailKindMask
 			if trigKind == vblkRailKindDetector || trigKind == vblkRailKindActivator {
-				if trigKind == vblkRailKindActivator && kind == vehicleKindHopperMinecart && snap.hopperEnabled == (tInfo&vblkPoweredBit == 0) {
-					// HopperMinecart already matches activator_rail enabled state; skip lock.
+				if trigKind == vblkRailKindActivator && kind == vehicleKindHopperMinecart {
+					hopperEnabled = tInfo&vblkPoweredBit == 0
+					if snap.hopperEnabled != hopperEnabled {
+						s.applyMinecartRailTrigger(mgr, entityID, dim, cache, kind, tbx, tby, tbz, tState, tInfo)
+					}
 				} else {
 					s.applyMinecartRailTrigger(mgr, entityID, dim, cache, kind, tbx, tby, tbz, tState, tInfo)
 				}
@@ -1110,10 +1165,30 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 		}
 	}
 
-	// TNT minecart ignites when entering fire, soul_fire, or lava.
+	// Furnace minecart: emit smoke particles while fueled and push linked minecarts ahead.
+	if kind == vehicleKindFurnaceMinecart && snap.furnaceFueled {
+		if len(sc.players) > 0 && snap.furnaceFuelRem%4 == 0 {
+			cpX := int32(int64(math.Floor(nextX)) >> 4)
+			cpZ := int32(int64(math.Floor(nextZ)) >> 4)
+			broadcastFurnaceSmokeParticle(sc, dim, cpX, cpZ, nextX, nextY+0.8, nextZ)
+		}
+		if (vx != 0 || vz != 0) && len(sc.ids) > 1 {
+			s.pushAheadMinecartsWithScratch(sc, entityID, dim, nextX, nextY, nextZ, vx, vz)
+		}
+	}
+
+	// TNT minecart ignites on fire/lava contact and detonates immediately on burning arrow/fireball impact.
 	if kind == vehicleKindTNTMinecart && cache != nil {
-		if vehicleBlockTable[cache.GetBlock(int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ)))]&vblkSurfaceMask == vblkSurfaceTNTIgnite {
+		nbx, nby, nbz := int(math.Floor(nextX)), int(math.Floor(nextY)), int(math.Floor(nextZ))
+		inFireOrLava := vehicleBlockTable[cache.GetBlock(nbx, nby, nbz)]&vblkSurfaceMask == vblkSurfaceTNTIgnite
+		if !inFireOrLava && nby > world.MinY {
+			inFireOrLava = vehicleBlockTable[cache.GetBlock(nbx, int(math.Floor(nextY-0.1)), nbz)]&vblkSurfaceMask == vblkSurfaceTNTIgnite
+		}
+		if inFireOrLava || s.IsEntityOnFire(entityID) {
 			s.PrimeTNTMinecart(entityID, TNTMinecartDefaultFuseTicks)
+		}
+		if s.checkBurningProjectileHitTNTMinecart(sc, entityID, dim, nextX, nextY, nextZ, math.Hypot(vx, vz)) {
+			return
 		}
 	}
 
@@ -1123,7 +1198,7 @@ func (s *Server) tickSingleMinecartWithCtx(mgr *serverVehicleManager, sc *vehicl
 	}
 
 	// Hopper minecart item pickup and hopper transfer hook.
-	if kind == vehicleKindHopperMinecart && snap.hopperEnabled {
+	if kind == vehicleKindHopperMinecart && hopperEnabled {
 		s.tickHopperMinecartItemsWithScratch(sc, entityID, dim, nextX, nextY, nextZ, snap.hopperHook)
 	}
 }
@@ -1188,13 +1263,173 @@ func alignVelocityAlongRailShape(shape string, vx, vz, x, z float64, bx, bz int)
 	return vx, vz
 }
 
+func broadcastFurnaceSmokeParticle(sc *vehicleTickScratch, dim string, cx, cz int32, x, y, z float64) {
+	if len(sc.players) == 0 {
+		return
+	}
+	var body []byte
+	for i := range sc.players {
+		p := &sc.players[i]
+		if p.dim != dim || chunkDistance(p.pcx, p.pcz, cx, cz) > p.viewDist {
+			continue
+		}
+		if body == nil {
+			body = EncodeGenericParticlePacket("minecraft:large_smoke", x, y, z, 0, 0, 0, 0, 1, false)
+		}
+		_ = p.session.send(PlayLevelParticlesCB, body)
+	}
+}
+
+func (s *Server) pushAheadMinecartsWithScratch(sc *vehicleTickScratch, furnaceID int32, dim string, x, y, z, vx, vz float64) {
+	speed := math.Hypot(vx, vz)
+	if speed < 1e-4 {
+		return
+	}
+	dirX, dirZ := vx/speed, vz/speed
+	const maxChain = 8
+	var visited [maxChain + 1]int32
+	visited[0] = furnaceID
+	visCount := 1
+
+	curX, curY, curZ := x, y, z
+	for chain := 0; chain < maxChain; chain++ {
+		var bestID int32
+		var bestDist float64 = 1.15
+		var bestX, bestY, bestZ float64
+
+		checkCandidate := func(other *world.Entity) {
+			if other == nil || other.ID == furnaceID || !IsMinecartEntity(other.TypeName) {
+				return
+			}
+			if other.EffectiveDimension() != dim || math.Abs(other.Y-curY) > 0.9 {
+				return
+			}
+			for i := 0; i < visCount; i++ {
+				if visited[i] == other.ID {
+					return
+				}
+			}
+			dx := other.X - curX
+			dz := other.Z - curZ
+			dot := dx*dirX + dz*dirZ
+			if dot <= 0.0 {
+				return
+			}
+			dist := math.Hypot(dx, dz)
+			if dist < bestDist {
+				bestDist = dist
+				bestID = other.ID
+				bestX, bestY, bestZ = other.X, other.Y, other.Z
+			}
+		}
+
+		if sc.hasAllEntities {
+			for _, id := range sc.ids {
+				if idx := sc.entIdx[id]; idx >= 0 {
+					checkCandidate(&sc.entities[idx])
+				}
+			}
+		} else {
+			cx, cz := int32(int64(math.Floor(curX))>>4), int32(int64(math.Floor(curZ))>>4)
+			s.entities.ForEachInChunkRange(cx, cz, 1, func(other world.Entity) {
+				checkCandidate(&other)
+			})
+		}
+
+		if bestID == 0 {
+			break
+		}
+		visited[visCount] = bestID
+		visCount++
+
+		pushVX := dirX * math.Max(speed, FurnaceMinecartPushAccel*2.0)
+		pushVZ := dirZ * math.Max(speed, FurnaceMinecartPushAccel*2.0)
+		nvx, nvz := clampVelocityShort(pushVX), clampVelocityShort(pushVZ)
+		s.entities.Update(bestID, func(e *world.Entity) {
+			curVX := float64(e.VelocityX) / 8000.0
+			curVZ := float64(e.VelocityZ) / 8000.0
+			if curVX*dirX+curVZ*dirZ < speed {
+				e.VelocityX = nvx
+				e.VelocityZ = nvz
+			}
+			// Keep slight separation so carts don't collapse onto the same point.
+			if bestDist < 0.9 {
+				sep := 0.9 - bestDist
+				e.X += dirX * sep
+				e.Z += dirZ * sep
+			}
+		})
+		if sc.hasAllEntities {
+			if idx := sc.entIdx[bestID]; idx >= 0 {
+				sc.entities[idx].VelocityX = nvx
+				sc.entities[idx].VelocityZ = nvz
+				if bestDist < 0.9 {
+					sep := 0.9 - bestDist
+					sc.entities[idx].X += dirX * sep
+					sc.entities[idx].Z += dirZ * sep
+				}
+			}
+		}
+		curX, curY, curZ = bestX, bestY, bestZ
+	}
+}
+
+func (s *Server) checkBurningProjectileHitTNTMinecart(sc *vehicleTickScratch, tntCartID int32, dim string, x, y, z, cartSpeed float64) bool {
+	if s == nil || s.entities == nil {
+		return false
+	}
+	var hitProjID int32
+	checkProj := func(cand *world.Entity) {
+		if hitProjID != 0 || cand == nil || cand.ID == tntCartID {
+			return
+		}
+		if cand.EffectiveDimension() != dim {
+			return
+		}
+		if math.Abs(cand.X-x) > 0.85 || cand.Y < y-0.3 || cand.Y > y+1.0 || math.Abs(cand.Z-z) > 0.85 {
+			return
+		}
+		tName := canonicalResourceName(cand.TypeName)
+		switch tName {
+		case "minecraft:arrow", "minecraft:spectral_arrow":
+			if s.IsEntityOnFire(cand.ID) {
+				hitProjID = cand.ID
+			}
+		case "minecraft:fireball", "minecraft:small_fireball":
+			hitProjID = cand.ID
+		}
+	}
+	if sc.hasAllEntities {
+		for _, idx := range sc.mobIdxs {
+			checkProj(&sc.entities[idx])
+			if hitProjID != 0 {
+				break
+			}
+		}
+	} else {
+		cx, cz := int32(int64(math.Floor(x))>>4), int32(int64(math.Floor(z))>>4)
+		s.entities.ForEachInChunkRange(cx, cz, 1, func(cand world.Entity) {
+			checkProj(&cand)
+		})
+	}
+	if hitProjID == 0 {
+		return false
+	}
+	s.entities.Remove(hitProjID)
+	sc.itemsDirty = true
+	s.DetonateTNTMinecartWithSpeed(tntCartID, cartSpeed)
+	return true
+}
+
 func (s *Server) tickHopperMinecartItemsWithScratch(sc *vehicleTickScratch, entityID int32, dim string, x, y, z float64, hook HopperMinecartTransferHook) {
-	// 1. Pull dropped item entities within [x-0.85..x+0.85, y-0.5..y+1.75, z-0.85..z+0.85].
+	// 1. Pull dropped item entities within expanded vanilla suction box
+	//    [x-1.0..x+1.0, y-0.5..y+2.0, z-1.0..z+1.0] (covers +1.5 Y and items resting
+	//    on top of a 1-block solid block directly above the rail).
 	candidates := sc.pickupIDs[:0]
 	if sc.hasAllEntities && !sc.itemsDirty {
 		for _, idx := range sc.itemIdxs {
 			itemEnt := &sc.entities[idx]
-			if math.Abs(itemEnt.X-x) > 0.85 || itemEnt.Y < y-0.5 || itemEnt.Y > y+1.75 || math.Abs(itemEnt.Z-z) > 0.85 {
+			if math.Abs(itemEnt.X-x) > 1.0 || itemEnt.Y < y-0.5 || itemEnt.Y > y+2.0 || math.Abs(itemEnt.Z-z) > 1.0 {
 				continue
 			}
 			if itemEnt.EffectiveDimension() != dim {
@@ -1208,7 +1443,7 @@ func (s *Server) tickHopperMinecartItemsWithScratch(sc *vehicleTickScratch, enti
 			if !itemEnt.IsItem() || itemEnt.IsExperienceOrb() || itemEnt.Item.IsEmpty() {
 				return
 			}
-			if math.Abs(itemEnt.X-x) > 0.85 || itemEnt.Y < y-0.5 || itemEnt.Y > y+1.75 || math.Abs(itemEnt.Z-z) > 0.85 {
+			if math.Abs(itemEnt.X-x) > 1.0 || itemEnt.Y < y-0.5 || itemEnt.Y > y+2.0 || math.Abs(itemEnt.Z-z) > 1.0 {
 				return
 			}
 			if itemEnt.EffectiveDimension() != dim {

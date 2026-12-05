@@ -131,6 +131,44 @@ func PistonFragileBlockDropItem(state uint16) (world.ItemStack, bool) {
 	return st, true
 }
 
+// takeShulkerBoxDropDataForPiston extracts and removes a shulker box block entity
+// during a piston push without re-entering redstone/comparator propagation mid-move.
+func (s *Server) takeShulkerBoxDropDataForPiston(dim string, x, y, z int) *ShulkerBoxItemData {
+	if s == nil {
+		return nil
+	}
+	normDim := normalizeStorageDim(dim)
+	ss := s.storageState()
+	ss.mu.Lock()
+	s.ensureChunkStorageLoadedLocked(ss, normDim, int32(x>>4), int32(z>>4))
+	key := storageBlockKey{dim: normDim, x: x, y: y, z: z}
+	be := ss.blocks[key]
+	delete(ss.blocks, key)
+	ss.mu.Unlock()
+
+	if cache := s.DimensionChunks(normDim); cache != nil {
+		cache.RemoveStructureBlockEntity(x, y, z)
+	}
+	ds := s.dispenserState()
+	ds.mu.Lock()
+	if legacyArr := ds.shulkerBoxes[dispenserBlockKey{dim: normDim, x: x, y: y, z: z}]; legacyArr != nil && be == nil {
+		be = &StorageBlockEntity{
+			ID:        "minecraft:shulker_box",
+			Dimension: normDim,
+			X:         x,
+			Y:         y,
+			Z:         z,
+			Slots:     *legacyArr,
+		}
+	}
+	delete(ds.shulkerBoxes, dispenserBlockKey{dim: normDim, x: x, y: y, z: z})
+	ds.mu.Unlock()
+
+	s.closeStorageViewersAt(normDim, x, y, z)
+	_ = s.SaveChunkStorageContainers(normDim, int32(x>>4), int32(z>>4))
+	return ShulkerBoxDataFromBlockEntity(be)
+}
+
 // BindPistonAndRedstoneHooks binds the world cache for `dim` with piston
 // movement callbacks (fragile block drops, decorated pot shattering, entity
 // pushing and slime block bounce velocity, BlockEvent and sound broadcasts) and
@@ -149,6 +187,27 @@ func (s *Server) BindPistonAndRedstoneHooks(dim string) *world.Cache {
 		if IsDecoratedPotBlock(oldState) {
 			s.BreakDecoratedPotAt(normDim, pos.X, pos.Y, pos.Z, true, true)
 			return
+		}
+		blockName := world.BlockName(oldState)
+		if IsShulkerBoxItemOrBlock(blockName) {
+			shulkerDropData := s.takeShulkerBoxDropDataForPiston(normDim, pos.X, pos.Y, pos.Z)
+			shDrop := world.NewNamedItemStack(blockName, 1)
+			if !shDrop.IsEmpty() {
+				dropID, _ := s.SpawnItemEntityInDimension(normDim, float64(pos.X)+0.5, float64(pos.Y)+0.5, float64(pos.Z)+0.5, shDrop)
+				if dropID > 0 && shulkerDropData != nil && !shulkerDropData.IsEmpty() {
+					s.AssociateDroppedShulkerBoxEntity(dropID, shulkerDropData)
+					if shulkerDropData.CustomName != "" {
+						ft := s.fishingTracker()
+						ft.mu.Lock()
+						ft.droppedMeta[dropID] = ItemMeta{CustomName: shulkerDropData.CustomName}
+						ft.mu.Unlock()
+					}
+				}
+			}
+			return
+		}
+		if world.IsBellBlock(oldState) {
+			s.RemoveBellBlockEntityAt(normDim, pos.X, pos.Y, pos.Z)
 		}
 		if drop, ok := PistonFragileBlockDropItem(oldState); ok && !drop.IsEmpty() {
 			s.SpawnItemEntityInDimension(normDim, float64(pos.X)+0.5, float64(pos.Y)+0.25, float64(pos.Z)+0.5, drop)
@@ -178,6 +237,7 @@ func (s *Server) BindPistonAndRedstoneHooks(dim string) *world.Cache {
 	cache.SetPistonMoveEntitiesListener(func(pistonPos world.BlockPos, facing string, extending bool, movedBlocks []world.BlockPos, movedStates []uint16) {
 		var checkPositions []world.BlockPos
 		var slimePositions []world.BlockPos
+		var honeyTopPositions []world.BlockPos
 		checkPositions = append(checkPositions, movedBlocks...)
 		for i, pos := range movedBlocks {
 			st := cache.GetBlock(pos.X, pos.Y, pos.Z)
@@ -188,14 +248,19 @@ func (s *Server) BindPistonAndRedstoneHooks(dim string) *world.Cache {
 			if bName == "minecraft:slime_block" {
 				slimePositions = append(slimePositions, pos)
 			} else if bName == "minecraft:honey_block" && facing != "up" && facing != "down" {
-				// Vanilla HoneyBlock drags entities standing on its top surface when moved horizontally.
+				// Vanilla HoneyBlock carries entities standing on its top surface when moved horizontally.
 				dx, _, dz := DispenserFacingVector(facing)
 				srcTop := world.BlockPos{X: pos.X - dx, Y: pos.Y + 1, Z: pos.Z - dz}
-				checkPositions = append(checkPositions, srcTop)
+				honeyTopPositions = append(honeyTopPositions, srcTop)
 			}
 		}
+		var carriedPlayers map[*PlayerSession]bool
+		var carriedEntities map[int32]bool
+		if len(honeyTopPositions) > 0 {
+			carriedPlayers, carriedEntities = s.carryEntitiesOnHoneyBlockTop(normDim, facing, honeyTopPositions)
+		}
 		if len(checkPositions) > 0 {
-			s.PushEntitiesWithPiston(normDim, facing, checkPositions, slimePositions)
+			s.pushEntitiesWithPistonExcluded(normDim, facing, checkPositions, slimePositions, carriedPlayers, carriedEntities)
 		}
 	})
 
@@ -222,6 +287,15 @@ func (s *Server) BindPistonAndRedstoneHooks(dim string) *world.Cache {
 // `facing`. If an entity is pushed by a block in `slimePositions`, a slime
 // bounce velocity impulse (1.0 block/tick along `facing`) is also applied.
 func (s *Server) PushEntitiesWithPiston(dim, facing string, movedPositions, slimePositions []world.BlockPos) int {
+	return s.pushEntitiesWithPistonExcluded(dim, facing, movedPositions, slimePositions, nil, nil)
+}
+
+func (s *Server) pushEntitiesWithPistonExcluded(
+	dim, facing string,
+	movedPositions, slimePositions []world.BlockPos,
+	skipPlayers map[*PlayerSession]bool,
+	skipEntities map[int32]bool,
+) int {
 	if s == nil || len(movedPositions) == 0 {
 		return 0
 	}
@@ -243,13 +317,22 @@ func (s *Server) PushEntitiesWithPiston(dim, facing string, movedPositions, slim
 
 	for _, pos := range movedPositions {
 		isSlime := slimeSet[pos]
-		// 1. Players in block box.
+		minX, maxX := float64(pos.X), float64(pos.X+1)
+		minY, maxY := float64(pos.Y), float64(pos.Y+1)
+		minZ, maxZ := float64(pos.Z), float64(pos.Z+1)
+
+		// 1. Players strictly intersecting the moving block box.
 		for _, sess := range s.playersInBlockBox(normDim, pos.X, pos.Y, pos.Z) {
-			if sess == nil || pushedPlayers[sess] {
+			if sess == nil || pushedPlayers[sess] || skipPlayers[sess] {
+				continue
+			}
+			snap := sess.Snapshot()
+			if !(snap.X+0.3 > minX && snap.X-0.3 < maxX &&
+				snap.Y+1.8 > minY && snap.Y < maxY &&
+				snap.Z+0.3 > minZ && snap.Z-0.3 < maxZ) {
 				continue
 			}
 			pushedPlayers[sess] = true
-			snap := sess.Snapshot()
 			s.SetPlayerTransform(sess, snap.X+float64(dx), snap.Y+float64(dy), snap.Z+float64(dz), snap.Yaw, snap.Pitch, snap.OnGround)
 			if isSlime {
 				velState.mu.Lock()
@@ -261,15 +344,12 @@ func (s *Server) PushEntitiesWithPiston(dim, facing string, movedPositions, slim
 			}
 		}
 
-		// 2. Non-player entities (mobs, armor stands, dropped items) in block box.
+		// 2. Non-player entities (mobs, armor stands, dropped items) strictly intersecting the block box.
 		if s.entities != nil {
-			minX, maxX := float64(pos.X), float64(pos.X+1)
-			minY, maxY := float64(pos.Y), float64(pos.Y+1)
-			minZ, maxZ := float64(pos.Z), float64(pos.Z+1)
 			all := s.entities.AppendAll(nil)
 			for i := range all {
 				e := &all[i]
-				if pushedEntities[e.ID] {
+				if pushedEntities[e.ID] || skipEntities[e.ID] {
 					continue
 				}
 				if normalizeHopperDim(e.EffectiveDimension()) != normDim {
@@ -279,9 +359,9 @@ func (s *Server) PushEntitiesWithPiston(dim, facing string, movedPositions, slim
 				if tName == EntityTypeItemFrame || tName == EntityTypeGlowItemFrame || tName == EntityTypePainting {
 					continue
 				}
-				if e.X+0.3 >= minX && e.X-0.3 <= maxX &&
-					e.Y+1.8 >= minY && e.Y <= maxY &&
-					e.Z+0.3 >= minZ && e.Z-0.3 <= maxZ {
+				if e.X+0.3 > minX && e.X-0.3 < maxX &&
+					e.Y+1.8 > minY && e.Y < maxY &&
+					e.Z+0.3 > minZ && e.Z-0.3 < maxZ {
 					pushedEntities[e.ID] = true
 					s.entities.Update(e.ID, func(ent *world.Entity) {
 						ent.X += float64(dx)
@@ -303,6 +383,10 @@ func (s *Server) PushEntitiesWithPiston(dim, facing string, movedPositions, slim
 						velState.mu.Lock()
 						velState.vel[e.ID] = [3]float64{vx, vy, vz}
 						velState.mu.Unlock()
+						if s.hasConnectedPlayers() {
+							s.BroadcastDimensionChunk(normDim, int32(pos.X>>4), int32(pos.Z>>4), protocol.PlaySetEntityMotion,
+								EncodeSetEntityMotionPacket(e.ID, vx, vy, vz))
+						}
 					}
 				}
 			}
@@ -310,6 +394,74 @@ func (s *Server) PushEntitiesWithPiston(dim, facing string, movedPositions, slim
 	}
 
 	return len(pushedPlayers) + len(pushedEntities)
+}
+
+// carryEntitiesOnHoneyBlockTop smoothly carries players and non-player entities
+// standing on top of horizontally moving `minecraft:honey_block` cells without
+// imparting any slime-style launch velocity.
+func (s *Server) carryEntitiesOnHoneyBlockTop(dim, facing string, topPositions []world.BlockPos) (map[*PlayerSession]bool, map[int32]bool) {
+	if s == nil || len(topPositions) == 0 {
+		return nil, nil
+	}
+	normDim := normalizeHopperDim(dim)
+	dx, dy, dz := DispenserFacingVector(facing)
+	if (dx == 0 && dz == 0) || dy != 0 {
+		return nil, nil
+	}
+
+	carriedPlayers := make(map[*PlayerSession]bool)
+	carriedEntities := make(map[int32]bool)
+
+	for _, pos := range topPositions {
+		minX, maxX := float64(pos.X), float64(pos.X+1)
+		// Vanilla honey block top sits at blockY + 0.9375 (15/16) or blockY + 1.0.
+		minFootY := float64(pos.Y) - 0.125
+		maxFootY := float64(pos.Y) + 0.25
+		minZ, maxZ := float64(pos.Z), float64(pos.Z+1)
+
+		for _, sess := range s.onlinePlayersSnapshot() {
+			if sess == nil || sess.IsDead() || carriedPlayers[sess] {
+				continue
+			}
+			snap := sess.Snapshot()
+			if normalizeHopperDim(snap.Dimension) != normDim {
+				continue
+			}
+			if snap.X+0.3 > minX && snap.X-0.3 < maxX &&
+				snap.Y >= minFootY && snap.Y <= maxFootY &&
+				snap.Z+0.3 > minZ && snap.Z-0.3 < maxZ {
+				carriedPlayers[sess] = true
+				s.SetPlayerTransform(sess, snap.X+float64(dx), snap.Y, snap.Z+float64(dz), snap.Yaw, snap.Pitch, snap.OnGround)
+			}
+		}
+
+		if s.entities != nil {
+			all := s.entities.AppendAll(nil)
+			for i := range all {
+				e := &all[i]
+				if carriedEntities[e.ID] {
+					continue
+				}
+				if normalizeHopperDim(e.EffectiveDimension()) != normDim {
+					continue
+				}
+				tName := canonicalResourceName(e.TypeName)
+				if tName == EntityTypeItemFrame || tName == EntityTypeGlowItemFrame || tName == EntityTypePainting {
+					continue
+				}
+				if e.X+0.3 > minX && e.X-0.3 < maxX &&
+					e.Y >= minFootY && e.Y <= maxFootY &&
+					e.Z+0.3 > minZ && e.Z-0.3 < maxZ {
+					carriedEntities[e.ID] = true
+					s.entities.Update(e.ID, func(ent *world.Entity) {
+						ent.X += float64(dx)
+						ent.Z += float64(dz)
+					})
+				}
+			}
+		}
+	}
+	return carriedPlayers, carriedEntities
 }
 
 func isPersistentTargetProjectile(projectileType string) bool {

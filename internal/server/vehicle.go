@@ -123,7 +123,8 @@ const (
 	BoatFrictionWater     float64 = 0.90
 	BoatFrictionIce       float64 = 0.98
 	BoatFrictionBlueIce   float64 = 0.989
-	BoatFrictionLand      float64 = 0.60
+	BoatFrictionSlime     float64 = 0.80
+	BoatFrictionLand      float64 = 0.45
 	BoatFrictionAir       float64 = 0.90
 	BoatGravity           float64 = 0.04
 	BoatForwardAccel      float64 = 0.04
@@ -196,7 +197,9 @@ type VehicleState struct {
 	PushZ float64
 
 	// TNT minecart fields (-1 when not primed).
-	FuseTicks int
+	FuseTicks       int
+	FallDistance    float64
+	LastImpactSpeed float64
 
 	// Hopper minecart fields.
 	HopperEnabled    bool
@@ -330,6 +333,9 @@ const (
 
 	// Bit 12: waterlogged == "true"
 	vblkWaterloggedBit uint16 = 1 << 12
+
+	// Bit 13: minecraft:slime_block (boat slipperiness = 0.80)
+	vblkSlimeBit uint16 = 1 << 13
 )
 
 var (
@@ -392,6 +398,8 @@ func initVehicleBlockTable() {
 				info |= vblkSurfaceBlueIce
 			case "minecraft:ice", "minecraft:packed_ice", "minecraft:frosted_ice":
 				info |= vblkSurfaceIce
+			case "minecraft:slime_block":
+				info |= vblkSlimeBit
 			case "minecraft:lily_pad":
 				info |= vblkSurfaceLilyPad
 			case "minecraft:fire", "minecraft:soul_fire", "minecraft:lava":
@@ -1547,7 +1555,10 @@ type vehicleTickSnap struct {
 	// Minecart fields
 	furnaceLitChanged bool
 	furnaceNowLit     bool
+	furnaceFueled     bool
+	furnaceFuelRem    int
 	pushX, pushZ      float64
+	fallDistance      float64
 	hopperEnabled     bool
 	hopperHook        HopperMinecartTransferHook
 }
@@ -1643,6 +1654,8 @@ func (s *Server) tickSingleVehicleWithCtx(mgr *serverVehicleManager, sc *vehicle
 		// 4. Snapshot subtype-specific fields (and step furnace fuel).
 		if kind.isMinecart() {
 			if kind == vehicleKindFurnaceMinecart && st.Fuel > 0 {
+				snap.furnaceFueled = true
+				snap.furnaceFuelRem = st.Fuel
 				st.Fuel--
 				snap.pushX, snap.pushZ = st.PushX, st.PushZ
 				if st.Fuel == 0 {
@@ -1650,6 +1663,8 @@ func (s *Server) tickSingleVehicleWithCtx(mgr *serverVehicleManager, sc *vehicle
 					snap.furnaceLitChanged = true
 					snap.furnaceNowLit = false
 				}
+			} else if kind == vehicleKindTNTMinecart {
+				snap.fallDistance = st.FallDistance
 			}
 			snap.hopperEnabled = st.HopperEnabled
 			snap.hopperHook = mgr.hopperHook

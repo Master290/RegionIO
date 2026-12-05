@@ -260,6 +260,7 @@ func (s *Server) TravelThroughEndPortal(session *PlayerSession) (PortalTravelRes
 			_ = session.send(protocol.PlayGameEvent, ev.Bytes())
 		}
 		toDim, destX, destY, destZ, yaw, pitch := s.ResolveEndReturnSpawn(session)
+		s.AddPortalChunkTicket(toDim, destX, destZ)
 		if vID := s.PlayerMountedVehicle(session); vID > 0 {
 			if err := s.ChangeVehicleDimensionWithPassengers(vID, toDim, destX, destY, destZ, yaw); err != nil {
 				return PortalTravelResult{}, err
@@ -291,6 +292,7 @@ func (s *Server) TravelThroughEndPortal(session *PlayerSession) (PortalTravelRes
 	destX := float64(world.EndSpawnX) + 0.5
 	destY := float64(world.EndSpawnY)
 	destZ := float64(world.EndSpawnZ) + 0.5
+	s.AddPortalChunkTicket(toDim, destX, destZ)
 	if vID := s.PlayerMountedVehicle(session); vID > 0 {
 		if err := s.ChangeVehicleDimensionWithPassengers(vID, toDim, destX, destY, destZ, 90.0); err != nil {
 			return PortalTravelResult{}, err
@@ -386,6 +388,7 @@ func (s *Server) enterEndPortalFromGameplay(session *PlayerSession) (PortalTrave
 	}
 
 	toDim, destX, destY, destZ, yaw, pitch, invalidHome := s.resolveEndReturnSpawnWithCheck(session)
+	s.AddPortalChunkTicket(toDim, destX, destZ)
 	if invalidHome && session.send != nil {
 		ev := protocol.NewWriter(5)
 		ev.Byte(protocol.GameEventNoRespawnBlockAvailable)
@@ -802,6 +805,7 @@ func (s *Server) TravelThroughEndGateway(session *PlayerSession, gx, gy, gz int)
 		return PortalTravelResult{}, nil
 	}
 	destX, destY, destZ := resolveEndGatewayArrival(cache, gw)
+	s.AddPortalChunkTicket(dim, destX, destZ)
 
 	normDim := world.NormalizeDimension(dim)
 	key := dimBlockKey{dim: normDim, pos: world.BlockPos{X: gx, Y: gy, Z: gz}}
@@ -856,6 +860,7 @@ func (s *Server) CheckEnderPearlGateway(session *PlayerSession, dim string, x, y
 		return PortalTravelResult{}, false
 	}
 	normDim := world.NormalizeDimension(dim)
+	s.RegisterEnderPearlChunkTicket(normDim, x, z)
 	cache := s.DimensionChunks(normDim)
 	if cache == nil {
 		return PortalTravelResult{}, false

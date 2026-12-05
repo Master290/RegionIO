@@ -123,7 +123,12 @@ func (s *Server) UseFlintAndSteel(session *PlayerSession, clickedX, clickedY, cl
 
 func (s *Server) findOrCreatePortalWithinWorldBorder(cache *world.Cache, dim string, targetX, targetY, targetZ int, axis string) (world.PortalShape, bool) {
 	if s == nil || s.WorldBorder() == nil || cache == nil {
-		return world.FindOrCreatePortal(cache, dim, targetX, targetY, targetZ, axis)
+		sh, created := world.FindOrCreatePortal(cache, dim, targetX, targetY, targetZ, axis)
+		if s != nil {
+			sx, _, sz := sh.SpawnPosition()
+			s.AddPortalChunkTicket(dim, sx, sz)
+		}
+		return sh, created
 	}
 	wb := s.WorldBorder()
 	shapeWithinBorder := func(sh world.PortalShape) bool {
@@ -140,6 +145,8 @@ func (s *Server) findOrCreatePortalWithinWorldBorder(cache *world.Cache, dim str
 	}
 
 	if cand, ok := world.FindClosestPortal(cache, dim, targetX, targetY, targetZ); ok && shapeWithinBorder(cand) {
+		sx, _, sz := cand.SpawnPosition()
+		s.AddPortalChunkTicket(dim, sx, sz)
 		return cand, false
 	}
 
@@ -198,6 +205,8 @@ func (s *Server) findOrCreatePortalWithinWorldBorder(cache *world.Cache, dim str
 		}
 	}
 	if found {
+		sx, _, sz := bestShape.SpawnPosition()
+		s.AddPortalChunkTicket(dim, sx, sz)
 		return bestShape, false
 	}
 
@@ -218,6 +227,8 @@ func (s *Server) findOrCreatePortalWithinWorldBorder(cache *world.Cache, dim str
 		}
 	}
 	created := world.CreateNetherPortal(cache, dim, bx, targetY, bz, axis)
+	sx, _, sz := created.SpawnPosition()
+	s.AddPortalChunkTicket(dim, sx, sz)
 	return created, true
 }
 
@@ -280,6 +291,7 @@ func (s *Server) TravelThroughNetherPortal(session *PlayerSession) (PortalTravel
 	if wb := s.WorldBorder(); wb != nil {
 		destX, destY, destZ = wb.ClampToBounds(destX, destY, destZ)
 	}
+	s.AddPortalChunkTicket(toDim, destX, destZ)
 	destYaw := snap.Yaw
 	if hasSrcShape {
 		relAcross, relUp := srcShape.RelativeOffset(snap.X, snap.Y, snap.Z)
