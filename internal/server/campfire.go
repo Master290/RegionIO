@@ -2,11 +2,13 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,8 +62,51 @@ func (be CampfireBlockEntity) Clone() CampfireBlockEntity {
 	return cp
 }
 
+const (
+	campfireMetaIsCampfire    uint8 = 1 << 0
+	campfireMetaIsSoul        uint8 = 1 << 1
+	campfireMetaIsLit         uint8 = 1 << 2
+	campfireMetaIsWaterlogged uint8 = 1 << 3
+	campfireMetaIsSignalFire  uint8 = 1 << 4
+)
+
+var (
+	campfireTablesOnce     sync.Once
+	campfireBlockMetaTable [65536]uint8
+)
+
+func initCampfireLookupTables() {
+	campfireTablesOnce.Do(func() {
+		for id := 0; id < 65536; id++ {
+			st := uint16(id)
+			name := world.BlockName(st)
+			if name != "minecraft:campfire" && name != "minecraft:soul_campfire" {
+				continue
+			}
+			meta := campfireMetaIsCampfire
+			if name == "minecraft:soul_campfire" {
+				meta |= campfireMetaIsSoul
+			}
+			props := world.BlockProperties(st)
+			if props["lit"] == "true" {
+				meta |= campfireMetaIsLit
+			}
+			if props["waterlogged"] == "true" {
+				meta |= campfireMetaIsWaterlogged
+			}
+			if props["signal_fire"] == "true" {
+				meta |= campfireMetaIsSignalFire
+			}
+			campfireBlockMetaTable[st] = meta
+		}
+	})
+}
+
 // IsCampfireBlockID reports whether id is "minecraft:campfire" or "minecraft:soul_campfire".
 func IsCampfireBlockID(id string) bool {
+	if id == "minecraft:campfire" || id == "minecraft:soul_campfire" {
+		return true
+	}
 	switch canonicalResourceName(id) {
 	case "minecraft:campfire", "minecraft:soul_campfire":
 		return true
@@ -72,37 +117,33 @@ func IsCampfireBlockID(id string) bool {
 
 // IsCampfireBlock reports whether state is a campfire or soul_campfire block.
 func IsCampfireBlock(state uint16) bool {
-	return IsCampfireBlockID(world.BlockName(state))
+	initCampfireLookupTables()
+	return (campfireBlockMetaTable[state] & campfireMetaIsCampfire) != 0
 }
 
 // IsSoulCampfireBlock reports whether state is a minecraft:soul_campfire block.
 func IsSoulCampfireBlock(state uint16) bool {
-	return world.BlockName(state) == "minecraft:soul_campfire"
+	initCampfireLookupTables()
+	return (campfireBlockMetaTable[state] & campfireMetaIsSoul) != 0
 }
 
 // CampfireStateLit reports whether state has property lit="true".
 func CampfireStateLit(state uint16) bool {
-	if !IsCampfireBlock(state) {
-		return false
-	}
-	return world.BlockProperties(state)["lit"] == "true"
+	initCampfireLookupTables()
+	return (campfireBlockMetaTable[state] & campfireMetaIsLit) != 0
 }
 
 // CampfireStateSignalFire reports whether state has property signal_fire="true"
 // (when a hay_block is directly below the campfire).
 func CampfireStateSignalFire(state uint16) bool {
-	if !IsCampfireBlock(state) {
-		return false
-	}
-	return world.BlockProperties(state)["signal_fire"] == "true"
+	initCampfireLookupTables()
+	return (campfireBlockMetaTable[state] & campfireMetaIsSignalFire) != 0
 }
 
 // CampfireStateWaterlogged reports whether state has property waterlogged="true".
 func CampfireStateWaterlogged(state uint16) bool {
-	if !IsCampfireBlock(state) {
-		return false
-	}
-	return world.BlockProperties(state)["waterlogged"] == "true"
+	initCampfireLookupTables()
+	return (campfireBlockMetaTable[state] & campfireMetaIsWaterlogged) != 0
 }
 
 // SetCampfireStateLit returns the block state ID for the campfire at state with
@@ -182,21 +223,101 @@ type campfireKey struct {
 	x, y, z int
 }
 
+type campfireEntry struct {
+	key campfireKey
+	be  *CampfireBlockEntity
+}
+
+func compareCampfireEntry(a, b campfireEntry) int {
+	if c := cmp.Compare(a.key.dim, b.key.dim); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.key.y, b.key.y); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.key.z, b.key.z); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.key.x, b.key.x)
+}
+
 type campfireChunkKey struct {
 	dim    string
 	cx, cz int32
 }
 
 type serverCampfireState struct {
-	mu          sync.Mutex
-	loadedStore bool
-	loadedChunk map[campfireChunkKey]bool
-	campfires   map[campfireKey]*CampfireBlockEntity
+	mu            sync.Mutex
+	loadedStore   bool
+	loadedChunk   map[campfireChunkKey]bool
+	campfires     map[campfireKey]*CampfireBlockEntity
+	cachedEntries []campfireEntry
+	entriesGen    uint64
+	cachedGen     uint64
+}
+
+func (cs *serverCampfireState) rebuildCachedEntriesLocked() {
+	n := len(cs.campfires)
+	if cap(cs.cachedEntries) < n {
+		cs.cachedEntries = make([]campfireEntry, 0, n)
+	} else {
+		clear(cs.cachedEntries)
+		cs.cachedEntries = cs.cachedEntries[:0]
+	}
+	for k, be := range cs.campfires {
+		cs.cachedEntries = append(cs.cachedEntries, campfireEntry{key: k, be: be})
+	}
+	slices.SortFunc(cs.cachedEntries, compareCampfireEntry)
+	cs.cachedGen = cs.entriesGen
+}
+
+type campfireDropEvent struct {
+	dim     string
+	x, y, z int
+	item    world.ItemStack
+}
+
+type campfireTickContext struct {
+	removed    []campfireKey
+	drops      []campfireDropEvent
+	broadcasts []campfireKey
+}
+
+func (ctx *campfireTickContext) reset() {
+	ctx.removed = ctx.removed[:0]
+	ctx.drops = ctx.drops[:0]
+	ctx.broadcasts = ctx.broadcasts[:0]
+}
+
+var campfireTickCtxPool = sync.Pool{
+	New: func() any {
+		return &campfireTickContext{}
+	},
+}
+
+func acquireCampfireTickContext() *campfireTickContext {
+	ctx := campfireTickCtxPool.Get().(*campfireTickContext)
+	ctx.reset()
+	return ctx
+}
+
+func releaseCampfireTickContext(ctx *campfireTickContext) {
+	if ctx == nil {
+		return
+	}
+	ctx.reset()
+	campfireTickCtxPool.Put(ctx)
 }
 
 var serverCampfires sync.Map // map[*Server]*serverCampfireState
 
 func normalizeCampfireDim(dim string) string {
+	switch dim {
+	case world.DimensionOverworld, world.DimensionNether, world.DimensionEnd:
+		return dim
+	case "":
+		return world.DimensionOverworld
+	}
 	switch strings.ToLower(strings.TrimSpace(dim)) {
 	case "nether", "the_nether", "minecraft:the_nether":
 		return world.DimensionNether
@@ -236,6 +357,7 @@ func (s *Server) ensureCampfiresLoadedLocked(cs *serverCampfireState) {
 						cp := be.Clone()
 						cp.Dimension = normDim
 						cs.campfires[key] = &cp
+						cs.entriesGen++
 					}
 					cs.loadedChunk[campfireChunkKey{dim: normDim, cx: int32(be.X >> 4), cz: int32(be.Z >> 4)}] = true
 				}
@@ -253,6 +375,7 @@ func (s *Server) ensureCampfiresLoadedLocked(cs *serverCampfireState) {
 			cp := be.Clone()
 			cp.Dimension = normDim
 			cs.campfires[key] = &cp
+			cs.entriesGen++
 		}
 		cs.loadedChunk[campfireChunkKey{dim: normDim, cx: int32(be.X >> 4), cz: int32(be.Z >> 4)}] = true
 	}
@@ -285,6 +408,7 @@ func (s *Server) ensureChunkCampfiresLoadedLocked(cs *serverCampfireState, dim s
 			key := campfireKey{dim: normDim, x: cp.X, y: cp.Y, z: cp.Z}
 			if _, exists := cs.campfires[key]; !exists {
 				cs.campfires[key] = &cp
+				cs.entriesGen++
 			}
 		}
 	}
@@ -320,6 +444,7 @@ func (s *Server) getOrCreateCampfireLocked(cs *serverCampfireState, dim string, 
 			Z:         z,
 		}
 		cs.campfires[key] = be
+		cs.entriesGen++
 	} else if IsCampfireBlockID(resolvedID) {
 		be.ID = resolvedID
 	}
@@ -371,6 +496,7 @@ func (s *Server) SetCampfireState(be CampfireBlockEntity) {
 	cp.Dimension = normDim
 	cp.ID = s.resolveCampfireIDAt(normDim, be.X, be.Y, be.Z, be.ID)
 	cs.campfires[campfireKey{dim: normDim, x: be.X, y: be.Y, z: be.Z}] = &cp
+	cs.entriesGen++
 	cs.mu.Unlock()
 	_ = s.SaveChunkCampfires(normDim, int32(be.X>>4), int32(be.Z>>4))
 }
@@ -431,7 +557,7 @@ func (s *Server) PlaceFoodOnCampfire(dim string, x, y, z int, stack world.ItemSt
 // BroadcastCampfireBlockEntityData broadcasts ClientboundBlockEntityDataPacket
 // (`0x06`, `BlockEntityTypeCampfire = 33`) for the campfire at (dim, x, y, z).
 func (s *Server) BroadcastCampfireBlockEntityData(dim string, x, y, z int) {
-	if s == nil {
+	if s == nil || !s.hasConnectedPlayers() {
 		return
 	}
 	normDim := normalizeCampfireDim(dim)
@@ -717,20 +843,23 @@ func (s *Server) TickCampfireAt(dim string, x, y, z int) (cooked []world.ItemSta
 	if s == nil {
 		return nil, false
 	}
+	initCampfireLookupTables()
 	normDim := normalizeCampfireDim(dim)
 	isLit := true
 	isWaterlogged := false
-	if cache := s.DimensionChunks(normDim); cache != nil {
+	if cache := s.fastDimensionChunks(normDim); cache != nil {
 		state := cache.GetBlock(x, y, z)
-		if !IsCampfireBlock(state) {
+		meta := campfireBlockMetaTable[state]
+		if (meta & campfireMetaIsCampfire) == 0 {
 			s.dropAndRemoveCampfireEntity(normDim, x, y, z)
 			return nil, false
 		}
-		isWaterlogged = CampfireStateWaterlogged(state)
-		isLit = CampfireStateLit(state) && !isWaterlogged
+		isWaterlogged = (meta & campfireMetaIsWaterlogged) != 0
+		isLit = (meta&campfireMetaIsLit) != 0 && !isWaterlogged
 	}
 
 	var dousedDrops []world.ItemStack
+	book := DefaultSmeltingBook()
 	cs := s.campfireState()
 	cs.mu.Lock()
 	s.ensureChunkCampfiresLoadedLocked(cs, normDim, int32(x>>4), int32(z>>4))
@@ -766,7 +895,7 @@ func (s *Server) TickCampfireAt(dim string, x, y, z int) (cooked []world.ItemSta
 			}
 			if be.CookingProgress[slot] >= target {
 				res := st
-				if rec, ok := MatchCampfireRecipe(st); ok && !rec.Result.IsEmpty() {
+				if rec, ok := book.Match("minecraft:campfire_cooking", st); ok && !rec.Result.IsEmpty() {
 					res = world.NewItemStack(rec.Result.ResolvedItemID(), 1)
 				}
 				be.Items[slot] = world.ItemStack{}
@@ -809,32 +938,137 @@ func (s *Server) TickCampfires() int {
 	if s == nil {
 		return 0
 	}
+	initCampfireLookupTables()
+	book := DefaultSmeltingBook()
 	cs := s.campfireState()
+	ctx := acquireCampfireTickContext()
+	defer releaseCampfireTickContext(ctx)
+
 	cs.mu.Lock()
-	s.ensureCampfiresLoadedLocked(cs)
-	keys := make([]campfireKey, 0, len(cs.campfires))
-	for k := range cs.campfires {
-		keys = append(keys, k)
+	if !cs.loadedStore {
+		s.ensureCampfiresLoadedLocked(cs)
+	}
+	if len(cs.campfires) == 0 {
+		cs.mu.Unlock()
+		return 0
+	}
+	if cs.cachedGen != cs.entriesGen || len(cs.cachedEntries) != len(cs.campfires) {
+		cs.rebuildCachedEntriesLocked()
+	}
+
+	changedCount := 0
+	lastDim := ""
+	var lastCache *world.Cache
+
+	for _, entry := range cs.cachedEntries {
+		be := entry.be
+		if be == nil {
+			continue
+		}
+		k := entry.key
+		if k.dim != lastDim {
+			lastDim = k.dim
+			lastCache = s.fastDimensionChunks(lastDim)
+		}
+		isLit := true
+		isWaterlogged := false
+		if lastCache != nil {
+			meta := campfireBlockMetaTable[lastCache.GetBlock(k.x, k.y, k.z)]
+			if (meta & campfireMetaIsCampfire) == 0 {
+				ctx.removed = append(ctx.removed, k)
+				continue
+			}
+			isWaterlogged = (meta & campfireMetaIsWaterlogged) != 0
+			isLit = (meta&campfireMetaIsLit) != 0 && !isWaterlogged
+		}
+
+		changed := false
+		needsBroadcast := false
+		if isWaterlogged {
+			for slot := 0; slot < CampfireSlotCount; slot++ {
+				if !be.Items[slot].IsEmpty() {
+					ctx.drops = append(ctx.drops, campfireDropEvent{
+						dim:  k.dim,
+						x:    k.x,
+						y:    k.y,
+						z:    k.z,
+						item: be.Items[slot],
+					})
+					be.Items[slot] = world.ItemStack{}
+					be.SlotComponents[slot] = nil
+					be.CookingProgress[slot] = 0
+					be.CookingTime[slot] = 0
+					changed = true
+					needsBroadcast = true
+				}
+			}
+		} else if isLit {
+			for slot := 0; slot < CampfireSlotCount; slot++ {
+				st := be.Items[slot]
+				if st.IsEmpty() {
+					continue
+				}
+				changed = true
+				be.CookingProgress[slot]++
+				target := be.CookingTime[slot]
+				if target <= 0 {
+					target = CampfireDefaultCookTime
+					be.CookingTime[slot] = target
+				}
+				if be.CookingProgress[slot] >= target {
+					res := st
+					if rec, ok := book.Match("minecraft:campfire_cooking", st); ok && !rec.Result.IsEmpty() {
+						res = world.NewItemStack(rec.Result.ResolvedItemID(), 1)
+					}
+					be.Items[slot] = world.ItemStack{}
+					be.SlotComponents[slot] = nil
+					be.CookingProgress[slot] = 0
+					be.CookingTime[slot] = 0
+					ctx.drops = append(ctx.drops, campfireDropEvent{
+						dim:  k.dim,
+						x:    k.x,
+						y:    k.y,
+						z:    k.z,
+						item: res,
+					})
+					needsBroadcast = true
+				}
+			}
+		} else {
+			// CampfireBlockEntity.cooldownTick: decay cooking progress by 2 per tick when unlit.
+			for slot := 0; slot < CampfireSlotCount; slot++ {
+				if be.CookingProgress[slot] > 0 {
+					next := be.CookingProgress[slot] - 2
+					if next < 0 {
+						next = 0
+					}
+					be.CookingProgress[slot] = next
+					changed = true
+				}
+			}
+		}
+		if changed {
+			changedCount++
+		}
+		if needsBroadcast {
+			ctx.broadcasts = append(ctx.broadcasts, k)
+		}
 	}
 	cs.mu.Unlock()
 
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].dim != keys[j].dim {
-			return keys[i].dim < keys[j].dim
-		}
-		if keys[i].y != keys[j].y {
-			return keys[i].y < keys[j].y
-		}
-		if keys[i].z != keys[j].z {
-			return keys[i].z < keys[j].z
-		}
-		return keys[i].x < keys[j].x
-	})
+	if len(ctx.removed) == 0 && len(ctx.drops) == 0 && len(ctx.broadcasts) == 0 {
+		return changedCount
+	}
 
-	changedCount := 0
-	for _, k := range keys {
-		if _, changed := s.TickCampfireAt(k.dim, k.x, k.y, k.z); changed {
-			changedCount++
+	for _, k := range ctx.removed {
+		s.dropAndRemoveCampfireEntity(k.dim, k.x, k.y, k.z)
+	}
+	for _, d := range ctx.drops {
+		_, _ = s.SpawnItemEntityInDimension(d.dim, float64(d.x)+0.5, float64(d.y)+0.4, float64(d.z)+0.5, d.item)
+	}
+	if len(ctx.broadcasts) > 0 && s.hasConnectedPlayers() {
+		for _, k := range ctx.broadcasts {
+			s.BroadcastCampfireBlockEntityData(k.dim, k.x, k.y, k.z)
 		}
 	}
 	return changedCount
@@ -847,7 +1081,10 @@ func (s *Server) dropAndRemoveCampfireEntity(dim string, x, y, z int) []world.It
 	s.ensureChunkCampfiresLoadedLocked(cs, normDim, int32(x>>4), int32(z>>4))
 	key := campfireKey{dim: normDim, x: x, y: y, z: z}
 	be := cs.campfires[key]
-	delete(cs.campfires, key)
+	if be != nil {
+		delete(cs.campfires, key)
+		cs.entriesGen++
+	}
 	cs.mu.Unlock()
 
 	if be == nil {
@@ -904,10 +1141,12 @@ func (s *Server) BreakCampfireAt(dim string, x, y, z int, silkTouch bool) []worl
 // campfire block state (1.0 for lit `minecraft:campfire`, 2.0 for lit
 // `minecraft:soul_campfire`, 0 when unlit or waterlogged).
 func CampfireContactDamageForState(state uint16) (float32, bool) {
-	if !IsCampfireBlock(state) || !CampfireStateLit(state) || CampfireStateWaterlogged(state) {
+	initCampfireLookupTables()
+	meta := campfireBlockMetaTable[state]
+	if (meta&campfireMetaIsCampfire) == 0 || (meta&campfireMetaIsLit) == 0 || (meta&campfireMetaIsWaterlogged) != 0 {
 		return 0, false
 	}
-	if IsSoulCampfireBlock(state) {
+	if (meta & campfireMetaIsSoul) != 0 {
 		return CampfireSoulDamage, true
 	}
 	return CampfireRegularDamage, true
@@ -1282,6 +1521,7 @@ func (s *Server) LoadCampfires() error {
 	cs.mu.Lock()
 	cs.loadedStore = false
 	cs.campfires = make(map[campfireKey]*CampfireBlockEntity, len(persisted))
+	cs.entriesGen++
 	s.ensureCampfiresLoadedLocked(cs)
 	var allLoaded []CampfireBlockEntity
 	for _, be := range persisted {
@@ -1290,6 +1530,7 @@ func (s *Server) LoadCampfires() error {
 		cp.Dimension = normDim
 		cp.ID = s.resolveCampfireIDAt(normDim, cp.X, cp.Y, cp.Z, cp.ID)
 		cs.campfires[campfireKey{dim: normDim, x: cp.X, y: cp.Y, z: cp.Z}] = &cp
+		cs.entriesGen++
 		cs.loadedChunk[campfireChunkKey{dim: normDim, cx: int32(cp.X >> 4), cz: int32(cp.Z >> 4)}] = true
 	}
 	for _, be := range cs.campfires {
@@ -1359,6 +1600,7 @@ func (s *Server) UnloadChunkCampfires(dim string, cx, cz int32) []*nbt.Compound 
 	for k := range cs.campfires {
 		if k.dim == normDim && int32(k.x>>4) == cx && int32(k.z>>4) == cz {
 			delete(cs.campfires, k)
+			cs.entriesGen++
 		}
 	}
 	cs.loadedChunk[campfireChunkKey{dim: normDim, cx: cx, cz: cz}] = true
@@ -1377,6 +1619,7 @@ func (s *Server) ReloadChunkCampfires(dim string, cx, cz int32) error {
 	for k := range cs.campfires {
 		if k.dim == normDim && int32(k.x>>4) == cx && int32(k.z>>4) == cz {
 			delete(cs.campfires, k)
+			cs.entriesGen++
 		}
 	}
 	delete(cs.loadedChunk, campfireChunkKey{dim: normDim, cx: cx, cz: cz})
@@ -1417,6 +1660,7 @@ func (s *Server) LoadChunkCampfireBlockEntitiesNBT(dim string, list []*nbt.Compo
 		be.ID = s.resolveCampfireIDAt(be.Dimension, be.X, be.Y, be.Z, be.ID)
 		cp := be.Clone()
 		cs.campfires[campfireKey{dim: cp.Dimension, x: cp.X, y: cp.Y, z: cp.Z}] = &cp
+		cs.entriesGen++
 		cs.loadedChunk[campfireChunkKey{dim: cp.Dimension, cx: int32(cp.X >> 4), cz: int32(cp.Z >> 4)}] = true
 		loaded = append(loaded, cp)
 	}
@@ -1516,6 +1760,7 @@ func (s *Server) HydrateChunkCampfires(dim string, cx, cz int32) int {
 			}
 		}
 		cs.campfires[key] = &be
+		cs.entriesGen++
 		hydrated = append(hydrated, be)
 	}
 	for k, be := range cs.campfires {
@@ -1617,6 +1862,3 @@ func (s *Server) LoadChunkProcessingBlockEntitiesFromNBT(dim string, chunkRoot *
 	loaded += s.LoadChunkCampfireBlockEntitiesNBT(normDim, list)
 	return loaded, nil
 }
-
-
-

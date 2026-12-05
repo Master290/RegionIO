@@ -1,12 +1,13 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -119,11 +120,47 @@ func (b BeaconBlockEntity) EffectDurationTicks() int32 {
 	return int32((9 + b.Levels*2) * 20)
 }
 
+func fastBeaconEffectID(effectID string) string {
+	switch effectID {
+	case "",
+		EffectSpeed,
+		EffectHaste,
+		EffectResistance,
+		EffectJumpBoost,
+		EffectStrength,
+		EffectRegeneration:
+		return effectID
+	default:
+		return canonicalEffectID(effectID)
+	}
+}
+
+func fastNormalizeDim(dim string) string {
+	switch dim {
+	case world.DimensionOverworld, world.DimensionNether, world.DimensionEnd:
+		return dim
+	case "":
+		return world.DimensionOverworld
+	default:
+		return world.NormalizeDimension(dim)
+	}
+}
+
+func (s *Server) fastDimensionChunks(normDim string) *world.Cache {
+	if s == nil {
+		return nil
+	}
+	if normDim == world.DimensionOverworld && s.chunks != nil {
+		return s.chunks
+	}
+	return s.DimensionChunks(normDim)
+}
+
 // PrimaryAmplifier returns 1 (Level II) when the beacon is at level 4 and
 // SecondaryEffect equals PrimaryEffect, or 0 (Level I) otherwise.
 func (b BeaconBlockEntity) PrimaryAmplifier() int32 {
 	if b.Levels >= BeaconMaxLevel && b.PrimaryEffect != "" &&
-		canonicalEffectID(b.SecondaryEffect) == canonicalEffectID(b.PrimaryEffect) {
+		fastBeaconEffectID(b.SecondaryEffect) == fastBeaconEffectID(b.PrimaryEffect) {
 		return 1
 	}
 	return 0
@@ -135,14 +172,70 @@ func (b BeaconBlockEntity) HasDistinctSecondary() bool {
 	if b.Levels < BeaconMaxLevel || b.SecondaryEffect == "" {
 		return false
 	}
-	return canonicalEffectID(b.SecondaryEffect) != canonicalEffectID(b.PrimaryEffect)
+	return fastBeaconEffectID(b.SecondaryEffect) != fastBeaconEffectID(b.PrimaryEffect)
 }
 
 // --- Beacon Block, Pyramid Base, Sky/Beam & Payment Validation ---
 
+const (
+	beaconMetaIsBeacon      uint8 = 1 << 0
+	beaconMetaIsBase        uint8 = 1 << 1
+	beaconMetaIsPassable    uint8 = 1 << 2
+	beaconMetaStainedOffset uint8 = 3 // bits 3..7 store 1..16 stained glass color index
+)
+
+var (
+	beaconTablesOnce      sync.Once
+	beaconBlockMetaTable  [65536]uint8
+	beaconStainedColorLUT [17][3]float32
+)
+
+func initBeaconLookupTables() {
+	beaconTablesOnce.Do(func() {
+		colorToIdx := make(map[[3]float32]uint8, 16)
+		nextIdx := uint8(1)
+		for _, col := range stainedGlassRGB {
+			if _, ok := colorToIdx[col]; !ok {
+				colorToIdx[col] = nextIdx
+				beaconStainedColorLUT[nextIdx] = col
+				nextIdx++
+			}
+		}
+		for id := 0; id < 65536; id++ {
+			st := uint16(id)
+			if st == world.StateAir {
+				beaconBlockMetaTable[st] = beaconMetaIsPassable
+				continue
+			}
+			name := world.BlockName(st)
+			if name == "" {
+				beaconBlockMetaTable[st] = beaconMetaIsPassable
+				continue
+			}
+			var meta uint8
+			if name == "minecraft:beacon" {
+				meta |= beaconMetaIsBeacon
+			}
+			if IsBeaconBaseBlockName(name) {
+				meta |= beaconMetaIsBase
+			}
+			if IsBeaconBeamPassableBlockName(name) {
+				meta |= beaconMetaIsPassable
+			}
+			if col, ok := stainedGlassRGB[canonicalBeaconResource(name)]; ok {
+				if idx := colorToIdx[col]; idx != 0 {
+					meta |= idx << beaconMetaStainedOffset
+				}
+			}
+			beaconBlockMetaTable[st] = meta
+		}
+	})
+}
+
 // IsBeaconBlock reports whether state is a minecraft:beacon block.
 func IsBeaconBlock(state uint16) bool {
-	return world.BlockName(state) == "minecraft:beacon"
+	initBeaconLookupTables()
+	return (beaconBlockMetaTable[state] & beaconMetaIsBeacon) != 0
 }
 
 // IsBeaconBaseBlockName reports whether blockName is one of the 5 vanilla
@@ -165,7 +258,8 @@ func IsBeaconBaseBlockState(state uint16) bool {
 	if state == world.StateAir {
 		return false
 	}
-	return IsBeaconBaseBlockName(world.BlockName(state))
+	initBeaconLookupTables()
+	return (beaconBlockMetaTable[state] & beaconMetaIsBase) != 0
 }
 
 // IsBeaconPaymentItemName reports whether itemName is one of the 5 vanilla
@@ -204,6 +298,7 @@ func CheckBeaconPyramidLevel(getBlock func(x, y, z int) uint16, bx, by, bz int) 
 	if getBlock == nil {
 		return 0
 	}
+	initBeaconLookupTables()
 	levels := 0
 	for layer := 1; layer <= BeaconMaxLevel; layer++ {
 		py := by - layer
@@ -213,7 +308,35 @@ func CheckBeaconPyramidLevel(getBlock func(x, y, z int) uint16, bx, by, bz int) 
 		layerValid := true
 		for x := bx - layer; x <= bx+layer && layerValid; x++ {
 			for z := bz - layer; z <= bz+layer; z++ {
-				if !IsBeaconBaseBlockState(getBlock(x, py, z)) {
+				if (beaconBlockMetaTable[getBlock(x, py, z)] & beaconMetaIsBase) == 0 {
+					layerValid = false
+					break
+				}
+			}
+		}
+		if !layerValid {
+			break
+		}
+		levels = layer
+	}
+	return levels
+}
+
+func checkBeaconPyramidLevelCache(cache *world.Cache, bx, by, bz int) int {
+	if cache == nil {
+		return 0
+	}
+	initBeaconLookupTables()
+	levels := 0
+	for layer := 1; layer <= BeaconMaxLevel; layer++ {
+		py := by - layer
+		if py < -64 {
+			break
+		}
+		layerValid := true
+		for x := bx - layer; x <= bx+layer && layerValid; x++ {
+			for z := bz - layer; z <= bz+layer; z++ {
+				if (beaconBlockMetaTable[cache.GetBlock(x, py, z)] & beaconMetaIsBase) == 0 {
 					layerValid = false
 					break
 				}
@@ -230,38 +353,38 @@ func CheckBeaconPyramidLevel(getBlock func(x, y, z int) uint16, bx, by, bz int) 
 // stainedGlassRGB maps stained glass / stained glass pane block names to their
 // vanilla DyeColor textureDiffuseColors RGB values in [0, 1].
 var stainedGlassRGB = map[string][3]float32{
-	"minecraft:white_stained_glass":             {0.976, 1.000, 0.996},
-	"minecraft:white_stained_glass_pane":        {0.976, 1.000, 0.996},
-	"minecraft:orange_stained_glass":            {0.976, 0.502, 0.114},
-	"minecraft:orange_stained_glass_pane":       {0.976, 0.502, 0.114},
-	"minecraft:magenta_stained_glass":           {0.780, 0.306, 0.741},
-	"minecraft:magenta_stained_glass_pane":      {0.780, 0.306, 0.741},
-	"minecraft:light_blue_stained_glass":        {0.227, 0.702, 0.855},
-	"minecraft:light_blue_stained_glass_pane":   {0.227, 0.702, 0.855},
-	"minecraft:yellow_stained_glass":            {0.996, 0.847, 0.239},
-	"minecraft:yellow_stained_glass_pane":       {0.996, 0.847, 0.239},
-	"minecraft:lime_stained_glass":              {0.502, 0.780, 0.122},
-	"minecraft:lime_stained_glass_pane":         {0.502, 0.780, 0.122},
-	"minecraft:pink_stained_glass":              {0.953, 0.545, 0.667},
-	"minecraft:pink_stained_glass_pane":         {0.953, 0.545, 0.667},
-	"minecraft:gray_stained_glass":              {0.278, 0.310, 0.322},
-	"minecraft:gray_stained_glass_pane":         {0.278, 0.310, 0.322},
-	"minecraft:light_gray_stained_glass":        {0.616, 0.616, 0.592},
-	"minecraft:light_gray_stained_glass_pane":   {0.616, 0.616, 0.592},
-	"minecraft:cyan_stained_glass":              {0.086, 0.612, 0.612},
-	"minecraft:cyan_stained_glass_pane":         {0.086, 0.612, 0.612},
-	"minecraft:purple_stained_glass":            {0.537, 0.196, 0.722},
-	"minecraft:purple_stained_glass_pane":       {0.537, 0.196, 0.722},
-	"minecraft:blue_stained_glass":              {0.235, 0.267, 0.667},
-	"minecraft:blue_stained_glass_pane":         {0.235, 0.267, 0.667},
-	"minecraft:brown_stained_glass":             {0.514, 0.329, 0.196},
-	"minecraft:brown_stained_glass_pane":        {0.514, 0.329, 0.196},
-	"minecraft:green_stained_glass":             {0.369, 0.486, 0.086},
-	"minecraft:green_stained_glass_pane":        {0.369, 0.486, 0.086},
-	"minecraft:red_stained_glass":               {0.690, 0.180, 0.149},
-	"minecraft:red_stained_glass_pane":          {0.690, 0.180, 0.149},
-	"minecraft:black_stained_glass":             {0.114, 0.114, 0.129},
-	"minecraft:black_stained_glass_pane":        {0.114, 0.114, 0.129},
+	"minecraft:white_stained_glass":           {0.976, 1.000, 0.996},
+	"minecraft:white_stained_glass_pane":      {0.976, 1.000, 0.996},
+	"minecraft:orange_stained_glass":          {0.976, 0.502, 0.114},
+	"minecraft:orange_stained_glass_pane":     {0.976, 0.502, 0.114},
+	"minecraft:magenta_stained_glass":         {0.780, 0.306, 0.741},
+	"minecraft:magenta_stained_glass_pane":    {0.780, 0.306, 0.741},
+	"minecraft:light_blue_stained_glass":      {0.227, 0.702, 0.855},
+	"minecraft:light_blue_stained_glass_pane": {0.227, 0.702, 0.855},
+	"minecraft:yellow_stained_glass":          {0.996, 0.847, 0.239},
+	"minecraft:yellow_stained_glass_pane":     {0.996, 0.847, 0.239},
+	"minecraft:lime_stained_glass":            {0.502, 0.780, 0.122},
+	"minecraft:lime_stained_glass_pane":       {0.502, 0.780, 0.122},
+	"minecraft:pink_stained_glass":            {0.953, 0.545, 0.667},
+	"minecraft:pink_stained_glass_pane":       {0.953, 0.545, 0.667},
+	"minecraft:gray_stained_glass":            {0.278, 0.310, 0.322},
+	"minecraft:gray_stained_glass_pane":       {0.278, 0.310, 0.322},
+	"minecraft:light_gray_stained_glass":      {0.616, 0.616, 0.592},
+	"minecraft:light_gray_stained_glass_pane": {0.616, 0.616, 0.592},
+	"minecraft:cyan_stained_glass":            {0.086, 0.612, 0.612},
+	"minecraft:cyan_stained_glass_pane":       {0.086, 0.612, 0.612},
+	"minecraft:purple_stained_glass":          {0.537, 0.196, 0.722},
+	"minecraft:purple_stained_glass_pane":     {0.537, 0.196, 0.722},
+	"minecraft:blue_stained_glass":            {0.235, 0.267, 0.667},
+	"minecraft:blue_stained_glass_pane":       {0.235, 0.267, 0.667},
+	"minecraft:brown_stained_glass":           {0.514, 0.329, 0.196},
+	"minecraft:brown_stained_glass_pane":      {0.514, 0.329, 0.196},
+	"minecraft:green_stained_glass":           {0.369, 0.486, 0.086},
+	"minecraft:green_stained_glass_pane":      {0.369, 0.486, 0.086},
+	"minecraft:red_stained_glass":             {0.690, 0.180, 0.149},
+	"minecraft:red_stained_glass_pane":        {0.690, 0.180, 0.149},
+	"minecraft:black_stained_glass":           {0.114, 0.114, 0.129},
+	"minecraft:black_stained_glass_pane":      {0.114, 0.114, 0.129},
 }
 
 // StainedGlassBeamColor returns the RGB beam color for a stained glass or
@@ -336,7 +459,8 @@ func IsBeaconBeamPassableBlockState(state uint16) bool {
 	if state == world.StateAir {
 		return true
 	}
-	return IsBeaconBeamPassableBlockName(world.BlockName(state))
+	initBeaconLookupTables()
+	return (beaconBlockMetaTable[state] & beaconMetaIsPassable) != 0
 }
 
 // CheckBeaconSkyAndBeam checks every block from y = by+1 up to maxY above
@@ -346,6 +470,7 @@ func CheckBeaconSkyAndBeam(getBlock func(x, y, z int) uint16, bx, by, bz, maxY i
 	if getBlock == nil {
 		return false, nil
 	}
+	initBeaconLookupTables()
 	if maxY <= by {
 		maxY = BeaconDefaultMaxBuild
 	}
@@ -359,11 +484,65 @@ func CheckBeaconSkyAndBeam(getBlock func(x, y, z int) uint16, bx, by, bz, maxY i
 			sections[len(sections)-1].Height++
 			continue
 		}
-		name := world.BlockName(st)
-		if !IsBeaconBeamPassableBlockName(name) {
+		meta := beaconBlockMetaTable[st]
+		if (meta & beaconMetaIsPassable) == 0 {
 			return false, nil
 		}
-		if glassCol, isStained := StainedGlassBeamColor(name); isStained {
+		if colIdx := meta >> beaconMetaStainedOffset; colIdx != 0 {
+			glassCol := beaconStainedColorLUT[colIdx]
+			last := &sections[len(sections)-1]
+			if !hasStained {
+				hasStained = true
+				if len(sections) == 1 && last.Color == white && last.Height == 1 && y == by+1 {
+					last.Color = glassCol
+				} else {
+					sections = append(sections, BeaconBeamSection{Color: glassCol, Height: 1})
+				}
+			} else {
+				blended := [3]float32{
+					(last.Color[0] + glassCol[0]) * 0.5,
+					(last.Color[1] + glassCol[1]) * 0.5,
+					(last.Color[2] + glassCol[2]) * 0.5,
+				}
+				if math.Abs(float64(blended[0]-last.Color[0])) < 1e-4 &&
+					math.Abs(float64(blended[1]-last.Color[1])) < 1e-4 &&
+					math.Abs(float64(blended[2]-last.Color[2])) < 1e-4 {
+					last.Height++
+				} else {
+					sections = append(sections, BeaconBeamSection{Color: blended, Height: 1})
+				}
+			}
+		} else {
+			sections[len(sections)-1].Height++
+		}
+	}
+	return true, sections
+}
+
+func checkBeaconSkyAndBeamCache(cache *world.Cache, bx, by, bz, maxY int, dst []BeaconBeamSection) (clear bool, sections []BeaconBeamSection) {
+	if cache == nil {
+		return false, nil
+	}
+	initBeaconLookupTables()
+	if maxY <= by {
+		maxY = BeaconDefaultMaxBuild
+	}
+	white := [3]float32{1.0, 1.0, 1.0}
+	sections = append(dst[:0], BeaconBeamSection{Color: white, Height: 1})
+	hasStained := false
+
+	for y := by + 1; y <= maxY; y++ {
+		st := cache.GetBlock(bx, y, bz)
+		if st == world.StateAir {
+			sections[len(sections)-1].Height++
+			continue
+		}
+		meta := beaconBlockMetaTable[st]
+		if (meta & beaconMetaIsPassable) == 0 {
+			return false, nil
+		}
+		if colIdx := meta >> beaconMetaStainedOffset; colIdx != 0 {
+			glassCol := beaconStainedColorLUT[colIdx]
 			last := &sections[len(sections)-1]
 			if !hasStained {
 				hasStained = true
@@ -421,7 +600,7 @@ func IsValidBeaconPrimaryEffect(level int, effectID string) bool {
 	if level < 1 {
 		return false
 	}
-	id := canonicalEffectID(effectID)
+	id := fastBeaconEffectID(effectID)
 	switch id {
 	case EffectSpeed, EffectHaste:
 		return level >= 1
@@ -445,11 +624,11 @@ func IsValidBeaconSecondaryEffect(level int, primaryID, secondaryID string) bool
 	if level < BeaconMaxLevel {
 		return false
 	}
-	sec := canonicalEffectID(secondaryID)
+	sec := fastBeaconEffectID(secondaryID)
 	if sec == EffectRegeneration {
 		return true
 	}
-	prim := canonicalEffectID(primaryID)
+	prim := fastBeaconEffectID(primaryID)
 	return prim != "" && IsValidBeaconPrimaryEffect(level, prim) && sec == prim
 }
 
@@ -706,10 +885,87 @@ type beaconKey struct {
 	x, y, z int
 }
 
+type beaconEntry struct {
+	key beaconKey
+	b   *BeaconBlockEntity
+}
+
+func compareBeaconKey(a, b beaconKey) int {
+	if c := cmp.Compare(a.dim, b.dim); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.y, b.y); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.z, b.z); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.x, b.x)
+}
+
+func compareBeaconEntry(a, b beaconEntry) int {
+	return compareBeaconKey(a.key, b.key)
+}
+
 type serverBeaconState struct {
-	mu      sync.Mutex
-	loaded  bool
-	beacons map[beaconKey]*BeaconBlockEntity
+	mu            sync.Mutex
+	loaded        bool
+	beacons       map[beaconKey]*BeaconBlockEntity
+	cachedEntries []beaconEntry
+	entriesGen    uint64
+	cachedGen     uint64
+}
+
+func (bs *serverBeaconState) rebuildCachedEntriesLocked() {
+	n := len(bs.beacons)
+	if cap(bs.cachedEntries) < n {
+		bs.cachedEntries = make([]beaconEntry, 0, n)
+	} else {
+		clear(bs.cachedEntries)
+		bs.cachedEntries = bs.cachedEntries[:0]
+	}
+	for k, b := range bs.beacons {
+		bs.cachedEntries = append(bs.cachedEntries, beaconEntry{key: k, b: b})
+	}
+	slices.SortFunc(bs.cachedEntries, compareBeaconEntry)
+	bs.cachedGen = bs.entriesGen
+}
+
+type beaconTickContext struct {
+	removed  []beaconKey
+	pulsed   []beaconKey
+	beamBuf  []BeaconBeamSection
+	sessions []*PlayerSession
+}
+
+func (ctx *beaconTickContext) reset() {
+	ctx.removed = ctx.removed[:0]
+	ctx.pulsed = ctx.pulsed[:0]
+	ctx.beamBuf = ctx.beamBuf[:0]
+	clear(ctx.sessions)
+	ctx.sessions = ctx.sessions[:0]
+}
+
+var beaconTickCtxPool = sync.Pool{
+	New: func() any {
+		return &beaconTickContext{
+			beamBuf: make([]BeaconBeamSection, 0, 8),
+		}
+	},
+}
+
+func acquireBeaconTickContext() *beaconTickContext {
+	ctx := beaconTickCtxPool.Get().(*beaconTickContext)
+	ctx.reset()
+	return ctx
+}
+
+func releaseBeaconTickContext(ctx *beaconTickContext) {
+	if ctx == nil {
+		return
+	}
+	ctx.reset()
+	beaconTickCtxPool.Put(ctx)
 }
 
 var serverBeacons sync.Map // map[*Server]*serverBeaconState
@@ -770,6 +1026,7 @@ func (s *Server) ensureBeaconsLoadedLocked(bs *serverBeaconState) {
 			if _, exists := bs.beacons[key]; !exists {
 				cp := b.Clone()
 				bs.beacons[key] = &cp
+				bs.entriesGen++
 			}
 		}
 	}
@@ -804,18 +1061,7 @@ func (s *Server) SaveBeacons() error {
 	for k := range bs.beacons {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].dim != keys[j].dim {
-			return keys[i].dim < keys[j].dim
-		}
-		if keys[i].y != keys[j].y {
-			return keys[i].y < keys[j].y
-		}
-		if keys[i].z != keys[j].z {
-			return keys[i].z < keys[j].z
-		}
-		return keys[i].x < keys[j].x
-	})
+	slices.SortFunc(keys, compareBeaconKey)
 	elems := make([]nbt.Tag, 0, len(keys))
 	for _, k := range keys {
 		b := bs.beacons[k]
@@ -887,6 +1133,7 @@ func (s *Server) UnloadChunkBeacons(dimension string, cx, cz int32) []*nbt.Compo
 				out = append(out, EncodeBeaconBlockEntityNBT(*b))
 			}
 			delete(bs.beacons, k)
+			bs.entriesGen++
 		}
 	}
 	bs.mu.Unlock()
@@ -912,6 +1159,7 @@ func (s *Server) LoadChunkBeaconBlockEntitiesNBT(dimension string, list nbt.List
 			b.Dimension = dim
 			cp := b.Clone()
 			bs.beacons[beaconKey{dim: dim, x: cp.X, y: cp.Y, z: cp.Z}] = &cp
+			bs.entriesGen++
 		}
 	}
 	bs.mu.Unlock()
@@ -919,7 +1167,7 @@ func (s *Server) LoadChunkBeaconBlockEntitiesNBT(dimension string, list nbt.List
 
 func (s *Server) getOrCreateBeaconLocked(bs *serverBeaconState, dim string, x, y, z int) *BeaconBlockEntity {
 	s.ensureBeaconsLoadedLocked(bs)
-	normDim := world.NormalizeDimension(dim)
+	normDim := fastNormalizeDim(dim)
 	key := beaconKey{dim: normDim, x: x, y: y, z: z}
 	b := bs.beacons[key]
 	if b == nil {
@@ -931,6 +1179,7 @@ func (s *Server) getOrCreateBeaconLocked(bs *serverBeaconState, dim string, x, y
 			Z:         z,
 		}
 		bs.beacons[key] = b
+		bs.entriesGen++
 	}
 	return b
 }
@@ -980,6 +1229,7 @@ func (s *Server) SetBeaconState(b BeaconBlockEntity) {
 	bs.mu.Lock()
 	s.ensureBeaconsLoadedLocked(bs)
 	bs.beacons[beaconKey{dim: cp.Dimension, x: cp.X, y: cp.Y, z: cp.Z}] = &cp
+	bs.entriesGen++
 	bs.mu.Unlock()
 	s.syncShowcaseChunkInMemory(cp.Dimension, cp.X, cp.Z)
 	_ = s.SaveBeacons()
@@ -998,7 +1248,10 @@ func (s *Server) RemoveBeaconInDim(dim string, x, y, z int) {
 	s.ensureBeaconsLoadedLocked(bs)
 	key := beaconKey{dim: normDim, x: x, y: y, z: z}
 	prev := bs.beacons[key]
-	delete(bs.beacons, key)
+	if prev != nil {
+		delete(bs.beacons, key)
+		bs.entriesGen++
+	}
 	bs.mu.Unlock()
 
 	s.playersMu.RLock()
@@ -1037,14 +1290,15 @@ func (s *Server) UpdateBeaconAtInDim(dim string, x, y, z int, builder *PlayerSes
 	if s == nil {
 		return BeaconBlockEntity{}, false
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	normDim := fastNormalizeDim(dim)
+	cache := s.fastDimensionChunks(normDim)
 	if cache == nil {
 		return BeaconBlockEntity{}, false
 	}
 
-	pyramidLevel := CheckBeaconPyramidLevel(cache.GetBlock, x, y, z)
-	skyClear, beamSections := CheckBeaconSkyAndBeam(cache.GetBlock, x, y, z, BeaconDefaultMaxBuild)
+	var stackBeam [8]BeaconBeamSection
+	pyramidLevel := checkBeaconPyramidLevelCache(cache, x, y, z)
+	skyClear, beamSections := checkBeaconSkyAndBeamCache(cache, x, y, z, BeaconDefaultMaxBuild, stackBeam[:0])
 	newLevels := 0
 	if pyramidLevel > 0 && skyClear {
 		newLevels = pyramidLevel
@@ -1059,10 +1313,17 @@ func (s *Server) UpdateBeaconAtInDim(dim string, x, y, z int, builder *PlayerSes
 		b.LastBuilder = builder
 	}
 	prevLevels := b.Levels
-	prevSections := make([]BeaconBeamSection, len(b.BeamSections))
-	copy(prevSections, b.BeamSections)
+	sectionsChanged := !equalBeaconBeamSections(b.BeamSections, beamSections)
 	b.Levels = newLevels
-	b.BeamSections = beamSections
+	if sectionsChanged {
+		if len(beamSections) == 0 {
+			b.BeamSections = nil
+		} else {
+			copied := make([]BeaconBeamSection, len(beamSections))
+			copy(copied, beamSections)
+			b.BeamSections = copied
+		}
+	}
 	lastBuilder := b.LastBuilder
 	cp := b.Clone()
 	bs.mu.Unlock()
@@ -1076,7 +1337,6 @@ func (s *Server) UpdateBeaconAtInDim(dim string, x, y, z int, builder *PlayerSes
 		s.notifyConstructBeaconAdvancement(normDim, x, y, z, newLevels, lastBuilder)
 	}
 
-	sectionsChanged := !equalBeaconBeamSections(prevSections, beamSections)
 	if prevLevels != newLevels || sectionsChanged {
 		_ = s.SaveBeacons()
 		s.broadcastBeaconDataToViewers(normDim, x, y, z)
@@ -1141,34 +1401,30 @@ func (s *Server) notifyConstructBeaconAdvancement(dim string, bx, by, bz, level 
 	}
 }
 
-// ApplyBeaconEffectsAtInDim applies the primary (and optional level-4 secondary)
-// status effects of the beacon at (bx, by, bz) in dim to all non-dead players
-// within its effect box (horizontal/downward radius = Levels*10 + 10, upward
-// radius + 384), returning the number of players affected.
-func (s *Server) ApplyBeaconEffectsAtInDim(dim string, bx, by, bz int) int {
-	if s == nil {
+func (s *Server) applyBeaconEffectsWithSessions(
+	normDim string,
+	bx, by, bz int,
+	levels int,
+	primaryEffect, secondaryEffect string,
+	sessions []*PlayerSession,
+) int {
+	if s == nil || levels <= 0 || primaryEffect == "" || len(sessions) == 0 {
 		return 0
 	}
-	b, ok := s.BeaconAtInDim(dim, bx, by, bz)
-	if !ok || b.Levels <= 0 || b.PrimaryEffect == "" {
-		return 0
-	}
-	if !IsValidBeaconPrimaryEffect(b.Levels, b.PrimaryEffect) {
+	if !IsValidBeaconPrimaryEffect(levels, primaryEffect) {
 		return 0
 	}
 
-	normDim := world.NormalizeDimension(b.Dimension)
-	radius := b.EffectRadius()
-	duration := b.EffectDurationTicks()
-	primaryAmp := b.PrimaryAmplifier()
-	hasSecondary := b.HasDistinctSecondary() && IsValidBeaconSecondaryEffect(b.Levels, b.PrimaryEffect, b.SecondaryEffect)
-
-	s.playersMu.RLock()
-	sessions := make([]*PlayerSession, 0, len(s.players))
-	for _, sess := range s.players {
-		sessions = append(sessions, sess)
+	radius := float64(levels*10 + 10)
+	duration := int32((9 + levels*2) * 20)
+	primaryAmp := int32(0)
+	primCanon := fastBeaconEffectID(primaryEffect)
+	secCanon := fastBeaconEffectID(secondaryEffect)
+	if levels >= BeaconMaxLevel && secCanon == primCanon {
+		primaryAmp = 1
 	}
-	s.playersMu.RUnlock()
+	hasSecondary := levels >= BeaconMaxLevel && secondaryEffect != "" && secCanon != primCanon &&
+		IsValidBeaconSecondaryEffect(levels, primaryEffect, secondaryEffect)
 
 	cx := float64(bx) + 0.5
 	cy := float64(by) + 0.5
@@ -1178,7 +1434,7 @@ func (s *Server) ApplyBeaconEffectsAtInDim(dim string, bx, by, bz int) int {
 		if sess == nil || sess.IsDead() {
 			continue
 		}
-		if world.NormalizeDimension(sess.Dimension()) != normDim {
+		if fastNormalizeDim(sess.Dimension()) != normDim {
 			continue
 		}
 		snap := sess.Snapshot()
@@ -1190,7 +1446,7 @@ func (s *Server) ApplyBeaconEffectsAtInDim(dim string, bx, by, bz int) int {
 		}
 
 		s.ApplyPlayerEffect(sess, StatusEffectInstance{
-			ID:            b.PrimaryEffect,
+			ID:            primaryEffect,
 			Amplifier:     primaryAmp,
 			Duration:      duration,
 			Ambient:       true,
@@ -1199,7 +1455,7 @@ func (s *Server) ApplyBeaconEffectsAtInDim(dim string, bx, by, bz int) int {
 		})
 		if hasSecondary {
 			s.ApplyPlayerEffect(sess, StatusEffectInstance{
-				ID:            b.SecondaryEffect,
+				ID:            secondaryEffect,
 				Amplifier:     0,
 				Duration:      duration,
 				Ambient:       true,
@@ -1212,10 +1468,141 @@ func (s *Server) ApplyBeaconEffectsAtInDim(dim string, bx, by, bz int) int {
 	return affected
 }
 
+// ApplyBeaconEffectsAtInDim applies the primary (and optional level-4 secondary)
+// status effects of the beacon at (bx, by, bz) in dim to all non-dead players
+// within its effect box (horizontal/downward radius = Levels*10 + 10, upward
+// radius + 384), returning the number of players affected.
+func (s *Server) ApplyBeaconEffectsAtInDim(dim string, bx, by, bz int) int {
+	if s == nil {
+		return 0
+	}
+	if !s.hasConnectedPlayers() {
+		return 0
+	}
+	normDim := fastNormalizeDim(dim)
+	bs := s.beaconState()
+	bs.mu.Lock()
+	s.ensureBeaconsLoadedLocked(bs)
+	b := bs.beacons[beaconKey{dim: normDim, x: bx, y: by, z: bz}]
+	if b == nil || b.Levels <= 0 || b.PrimaryEffect == "" {
+		bs.mu.Unlock()
+		return 0
+	}
+	levels := b.Levels
+	primary := b.PrimaryEffect
+	secondary := b.SecondaryEffect
+	bDim := fastNormalizeDim(b.Dimension)
+	bs.mu.Unlock()
+
+	if !IsValidBeaconPrimaryEffect(levels, primary) {
+		return 0
+	}
+
+	s.playersMu.RLock()
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return 0
+	}
+	var stackSessions [8]*PlayerSession
+	sessions := stackSessions[:0]
+	if n > len(stackSessions) {
+		sessions = make([]*PlayerSession, 0, n)
+	}
+	for _, sess := range s.players {
+		sessions = append(sessions, sess)
+	}
+	s.playersMu.RUnlock()
+
+	return s.applyBeaconEffectsWithSessions(bDim, bx, by, bz, levels, primary, secondary, sessions)
+}
+
 // ApplyBeaconEffectsAt applies the Overworld beacon's effects at (bx, by, bz)
 // to all players in range.
 func (s *Server) ApplyBeaconEffectsAt(bx, by, bz int) int {
 	return s.ApplyBeaconEffectsAtInDim(world.DimensionOverworld, bx, by, bz)
+}
+
+func (s *Server) pulseBeaconAtInDim(
+	normDim string,
+	cache *world.Cache,
+	x, y, z int,
+	beamBuf []BeaconBeamSection,
+	hasSessions bool,
+	sessions []*PlayerSession,
+) (pulsed bool, outBeamBuf []BeaconBeamSection) {
+	if cache == nil {
+		return false, beamBuf
+	}
+	pyramidLevel := checkBeaconPyramidLevelCache(cache, x, y, z)
+	skyClear, beamSections := checkBeaconSkyAndBeamCache(cache, x, y, z, BeaconDefaultMaxBuild, beamBuf[:0])
+	if beamSections != nil {
+		beamBuf = beamSections
+	}
+	newLevels := 0
+	if pyramidLevel > 0 && skyClear {
+		newLevels = pyramidLevel
+	} else {
+		beamSections = nil
+	}
+
+	bs := s.beaconState()
+	bs.mu.Lock()
+	b := s.getOrCreateBeaconLocked(bs, normDim, x, y, z)
+	prevLevels := b.Levels
+	sectionsChanged := !equalBeaconBeamSections(b.BeamSections, beamSections)
+	b.Levels = newLevels
+	if sectionsChanged {
+		if len(beamSections) == 0 {
+			b.BeamSections = nil
+		} else {
+			copied := make([]BeaconBeamSection, len(beamSections))
+			copy(copied, beamSections)
+			b.BeamSections = copied
+		}
+	}
+	lastBuilder := b.LastBuilder
+	primary := b.PrimaryEffect
+	secondary := b.SecondaryEffect
+	bs.mu.Unlock()
+
+	if prevLevels <= 0 && newLevels > 0 {
+		if hasSessions {
+			s.playBeaconSoundWithSessions(normDim, x, y, z, SoundBeaconActivate, sessions)
+		} else {
+			s.playBeaconSound(normDim, x, y, z, SoundBeaconActivate)
+		}
+		s.notifyConstructBeaconAdvancement(normDim, x, y, z, newLevels, lastBuilder)
+	} else if prevLevels > 0 && newLevels <= 0 {
+		if hasSessions {
+			s.playBeaconSoundWithSessions(normDim, x, y, z, SoundBeaconDeactivate, sessions)
+		} else {
+			s.playBeaconSound(normDim, x, y, z, SoundBeaconDeactivate)
+		}
+	} else if newLevels > prevLevels && newLevels > 0 {
+		s.notifyConstructBeaconAdvancement(normDim, x, y, z, newLevels, lastBuilder)
+	}
+
+	changed := prevLevels != newLevels || sectionsChanged
+	if changed {
+		_ = s.SaveBeacons()
+		s.broadcastBeaconDataToViewers(normDim, x, y, z)
+		s.BroadcastBeaconBlockEntityData(normDim, x, y, z)
+	}
+
+	if newLevels > 0 {
+		if hasSessions {
+			if len(sessions) > 0 {
+				s.playBeaconSoundWithSessions(normDim, x, y, z, SoundBeaconAmbient, sessions)
+				s.applyBeaconEffectsWithSessions(normDim, x, y, z, newLevels, primary, secondary, sessions)
+			}
+		} else if s.hasConnectedPlayers() {
+			s.playBeaconSound(normDim, x, y, z, SoundBeaconAmbient)
+			s.ApplyBeaconEffectsAtInDim(normDim, x, y, z)
+		}
+		return true, beamBuf
+	}
+	return changed, beamBuf
 }
 
 // TickBeaconAtInDim advances the beacon at (x, y, z) in dim by one server tick.
@@ -1226,11 +1613,12 @@ func (s *Server) TickBeaconAtInDim(dim string, x, y, z int) bool {
 	if s == nil {
 		return false
 	}
-	normDim := world.NormalizeDimension(dim)
-	cache := s.DimensionChunks(normDim)
+	initBeaconLookupTables()
+	normDim := fastNormalizeDim(dim)
+	cache := s.fastDimensionChunks(normDim)
 	if cache != nil {
 		state := cache.GetBlock(x, y, z)
-		if !IsBeaconBlock(state) {
+		if (beaconBlockMetaTable[state] & beaconMetaIsBeacon) == 0 {
 			s.RemoveBeaconInDim(normDim, x, y, z)
 			return false
 		}
@@ -1250,13 +1638,9 @@ func (s *Server) TickBeaconAtInDim(dim string, x, y, z int) bool {
 		return false
 	}
 
-	updated, changed := s.UpdateBeaconAtInDim(normDim, x, y, z, nil)
-	if updated.Levels > 0 {
-		s.playBeaconSound(normDim, x, y, z, SoundBeaconAmbient)
-		s.ApplyBeaconEffectsAtInDim(normDim, x, y, z)
-		return true
-	}
-	return changed
+	var stackBeam [8]BeaconBeamSection
+	pulsed, _ := s.pulseBeaconAtInDim(normDim, cache, x, y, z, stackBeam[:0], false, nil)
+	return pulsed
 }
 
 // TickBeaconAt advances the Overworld beacon at (x, y, z) by one server tick.
@@ -1270,31 +1654,81 @@ func (s *Server) TickBeacons() int {
 	if s == nil {
 		return 0
 	}
+	initBeaconLookupTables()
 	bs := s.beaconState()
+	ctx := acquireBeaconTickContext()
+	defer releaseBeaconTickContext(ctx)
+
 	bs.mu.Lock()
-	s.ensureBeaconsLoadedLocked(bs)
-	keys := make([]beaconKey, 0, len(bs.beacons))
-	for k := range bs.beacons {
-		keys = append(keys, k)
+	if !bs.loaded {
+		s.ensureBeaconsLoadedLocked(bs)
+	}
+	if len(bs.beacons) == 0 {
+		bs.mu.Unlock()
+		return 0
+	}
+	if bs.cachedGen != bs.entriesGen || len(bs.cachedEntries) != len(bs.beacons) {
+		bs.rebuildCachedEntriesLocked()
+	}
+
+	lastDim := ""
+	var lastCache *world.Cache
+	for _, entry := range bs.cachedEntries {
+		b := entry.b
+		if b == nil {
+			continue
+		}
+		k := entry.key
+		if k.dim != lastDim {
+			lastDim = k.dim
+			lastCache = s.fastDimensionChunks(lastDim)
+		}
+		if lastCache != nil {
+			state := lastCache.GetBlock(k.x, k.y, k.z)
+			if (beaconBlockMetaTable[state] & beaconMetaIsBeacon) == 0 {
+				ctx.removed = append(ctx.removed, k)
+				continue
+			}
+		}
+		b.TickCounter++
+		if b.TickCounter >= BeaconTickInterval {
+			b.TickCounter = 0
+			ctx.pulsed = append(ctx.pulsed, k)
+		}
 	}
 	bs.mu.Unlock()
 
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].dim != keys[j].dim {
-			return keys[i].dim < keys[j].dim
+	if len(ctx.removed) == 0 && len(ctx.pulsed) == 0 {
+		return 0
+	}
+
+	for _, k := range ctx.removed {
+		s.RemoveBeaconInDim(k.dim, k.x, k.y, k.z)
+	}
+
+	if len(ctx.pulsed) == 0 {
+		return 0
+	}
+
+	if s.hasConnectedPlayers() {
+		s.playersMu.RLock()
+		for _, sess := range s.players {
+			ctx.sessions = append(ctx.sessions, sess)
 		}
-		if keys[i].y != keys[j].y {
-			return keys[i].y < keys[j].y
-		}
-		if keys[i].z != keys[j].z {
-			return keys[i].z < keys[j].z
-		}
-		return keys[i].x < keys[j].x
-	})
+		s.playersMu.RUnlock()
+	}
 
 	pulsed := 0
-	for _, k := range keys {
-		if s.TickBeaconAtInDim(k.dim, k.x, k.y, k.z) {
+	lastDim = ""
+	lastCache = nil
+	for _, k := range ctx.pulsed {
+		if k.dim != lastDim {
+			lastDim = k.dim
+			lastCache = s.fastDimensionChunks(lastDim)
+		}
+		var ok bool
+		ok, ctx.beamBuf = s.pulseBeaconAtInDim(k.dim, lastCache, k.x, k.y, k.z, ctx.beamBuf, true, ctx.sessions)
+		if ok {
 			pulsed++
 		}
 	}
@@ -1754,6 +2188,7 @@ func (s *Server) HydrateChunkBeacons(dim string, cx, cz int32) int {
 			Z:         sbe.Z,
 		}
 		bs.beacons[key] = be
+		bs.entriesGen++
 		hydrated = append(hydrated, [3]int{sbe.X, sbe.Y, sbe.Z})
 	}
 	bs.mu.Unlock()
@@ -1814,33 +2249,53 @@ func (s *Server) broadcastBeaconDataToViewers(dim string, bx, by, bz int) {
 	}
 }
 
-func (s *Server) playBeaconSound(dim string, x, y, z int, soundName string) {
-	if s == nil || soundName == "" {
+func (s *Server) playBeaconSoundWithSessions(normDim string, x, y, z int, soundName string, sessions []*PlayerSession) {
+	if s == nil || soundName == "" || len(sessions) == 0 {
 		return
 	}
-	normDim := world.NormalizeDimension(dim)
-	pkt := EncodeSoundPacket(soundName, SoundSourceBlocks, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, 1.0, 1.0, 0)
 	cx := int32(x >> 4)
 	cz := int32(z >> 4)
-
-	s.playersMu.RLock()
-	sessions := make([]*PlayerSession, 0, len(s.players))
-	for _, sess := range s.players {
-		sessions = append(sessions, sess)
-	}
-	s.playersMu.RUnlock()
+	var pkt []byte
 
 	for _, sess := range sessions {
-		if sess == nil || sess.send == nil || world.NormalizeDimension(sess.Dimension()) != normDim {
+		if sess == nil || sess.send == nil || fastNormalizeDim(sess.Dimension()) != normDim {
 			continue
 		}
 		snap := sess.Snapshot()
 		dx := snap.X - (float64(x) + 0.5)
 		dz := snap.Z - (float64(z) + 0.5)
-		if dx*dx+dz*dz <= 64*64 || (int32( int(math.Floor(snap.X))>>4 ) == cx && int32( int(math.Floor(snap.Z))>>4 ) == cz) {
+		if dx*dx+dz*dz <= 64*64 || (int32(int(math.Floor(snap.X))>>4) == cx && int32(int(math.Floor(snap.Z))>>4) == cz) {
+			if pkt == nil {
+				pkt = EncodeSoundPacket(soundName, SoundSourceBlocks, float64(x)+0.5, float64(y)+0.5, float64(z)+0.5, 1.0, 1.0, 0)
+			}
 			_ = sess.send(PlaySoundPacketID, pkt)
 		}
 	}
+}
+
+func (s *Server) playBeaconSound(dim string, x, y, z int, soundName string) {
+	if s == nil || soundName == "" || !s.hasConnectedPlayers() {
+		return
+	}
+	normDim := fastNormalizeDim(dim)
+
+	s.playersMu.RLock()
+	n := len(s.players)
+	if n == 0 {
+		s.playersMu.RUnlock()
+		return
+	}
+	var stackSessions [8]*PlayerSession
+	sessions := stackSessions[:0]
+	if n > len(stackSessions) {
+		sessions = make([]*PlayerSession, 0, n)
+	}
+	for _, sess := range s.players {
+		sessions = append(sessions, sess)
+	}
+	s.playersMu.RUnlock()
+
+	s.playBeaconSoundWithSessions(normDim, x, y, z, soundName, sessions)
 }
 
 func canSessionUnlockBeacon(session *PlayerSession, b BeaconBlockEntity) bool {
@@ -1877,6 +2332,23 @@ func canSessionUnlockBeacon(session *PlayerSession, b BeaconBlockEntity) bool {
 }
 
 func canonicalBeaconResource(id string) string {
+	if id == "" {
+		return ""
+	}
+	// Fast path: already canonical lowercase with namespace and no leading/trailing spaces.
+	if len(id) > 10 && id[0] == 'm' && id[:10] == "minecraft:" {
+		clean := true
+		for i := 10; i < len(id); i++ {
+			c := id[i]
+			if (c >= 'A' && c <= 'Z') || c <= ' ' {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return id
+		}
+	}
 	id = strings.TrimSpace(strings.ToLower(id))
 	if id == "" {
 		return ""
