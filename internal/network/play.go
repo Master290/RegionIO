@@ -8,12 +8,215 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regionio/internal/protocol"
 	"regionio/internal/server"
 	"regionio/internal/world"
 )
+
+// handlerReconfigState tracks server-initiated Play -> Configuration -> Play
+// reconfiguration state and per-handler step distance without modifying handler.go.
+type handlerReconfigState struct {
+	mu            sync.Mutex
+	pending       atomic.Bool // PlayStartConfiguration sent, awaiting PlayConfigurationAcknowledged
+	reconfiguring atomic.Bool // true from BeginReconfiguration until beginPlay re-entry completes
+	stepDist      float64
+}
+
+var (
+	handlerReconfigStates sync.Map // map[*handler]*handlerReconfigState
+	activePlayHandlersMu  sync.RWMutex
+	activePlayHandlers    = make(map[*server.Server]map[*handler]struct{})
+)
+
+func (h *handler) peekReconfigState() *handlerReconfigState {
+	if h == nil {
+		return nil
+	}
+	if v, ok := handlerReconfigStates.Load(h); ok {
+		return v.(*handlerReconfigState)
+	}
+	return nil
+}
+
+func (h *handler) getReconfigState() *handlerReconfigState {
+	if h == nil {
+		return nil
+	}
+	if v, ok := handlerReconfigStates.Load(h); ok {
+		return v.(*handlerReconfigState)
+	}
+	actual, _ := handlerReconfigStates.LoadOrStore(h, &handlerReconfigState{})
+	return actual.(*handlerReconfigState)
+}
+
+func (h *handler) isReconfiguring() bool {
+	st := h.peekReconfigState()
+	return st != nil && st.reconfiguring.Load()
+}
+
+// IsReconfigurationPending reports whether PlayStartConfiguration (0x76) has
+// been sent to this connection and PlayConfigurationAcknowledged (0x10) has not
+// yet been received.
+func (h *handler) IsReconfigurationPending() bool {
+	st := h.peekReconfigState()
+	return st != nil && st.pending.Load()
+}
+
+func (h *handler) registerActivePlayHandler() {
+	if h == nil || h.srv == nil {
+		return
+	}
+	activePlayHandlersMu.Lock()
+	m := activePlayHandlers[h.srv]
+	if m == nil {
+		m = make(map[*handler]struct{})
+		activePlayHandlers[h.srv] = m
+	}
+	m[h] = struct{}{}
+	activePlayHandlersMu.Unlock()
+}
+
+func (h *handler) cleanupReconfigAndRegistry() {
+	if h == nil {
+		return
+	}
+	handlerReconfigStates.Delete(h)
+	if h.session != nil {
+		ClearPlayerHorizontalCollision(h.session)
+	}
+	if h.srv == nil {
+		return
+	}
+	activePlayHandlersMu.Lock()
+	if m := activePlayHandlers[h.srv]; m != nil {
+		delete(m, h)
+		if len(m) == 0 {
+			delete(activePlayHandlers, h.srv)
+		}
+	}
+	activePlayHandlersMu.Unlock()
+}
+
+// BeginReconfiguration initiates a Vanilla MC 26.1.2 Play -> Configuration
+// transition by pausing outbound Play senders, flushing queued Play packets,
+// and sending ClientboundStartConfigurationPacket (0x76).
+func (h *handler) BeginReconfiguration() error {
+	if h == nil || h.conn == nil {
+		return errors.New("network: nil handler or connection")
+	}
+	if h.conn.State() != protocol.StatePlay {
+		return errors.New("network: reconfiguration requires play state")
+	}
+	st := h.getReconfigState()
+	st.mu.Lock()
+	if st.pending.Load() || st.reconfiguring.Load() {
+		st.mu.Unlock()
+		return nil
+	}
+	st.reconfiguring.Store(true)
+	st.pending.Store(true)
+	st.mu.Unlock()
+
+	if h.session != nil {
+		h.session.SetJoined(false)
+	}
+	if h.streamer != nil {
+		h.streamer.prepareDimensionSwitch()
+	}
+	h.entitySyncMu.Lock()
+	clear(h.knownPlayers)
+	clear(h.knownEntities)
+	h.entitySyncMu.Unlock()
+
+	h.keepAliveMu.Lock()
+	h.keepAlivePending = false
+	h.keepAliveMu.Unlock()
+
+	_ = h.conn.Flush()
+	if err := h.conn.Send(protocol.PlayStartConfiguration, nil); err != nil {
+		st.pending.Store(false)
+		st.reconfiguring.Store(false)
+		if h.session != nil {
+			h.session.SetJoined(true)
+		}
+		return err
+	}
+	return nil
+}
+
+// handleConfigurationAcknowledged processes ServerboundConfigurationAcknowledgedPacket
+// (0x10), transitioning the connection from Play into Configuration and
+// re-running the vanilla Configuration handshake.
+func (h *handler) handleConfigurationAcknowledged() error {
+	st := h.peekReconfigState()
+	if st == nil || !st.pending.Load() {
+		return errors.New("network: unexpected configuration_acknowledged packet")
+	}
+	st.mu.Lock()
+	st.pending.Store(false)
+	st.reconfiguring.Store(true)
+	st.mu.Unlock()
+
+	if h.session != nil {
+		h.session.SetJoined(false)
+	}
+	if h.streamer != nil {
+		h.streamer.prepareDimensionSwitch()
+	}
+	h.conn.SetState(protocol.StateConfiguration)
+	if h.log != nil {
+		h.log.Info("re-entered configuration phase", "name", h.conn.Profile.Name)
+	}
+	return h.beginConfiguration()
+}
+
+// ReconfigureServerPlayers triggers Play -> Configuration reconfiguration for
+// every active Play-phase connection on srv and returns the number of
+// connections transitioned.
+func ReconfigureServerPlayers(srv *server.Server) int {
+	if srv == nil {
+		return 0
+	}
+	activePlayHandlersMu.RLock()
+	m := activePlayHandlers[srv]
+	handlers := make([]*handler, 0, len(m))
+	for h := range m {
+		handlers = append(handlers, h)
+	}
+	activePlayHandlersMu.RUnlock()
+
+	triggered := 0
+	for _, h := range handlers {
+		if h != nil && h.conn != nil && h.conn.State() == protocol.StatePlay && !h.isReconfiguring() {
+			if err := h.BeginReconfiguration(); err == nil {
+				triggered++
+			}
+		}
+	}
+	return triggered
+}
+
+func (h *handler) reconfigAwareEntitySyncLoop() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-ticker.C:
+			if h.isReconfiguring() {
+				continue
+			}
+			if err := h.syncVisibleEntities(); err != nil {
+				return
+			}
+		}
+	}
+}
 
 // Spawn column. The feet-level Y is resolved from the generated surface when
 // the player enters the play phase.
@@ -25,47 +228,65 @@ const (
 )
 
 // beginPlay sends the join sequence once the client enters the Play phase and
-// hands chunk streaming off to the background streamer. The streamer stops when
-// h.ctx (the connection lifetime context) is cancelled.
+// hands chunk streaming off to the background streamer. When called after a
+// server-initiated Play -> Configuration -> Play reconfiguration, it reuses the
+// existing PlayerSession (preserving EntityID, position, inventory, health,
+// effects, and XP) without duplicating sessions or background goroutines.
 func (h *handler) beginPlay() error {
 	RegisterCommandBlockDispatcher(h.srv)
 	wx, wy, wz, wyaw := h.srv.WorldSpawn()
-	session, err := h.srv.RegisterPlayerPending(h.conn.Profile, h.conn.Enqueue)
-	if err != nil {
-		_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.FormatDisconnectReason(err, "")))
-		return err
-	}
-	h.session = session
-	for k, v := range h.cookies {
-		h.srv.SetPlayerCookie(session, k, v)
-	}
-	if h.hasPackStatus {
-		h.srv.HandlePlayerResourcePackResponse(session, h.lastPackID, h.lastPackAction)
-	}
-	for i := range h.hotbar {
-		h.hotbar[i] = -1 // empty
-	}
 
-	if session.LoadedFromDisk() {
-		snap := session.Snapshot()
-		if snap.HasSpawn {
-			h.spawnY = float64(snap.SpawnY)
+	isReconfig := h.session != nil
+	var session *server.PlayerSession
+	if isReconfig {
+		session = h.session
+		for k, v := range h.cookies {
+			h.srv.SetPlayerCookie(session, k, v)
+		}
+		if h.hasPackStatus {
+			h.srv.HandlePlayerResourcePackResponse(session, h.lastPackID, h.lastPackAction)
+		}
+		h.syncHotbarFromSession()
+		h.heldSlot = session.SelectedSlot()
+	} else {
+		var err error
+		session, err = h.srv.RegisterPlayerPending(h.conn.Profile, h.conn.Enqueue)
+		if err != nil {
+			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.FormatDisconnectReason(err, "")))
+			return err
+		}
+		h.session = session
+		for k, v := range h.cookies {
+			h.srv.SetPlayerCookie(session, k, v)
+		}
+		if h.hasPackStatus {
+			h.srv.HandlePlayerResourcePackResponse(session, h.lastPackID, h.lastPackAction)
+		}
+		for i := range h.hotbar {
+			h.hotbar[i] = -1 // empty
+		}
+
+		if session.LoadedFromDisk() {
+			snap := session.Snapshot()
+			if snap.HasSpawn {
+				h.spawnY = float64(snap.SpawnY)
+			} else {
+				h.spawnY = float64(wy)
+			}
+			h.heldSlot = snap.SelectedSlot
+			for i := 0; i < world.HotbarSlotCount; i++ {
+				st := snap.Inventory[world.HotbarContainerOffset+i]
+				if st.IsEmpty() {
+					st = snap.Inventory[i]
+				}
+				if !st.IsEmpty() {
+					h.hotbar[i] = st.ResolvedItemID()
+				}
+			}
 		} else {
 			h.spawnY = float64(wy)
+			h.srv.SetPlayerTransform(session, float64(wx)+0.5, h.spawnY, float64(wz)+0.5, wyaw, 0, true)
 		}
-		h.heldSlot = snap.SelectedSlot
-		for i := 0; i < world.HotbarSlotCount; i++ {
-			st := snap.Inventory[world.HotbarContainerOffset+i]
-			if st.IsEmpty() {
-				st = snap.Inventory[i]
-			}
-			if !st.IsEmpty() {
-				h.hotbar[i] = st.ResolvedItemID()
-			}
-		}
-	} else {
-		h.spawnY = float64(wy)
-		h.srv.SetPlayerTransform(session, float64(wx)+0.5, h.spawnY, float64(wz)+0.5, wyaw, 0, true)
 	}
 
 	h.srv.SetPlayerViewDistance(session, h.visibilityRadius())
@@ -131,8 +352,10 @@ func (h *handler) beginPlay() error {
 	if err := h.srv.SendPlayerActiveEffects(h.session); err != nil {
 		return err
 	}
-	_ = h.srv.LoadPlayerAdvancementsFile(h.session)
-	_ = h.srv.LoadPlayerStatsFile(h.session)
+	if !isReconfig {
+		_ = h.srv.LoadPlayerAdvancementsFile(h.session)
+		_ = h.srv.LoadPlayerStatsFile(h.session)
+	}
 	if err := h.srv.SendInitialAdvancements(h.session); err != nil {
 		return err
 	}
@@ -141,8 +364,10 @@ func (h *handler) beginPlay() error {
 			return err
 		}
 	}
-	h.srv.TriggerInventoryChanged(h.session)
-	h.srv.UnlockRecipesForInventory(h.session)
+	if !isReconfig {
+		h.srv.TriggerInventoryChanged(h.session)
+		h.srv.UnlockRecipesForInventory(h.session)
+	}
 	if err := h.sendCommands(); err != nil {
 		return err
 	}
@@ -161,13 +386,34 @@ func (h *handler) beginPlay() error {
 	}
 	h.srv.SendWorldBorderToPlayer(session)
 	session.SetJoined(true)
-	h.srv.BroadcastPlayerInfoAdd(session)
+	if !isReconfig {
+		h.srv.BroadcastPlayerInfoAdd(session)
+	}
 	_ = h.srv.SendFullTabListToPlayer(session)
 	_ = h.srv.SendFullScoreboardToPlayer(session)
 	h.srv.SyncPlayerStateObjectives(session)
 	h.srv.SendBossBarsOnPlayerJoin(session)
-	h.srv.BroadcastJoinMessage(session)
+	if !isReconfig {
+		h.srv.BroadcastJoinMessage(session)
+	}
 	_ = h.conn.Flush()
+
+	if isReconfig {
+		if st := h.peekReconfigState(); st != nil {
+			st.pending.Store(false)
+			st.reconfiguring.Store(false)
+		}
+		if h.streamer != nil {
+			h.streamer.switchDimension(h.srv.PlayerChunks(session), startCX, startCZ)
+		}
+		return nil
+	}
+
+	h.registerActivePlayHandler()
+	if h.ctx != nil {
+		context.AfterFunc(h.ctx, h.cleanupReconfigAndRegistry)
+	}
+
 	// Launch the background chunk streamer. It owns generation + sending so the
 	// read loop stays free; requestRecenter is a non-blocking push.
 	playerCache := h.srv.PlayerChunks(session)
@@ -189,12 +435,15 @@ func (h *handler) beginPlay() error {
 	h.srv.SetPlayerDimensionPrepareFunc(session, h.streamer.prepareDimensionSwitch)
 	h.srv.SetPlayerDimensionSwitchFunc(session, h.streamer.switchDimension)
 	h.srv.SetPlayerEntitySyncFunc(session, func() {
+		if h.isReconfiguring() {
+			return
+		}
 		_ = h.syncVisibleEntities()
 	})
 	go h.streamer.run(h.ctx)
 	h.streamer.requestRecenter(startCX, startCZ)
 	go h.keepAliveLoop()
-	go h.entitySyncLoop()
+	go h.reconfigAwareEntitySyncLoop()
 	h.startServerTickLoop()
 	return nil
 }
@@ -464,6 +713,7 @@ func (h *handler) keepAliveLoop() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	defer func() {
+		h.cleanupReconfigAndRegistry()
 		if h.srv != nil && h.session != nil {
 			h.srv.DespawnPlayerFishingBobber(h.session)
 			h.srv.WakePlayerFromBed(h.session)
@@ -484,6 +734,9 @@ func (h *handler) keepAliveLoop() {
 		case <-h.ctx.Done():
 			return
 		case <-ticker.C:
+			if h.isReconfiguring() {
+				continue
+			}
 			h.keepAliveMu.Lock()
 			if h.keepAlivePending {
 				timedOut := time.Since(h.keepAliveSent) >= 30*time.Second

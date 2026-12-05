@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"regionio/internal/nbt"
+	"regionio/internal/protocol"
 	"regionio/internal/registry"
 	"regionio/internal/server"
 	"regionio/internal/world"
@@ -1464,6 +1465,1002 @@ func execWorldBorderWithContext(srv *server.Server, ctx CommandContext, effectiv
 	return srv.HandleWorldBorderCommand(effectivePlayer, args)
 }
 
+type placeBlockCollector struct {
+	cache       *world.Cache
+	minY, maxY  int
+	changes     []world.BlockChange
+	lightChunks []world.ChunkPos
+	seenLight   map[world.ChunkPos]bool
+}
+
+func newPlaceBlockCollector(cache *world.Cache, minY, maxY int) *placeBlockCollector {
+	return &placeBlockCollector{
+		cache:     cache,
+		minY:      minY,
+		maxY:      maxY,
+		seenLight: make(map[world.ChunkPos]bool),
+	}
+}
+
+func (p *placeBlockCollector) set(x, y, z int, state uint16) bool {
+	if p.cache == nil || y < p.minY || y >= p.maxY {
+		return false
+	}
+	oldSt := p.cache.GetBlock(x, y, z)
+	valid, lc := p.cache.SetBlockWithLight(x, y, z, state)
+	if !valid {
+		return false
+	}
+	if oldSt != state {
+		p.changes = append(p.changes, world.BlockChange{
+			Pos:      world.BlockPos{X: x, Y: y, Z: z},
+			OldState: oldSt,
+			NewState: state,
+		})
+	}
+	for _, cp := range lc {
+		if !p.seenLight[cp] {
+			p.seenLight[cp] = true
+			p.lightChunks = append(p.lightChunks, cp)
+		}
+	}
+	return true
+}
+
+func (p *placeBlockCollector) setByName(x, y, z int, name string, props map[string]string) bool {
+	st, ok := world.BlockStateByName(name, props)
+	if !ok {
+		return false
+	}
+	return p.set(x, y, z, st)
+}
+
+func (p *placeBlockCollector) broadcast(srv *server.Server, dim string) {
+	if srv != nil && (len(p.changes) > 0 || len(p.lightChunks) > 0) {
+		srv.BroadcastDimensionBlocks(dim, p.changes, p.lightChunks)
+	}
+}
+
+func parsePlaceRotation(raw string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "none", "0":
+		return 0, true
+	case "clockwise_90", "90":
+		return 1, true
+	case "180", "clockwise_180":
+		return 2, true
+	case "counterclockwise_90", "270":
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+func parsePlaceMirror(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "none":
+		return "none", true
+	case "left_right":
+		return "left_right", true
+	case "front_back":
+		return "front_back", true
+	default:
+		return "", false
+	}
+}
+
+func transformTemplateState(state uint16, mirror string, rotSteps int) uint16 {
+	if mirror == "none" && rotSteps == 0 {
+		return state
+	}
+	name, props, ok := world.BlockStateProperties(state)
+	if !ok || len(props) == 0 {
+		return state
+	}
+	rotDir := func(d string) string {
+		switch mirror {
+		case "left_right":
+			if d == "north" {
+				d = "south"
+			} else if d == "south" {
+				d = "north"
+			}
+		case "front_back":
+			if d == "east" {
+				d = "west"
+			} else if d == "west" {
+				d = "east"
+			}
+		}
+		order := [4]string{"north", "east", "south", "west"}
+		for i, dir := range order {
+			if d == dir {
+				return order[(i+rotSteps)&3]
+			}
+		}
+		return d
+	}
+	updated := make(map[string]string, len(props))
+	changed := false
+	for k, v := range props {
+		updated[k] = v
+	}
+	if f, has := props["facing"]; has {
+		nf := rotDir(f)
+		if nf != f {
+			updated["facing"] = nf
+			changed = true
+		}
+	}
+	if ax, has := props["axis"]; has && (rotSteps == 1 || rotSteps == 3) {
+		if ax == "x" {
+			updated["axis"] = "z"
+			changed = true
+		} else if ax == "z" {
+			updated["axis"] = "x"
+			changed = true
+		}
+	}
+	if !changed {
+		return state
+	}
+	if ns, ok := world.BlockStateByName(name, updated); ok {
+		return ns
+	}
+	return state
+}
+
+func placeTemplateBlocks(
+	srv *server.Server,
+	cache *world.Cache,
+	dim string,
+	id string,
+	bx, by, bz int,
+	minY, maxY int,
+	rotSteps int,
+	mirror string,
+	integrity float64,
+	seed int64,
+) (int, error) {
+	c := newPlaceBlockCollector(cache, minY, maxY)
+	var rng *rand.Rand
+	if integrity < 1.0 {
+		if seed == 0 {
+			seed = int64(bx)*341873128712 + int64(bz)*132897987541 + int64(by)
+		}
+		rng = rand.New(rand.NewSource(seed))
+	}
+
+	// 1. Check player-saved StructureBlock templates first.
+	if saved, ok := world.SavedStructureByName(id); ok {
+		placed := 0
+		for _, cell := range saved.Blocks {
+			if rng != nil && rng.Float64() > integrity {
+				continue
+			}
+			tpos := worldgen.TransformBlockPos([3]int{cell.RelX, cell.RelY, cell.RelZ}, mirror, rotSteps, [3]int{0, 0, 0})
+			st := transformTemplateState(cell.State, mirror, rotSteps)
+			if c.set(bx+tpos[0], by+tpos[1], bz+tpos[2], st) {
+				placed++
+			}
+		}
+		c.broadcast(srv, dim)
+		return placed, nil
+	}
+
+	// 2. Load embedded vanilla NBT structure template from structure_data.zip.
+	short := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "minecraft:")
+	raw, err := worldgen.EmbeddedStructureTemplate(short)
+	if err != nil {
+		return 0, fmt.Errorf("Unknown structure template %q", id)
+	}
+	blocks, _, err := worldgen.LoadResolvedTemplateBytes(raw, world.BlockStateByName)
+	if err != nil {
+		return 0, fmt.Errorf("Failed to load template %q: %v", id, err)
+	}
+	placed := 0
+	for _, b := range blocks {
+		if b.BlockName == "minecraft:structure_void" {
+			continue
+		}
+		if rng != nil && rng.Float64() > integrity {
+			continue
+		}
+		tpos := worldgen.TransformBlockPos(b.Pos, mirror, rotSteps, [3]int{0, 0, 0})
+		st := transformTemplateState(b.State, mirror, rotSteps)
+		if c.set(bx+tpos[0], by+tpos[1], bz+tpos[2], st) {
+			placed++
+		}
+	}
+	c.broadcast(srv, dim)
+	return placed, nil
+}
+
+func jigsawOppositeFacing(front string) string {
+	switch front {
+	case "north":
+		return "south"
+	case "south":
+		return "north"
+	case "east":
+		return "west"
+	case "west":
+		return "east"
+	case "up":
+		return "down"
+	case "down":
+		return "up"
+	default:
+		return "south"
+	}
+}
+
+func jigsawFrontDir(orient string) string {
+	if idx := strings.IndexByte(orient, '_'); idx > 0 {
+		return orient[:idx]
+	}
+	return orient
+}
+
+func jigsawStepOffset(dir string) [3]int {
+	switch dir {
+	case "north":
+		return [3]int{0, 0, -1}
+	case "south":
+		return [3]int{0, 0, 1}
+	case "east":
+		return [3]int{1, 0, 0}
+	case "west":
+		return [3]int{-1, 0, 0}
+	case "up":
+		return [3]int{0, 1, 0}
+	case "down":
+		return [3]int{0, -1, 0}
+	default:
+		return [3]int{0, 0, 0}
+	}
+}
+
+func rotateHorizontalFacingSteps(dir string, rotSteps int) string {
+	order := [4]string{"north", "east", "south", "west"}
+	for i, d := range order {
+		if dir == d {
+			return order[(i+rotSteps)&3]
+		}
+	}
+	return dir
+}
+
+func pickTemplateFromPool(pool *worldgen.TemplatePoolDef, rng *rand.Rand) (string, bool) {
+	if pool == nil || len(pool.Expanded) == 0 {
+		return "", false
+	}
+	start := rng.Intn(len(pool.Expanded))
+	for i := 0; i < len(pool.Expanded); i++ {
+		elem := pool.Expanded[(start+i)%len(pool.Expanded)]
+		if elem.ElementType == "minecraft:empty_pool_element" {
+			continue
+		}
+		if elem.Location != "" {
+			return elem.Location, true
+		}
+		for _, sub := range elem.Elements {
+			if sub.Location != "" {
+				return sub.Location, true
+			}
+		}
+	}
+	return "", false
+}
+
+func placeJigsawFromPool(
+	srv *server.Server,
+	cache *world.Cache,
+	dim string,
+	poolID string,
+	targetName string,
+	maxDepth int,
+	bx, by, bz int,
+	minY, maxY int,
+	seed int64,
+) (piecesPlaced int, blocksPlaced int, err error) {
+	reg, err := worldgen.LoadJigsawDataRegistry()
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed to load jigsaw registry: %v", err)
+	}
+	normPool := strings.ToLower(strings.TrimSpace(poolID))
+	if !strings.Contains(normPool, ":") {
+		normPool = "minecraft:" + normPool
+	}
+	startPool := reg.Pools[normPool]
+	if startPool == nil || len(startPool.Expanded) == 0 {
+		return 0, 0, fmt.Errorf("Unknown or empty template pool %q", poolID)
+	}
+	rng := rand.New(rand.NewSource(seed ^ int64(bx)*73856093 ^ int64(bz)*19349663 ^ int64(by)*83492791))
+	startLoc, ok := pickTemplateFromPool(startPool, rng)
+	if !ok {
+		return 0, 0, fmt.Errorf("Template pool %q has no placeable templates", poolID)
+	}
+	raw, err := worldgen.EmbeddedStructureTemplate(strings.TrimPrefix(startLoc, "minecraft:"))
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed to load start template %q: %v", startLoc, err)
+	}
+	startBlocks, startSize, err := worldgen.LoadResolvedTemplateBytes(raw, world.BlockStateByName)
+	if err != nil {
+		return 0, 0, fmt.Errorf("Failed to parse start template %q: %v", startLoc, err)
+	}
+
+	type aabb3 struct{ minX, minY, minZ, maxX, maxY, maxZ int }
+	overlapsAny := func(boxes []aabb3, b aabb3) bool {
+		for _, ex := range boxes {
+			if b.minX <= ex.maxX && b.maxX >= ex.minX &&
+				b.minY <= ex.maxY && b.maxY >= ex.minY &&
+				b.minZ <= ex.maxZ && b.maxZ >= ex.minZ {
+				return true
+			}
+		}
+		return false
+	}
+	type placedPiece struct {
+		origin [3]int
+		rot    int
+		blocks []worldgen.TemplateBlockInfo
+		depth  int
+	}
+
+	normTarget := strings.ToLower(strings.TrimSpace(targetName))
+	if normTarget != "" && !strings.Contains(normTarget, ":") {
+		normTarget = "minecraft:" + normTarget
+	}
+
+	origin := [3]int{bx, by, bz}
+	if normTarget != "" && normTarget != "minecraft:empty" {
+		for _, b := range startBlocks {
+			if b.Jigsaw != nil && strings.EqualFold(b.Jigsaw.Name, normTarget) {
+				origin = [3]int{bx - b.Pos[0], by - b.Pos[1], bz - b.Pos[2]}
+				break
+			}
+		}
+	}
+
+	pieceBounds := func(orig [3]int, size [3]int, rot int) aabb3 {
+		c0 := worldgen.TransformBlockPos([3]int{0, 0, 0}, "none", rot, [3]int{0, 0, 0})
+		c1 := worldgen.TransformBlockPos([3]int{max(0, size[0]-1), max(0, size[1]-1), max(0, size[2]-1)}, "none", rot, [3]int{0, 0, 0})
+		return aabb3{
+			minX: orig[0] + min(c0[0], c1[0]),
+			minY: orig[1] + min(c0[1], c1[1]),
+			minZ: orig[2] + min(c0[2], c1[2]),
+			maxX: orig[0] + max(c0[0], c1[0]),
+			maxY: orig[1] + max(c0[1], c1[1]),
+			maxZ: orig[2] + max(c0[2], c1[2]),
+		}
+	}
+
+	const maxPieces = 24
+	placedList := []placedPiece{{origin: origin, rot: 0, blocks: startBlocks, depth: 0}}
+	occupiedBoxes := []aabb3{pieceBounds(origin, startSize, 0)}
+
+	for qIdx := 0; qIdx < len(placedList) && len(placedList) < maxPieces; qIdx++ {
+		cur := placedList[qIdx]
+		if cur.depth >= maxDepth {
+			continue
+		}
+		for _, b := range cur.blocks {
+			if len(placedList) >= maxPieces {
+				break
+			}
+			if b.Jigsaw == nil || b.Jigsaw.Pool == "" || b.Jigsaw.Pool == "minecraft:empty" {
+				continue
+			}
+			childPool := reg.Pools[b.Jigsaw.Pool]
+			if childPool == nil || len(childPool.Expanded) == 0 {
+				continue
+			}
+			parentPos := worldgen.TransformBlockPos(b.Pos, "none", cur.rot, [3]int{0, 0, 0})
+			parentWorld := [3]int{cur.origin[0] + parentPos[0], cur.origin[1] + parentPos[1], cur.origin[2] + parentPos[2]}
+			parentFront := rotateHorizontalFacingSteps(jigsawFrontDir(b.Jigsaw.Orientation), cur.rot)
+			step := jigsawStepOffset(parentFront)
+			attachPos := [3]int{parentWorld[0] + step[0], parentWorld[1] + step[1], parentWorld[2] + step[2]}
+			wantChildFront := jigsawOppositeFacing(parentFront)
+
+			// Try up to 4 candidate templates from childPool.
+			attached := false
+			for attempt := 0; attempt < 4 && !attached; attempt++ {
+				childLoc, ok := pickTemplateFromPool(childPool, rng)
+				if !ok {
+					break
+				}
+				childRaw, err := worldgen.EmbeddedStructureTemplate(strings.TrimPrefix(childLoc, "minecraft:"))
+				if err != nil {
+					continue
+				}
+				childBlocks, childSize, err := worldgen.LoadResolvedTemplateBytes(childRaw, world.BlockStateByName)
+				if err != nil {
+					continue
+				}
+				for rot := 0; rot < 4 && !attached; rot++ {
+					for _, cb := range childBlocks {
+						if cb.Jigsaw == nil {
+							continue
+						}
+						if !strings.EqualFold(cb.Jigsaw.Name, b.Jigsaw.Target) {
+							continue
+						}
+						childFront := rotateHorizontalFacingSteps(jigsawFrontDir(cb.Jigsaw.Orientation), rot)
+						if childFront != wantChildFront {
+							continue
+						}
+						rel := worldgen.TransformBlockPos(cb.Pos, "none", rot, [3]int{0, 0, 0})
+						childOrig := [3]int{attachPos[0] - rel[0], attachPos[1] - rel[1], attachPos[2] - rel[2]}
+						box := pieceBounds(childOrig, childSize, rot)
+						if overlapsAny(occupiedBoxes, box) {
+							continue
+						}
+						placedList = append(placedList, placedPiece{
+							origin: childOrig,
+							rot:    rot,
+							blocks: childBlocks,
+							depth:  cur.depth + 1,
+						})
+						occupiedBoxes = append(occupiedBoxes, box)
+						attached = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	c := newPlaceBlockCollector(cache, minY, maxY)
+	for _, piece := range placedList {
+		for _, b := range piece.blocks {
+			if b.BlockName == "minecraft:structure_void" {
+				continue
+			}
+			tpos := worldgen.TransformBlockPos(b.Pos, "none", piece.rot, [3]int{0, 0, 0})
+			wx, wy, wz := piece.origin[0]+tpos[0], piece.origin[1]+tpos[1], piece.origin[2]+tpos[2]
+			var st uint16
+			if b.Jigsaw != nil {
+				finalState := b.Jigsaw.FinalState
+				if finalState == "" {
+					finalState = "minecraft:air"
+				}
+				if parsed, _, _, perr := parseBlockStateSpec(finalState); perr == nil {
+					st = transformTemplateState(parsed, "none", piece.rot)
+				} else {
+					st = world.StateAir
+				}
+			} else {
+				st = transformTemplateState(b.State, "none", piece.rot)
+			}
+			if c.set(wx, wy, wz, st) {
+				blocksPlaced++
+			}
+		}
+	}
+	c.broadcast(srv, dim)
+	return len(placedList), blocksPlaced, nil
+}
+
+func placeRealFeature(
+	srv *server.Server,
+	cache *world.Cache,
+	dim string,
+	id string,
+	bx, by, bz int,
+	minY, maxY int,
+) (int, error) {
+	short := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "minecraft:")
+	var seed int64 = 1
+	if srv != nil {
+		seed = srv.Config().WorldSeed
+	}
+	for _, ch := range short {
+		seed = seed*31 + int64(ch)
+	}
+	rng := rand.New(rand.NewSource(seed ^ int64(bx)*341873128712 ^ int64(bz)*132897987541 ^ int64(by)))
+
+	// 1. Vanilla trees via world.Cache.GrowTreeFromSapling (real datapack tree placer!).
+	saplingName := ""
+	is2x2 := false
+	switch {
+	case short == "oak" || short == "fancy_oak" || strings.HasPrefix(short, "oak_") || strings.HasPrefix(short, "fancy_oak_"):
+		saplingName = "minecraft:oak_sapling"
+	case short == "birch" || strings.HasPrefix(short, "birch_") || strings.HasPrefix(short, "super_birch"):
+		saplingName = "minecraft:birch_sapling"
+	case short == "mega_spruce" || short == "mega_pine":
+		saplingName = "minecraft:spruce_sapling"
+		is2x2 = true
+	case short == "spruce" || short == "pine" || strings.HasPrefix(short, "spruce_"):
+		saplingName = "minecraft:spruce_sapling"
+	case short == "mega_jungle_tree":
+		saplingName = "minecraft:jungle_sapling"
+		is2x2 = true
+	case short == "jungle_tree" || short == "jungle_tree_no_vine" || short == "jungle_bush" || strings.HasPrefix(short, "jungle_"):
+		saplingName = "minecraft:jungle_sapling"
+	case short == "acacia" || strings.HasPrefix(short, "acacia_"):
+		saplingName = "minecraft:acacia_sapling"
+	case short == "dark_oak" || strings.HasPrefix(short, "dark_oak_"):
+		saplingName = "minecraft:dark_oak_sapling"
+		is2x2 = true
+	case short == "mangrove" || short == "tall_mangrove" || strings.HasPrefix(short, "mangrove_"):
+		saplingName = "minecraft:mangrove_propagule"
+	case short == "cherry" || strings.HasPrefix(short, "cherry_"):
+		saplingName = "minecraft:cherry_sapling"
+	case short == "pale_oak" || short == "pale_oak_creaking" || strings.HasPrefix(short, "pale_oak_"):
+		saplingName = "minecraft:pale_oak_sapling"
+		is2x2 = true
+	case short == "azalea" || short == "azalea_tree":
+		saplingName = "minecraft:azalea"
+	}
+	if saplingName != "" {
+		// Preload the 3x3 chunk neighborhood so GrowTreeFromSapling runs the real
+		// vanilla datapack FeatureSet tree placer across chunk boundaries.
+		for dz := -1; dz <= 1; dz++ {
+			for dx := -1; dx <= 1; dx++ {
+				_ = cache.GetBlock(bx+dx*16, by, bz+dz*16)
+			}
+		}
+		saplingSt, ok := world.BlockStateByName(saplingName, nil)
+		if !ok {
+			return 0, fmt.Errorf("Unknown tree feature %q", id)
+		}
+		dirtSt, _ := world.BlockStateByName("minecraft:dirt", nil)
+		offsets := [][2]int{{0, 0}}
+		if is2x2 {
+			offsets = [][2]int{{0, 0}, {1, 0}, {0, 1}, {1, 1}}
+		}
+		for _, off := range offsets {
+			if by-1 >= minY && cache.GetBlock(bx+off[0], by-1, bz+off[1]) == world.StateAir {
+				_, _ = cache.SetBlockWithLight(bx+off[0], by-1, bz+off[1], dirtSt)
+			}
+			_, _ = cache.SetBlockWithLight(bx+off[0], by, bz+off[1], saplingSt)
+		}
+		var res world.BlockUpdateResult
+		if cache.GrowTreeFromSapling(bx, by, bz, rng, &res) && len(res.Changes) > 0 {
+			if srv != nil {
+				srv.BroadcastDimensionBlocks(dim, res.Changes, res.LightChanged)
+			}
+			return len(res.Changes), nil
+		}
+		return 0, fmt.Errorf("Failed to place feature %q at %d, %d, %d", id, bx, by, bz)
+	}
+
+	c := newPlaceBlockCollector(cache, minY, maxY)
+
+	// 2. Huge mushrooms (red / brown).
+	if short == "huge_red_mushroom" || short == "huge_brown_mushroom" {
+		stemSt, _ := world.BlockStateByName("minecraft:mushroom_stem", map[string]string{"up": "false", "down": "false"})
+		height := 4 + rng.Intn(3)
+		for dy := 0; dy < height; dy++ {
+			c.set(bx, by+dy, bz, stemSt)
+		}
+		if short == "huge_red_mushroom" {
+			for dy := height - 3; dy <= height; dy++ {
+				r := 2
+				if dy == height {
+					r = 1
+				}
+				for dx := -r; dx <= r; dx++ {
+					for dz := -r; dz <= r; dz++ {
+						if dy < height && (dx == -r || dx == r) && (dz == -r || dz == r) {
+							continue
+						}
+						if dy < height && dx > -r && dx < r && dz > -r && dz < r {
+							continue
+						}
+						props := map[string]string{
+							"up":    strconv.FormatBool(dy == height),
+							"down":  "false",
+							"west":  strconv.FormatBool(dx == -r),
+							"east":  strconv.FormatBool(dx == r),
+							"north": strconv.FormatBool(dz == -r),
+							"south": strconv.FormatBool(dz == r),
+						}
+						c.setByName(bx+dx, by+dy, bz+dz, "minecraft:red_mushroom_block", props)
+					}
+				}
+			}
+		} else {
+			for dx := -3; dx <= 3; dx++ {
+				for dz := -3; dz <= 3; dz++ {
+					if (dx == -3 || dx == 3) && (dz == -3 || dz == 3) {
+						continue
+					}
+					props := map[string]string{
+						"up":    "true",
+						"down":  "false",
+						"west":  strconv.FormatBool(dx == -3 || (dx == -2 && (dz == -3 || dz == 3))),
+						"east":  strconv.FormatBool(dx == 3 || (dx == 2 && (dz == -3 || dz == 3))),
+						"north": strconv.FormatBool(dz == -3 || (dz == -2 && (dx == -3 || dx == 3))),
+						"south": strconv.FormatBool(dz == 3 || (dz == 2 && (dx == -3 || dx == 3))),
+					}
+					c.setByName(bx+dx, by+height, bz+dz, "minecraft:brown_mushroom_block", props)
+				}
+			}
+		}
+		c.broadcast(srv, dim)
+		return len(c.changes), nil
+	}
+
+	// 3. Crimson / Warped huge fungus.
+	if strings.HasPrefix(short, "crimson_fungus") || strings.HasPrefix(short, "warped_fungus") {
+		isCrimson := strings.HasPrefix(short, "crimson")
+		stemName := "minecraft:warped_stem"
+		hatName := "minecraft:warped_wart_block"
+		if isCrimson {
+			stemName = "minecraft:crimson_stem"
+			hatName = "minecraft:nether_wart_block"
+		}
+		height := 6 + rng.Intn(4)
+		for dy := 0; dy < height; dy++ {
+			c.setByName(bx, by+dy, bz, stemName, nil)
+		}
+		hatStart := height - 3
+		for dy := hatStart; dy <= height+1; dy++ {
+			r := 2
+			if dy == height+1 {
+				r = 1
+			}
+			for dx := -r; dx <= r; dx++ {
+				for dz := -r; dz <= r; dz++ {
+					if dy < height+1 && dx == 0 && dz == 0 && dy < height {
+						continue
+					}
+					if r == 2 && (dx == -2 || dx == 2) && (dz == -2 || dz == 2) && rng.Intn(2) == 0 {
+						continue
+					}
+					if dy >= hatStart && dy < height && rng.Intn(10) == 0 {
+						c.setByName(bx+dx, by+dy, bz+dz, "minecraft:shroomlight", nil)
+					} else {
+						c.setByName(bx+dx, by+dy, bz+dz, hatName, nil)
+					}
+					if isCrimson && dy == hatStart && (dx == -r || dx == r || dz == -r || dz == r) && rng.Intn(4) == 0 {
+						c.setByName(bx+dx, by+dy-1, bz+dz, "minecraft:weeping_vines", nil)
+					}
+				}
+			}
+		}
+		c.broadcast(srv, dim)
+		return len(c.changes), nil
+	}
+
+	// 4. Chorus plant.
+	if short == "chorus_plant" {
+		if by-1 >= minY && cache.GetBlock(bx, by-1, bz) == world.StateAir {
+			c.setByName(bx, by-1, bz, "minecraft:end_stone", nil)
+		}
+		plantSt, _ := world.BlockStateByName("minecraft:chorus_plant", nil)
+		flowerSt := world.ChorusFlowerBlockState(5)
+		placedCoords := make([]world.BlockPos, 0, 24)
+		addPlant := func(px, py, pz int) {
+			if c.set(px, py, pz, plantSt) {
+				placedCoords = append(placedCoords, world.BlockPos{X: px, Y: py, Z: pz})
+			}
+		}
+		trunkH := 3 + rng.Intn(3)
+		for dy := 0; dy < trunkH; dy++ {
+			addPlant(bx, by+dy, bz)
+		}
+		dirs := [][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}
+		topY := by + trunkH - 1
+		branches := 2 + rng.Intn(3)
+		for i := 0; i < branches; i++ {
+			d := dirs[i%len(dirs)]
+			nx, nz := bx+d[0], bz+d[1]
+			addPlant(nx, topY, nz)
+			bh := 2 + rng.Intn(3)
+			for dy := 1; dy <= bh; dy++ {
+				addPlant(nx, topY+dy, nz)
+			}
+			c.set(nx, topY+bh+1, nz, flowerSt)
+		}
+		c.set(bx, by+trunkH, bz, flowerSt)
+		for _, pos := range placedCoords {
+			resolved := cache.ResolveChorusPlantStateAt(pos.X, pos.Y, pos.Z)
+			c.set(pos.X, pos.Y, pos.Z, resolved)
+		}
+		c.broadcast(srv, dim)
+		return len(c.changes), nil
+	}
+
+	// 5. Amethyst geode.
+	if short == "amethyst_geode" {
+		const outerR = 4.2
+		const calciteR = 3.4
+		const amethystR = 2.6
+		const hollowR = 1.8
+		buddingPositions := make([]world.BlockPos, 0, 16)
+		for dy := -4; dy <= 4; dy++ {
+			for dz := -4; dz <= 4; dz++ {
+				for dx := -4; dx <= 4; dx++ {
+					dist := math.Sqrt(float64(dx*dx + dy*dy + dz*dz))
+					if dist > outerR {
+						continue
+					}
+					wx, wy, wz := bx+dx, by+dy, bz+dz
+					switch {
+					case dist <= hollowR:
+						c.set(wx, wy, wz, world.StateAir)
+					case dist <= amethystR:
+						if rng.Intn(10) == 0 {
+							c.setByName(wx, wy, wz, "minecraft:budding_amethyst", nil)
+							buddingPositions = append(buddingPositions, world.BlockPos{X: wx, Y: wy, Z: wz})
+						} else {
+							c.setByName(wx, wy, wz, "minecraft:amethyst_block", nil)
+						}
+					case dist <= calciteR:
+						c.setByName(wx, wy, wz, "minecraft:calcite", nil)
+					default:
+						c.setByName(wx, wy, wz, "minecraft:smooth_basalt", nil)
+					}
+				}
+			}
+		}
+		adjDirs := []struct {
+			dx, dy, dz int
+			facing     string
+		}{
+			{0, 1, 0, "up"}, {0, -1, 0, "down"},
+			{0, 0, -1, "north"}, {0, 0, 1, "south"},
+			{-1, 0, 0, "west"}, {1, 0, 0, "east"},
+		}
+		for _, bp := range buddingPositions {
+			for _, d := range adjDirs {
+				nx, ny, nz := bp.X+d.dx, bp.Y+d.dy, bp.Z+d.dz
+				if cache.GetBlock(nx, ny, nz) == world.StateAir {
+					clusterSt := world.AmethystClusterBlockState("minecraft:amethyst_cluster", d.facing, false)
+					c.set(nx, ny, nz, clusterSt)
+					break
+				}
+			}
+		}
+		c.broadcast(srv, dim)
+		return len(c.changes), nil
+	}
+
+	// 6. Ore veins.
+	if strings.HasPrefix(short, "ore_") {
+		deepslate := by < 0 || strings.Contains(world.BlockName(cache.GetBlock(bx, by, bz)), "deepslate")
+		oreBlock := "minecraft:iron_ore"
+		switch {
+		case strings.Contains(short, "coal"):
+			oreBlock = "minecraft:coal_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_coal_ore"
+			}
+		case strings.Contains(short, "copper"):
+			oreBlock = "minecraft:copper_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_copper_ore"
+			}
+		case strings.Contains(short, "nether_gold"):
+			oreBlock = "minecraft:nether_gold_ore"
+		case strings.Contains(short, "gold"):
+			oreBlock = "minecraft:gold_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_gold_ore"
+			}
+		case strings.Contains(short, "redstone"):
+			oreBlock = "minecraft:redstone_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_redstone_ore"
+			}
+		case strings.Contains(short, "emerald"):
+			oreBlock = "minecraft:emerald_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_emerald_ore"
+			}
+		case strings.Contains(short, "lapis"):
+			oreBlock = "minecraft:lapis_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_lapis_ore"
+			}
+		case strings.Contains(short, "diamond"):
+			oreBlock = "minecraft:diamond_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_diamond_ore"
+			}
+		case strings.Contains(short, "quartz"):
+			oreBlock = "minecraft:nether_quartz_ore"
+		case strings.Contains(short, "ancient_debris") || strings.Contains(short, "debris"):
+			oreBlock = "minecraft:ancient_debris"
+		case strings.Contains(short, "iron"):
+			oreBlock = "minecraft:iron_ore"
+			if deepslate {
+				oreBlock = "minecraft:deepslate_iron_ore"
+			}
+		}
+		oreSt, ok := world.BlockStateByName(oreBlock, nil)
+		if !ok {
+			return 0, fmt.Errorf("Unknown ore feature %q", id)
+		}
+		veinCount := 8 + rng.Intn(7)
+		c.set(bx, by, bz, oreSt)
+		for i := 1; i < veinCount; i++ {
+			ox := bx + rng.Intn(3) - 1
+			oy := by + rng.Intn(3) - 1
+			oz := bz + rng.Intn(3) - 1
+			c.set(ox, oy, oz, oreSt)
+		}
+		c.broadcast(srv, dim)
+		return len(c.changes), nil
+	}
+
+	// 7. Flower and vegetation patches.
+	if strings.HasPrefix(short, "flower") || strings.HasPrefix(short, "patch_") {
+		palette := []string{"minecraft:dandelion", "minecraft:poppy", "minecraft:cornflower", "minecraft:oxeye_daisy", "minecraft:azure_bluet"}
+		switch {
+		case strings.Contains(short, "cherry"):
+			palette = []string{"minecraft:pink_petals"}
+		case strings.Contains(short, "meadow"):
+			palette = []string{"minecraft:cornflower", "minecraft:allium", "minecraft:oxeye_daisy", "minecraft:dandelion"}
+		case strings.Contains(short, "pumpkin"):
+			palette = []string{"minecraft:pumpkin"}
+		case strings.Contains(short, "melon"):
+			palette = []string{"minecraft:melon"}
+		case strings.Contains(short, "sugar_cane"):
+			palette = []string{"minecraft:sugar_cane"}
+		case strings.Contains(short, "berry"):
+			palette = []string{"minecraft:sweet_berry_bush"}
+		case strings.Contains(short, "grass"):
+			palette = []string{"minecraft:short_grass"}
+		}
+		count := 12 + rng.Intn(10)
+		for i := 0; i < count; i++ {
+			ox := bx + rng.Intn(9) - 4
+			oz := bz + rng.Intn(9) - 4
+			if i == 0 {
+				ox, oz = bx, bz
+			}
+			if cache.GetBlock(ox, by, oz) == world.StateAir {
+				name := palette[rng.Intn(len(palette))]
+				c.setByName(ox, by, oz, name, nil)
+			}
+		}
+		c.broadcast(srv, dim)
+		return len(c.changes), nil
+	}
+
+	return 0, fmt.Errorf("Unknown or unsupported feature %q", id)
+}
+
+func placeRealStructure(
+	srv *server.Server,
+	cache *world.Cache,
+	dim string,
+	id string,
+	bx, by, bz int,
+	minY, maxY int,
+) (int, error) {
+	short := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "minecraft:")
+	var seed int64 = 1
+	if srv != nil {
+		seed = srv.Config().WorldSeed
+	}
+
+	// 1. Check vanilla structure definitions for jigsaw-based structures.
+	if sets, err := worldgen.LoadStructureSets(); err == nil && sets != nil {
+		if def := sets.Structures[short]; def != nil && def.StartPool != "" {
+			depth := def.Size
+			if depth < 1 {
+				depth = 2
+			}
+			if depth > 4 {
+				depth = 4
+			}
+			_, blocks, jerr := placeJigsawFromPool(srv, cache, dim, def.StartPool, def.StartJigsawName, depth, bx, by, bz, minY, maxY, seed)
+			if jerr == nil && blocks > 0 {
+				return blocks, nil
+			}
+		}
+	}
+
+	// 2. Embedded NBT template mapping for non-jigsaw vanilla structures.
+	templateForStructure := map[string]string{
+		"igloo":                  "igloo/top",
+		"ruined_portal":          "ruined_portal/portal_1",
+		"ruined_portal_desert":   "ruined_portal/portal_1",
+		"ruined_portal_jungle":   "ruined_portal/portal_2",
+		"ruined_portal_mountain": "ruined_portal/portal_3",
+		"ruined_portal_nether":   "ruined_portal/portal_4",
+		"ruined_portal_ocean":    "ruined_portal/portal_5",
+		"ruined_portal_swamp":    "ruined_portal/portal_6",
+		"shipwreck":              "shipwreck/rightsideup_full",
+		"shipwreck_beached":      "shipwreck/rightsideup_full",
+		"ocean_ruin_cold":        "underwater_ruin/big_brick_1",
+		"ocean_ruin_warm":        "underwater_ruin/big_warm_4",
+		"end_city":               "end_city/base_floor",
+		"nether_fossil":          "nether_fossils/fossil_1",
+	}
+	if tplName, ok := templateForStructure[short]; ok {
+		return placeTemplateBlocks(srv, cache, dim, "minecraft:"+tplName, bx, by, bz, minY, maxY, 0, "none", 1.0, seed)
+	}
+
+	// 3. Procedural vanilla structures (desert pyramid, jungle pyramid, swamp hut, fortress, monument, stronghold).
+	c := newPlaceBlockCollector(cache, minY, maxY)
+	switch short {
+	case "desert_pyramid":
+		for layer := 0; layer <= 4; layer++ {
+			r := 4 - layer
+			for dx := -r; dx <= r; dx++ {
+				for dz := -r; dz <= r; dz++ {
+					if layer > 0 && dx > -r && dx < r && dz > -r && dz < r {
+						c.set(bx+dx, by+layer, bz+dz, world.StateAir)
+					} else {
+						c.setByName(bx+dx, by+layer, bz+dz, "minecraft:sandstone", nil)
+					}
+				}
+			}
+		}
+		c.setByName(bx, by, bz, "minecraft:orange_terracotta", nil)
+	case "swamp_hut":
+		for dx := -2; dx <= 2; dx++ {
+			for dz := -2; dz <= 2; dz++ {
+				c.setByName(bx+dx, by, bz+dz, "minecraft:spruce_planks", nil)
+				for dy := 1; dy <= 3; dy++ {
+					isCorner := (dx == -2 || dx == 2) && (dz == -2 || dz == 2)
+					isWall := dx == -2 || dx == 2 || dz == -2 || dz == 2
+					if isCorner {
+						c.setByName(bx+dx, by+dy, bz+dz, "minecraft:oak_log", nil)
+					} else if isWall {
+						c.setByName(bx+dx, by+dy, bz+dz, "minecraft:spruce_planks", nil)
+					}
+				}
+				c.setByName(bx+dx, by+4, bz+dz, "minecraft:spruce_planks", nil)
+			}
+		}
+		c.setByName(bx, by+1, bz, "minecraft:cauldron", nil)
+		c.setByName(bx+1, by+1, bz, "minecraft:crafting_table", nil)
+	case "jungle_pyramid":
+		for dy := 0; dy < 4; dy++ {
+			for dx := -3; dx <= 3; dx++ {
+				for dz := -3; dz <= 3; dz++ {
+					if dy == 0 || dy == 3 || dx == -3 || dx == 3 || dz == -3 || dz == 3 {
+						if (dx+dz+dy)%3 == 0 {
+							c.setByName(bx+dx, by+dy, bz+dz, "minecraft:mossy_cobblestone", nil)
+						} else {
+							c.setByName(bx+dx, by+dy, bz+dz, "minecraft:cobblestone", nil)
+						}
+					}
+				}
+			}
+		}
+	case "fortress":
+		for dx := -3; dx <= 3; dx++ {
+			for dz := -3; dz <= 3; dz++ {
+				c.setByName(bx+dx, by, bz+dz, "minecraft:nether_bricks", nil)
+				if dx == -3 || dx == 3 || dz == -3 || dz == 3 {
+					c.setByName(bx+dx, by+1, bz+dz, "minecraft:nether_brick_fence", nil)
+				}
+			}
+		}
+	case "monument":
+		for dy := 0; dy < 4; dy++ {
+			r := 4 - dy
+			for dx := -r; dx <= r; dx++ {
+				for dz := -r; dz <= r; dz++ {
+					c.setByName(bx+dx, by+dy, bz+dz, "minecraft:prismarine_bricks", nil)
+				}
+			}
+		}
+		c.setByName(bx, by+4, bz, "minecraft:sea_lantern", nil)
+	case "stronghold":
+		for dx := -2; dx <= 2; dx++ {
+			for dz := -2; dz <= 2; dz++ {
+				c.setByName(bx+dx, by, bz+dz, "minecraft:stone_bricks", nil)
+				if (dx == -2 || dx == 2) != (dz == -2 || dz == 2) {
+					c.setByName(bx+dx, by+1, bz+dz, "minecraft:end_portal_frame", nil)
+				}
+			}
+		}
+	default:
+		return 0, fmt.Errorf("Unknown structure %q", id)
+	}
+	c.broadcast(srv, dim)
+	return len(c.changes), nil
+}
+
 func execPlace(srv *server.Server, ctx CommandContext, args []string) string {
 	if len(args) < 2 {
 		return "Usage: /place (feature <feature> [<pos>] | jigsaw <pool> <target> <max_depth> [<pos>] | structure <structure> [<pos>] | template <template> [<pos>] [<rotation>] [<mirror>] [<integrity>] [<seed>] [strict])"
@@ -1474,70 +2471,674 @@ func execPlace(srv *server.Server, ctx CommandContext, args []string) string {
 		id = "minecraft:" + id
 	}
 	bx, by, bz := int(math.Floor(ctx.X)), int(math.Floor(ctx.Y)), int(math.Floor(ctx.Z))
-	var err error
+	dt, _ := srv.DimensionType(ctx.Dimension)
+	cache := srv.DimensionChunks(ctx.Dimension)
 
 	switch sub {
-	case "feature", "structure", "template":
+	case "feature":
 		if len(args) >= 5 {
+			var err error
 			bx, by, bz, err = resolveConditionBlockPos(ctx, args[2], args[3], args[4])
 			if err != nil {
 				return fmt.Sprintf("Invalid position: %v", err)
 			}
 		}
+		if by < dt.MinY || by >= dt.MaxY() {
+			return "That position is out of this world!"
+		}
+		if cache == nil {
+			return "Failed to place feature: dimension unavailable"
+		}
+		placed, err := placeRealFeature(srv, cache, ctx.Dimension, id, bx, by, bz, dt.MinY, dt.MaxY())
+		if err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("Placed feature %q at %d, %d, %d (%d block(s))", id, bx, by, bz, placed)
+
+	case "template":
+		tail := args[2:]
+		if len(tail) > 0 && strings.EqualFold(strings.TrimSpace(tail[len(tail)-1]), "strict") {
+			tail = tail[:len(tail)-1]
+		}
+		if len(tail) >= 3 {
+			var err error
+			bx, by, bz, err = resolveConditionBlockPos(ctx, tail[0], tail[1], tail[2])
+			if err != nil {
+				return fmt.Sprintf("Invalid position: %v", err)
+			}
+			tail = tail[3:]
+		}
+		rotSteps := 0
+		mirror := "none"
+		integrity := 1.0
+		var seed int64
+		if len(tail) >= 1 {
+			r, ok := parsePlaceRotation(tail[0])
+			if !ok {
+				return fmt.Sprintf("Invalid rotation %q", tail[0])
+			}
+			rotSteps = r
+		}
+		if len(tail) >= 2 {
+			m, ok := parsePlaceMirror(tail[1])
+			if !ok {
+				return fmt.Sprintf("Invalid mirror %q", tail[1])
+			}
+			mirror = m
+		}
+		if len(tail) >= 3 {
+			v, err := strconv.ParseFloat(tail[2], 64)
+			if err != nil || v < 0 || v > 1 {
+				return fmt.Sprintf("Invalid integrity %q (must be 0.0..1.0)", tail[2])
+			}
+			integrity = v
+		}
+		if len(tail) >= 4 {
+			v, err := strconv.ParseInt(tail[3], 10, 64)
+			if err != nil {
+				return fmt.Sprintf("Invalid seed %q", tail[3])
+			}
+			seed = v
+		}
+		if by < dt.MinY || by >= dt.MaxY() {
+			return "That position is out of this world!"
+		}
+		if cache == nil {
+			return "Failed to place template: dimension unavailable"
+		}
+		placed, err := placeTemplateBlocks(srv, cache, ctx.Dimension, id, bx, by, bz, dt.MinY, dt.MaxY(), rotSteps, mirror, integrity, seed)
+		if err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("Placed template %q at %d, %d, %d (%d block(s))", id, bx, by, bz, placed)
+
+	case "structure":
+		if len(args) >= 5 {
+			var err error
+			bx, by, bz, err = resolveConditionBlockPos(ctx, args[2], args[3], args[4])
+			if err != nil {
+				return fmt.Sprintf("Invalid position: %v", err)
+			}
+		}
+		if by < dt.MinY || by >= dt.MaxY() {
+			return "That position is out of this world!"
+		}
+		if cache == nil {
+			return "Failed to place structure: dimension unavailable"
+		}
+		placed, err := placeRealStructure(srv, cache, ctx.Dimension, id, bx, by, bz, dt.MinY, dt.MaxY())
+		if err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("Placed structure %q at %d, %d, %d (%d block(s))", id, bx, by, bz, placed)
+
 	case "jigsaw":
 		if len(args) < 4 {
 			return "Usage: /place jigsaw <pool> <target> <max_depth> [<pos>]"
 		}
+		target := strings.TrimSpace(args[2])
 		depth, errDepth := strconv.Atoi(args[3])
 		if errDepth != nil || depth < 1 || depth > 20 {
 			return fmt.Sprintf("Invalid jigsaw max_depth %q (must be 1..20)", args[3])
 		}
 		if len(args) >= 7 {
+			var err error
 			bx, by, bz, err = resolveConditionBlockPos(ctx, args[4], args[5], args[6])
 			if err != nil {
 				return fmt.Sprintf("Invalid position: %v", err)
 			}
 		}
+		if by < dt.MinY || by >= dt.MaxY() {
+			return "That position is out of this world!"
+		}
+		if cache == nil {
+			return "Failed to place jigsaw: dimension unavailable"
+		}
+		var seed int64 = 1
+		if srv != nil {
+			seed = srv.Config().WorldSeed
+		}
+		pieces, blocks, err := placeJigsawFromPool(srv, cache, ctx.Dimension, id, target, depth, bx, by, bz, dt.MinY, dt.MaxY(), seed)
+		if err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("Placed jigsaw %q at %d, %d, %d (%d piece(s), %d block(s))", id, bx, by, bz, pieces, blocks)
+
 	default:
 		return "Usage: /place (feature|jigsaw|structure|template) ..."
 	}
+}
 
-	dt, _ := srv.DimensionType(ctx.Dimension)
-	if by < dt.MinY || by >= dt.MaxY() {
-		return "That position is out of this world!"
+// Protocol 775 ClientboundTrackedWaypointPacket (PlayWaypoint = 0x8a) constants.
+const (
+	WaypointOpTrack   int32 = 0
+	WaypointOpUntrack int32 = 1
+	WaypointOpUpdate  int32 = 2
+
+	WaypointTypeEmpty   int32 = 0
+	WaypointTypeVec3i   int32 = 1
+	WaypointTypeChunk   int32 = 2
+	WaypointTypeAzimuth int32 = 3
+
+	DefaultWaypointStyle = "minecraft:default"
+)
+
+// WaypointIcon describes the style asset and optional RGB tint of a Locator Bar waypoint.
+type WaypointIcon struct {
+	Style    string
+	HasColor bool
+	ColorRGB uint32
+}
+
+// TrackedWaypointPacket represents a protocol 775 ClientboundTrackedWaypointPacket (0x8a).
+type TrackedWaypointPacket struct {
+	Operation  int32
+	IsUUID     bool
+	UUID       [16]byte
+	StringID   string
+	Icon       WaypointIcon
+	Type       int32
+	X, Y, Z    int32   // WaypointTypeVec3i
+	ChunkX     int32   // WaypointTypeChunk
+	ChunkZ     int32   // WaypointTypeChunk
+	AzimuthRad float32 // WaypointTypeAzimuth
+}
+
+// EncodeWaypointPacket encodes a protocol 775 ClientboundTrackedWaypointPacket (0x8a).
+func EncodeWaypointPacket(p TrackedWaypointPacket) []byte {
+	style := p.Icon.Style
+	if style == "" {
+		style = DefaultWaypointStyle
 	}
-	cache := srv.DimensionChunks(ctx.Dimension)
-	if cache != nil {
-		blockName := "minecraft:stone_bricks"
-		short := strings.TrimPrefix(strings.ToLower(id), "minecraft:")
-		switch {
-		case strings.Contains(short, "oak"):
-			blockName = "minecraft:oak_log"
-		case strings.Contains(short, "birch"):
-			blockName = "minecraft:birch_log"
-		case strings.Contains(short, "spruce"):
-			blockName = "minecraft:spruce_log"
-		case strings.Contains(short, "cherry"):
-			blockName = "minecraft:cherry_log"
-		case strings.Contains(short, "chorus"):
-			blockName = "minecraft:chorus_flower"
-		case strings.Contains(short, "desert") || strings.Contains(short, "pyramid"):
-			blockName = "minecraft:sandstone"
-		case strings.Contains(short, "nether") || strings.Contains(short, "fortress"):
-			blockName = "minecraft:nether_bricks"
-		case strings.Contains(short, "end"):
-			blockName = "minecraft:end_stone_bricks"
+	w := protocol.NewWriter(48 + len(style) + len(p.StringID))
+	w.VarInt(p.Operation)
+	if p.IsUUID {
+		w.Bool(true)
+		w.UUID(p.UUID)
+	} else {
+		w.Bool(false)
+		w.String(p.StringID)
+	}
+	w.String(style)
+	w.Bool(p.Icon.HasColor)
+	if p.Icon.HasColor {
+		w.Byte(byte((p.Icon.ColorRGB >> 16) & 0xFF))
+		w.Byte(byte((p.Icon.ColorRGB >> 8) & 0xFF))
+		w.Byte(byte(p.Icon.ColorRGB & 0xFF))
+	}
+	w.VarInt(p.Type)
+	switch p.Type {
+	case WaypointTypeVec3i:
+		w.VarInt(p.X).VarInt(p.Y).VarInt(p.Z)
+	case WaypointTypeChunk:
+		w.VarInt(p.ChunkX).VarInt(p.ChunkZ)
+	case WaypointTypeAzimuth:
+		w.Float32(p.AzimuthRad)
+	}
+	return w.Bytes()
+}
+
+// DecodeWaypointPacket decodes a protocol 775 ClientboundTrackedWaypointPacket (0x8a).
+func DecodeWaypointPacket(r *protocol.Reader) (TrackedWaypointPacket, error) {
+	var p TrackedWaypointPacket
+	var err error
+	p.Operation, err = r.VarInt()
+	if err != nil {
+		return p, err
+	}
+	p.IsUUID, err = r.Bool()
+	if err != nil {
+		return p, err
+	}
+	if p.IsUUID {
+		p.UUID, err = r.UUID()
+		if err != nil {
+			return p, err
 		}
-		if st, ok := world.BlockStateByName(blockName, nil); ok {
-			oldSt := cache.GetBlock(bx, by, bz)
-			if valid, lc := cache.SetBlockWithLight(bx, by, bz, st); valid {
-				srv.BroadcastDimensionBlocks(ctx.Dimension, []world.BlockChange{
-					{Pos: world.BlockPos{X: bx, Y: by, Z: bz}, OldState: oldSt, NewState: st},
-				}, lc)
+	} else {
+		p.StringID, err = r.String()
+		if err != nil {
+			return p, err
+		}
+	}
+	p.Icon.Style, err = r.String()
+	if err != nil {
+		return p, err
+	}
+	p.Icon.HasColor, err = r.Bool()
+	if err != nil {
+		return p, err
+	}
+	if p.Icon.HasColor {
+		rb, err := r.ReadByte()
+		if err != nil {
+			return p, err
+		}
+		gb, err := r.ReadByte()
+		if err != nil {
+			return p, err
+		}
+		bb, err := r.ReadByte()
+		if err != nil {
+			return p, err
+		}
+		p.Icon.ColorRGB = uint32(rb)<<16 | uint32(gb)<<8 | uint32(bb)
+	}
+	p.Type, err = r.VarInt()
+	if err != nil {
+		return p, err
+	}
+	switch p.Type {
+	case WaypointTypeEmpty:
+	case WaypointTypeVec3i:
+		p.X, err = r.VarInt()
+		if err != nil {
+			return p, err
+		}
+		p.Y, err = r.VarInt()
+		if err != nil {
+			return p, err
+		}
+		p.Z, err = r.VarInt()
+		if err != nil {
+			return p, err
+		}
+	case WaypointTypeChunk:
+		p.ChunkX, err = r.VarInt()
+		if err != nil {
+			return p, err
+		}
+		p.ChunkZ, err = r.VarInt()
+		if err != nil {
+			return p, err
+		}
+	case WaypointTypeAzimuth:
+		p.AzimuthRad, err = r.Float32()
+		if err != nil {
+			return p, err
+		}
+	default:
+		return p, fmt.Errorf("waypoint: unknown type %d", p.Type)
+	}
+	return p, nil
+}
+
+var (
+	waypointIconsMu sync.RWMutex
+	waypointIcons   = make(map[*server.Server]map[[16]byte]WaypointIcon)
+)
+
+var vanillaNamedColorRGB = map[string]uint32{
+	"black":        0x000000,
+	"dark_blue":    0x0000AA,
+	"dark_green":   0x00AA00,
+	"dark_aqua":    0x00AAAA,
+	"dark_red":     0xAA0000,
+	"dark_purple":  0xAA00AA,
+	"gold":         0xFFAA00,
+	"gray":         0xAAAAAA,
+	"dark_gray":    0x555555,
+	"blue":         0x5555FF,
+	"green":        0x55FF55,
+	"aqua":         0x55FFFF,
+	"red":          0xFF5555,
+	"light_purple": 0xFF55FF,
+	"yellow":       0xFFFF55,
+	"white":        0xFFFFFF,
+}
+
+func parseWaypointHexColor(raw string) (uint32, bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "#")
+	if len(s) != 6 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func getWaypointIcon(srv *server.Server, id [16]byte) WaypointIcon {
+	waypointIconsMu.RLock()
+	defer waypointIconsMu.RUnlock()
+	if m := waypointIcons[srv]; m != nil {
+		if ic, ok := m[id]; ok {
+			if ic.Style == "" {
+				ic.Style = DefaultWaypointStyle
+			}
+			return ic
+		}
+	}
+	return WaypointIcon{Style: DefaultWaypointStyle}
+}
+
+func setWaypointIcon(srv *server.Server, id [16]byte, icon WaypointIcon) {
+	if icon.Style == "" {
+		icon.Style = DefaultWaypointStyle
+	}
+	waypointIconsMu.Lock()
+	defer waypointIconsMu.Unlock()
+	m := waypointIcons[srv]
+	if m == nil {
+		m = make(map[[16]byte]WaypointIcon)
+		waypointIcons[srv] = m
+	}
+	m[id] = icon
+}
+
+// BroadcastWaypointToDimension sends a ClientboundTrackedWaypointPacket (0x8a)
+// to all joined players in dim (excluding excludeUUID when non-zero).
+func BroadcastWaypointToDimension(srv *server.Server, dim string, excludeUUID [16]byte, pkt TrackedWaypointPacket) int {
+	if srv == nil {
+		return 0
+	}
+	normDim := world.NormalizeDimension(dim)
+	payload := EncodeWaypointPacket(pkt)
+	sent := 0
+	for _, snap := range srv.PlayerSnapshots() {
+		if excludeUUID != ([16]byte{}) && snap.Profile.UUID == excludeUUID {
+			continue
+		}
+		if world.NormalizeDimension(snap.Dimension) != normDim {
+			continue
+		}
+		if sess := srv.PlayerByName(snap.Profile.Name); sess != nil && sess.IsJoined() {
+			if err := srv.SendPacketToPlayer(sess, protocol.PlayWaypoint, payload); err == nil {
+				sent++
 			}
 		}
 	}
-	return fmt.Sprintf("Placed %s %q at %d, %d, %d", sub, id, bx, by, bz)
+	return sent
+}
+
+func commandTargetUUID(t CommandTarget) [16]byte {
+	if t.Player != nil {
+		return t.Player.Profile.UUID
+	}
+	return t.Entity.UUID
+}
+
+func execWaypoint(srv *server.Server, ctx CommandContext, args []string) string {
+	if len(args) == 0 {
+		return "Usage: /waypoint (list | modify <targets> (color (<color>|hex <RRGGBB>|reset) | style (set <style>|reset)))"
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "list":
+		normDim := world.NormalizeDimension(ctx.Dimension)
+		snaps := srv.PlayerSnapshots()
+		names := make([]string, 0, len(snaps))
+		for _, snap := range snaps {
+			if world.NormalizeDimension(snap.Dimension) != normDim {
+				continue
+			}
+			ic := getWaypointIcon(srv, snap.Profile.UUID)
+			entry := snap.Profile.Name
+			if ic.HasColor || ic.Style != DefaultWaypointStyle {
+				if ic.HasColor {
+					entry = fmt.Sprintf("%s (#%06X, %s)", snap.Profile.Name, ic.ColorRGB, ic.Style)
+				} else {
+					entry = fmt.Sprintf("%s (%s)", snap.Profile.Name, ic.Style)
+				}
+			}
+			names = append(names, entry)
+		}
+		sort.Strings(names)
+		if len(names) == 0 {
+			return "There are no waypoints"
+		}
+		return fmt.Sprintf("There are %d waypoint(s): %s", len(names), strings.Join(names, ", "))
+
+	case "modify":
+		if len(args) < 4 {
+			return "Usage: /waypoint modify <targets> (color (<color>|hex <RRGGBB>|reset) | style (set <style>|reset))"
+		}
+		targets, err := ResolveTargets(srv, ctx, args[1])
+		if err != nil || len(targets) == 0 {
+			return "No entity was found"
+		}
+		prop := strings.ToLower(strings.TrimSpace(args[2]))
+		switch prop {
+		case "color":
+			mode := strings.ToLower(strings.TrimSpace(args[3]))
+			var hasColor bool
+			var rgb uint32
+			var label string
+			switch {
+			case mode == "reset":
+				hasColor = false
+				label = "default"
+			case mode == "hex":
+				if len(args) < 5 {
+					return "Usage: /waypoint modify <targets> color hex <RRGGBB>"
+				}
+				v, ok := parseWaypointHexColor(args[4])
+				if !ok {
+					return fmt.Sprintf("Invalid hex color %q", args[4])
+				}
+				hasColor = true
+				rgb = v
+				label = fmt.Sprintf("#%06X", rgb)
+			default:
+				if v, ok := vanillaNamedColorRGB[mode]; ok {
+					hasColor = true
+					rgb = v
+					label = mode
+				} else if v, ok := parseWaypointHexColor(args[3]); ok {
+					hasColor = true
+					rgb = v
+					label = fmt.Sprintf("#%06X", rgb)
+				} else {
+					return fmt.Sprintf("Unknown color %q", args[3])
+				}
+			}
+			for _, t := range targets {
+				id := commandTargetUUID(t)
+				ic := getWaypointIcon(srv, id)
+				ic.HasColor = hasColor
+				ic.ColorRGB = rgb
+				setWaypointIcon(srv, id, ic)
+				x, y, z := t.Position()
+				BroadcastWaypointToDimension(srv, t.Dimension(), id, TrackedWaypointPacket{
+					Operation: WaypointOpUpdate,
+					IsUUID:    true,
+					UUID:      id,
+					Icon:      ic,
+					Type:      WaypointTypeVec3i,
+					X:         int32(math.Floor(x)),
+					Y:         int32(math.Floor(y)),
+					Z:         int32(math.Floor(z)),
+				})
+			}
+			if len(targets) == 1 {
+				return fmt.Sprintf("Updated waypoint color for %s to %s", targets[0].Name(), label)
+			}
+			return fmt.Sprintf("Updated waypoint color for %d entities to %s", len(targets), label)
+
+		case "style":
+			action := strings.ToLower(strings.TrimSpace(args[3]))
+			styleID := DefaultWaypointStyle
+			switch action {
+			case "reset":
+				styleID = DefaultWaypointStyle
+			case "set":
+				if len(args) < 5 {
+					return "Usage: /waypoint modify <targets> style set <style>"
+				}
+				styleID = strings.ToLower(strings.TrimSpace(args[4]))
+				if !strings.Contains(styleID, ":") {
+					styleID = "minecraft:" + styleID
+				}
+			default:
+				return "Usage: /waypoint modify <targets> style (set <style>|reset)"
+			}
+			for _, t := range targets {
+				id := commandTargetUUID(t)
+				ic := getWaypointIcon(srv, id)
+				ic.Style = styleID
+				setWaypointIcon(srv, id, ic)
+				x, y, z := t.Position()
+				BroadcastWaypointToDimension(srv, t.Dimension(), id, TrackedWaypointPacket{
+					Operation: WaypointOpUpdate,
+					IsUUID:    true,
+					UUID:      id,
+					Icon:      ic,
+					Type:      WaypointTypeVec3i,
+					X:         int32(math.Floor(x)),
+					Y:         int32(math.Floor(y)),
+					Z:         int32(math.Floor(z)),
+				})
+			}
+			if len(targets) == 1 {
+				return fmt.Sprintf("Updated waypoint style for %s to %s", targets[0].Name(), styleID)
+			}
+			return fmt.Sprintf("Updated waypoint style for %d entities to %s", len(targets), styleID)
+
+		default:
+			return "Usage: /waypoint modify <targets> (color|style) ..."
+		}
+
+	default:
+		return "Usage: /waypoint (list | modify <targets> ...)"
+	}
+}
+
+// dialogRegistryIndex looks up a dialog resource ID in the synced minecraft:dialog
+// registry and returns its 0-based index.
+func dialogRegistryIndex(id string) (int32, bool) {
+	canon := strings.ToLower(strings.TrimSpace(id))
+	if !strings.Contains(canon, ":") {
+		canon = "minecraft:" + canon
+	}
+	for _, reg := range registry.Synced() {
+		if reg.Name == "minecraft:dialog" {
+			for i, entry := range reg.Entries {
+				if entry == canon {
+					return int32(i), true
+				}
+			}
+		}
+	}
+	return -1, false
+}
+
+// EncodeShowDialogByIndexPacket encodes ClientboundShowDialogPacket (0x8c) as a
+// Holder<Dialog> registry reference: VarInt(registryIndex + 1).
+func EncodeShowDialogByIndexPacket(registryIndex int32) []byte {
+	w := protocol.NewWriter(4)
+	w.VarInt(registryIndex + 1)
+	return w.Bytes()
+}
+
+// EncodeShowDialogInlinePacket encodes ClientboundShowDialogPacket (0x8c) as an
+// inline Holder<Dialog>: VarInt(0) followed by nameless network NBT compound.
+func EncodeShowDialogInlinePacket(comp *nbt.Compound) []byte {
+	if comp == nil {
+		comp = nbt.NewCompound()
+	}
+	raw := nbt.Marshal(comp)
+	w := protocol.NewWriter(1 + len(raw))
+	w.VarInt(0)
+	w.Raw(raw)
+	return w.Bytes()
+}
+
+// EncodeClearDialogPacket encodes ClientboundClearDialogPacket (0x8b, empty body).
+func EncodeClearDialogPacket() []byte {
+	return nil
+}
+
+// DecodeShowDialogPacket decodes ClientboundShowDialogPacket (0x8c) into either
+// a 0-based registry index (when isInline == false) or an inline *nbt.Compound
+// (when isInline == true).
+func DecodeShowDialogPacket(data []byte) (isInline bool, registryIdx int32, inlineComp *nbt.Compound, err error) {
+	r := protocol.NewReader(data)
+	holderID, err := r.VarInt()
+	if err != nil {
+		return false, -1, nil, err
+	}
+	if holderID > 0 {
+		if r.Remaining() != 0 {
+			return false, -1, nil, fmt.Errorf("show_dialog: %d trailing bytes", r.Remaining())
+		}
+		return false, holderID - 1, nil, nil
+	}
+	if holderID < 0 {
+		return false, -1, nil, fmt.Errorf("show_dialog: negative holder id %d", holderID)
+	}
+	rem := data[len(data)-r.Remaining():]
+	tag, err := nbt.Unmarshal(rem)
+	if err != nil {
+		return false, -1, nil, fmt.Errorf("show_dialog: decode inline nbt: %w", err)
+	}
+	comp, ok := tag.(*nbt.Compound)
+	if !ok {
+		return false, -1, nil, errors.New("show_dialog: inline dialog root is not a compound")
+	}
+	return true, -1, comp, nil
+}
+
+func execDialog(srv *server.Server, ctx CommandContext, args []string) string {
+	if len(args) < 2 {
+		return "Usage: /dialog (show <targets> <dialog> | clear <targets>)"
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "show":
+		if len(args) < 3 {
+			return "Usage: /dialog show <targets> <dialog>"
+		}
+		targets, err := ResolveTargetSessions(srv, ctx, args[1])
+		if err != nil || len(targets) == 0 {
+			return "No player was found"
+		}
+		rawDialog := strings.TrimSpace(strings.Join(args[2:], " "))
+		var payload []byte
+		if strings.HasPrefix(rawDialog, "{") {
+			if !strings.HasSuffix(rawDialog, "}") {
+				return "Invalid inline dialog SNBT: missing closing '}'"
+			}
+			comp := parseSimpleSNBTCompound(rawDialog)
+			if len(comp.Keys()) == 0 {
+				return "Invalid inline dialog SNBT: empty compound"
+			}
+			payload = EncodeShowDialogInlinePacket(comp)
+		} else {
+			idx, ok := dialogRegistryIndex(rawDialog)
+			if !ok {
+				return fmt.Sprintf("Unknown dialog %q", rawDialog)
+			}
+			payload = EncodeShowDialogByIndexPacket(idx)
+		}
+		for _, target := range targets {
+			_ = srv.SendPacketToPlayer(target, protocol.PlayShowDialog, payload)
+		}
+		if len(targets) == 1 {
+			return fmt.Sprintf("Showing dialog to %s", targets[0].Profile.Name)
+		}
+		return fmt.Sprintf("Showing dialog to %d players", len(targets))
+
+	case "clear":
+		if len(args) != 2 {
+			return "Usage: /dialog clear <targets>"
+		}
+		targets, err := ResolveTargetSessions(srv, ctx, args[1])
+		if err != nil || len(targets) == 0 {
+			return "No player was found"
+		}
+		payload := EncodeClearDialogPacket()
+		for _, target := range targets {
+			_ = srv.SendPacketToPlayer(target, protocol.PlayClearDialog, payload)
+		}
+		if len(targets) == 1 {
+			return fmt.Sprintf("Cleared dialog for %s", targets[0].Profile.Name)
+		}
+		return fmt.Sprintf("Cleared dialog for %d players", len(targets))
+
+	default:
+		return "Usage: /dialog (show <targets> <dialog> | clear <targets>)"
+	}
 }
 
 var (

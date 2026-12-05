@@ -16,97 +16,27 @@ import (
 
 func TestDefaultCommandTreeWireEncoding(t *testing.T) {
 	raw := EncodeCommandsPacket()
-	r := protocol.NewReader(raw)
-
-	count, err := r.VarInt()
+	nodes, rootIdx, err := DecodeCommandTreePacket(raw)
 	if err != nil {
-		t.Fatalf("read node count: %v", err)
+		t.Fatalf("DecodeCommandTreePacket: %v", err)
 	}
-	if count <= 0 {
-		t.Fatalf("node count = %d, want > 0", count)
+	if rootIdx != 0 {
+		t.Fatalf("rootIndex = %d, want 0", rootIdx)
 	}
 
 	literals := make(map[string]bool)
-	for i := int32(0); i < count; i++ {
-		flags, err := r.ReadByte()
-		if err != nil {
-			t.Fatalf("node %d flags: %v", i, err)
-		}
-		childCount, err := r.VarInt()
-		if err != nil {
-			t.Fatalf("node %d childCount: %v", i, err)
-		}
-		for c := int32(0); c < childCount; c++ {
-			childIdx, err := r.VarInt()
-			if err != nil {
-				t.Fatalf("node %d child %d: %v", i, c, err)
-			}
-			if childIdx < 0 || childIdx >= count {
-				t.Fatalf("node %d child index %d out of range [0,%d)", i, childIdx, count)
-			}
-		}
-		if flags&CommandFlagRedirect != 0 {
-			if _, err := r.VarInt(); err != nil {
-				t.Fatalf("node %d redirect: %v", i, err)
-			}
-		}
-		switch flags & CommandNodeTypeMask {
+	for i, n := range nodes {
+		switch n.Flags & CommandNodeTypeMask {
 		case CommandNodeRoot:
 			if i != 0 {
 				t.Fatalf("unexpected root node at index %d", i)
 			}
 		case CommandNodeLiteral:
-			name, err := r.String()
-			if err != nil {
-				t.Fatalf("node %d literal name: %v", i, err)
-			}
-			literals[name] = true
-		case CommandNodeArgument:
-			if _, err := r.String(); err != nil {
-				t.Fatalf("node %d arg name: %v", i, err)
-			}
-			parserID, err := r.VarInt()
-			if err != nil {
-				t.Fatalf("node %d parserID: %v", i, err)
-			}
-			switch parserID {
-			case ArgParserEntity:
-				if _, err := r.ReadByte(); err != nil {
-					t.Fatalf("node %d entity flags: %v", i, err)
-				}
-			case ArgParserTime:
-				if _, err := r.Int32(); err != nil {
-					t.Fatalf("node %d time min: %v", i, err)
-				}
-			case ArgParserString:
-				if _, err := r.VarInt(); err != nil {
-					t.Fatalf("node %d string mode: %v", i, err)
-				}
-			case ArgParserVec3, ArgParserRotation, ArgParserGameMode:
-				// singleton argument info: 0 property bytes
-			default:
-				t.Fatalf("node %d unexpected parserID %d", i, parserID)
-			}
-			if flags&CommandFlagCustomSuggestions != 0 {
-				if _, err := r.String(); err != nil {
-					t.Fatalf("node %d suggestion id: %v", i, err)
-				}
-			}
+			literals[n.Name] = true
 		}
 	}
 
-	rootIdx, err := r.VarInt()
-	if err != nil {
-		t.Fatalf("read rootIndex: %v", err)
-	}
-	if rootIdx != 0 {
-		t.Fatalf("rootIndex = %d, want 0", rootIdx)
-	}
-	if r.Remaining() != 0 {
-		t.Fatalf("trailing %d bytes in commands packet", r.Remaining())
-	}
-
-	for _, want := range []string{"tp", "teleport", "execute", "gamemode", "time", "query", "weather", "clear", "rain", "thunder", "seed", "save-all", "stop", "list", "help", "function", "schedule"} {
+	for _, want := range []string{"tp", "teleport", "execute", "gamemode", "time", "query", "weather", "clear", "rain", "thunder", "seed", "save-all", "stop", "list", "help", "function", "schedule", "place", "waypoint", "dialog"} {
 		if !literals[want] {
 			t.Errorf("command tree missing literal %q", want)
 		}

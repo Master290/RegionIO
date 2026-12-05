@@ -22,6 +22,7 @@ type playerDiggingState struct {
 	gameTicks         int
 	isDestroying      bool
 	destroying        atomic.Bool
+	destroyDim        string
 	destroyX          int
 	destroyY          int
 	destroyZ          int
@@ -85,9 +86,11 @@ func (s *Server) ClearPlayerDiggingState(session *PlayerSession) {
 	st := v.(*playerDiggingState)
 	st.mu.Lock()
 	active := st.isDestroying
+	ddim := st.destroyDim
 	dx, dy, dz := st.destroyX, st.destroyY, st.destroyZ
 	st.isDestroying = false
 	st.destroying.Store(false)
+	st.destroyDim = ""
 	st.lastSentStage = -1
 	st.cachedProgValid = false
 	st.mu.Unlock()
@@ -95,7 +98,10 @@ func (s *Server) ClearPlayerDiggingState(session *PlayerSession) {
 		if rules := s.peekHungerRules(); rules != nil {
 			rules.activeDiggers.Add(-1)
 		}
-		s.BroadcastBlockDestruction(session.Dimension(), session.EntityID, dx, dy, dz, -1)
+		if ddim == "" {
+			ddim = session.Dimension()
+		}
+		s.BroadcastBlockDestruction(ddim, session.EntityID, dx, dy, dz, -1)
 	}
 }
 
@@ -127,6 +133,9 @@ func (s *Server) BroadcastBlockDestruction(dim string, breakerEntityID int32, x,
 	if normDim != world.DimensionOverworld {
 		normDim = world.NormalizeDimension(dim)
 	}
+	if progress < 0 || progress > 9 {
+		progress = -1
+	}
 	var pkt []byte
 	for _, p := range players {
 		if p.EntityID == breakerEntityID {
@@ -155,6 +164,27 @@ func (s *Server) BroadcastBlockDestruction(dim string, breakerEntityID int32, x,
 	clear(players)
 	*bufPtr = players[:0]
 	playerSessionSlicePool.Put(bufPtr)
+}
+
+// BroadcastBlockBreakEffect sends ClientboundLevelEventPacket (0x2e) with
+// LevelEventParticlesDestroyBlock (2001) and block state ID to nearby joined
+// players in dim (excluding exceptUUID, matching Vanilla ServerLevel.levelEvent).
+func (s *Server) BroadcastBlockBreakEffect(dim string, exceptUUID [16]byte, x, y, z int, brokenState uint16) {
+	if s == nil || brokenState == world.StateAir {
+		return
+	}
+	normDim := dim
+	if normDim != world.DimensionOverworld {
+		normDim = world.NormalizeDimension(dim)
+	}
+	cx := int32(x >> 4)
+	cz := int32(z >> 4)
+	s.BroadcastDimensionChunkExcept(
+		normDim, cx, cz,
+		exceptUUID,
+		protocol.PlayLevelEvent,
+		EncodeLevelEventPacket(LevelEventParticlesDestroyBlock, x, y, z, world.BlockBreakLevelEventData(brokenState), false),
+	)
 }
 
 // SendPlayerBlockUpdate sends a targeted PlayBlockUpdate packet to session to
@@ -186,6 +216,7 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 		st.mu.Unlock()
 		return
 	}
+	ddim := st.destroyDim
 	dx, dy, dz := st.destroyX, st.destroyY, st.destroyZ
 	startTick := st.destroyStartTick
 	curGameTicks := st.gameTicks
@@ -207,6 +238,9 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 	session.mu.RUnlock()
 	entityID := session.EntityID
 	dim := session.Dimension()
+	if ddim == "" {
+		ddim = dim
+	}
 	cache := s.chunksForDim(dim)
 	clearDestruction := func() {
 		st.mu.Lock()
@@ -214,6 +248,7 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 		if wasActive {
 			st.isDestroying = false
 			st.destroying.Store(false)
+			st.destroyDim = ""
 			st.lastSentStage = -1
 			st.cachedProgValid = false
 		}
@@ -222,10 +257,10 @@ func (s *Server) TickPlayerBlockBreaking(session *PlayerSession) {
 			if rules := s.peekHungerRules(); rules != nil {
 				rules.activeDiggers.Add(-1)
 			}
-			s.BroadcastBlockDestruction(dim, entityID, dx, dy, dz, -1)
+			s.BroadcastBlockDestruction(ddim, entityID, dx, dy, dz, -1)
 		}
 	}
-	if cache == nil || health <= 0 || gm == GameModeSpectator {
+	if cache == nil || health <= 0 || gm == GameModeSpectator || ddim != dim || !s.CanInteractWithBlock(session, dx, dy, dz) {
 		clearDestruction()
 		return
 	}
@@ -327,9 +362,11 @@ func (s *Server) clearActiveDiggingForSession(session *PlayerSession) {
 	}
 	st.mu.Lock()
 	active := st.isDestroying
+	od := st.destroyDim
 	ox, oy, oz := st.destroyX, st.destroyY, st.destroyZ
 	st.isDestroying = false
 	st.destroying.Store(false)
+	st.destroyDim = ""
 	st.lastSentStage = -1
 	st.cachedProgValid = false
 	st.mu.Unlock()
@@ -337,7 +374,10 @@ func (s *Server) clearActiveDiggingForSession(session *PlayerSession) {
 		if rules := s.peekHungerRules(); rules != nil {
 			rules.activeDiggers.Add(-1)
 		}
-		s.BroadcastBlockDestruction(session.Dimension(), session.EntityID, ox, oy, oz, -1)
+		if od == "" {
+			od = session.Dimension()
+		}
+		s.BroadcastBlockDestruction(od, session.EntityID, ox, oy, oz, -1)
 	}
 }
 
@@ -392,7 +432,9 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 			}
 		}
 		broken, dropEntityID = s.BreakBlock(session, x, y, z, PlayerActionStartDestroyBlock)
-		if !broken && currState != world.StateAir && currState != world.StateWater {
+		if broken {
+			s.BroadcastBlockBreakEffect(dim, snap.Profile.UUID, x, y, z, currState)
+		} else if currState != world.StateAir && currState != world.StateWater {
 			s.SendPlayerBlockUpdate(session, x, y, z, cache.GetBlock(x, y, z))
 		}
 		return broken, dropEntityID
@@ -436,7 +478,9 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 		progPerTick := float32(s.PlayerBlockDestroyProgressPerTick(session, currState))
 		if progPerTick >= 1.0 {
 			broken, dropEntityID = s.BreakBlock(session, x, y, z, PlayerActionStopDestroyBlock)
-			if !broken {
+			if broken {
+				s.BroadcastBlockBreakEffect(dim, snap.Profile.UUID, x, y, z, currState)
+			} else {
 				s.SendPlayerBlockUpdate(session, x, y, z, cache.GetBlock(x, y, z))
 			}
 			return broken, dropEntityID
@@ -453,6 +497,7 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 		wasActive := st.isDestroying
 		st.isDestroying = true
 		st.destroying.Store(true)
+		st.destroyDim = dim
 		st.destroyX = x
 		st.destroyY = y
 		st.destroyZ = z
@@ -471,12 +516,14 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 	case PlayerActionStopDestroyBlock:
 		st.mu.Lock()
 		wasActive := st.isDestroying
+		od := st.destroyDim
 		ox, oy, oz := st.destroyX, st.destroyY, st.destroyZ
-		matchesPos := wasActive && ox == x && oy == y && oz == z
+		matchesPos := wasActive && ox == x && oy == y && oz == z && (od == "" || od == dim)
 		ticksSpent := st.gameTicks - st.destroyStartTick
 		if wasActive {
 			st.isDestroying = false
 			st.destroying.Store(false)
+			st.destroyDim = ""
 			st.lastSentStage = -1
 			st.cachedProgValid = false
 		}
@@ -485,7 +532,10 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 			if rules := s.peekHungerRules(); rules != nil {
 				rules.activeDiggers.Add(-1)
 			}
-			s.BroadcastBlockDestruction(dim, snap.EntityID, ox, oy, oz, -1)
+			if od == "" {
+				od = dim
+			}
+			s.BroadcastBlockDestruction(od, snap.EntityID, ox, oy, oz, -1)
 		}
 
 		if matchesPos && currState != world.StateAir && currState != world.StateWater {
@@ -493,7 +543,9 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 			totalProg := progPerTick * float32(ticksSpent+1)
 			if totalProg >= 0.7 {
 				broken, dropEntityID = s.BreakBlock(session, x, y, z, PlayerActionStopDestroyBlock)
-				if !broken {
+				if broken {
+					s.BroadcastBlockBreakEffect(dim, snap.Profile.UUID, x, y, z, currState)
+				} else {
 					s.SendPlayerBlockUpdate(session, x, y, z, cache.GetBlock(x, y, z))
 				}
 				return broken, dropEntityID

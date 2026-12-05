@@ -16,102 +16,29 @@ import (
 
 func decodeCommandTreeRootLiterals(t *testing.T, payload []byte) (rootLiterals map[string]bool, customSuggestions map[string]string) {
 	t.Helper()
-	r := protocol.NewReader(payload)
-	count, err := r.VarInt()
+	nodes, rootIdx, err := DecodeCommandTreePacket(payload)
 	if err != nil {
-		t.Fatalf("read command node count: %v", err)
-	}
-	type parsedNode struct {
-		flags        byte
-		children     []int32
-		name         string
-		suggestionID string
-	}
-	nodes := make([]parsedNode, count)
-	for i := int32(0); i < count; i++ {
-		flags, err := r.ReadByte()
-		if err != nil {
-			t.Fatalf("node %d flags: %v", i, err)
-		}
-		childCount, err := r.VarInt()
-		if err != nil {
-			t.Fatalf("node %d childCount: %v", i, err)
-		}
-		children := make([]int32, childCount)
-		for c := int32(0); c < childCount; c++ {
-			idx, err := r.VarInt()
-			if err != nil {
-				t.Fatalf("node %d child %d: %v", i, c, err)
-			}
-			children[c] = idx
-		}
-		if flags&CommandFlagRedirect != 0 {
-			if _, err := r.VarInt(); err != nil {
-				t.Fatalf("node %d redirect: %v", i, err)
-			}
-		}
-		var name, sugg string
-		switch flags & CommandNodeTypeMask {
-		case CommandNodeLiteral:
-			name, err = r.String()
-			if err != nil {
-				t.Fatalf("node %d literal name: %v", i, err)
-			}
-		case CommandNodeArgument:
-			name, err = r.String()
-			if err != nil {
-				t.Fatalf("node %d arg name: %v", i, err)
-			}
-			parserID, err := r.VarInt()
-			if err != nil {
-				t.Fatalf("node %d parserID: %v", i, err)
-			}
-			switch parserID {
-			case ArgParserEntity:
-				if _, err := r.ReadByte(); err != nil {
-					t.Fatalf("node %d entity flags: %v", i, err)
-				}
-			case ArgParserTime:
-				if _, err := r.Int32(); err != nil {
-					t.Fatalf("node %d time min: %v", i, err)
-				}
-			case ArgParserString:
-				if _, err := r.VarInt(); err != nil {
-					t.Fatalf("node %d string mode: %v", i, err)
-				}
-			case ArgParserVec3, ArgParserRotation, ArgParserGameMode:
-			default:
-				t.Fatalf("node %d unexpected parserID %d", i, parserID)
-			}
-			if flags&CommandFlagCustomSuggestions != 0 {
-				sugg, err = r.String()
-				if err != nil {
-					t.Fatalf("node %d suggestionID: %v", i, err)
-				}
-			}
-		}
-		nodes[i] = parsedNode{flags: flags, children: children, name: name, suggestionID: sugg}
-	}
-	rootIdx, err := r.VarInt()
-	if err != nil {
-		t.Fatalf("read rootIdx: %v", err)
-	}
-	if rootIdx < 0 || rootIdx >= count {
-		t.Fatalf("rootIdx %d out of range [0,%d)", rootIdx, count)
-	}
-	if r.Remaining() != 0 {
-		t.Fatalf("command tree left %d unread bytes", r.Remaining())
+		t.Fatalf("DecodeCommandTreePacket: %v", err)
 	}
 	rootLiterals = make(map[string]bool)
 	customSuggestions = make(map[string]string)
-	for _, childIdx := range nodes[rootIdx].children {
+	for _, childIdx := range nodes[rootIdx].Children {
 		lit := nodes[childIdx]
-		rootLiterals[lit.name] = true
-		for _, argIdx := range lit.children {
-			arg := nodes[argIdx]
-			if arg.flags&CommandFlagCustomSuggestions != 0 {
-				customSuggestions[lit.name] = arg.suggestionID
+		rootLiterals[lit.Name] = true
+		// Traverse the command's subtree to find any custom suggestion ID.
+		seen := make(map[int32]bool)
+		queue := append([]int32(nil), lit.Children...)
+		for head := 0; head < len(queue); head++ {
+			idx := queue[head]
+			if seen[idx] {
+				continue
 			}
+			seen[idx] = true
+			n := nodes[idx]
+			if n.Flags&CommandFlagCustomSuggestions != 0 && customSuggestions[lit.Name] == "" {
+				customSuggestions[lit.Name] = n.SuggestionID
+			}
+			queue = append(queue, n.Children...)
 		}
 	}
 	return rootLiterals, customSuggestions

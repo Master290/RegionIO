@@ -33,18 +33,114 @@ const (
 // BuiltInRegistries.COMMAND_ARGUMENT_TYPE network IDs for 26.1.2 (protocol 775),
 // verified against net.minecraft.commands.synchronization.ArgumentTypeInfos.
 const (
-	ArgParserBool     int32 = 0  // brigadier:bool
-	ArgParserFloat    int32 = 1  // brigadier:float
-	ArgParserDouble   int32 = 2  // brigadier:double
-	ArgParserInteger  int32 = 3  // brigadier:integer
-	ArgParserLong     int32 = 4  // brigadier:long
-	ArgParserString   int32 = 5  // brigadier:string
-	ArgParserEntity   int32 = 6  // minecraft:entity
-	ArgParserVec3     int32 = 10 // minecraft:vec3
-	ArgParserRotation int32 = 27 // minecraft:rotation
-	ArgParserGameMode int32 = 42 // minecraft:gamemode
-	ArgParserTime     int32 = 43 // minecraft:time
+	ArgParserBool             int32 = 0  // brigadier:bool
+	ArgParserFloat            int32 = 1  // brigadier:float
+	ArgParserDouble           int32 = 2  // brigadier:double
+	ArgParserInteger          int32 = 3  // brigadier:integer
+	ArgParserLong             int32 = 4  // brigadier:long
+	ArgParserString           int32 = 5  // brigadier:string
+	ArgParserEntity           int32 = 6  // minecraft:entity
+	ArgParserGameProfile      int32 = 7  // minecraft:game_profile
+	ArgParserBlockPos         int32 = 8  // minecraft:block_pos
+	ArgParserColumnPos        int32 = 9  // minecraft:column_pos
+	ArgParserVec3             int32 = 10 // minecraft:vec3
+	ArgParserVec2             int32 = 11 // minecraft:vec2
+	ArgParserBlockState       int32 = 12 // minecraft:block_state
+	ArgParserBlockPredicate   int32 = 13 // minecraft:block_predicate
+	ArgParserItemStack        int32 = 14 // minecraft:item_stack
+	ArgParserItemPredicate    int32 = 15 // minecraft:item_predicate
+	ArgParserColor            int32 = 16 // minecraft:color
+	ArgParserHexColor         int32 = 17 // minecraft:hex_color
+	ArgParserComponent        int32 = 18 // minecraft:component
+	ArgParserStyle            int32 = 19 // minecraft:style
+	ArgParserMessage          int32 = 20 // minecraft:message
+	ArgParserNBTCompoundTag   int32 = 21 // minecraft:nbt_compound_tag
+	ArgParserNBTTag           int32 = 22 // minecraft:nbt_tag
+	ArgParserNBTPath          int32 = 23 // minecraft:nbt_path
+	ArgParserObjective        int32 = 24 // minecraft:objective
+	ArgParserObjectiveCrit    int32 = 25 // minecraft:objective_criteria
+	ArgParserOperation        int32 = 26 // minecraft:operation
+	ArgParserParticle         int32 = 27 // minecraft:particle
+	ArgParserAngle            int32 = 28 // minecraft:angle
+	ArgParserRotation         int32 = 29 // minecraft:rotation
+	ArgParserScoreboardSlot   int32 = 30 // minecraft:scoreboard_slot
+	ArgParserScoreHolder      int32 = 31 // minecraft:score_holder
+	ArgParserSwizzle          int32 = 32 // minecraft:swizzle
+	ArgParserTeam             int32 = 33 // minecraft:team
+	ArgParserItemSlot         int32 = 34 // minecraft:item_slot
+	ArgParserItemSlots        int32 = 35 // minecraft:item_slots
+	ArgParserResourceLocation int32 = 36 // minecraft:resource_location
+	ArgParserFunction         int32 = 37 // minecraft:function
+	ArgParserEntityAnchor     int32 = 38 // minecraft:entity_anchor
+	ArgParserIntRange         int32 = 39 // minecraft:int_range
+	ArgParserFloatRange       int32 = 40 // minecraft:float_range
+	ArgParserDimension        int32 = 41 // minecraft:dimension
+	ArgParserGameMode         int32 = 42 // minecraft:gamemode
+	ArgParserTime             int32 = 43 // minecraft:time
+	ArgParserResourceOrTag    int32 = 44 // minecraft:resource_or_tag
+	ArgParserResourceOrTagKey int32 = 45 // minecraft:resource_or_tag_key
+	ArgParserResource         int32 = 46 // minecraft:resource
+	ArgParserResourceKey      int32 = 47 // minecraft:resource_key
+	ArgParserResourceSelector int32 = 48 // minecraft:resource_selector
+	ArgParserTemplateMirror   int32 = 49 // minecraft:template_mirror
+	ArgParserTemplateRotation int32 = 50 // minecraft:template_rotation
+	ArgParserHeightmap        int32 = 51 // minecraft:heightmap
+	ArgParserLootTable        int32 = 52 // minecraft:loot_table
+	ArgParserLootPredicate    int32 = 53 // minecraft:loot_predicate
+	ArgParserLootModifier     int32 = 54 // minecraft:loot_modifier
+	ArgParserDialog           int32 = 55 // minecraft:dialog
+	ArgParserUUID             int32 = 56 // minecraft:uuid
 )
+
+// Brigadier numeric argument range flags (float/double/integer/long).
+const (
+	NumArgFlagMin byte = 0x01
+	NumArgFlagMax byte = 0x02
+)
+
+func intArgProps(hasMin bool, minVal int32, hasMax bool, maxVal int32) []byte {
+	w := protocol.NewWriter(9)
+	var flags byte
+	if hasMin {
+		flags |= NumArgFlagMin
+	}
+	if hasMax {
+		flags |= NumArgFlagMax
+	}
+	w.Byte(flags)
+	if hasMin {
+		w.Int32(minVal)
+	}
+	if hasMax {
+		w.Int32(maxVal)
+	}
+	return w.Bytes()
+}
+
+func floatArgProps(hasMin bool, minVal float32, hasMax bool, maxVal float32) []byte {
+	w := protocol.NewWriter(9)
+	var flags byte
+	if hasMin {
+		flags |= NumArgFlagMin
+	}
+	if hasMax {
+		flags |= NumArgFlagMax
+	}
+	w.Byte(flags)
+	if hasMin {
+		w.Float32(minVal)
+	}
+	if hasMax {
+		w.Float32(maxVal)
+	}
+	return w.Bytes()
+}
+
+func registryArgProps(registryID string) []byte {
+	w := protocol.NewWriter(len(registryID) + 2)
+	w.String(registryID)
+	return w.Bytes()
+}
 
 // StringArgumentSerializer modes for brigadier:string.
 const (
@@ -103,6 +199,20 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 			Properties: props,
 		})
 	}
+	suggestedArg := func(name string, parserID int32, props []byte, executable bool, suggestionID string, children ...int32) int32 {
+		flags := CommandNodeArgument | CommandFlagCustomSuggestions
+		if executable {
+			flags |= CommandFlagExecutable
+		}
+		return add(CommandNode{
+			Flags:        flags,
+			Children:     children,
+			Name:         name,
+			ParserID:     parserID,
+			Properties:   props,
+			SuggestionID: suggestionID,
+		})
+	}
 
 	// Reserve index 0 for the root node so children can be appended and linked.
 	rootIdx := add(CommandNode{Flags: CommandNodeRoot})
@@ -123,7 +233,7 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	teleportNode := literal("teleport", false, tpSelfLocation, tpTargets)
 
 	// /gamemode <gamemode> [<target>]
-	gmTarget := argument("target", ArgParserEntity, []byte{EntityArgSingle | EntityArgPlayersOnly}, true)
+	gmTarget := argument("target", ArgParserEntity, []byte{EntityArgPlayersOnly}, true)
 	gmMode := argument("gamemode", ArgParserGameMode, nil, true, gmTarget)
 	gamemodeNode := literal("gamemode", false, gmMode)
 
@@ -222,30 +332,106 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	tellrawNode := greedyCmd("tellraw")
 	titleNode := greedyCmd("title")
 	bossbarNode := greedyCmd("bossbar")
-	msgNode := greedyCmd("msg")
-	tellNode := greedyCmd("tell")
-	wNode := greedyCmd("w")
+
+	// /msg, /tell, /w <targets> <message>
+	msgText := argument("message", ArgParserMessage, nil, true)
+	msgTargets := argument("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, false, msgText)
+	msgNode := literal("msg", false, msgTargets)
+	tellNode := literal("tell", false, msgTargets)
+	wNode := literal("w", false, msgTargets)
+
 	meNode := greedyCmd("me")
-	sayNode := greedyCmd("say")
+
+	// /say <message>
+	sayMsg := argument("message", ArgParserMessage, nil, true)
+	sayNode := literal("say", false, sayMsg)
+
 	teammsgNode := greedyCmd("teammsg")
 	tmNode := greedyCmd("tm")
 	worldborderNode := greedyCmd("worldborder")
-	giveNode := greedyCmd("give")
-	clearNode := greedyCmd("clear")
-	effectNode := greedyCmd("effect")
+
+	// /give <targets> <item> [<count>]
+	giveCount := argument("count", ArgParserInteger, intArgProps(true, 1, false, 0), true)
+	giveItem := suggestedArg("item", ArgParserItemStack, nil, true, "minecraft:ask_server", giveCount)
+	giveTargets := suggestedArg("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, false, "minecraft:ask_server", giveItem)
+	giveNode := literal("give", false, giveTargets)
+
+	// /clear [<targets> [<item> [<maxCount>]]]
+	clearMaxCount := argument("maxCount", ArgParserInteger, intArgProps(true, 0, false, 0), true)
+	clearItem := suggestedArg("item", ArgParserItemPredicate, nil, true, "minecraft:ask_server", clearMaxCount)
+	clearTargets := argument("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, true, clearItem)
+	clearNode := literal("clear", true, clearTargets)
+
+	// /effect give <targets> <effect> [<seconds>|infinite] [<amplifier>] [<hideParticles>]
+	// /effect clear [<targets> [<effect>]]
+	effHideParticles := argument("hideParticles", ArgParserBool, nil, true)
+	effAmplifier := argument("amplifier", ArgParserInteger, intArgProps(true, 0, true, 255), true, effHideParticles)
+	effSeconds := argument("seconds", ArgParserInteger, intArgProps(true, 1, true, 1000000), true, effAmplifier)
+	effInfinite := literal("infinite", true, effAmplifier)
+	effGiveEffect := suggestedArg("effect", ArgParserResource, registryArgProps("minecraft:mob_effect"), true, "minecraft:ask_server", effSeconds, effInfinite)
+	effGiveTargets := argument("targets", ArgParserEntity, []byte{0x00}, false, effGiveEffect)
+	effGiveLit := literal("give", false, effGiveTargets)
+	effClearEffect := suggestedArg("effect", ArgParserResource, registryArgProps("minecraft:mob_effect"), true, "minecraft:ask_server")
+	effClearTargets := argument("targets", ArgParserEntity, []byte{0x00}, true, effClearEffect)
+	effClearLit := literal("clear", true, effClearTargets)
+	effectNode := literal("effect", false, effGiveLit, effClearLit)
+
 	enchantNode := greedyCmd("enchant")
 	itemNode := greedyCmd("item")
 	recipeNode := greedyCmd("recipe")
 	advancementNode := greedyCmd("advancement")
-	setblockNode := greedyCmd("setblock")
-	fillNode := greedyCmd("fill")
+
+	// /setblock <pos> <block> [destroy|keep|replace] [strict]
+	sbStrict := literal("strict", true)
+	sbDestroy := literal("destroy", true, sbStrict)
+	sbKeep := literal("keep", true, sbStrict)
+	sbReplace := literal("replace", true, sbStrict)
+	sbBlock := suggestedArg("block", ArgParserBlockState, nil, true, "minecraft:ask_server", sbDestroy, sbKeep, sbReplace, sbStrict)
+	sbPos := suggestedArg("pos", ArgParserBlockPos, nil, false, "minecraft:ask_server", sbBlock)
+	setblockNode := literal("setblock", false, sbPos)
+
+	// /fill <from> <to> <block> [destroy|hollow|keep|outline|replace [<filter>]] [strict]
+	fillStrict := literal("strict", true)
+	fillFilter := suggestedArg("filter", ArgParserBlockPredicate, nil, true, "minecraft:ask_server", fillStrict)
+	fillReplace := literal("replace", true, fillFilter, fillStrict)
+	fillDestroy := literal("destroy", true, fillStrict)
+	fillHollow := literal("hollow", true, fillStrict)
+	fillKeep := literal("keep", true, fillStrict)
+	fillOutline := literal("outline", true, fillStrict)
+	fillBlock := suggestedArg("block", ArgParserBlockState, nil, true, "minecraft:ask_server", fillDestroy, fillHollow, fillKeep, fillOutline, fillReplace, fillStrict)
+	fillTo := argument("to", ArgParserBlockPos, nil, false, fillBlock)
+	fillFrom := suggestedArg("from", ArgParserBlockPos, nil, false, "minecraft:ask_server", fillTo)
+	fillNode := literal("fill", false, fillFrom)
+
 	cloneNode := greedyCmd("clone")
 	fillbiomeNode := greedyCmd("fillbiome")
-	killNode := greedyCmd("kill")
+
+	// /kill [<targets>]
+	killTargets := argument("targets", ArgParserEntity, []byte{0x00}, true)
+	killNode := literal("kill", true, killTargets)
+
 	damageNode := greedyCmd("damage")
-	xpNode := greedyCmd("xp")
-	experienceNode := greedyCmd("experience")
-	summonNode := greedyCmd("summon")
+
+	// /xp | /experience (add|set <targets> <amount> [points|levels] | query <targets> (points|levels))
+	xpPointsLit := literal("points", true)
+	xpLevelsLit := literal("levels", true)
+	xpAmount := argument("amount", ArgParserInteger, intArgProps(false, 0, false, 0), true, xpPointsLit, xpLevelsLit)
+	xpSetAmount := argument("amount", ArgParserInteger, intArgProps(true, 0, false, 0), true, xpPointsLit, xpLevelsLit)
+	xpAddTargets := argument("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, false, xpAmount)
+	xpSetTargets := argument("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, false, xpSetAmount)
+	xpQueryTargets := argument("targets", ArgParserEntity, []byte{EntityArgSingle | EntityArgPlayersOnly}, false, xpPointsLit, xpLevelsLit)
+	xpAddLit := literal("add", false, xpAddTargets)
+	xpSetLit := literal("set", false, xpSetTargets)
+	xpQueryLit := literal("query", false, xpQueryTargets)
+	xpNode := literal("xp", false, xpAddLit, xpSetLit, xpQueryLit)
+	experienceNode := literal("experience", false, xpAddLit, xpSetLit, xpQueryLit)
+
+	// /summon <entity> [<pos> [<nbt>]]
+	summonNBT := argument("nbt", ArgParserNBTCompoundTag, nil, true)
+	summonPos := argument("pos", ArgParserVec3, nil, true, summonNBT)
+	summonEntity := suggestedArg("entity", ArgParserResource, registryArgProps("minecraft:entity_type"), true, "minecraft:ask_server", summonPos)
+	summonNode := literal("summon", false, summonEntity)
+
 	playsoundNode := greedyCmd("playsound")
 	stopsoundNode := greedyCmd("stopsound")
 	particleNode := greedyCmd("particle")
@@ -253,7 +439,16 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	spreadplayersNode := greedyCmd("spreadplayers")
 	tagNode := greedyCmd("tag")
 	attributeNode := greedyCmd("attribute")
-	locateNode := greedyCmd("locate")
+
+	// /locate (structure <structure> | biome <biome> | poi <poi>)
+	locStructureArg := suggestedArg("structure", ArgParserResourceOrTagKey, registryArgProps("minecraft:worldgen/structure"), true, "minecraft:ask_server")
+	locBiomeArg := suggestedArg("biome", ArgParserResourceOrTag, registryArgProps("minecraft:worldgen/biome"), true, "minecraft:ask_server")
+	locPOIArg := suggestedArg("poi", ArgParserResourceOrTag, registryArgProps("minecraft:point_of_interest_type"), true, "minecraft:ask_server")
+	locStructureLit := literal("structure", false, locStructureArg)
+	locBiomeLit := literal("biome", false, locBiomeArg)
+	locPOILit := literal("poi", false, locPOIArg)
+	locateNode := literal("locate", false, locStructureLit, locBiomeLit, locPOILit)
+
 	forceloadNode := greedyCmd("forceload")
 	tickNode := greedyCmd("tick")
 	kickNode := greedyCmd("kick")
@@ -271,7 +466,51 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 	defaultgamemodeNode := greedyCmd("defaultgamemode")
 	lootNode := greedyCmd("loot")
 	returnNode := greedyCmd("return")
-	placeNode := greedyCmd("place")
+
+	// /place (feature <feature> [<pos>] | jigsaw <pool> <target> <max_depth> [<pos>] |
+	//         structure <structure> [<pos>] | template <template> [<pos> [<rotation> [<mirror> [<integrity> [<seed> [strict]]]]]])
+	placePos := argument("pos", ArgParserBlockPos, nil, true)
+	placeFeatureArg := suggestedArg("feature", ArgParserResourceKey, registryArgProps("minecraft:worldgen/configured_feature"), true, "minecraft:ask_server", placePos)
+	placeFeatureLit := literal("feature", false, placeFeatureArg)
+	placeStructureArg := suggestedArg("structure", ArgParserResourceKey, registryArgProps("minecraft:worldgen/structure"), true, "minecraft:ask_server", placePos)
+	placeStructureLit := literal("structure", false, placeStructureArg)
+	placeJigsawDepth := argument("max_depth", ArgParserInteger, intArgProps(true, 1, true, 20), true, placePos)
+	placeJigsawTarget := argument("target", ArgParserResourceLocation, nil, false, placeJigsawDepth)
+	placeJigsawPool := suggestedArg("pool", ArgParserResourceKey, registryArgProps("minecraft:worldgen/template_pool"), false, "minecraft:ask_server", placeJigsawTarget)
+	placeJigsawLit := literal("jigsaw", false, placeJigsawPool)
+	placeTplStrict := literal("strict", true)
+	placeTplSeed := argument("seed", ArgParserInteger, intArgProps(false, 0, false, 0), true, placeTplStrict)
+	placeTplIntegrity := argument("integrity", ArgParserFloat, floatArgProps(true, 0.0, true, 1.0), true, placeTplSeed, placeTplStrict)
+	placeTplMirror := argument("mirror", ArgParserTemplateMirror, nil, true, placeTplIntegrity, placeTplStrict)
+	placeTplRotation := argument("rotation", ArgParserTemplateRotation, nil, true, placeTplMirror, placeTplStrict)
+	placeTplPos := argument("pos", ArgParserBlockPos, nil, true, placeTplRotation, placeTplStrict)
+	placeTplArg := suggestedArg("template", ArgParserResourceLocation, nil, true, "minecraft:ask_server", placeTplPos)
+	placeTplLit := literal("template", false, placeTplArg)
+	placeNode := literal("place", false, placeFeatureLit, placeJigsawLit, placeStructureLit, placeTplLit)
+
+	// /waypoint (list | modify <waypoint> (color (<color> | hex <hex_color> | reset) | style (set <style> | reset)))
+	wpListLit := literal("list", true)
+	wpColorVal := argument("color", ArgParserColor, nil, true)
+	wpHexVal := argument("hex_color", ArgParserHexColor, nil, true)
+	wpHexLit := literal("hex", false, wpHexVal)
+	wpColorReset := literal("reset", true)
+	wpColorLit := literal("color", false, wpColorVal, wpHexLit, wpColorReset)
+	wpStyleAsset := suggestedArg("style", ArgParserResourceLocation, nil, true, "minecraft:ask_server")
+	wpStyleSetLit := literal("set", false, wpStyleAsset)
+	wpStyleResetLit := literal("reset", true)
+	wpStyleLit := literal("style", false, wpStyleSetLit, wpStyleResetLit)
+	wpTarget := argument("waypoint", ArgParserEntity, []byte{EntityArgSingle}, false, wpColorLit, wpStyleLit)
+	wpModifyLit := literal("modify", false, wpTarget)
+	waypointNode := literal("waypoint", false, wpListLit, wpModifyLit)
+
+	// /dialog (show <targets> <dialog> | clear <targets>)
+	dlgArg := suggestedArg("dialog", ArgParserDialog, nil, true, "minecraft:ask_server")
+	dlgShowTargets := argument("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, false, dlgArg)
+	dlgShowLit := literal("show", false, dlgShowTargets)
+	dlgClearTargets := argument("targets", ArgParserEntity, []byte{EntityArgPlayersOnly}, true)
+	dlgClearLit := literal("clear", false, dlgClearTargets)
+	dialogNode := literal("dialog", false, dlgShowLit, dlgClearLit)
+
 	randomNode := greedyCmd("random")
 	rotateNode := greedyCmd("rotate")
 	triggerNode := greedyCmd("trigger")
@@ -287,8 +526,10 @@ func DefaultCommandTree() (nodes []CommandNode, rootIndex int32) {
 		executeNode,
 		gamemodeNode,
 		defaultgamemodeNode,
+		dialogNode,
 		timeNode,
 		weatherNode,
+		waypointNode,
 		difficultyNode,
 		gameruleNode,
 		seedNode,
@@ -504,6 +745,203 @@ func EncodeCommandTree(nodes []CommandNode, rootIndex int32) []byte {
 	return w.Bytes()
 }
 
+// DecodeCommandTreePacket parses a protocol 775 ClientboundCommandsPacket
+// payload back into its flattened Brigadier CommandNode graph and root index.
+func DecodeCommandTreePacket(payload []byte) ([]CommandNode, int32, error) {
+	r := protocol.NewReader(payload)
+	count, err := r.VarInt()
+	if err != nil {
+		return nil, 0, fmt.Errorf("commands: read node count: %w", err)
+	}
+	if count <= 0 || count > 65536 {
+		return nil, 0, fmt.Errorf("commands: invalid node count %d", count)
+	}
+	nodes := make([]CommandNode, count)
+	for i := int32(0); i < count; i++ {
+		flags, err := r.ReadByte()
+		if err != nil {
+			return nil, 0, fmt.Errorf("commands: node %d flags: %w", i, err)
+		}
+		childCount, err := r.VarInt()
+		if err != nil {
+			return nil, 0, fmt.Errorf("commands: node %d childCount: %w", i, err)
+		}
+		if childCount < 0 || childCount > count {
+			return nil, 0, fmt.Errorf("commands: node %d invalid childCount %d", i, childCount)
+		}
+		children := make([]int32, childCount)
+		for c := int32(0); c < childCount; c++ {
+			idx, err := r.VarInt()
+			if err != nil {
+				return nil, 0, fmt.Errorf("commands: node %d child %d: %w", i, c, err)
+			}
+			if idx < 0 || idx >= count {
+				return nil, 0, fmt.Errorf("commands: node %d child %d index %d out of range [0,%d)", i, c, idx, count)
+			}
+			children[c] = idx
+		}
+		var redirect int32
+		if flags&CommandFlagRedirect != 0 {
+			redirect, err = r.VarInt()
+			if err != nil {
+				return nil, 0, fmt.Errorf("commands: node %d redirect: %w", i, err)
+			}
+			if redirect < 0 || redirect >= count {
+				return nil, 0, fmt.Errorf("commands: node %d redirect %d out of range [0,%d)", i, redirect, count)
+			}
+		}
+		n := CommandNode{
+			Flags:    flags,
+			Children: children,
+			Redirect: redirect,
+		}
+		switch flags & CommandNodeTypeMask {
+		case CommandNodeRoot:
+		case CommandNodeLiteral:
+			n.Name, err = r.String()
+			if err != nil {
+				return nil, 0, fmt.Errorf("commands: node %d literal name: %w", i, err)
+			}
+		case CommandNodeArgument:
+			n.Name, err = r.String()
+			if err != nil {
+				return nil, 0, fmt.Errorf("commands: node %d arg name: %w", i, err)
+			}
+			n.ParserID, err = r.VarInt()
+			if err != nil {
+				return nil, 0, fmt.Errorf("commands: node %d parserID: %w", i, err)
+			}
+			propStart := len(payload) - r.Remaining()
+			if err := skipCommandParserProperties(r, n.ParserID); err != nil {
+				return nil, 0, fmt.Errorf("commands: node %d parser %d: %w", i, n.ParserID, err)
+			}
+			propEnd := len(payload) - r.Remaining()
+			if propEnd > propStart {
+				n.Properties = append([]byte(nil), payload[propStart:propEnd]...)
+			}
+			if flags&CommandFlagCustomSuggestions != 0 {
+				n.SuggestionID, err = r.String()
+				if err != nil {
+					return nil, 0, fmt.Errorf("commands: node %d suggestionID: %w", i, err)
+				}
+			}
+		default:
+			return nil, 0, fmt.Errorf("commands: node %d unknown type %d", i, flags&CommandNodeTypeMask)
+		}
+		nodes[i] = n
+	}
+	rootIdx, err := r.VarInt()
+	if err != nil {
+		return nil, 0, fmt.Errorf("commands: read rootIndex: %w", err)
+	}
+	if rootIdx < 0 || rootIdx >= count {
+		return nil, 0, fmt.Errorf("commands: rootIndex %d out of range [0,%d)", rootIdx, count)
+	}
+	if r.Remaining() != 0 {
+		return nil, 0, fmt.Errorf("commands: %d trailing unread bytes", r.Remaining())
+	}
+	return nodes, rootIdx, nil
+}
+
+func skipCommandParserProperties(r *protocol.Reader, parserID int32) error {
+	switch parserID {
+	case ArgParserBool,
+		ArgParserGameProfile, ArgParserBlockPos, ArgParserColumnPos,
+		ArgParserVec3, ArgParserVec2, ArgParserBlockState, ArgParserBlockPredicate,
+		ArgParserItemStack, ArgParserItemPredicate, ArgParserColor, ArgParserHexColor,
+		ArgParserComponent, ArgParserStyle, ArgParserMessage,
+		ArgParserNBTCompoundTag, ArgParserNBTTag, ArgParserNBTPath,
+		ArgParserObjective, ArgParserObjectiveCrit, ArgParserOperation,
+		ArgParserParticle, ArgParserAngle, ArgParserRotation, ArgParserScoreboardSlot,
+		ArgParserSwizzle, ArgParserTeam, ArgParserItemSlot, ArgParserItemSlots,
+		ArgParserResourceLocation, ArgParserFunction, ArgParserEntityAnchor,
+		ArgParserIntRange, ArgParserFloatRange, ArgParserDimension, ArgParserGameMode,
+		ArgParserTemplateMirror, ArgParserTemplateRotation, ArgParserHeightmap,
+		ArgParserLootTable, ArgParserLootPredicate, ArgParserLootModifier,
+		ArgParserDialog, ArgParserUUID:
+		return nil
+	case ArgParserFloat:
+		fl, err := r.ReadByte()
+		if err != nil {
+			return err
+		}
+		if fl&NumArgFlagMin != 0 {
+			if _, err := r.Float32(); err != nil {
+				return err
+			}
+		}
+		if fl&NumArgFlagMax != 0 {
+			if _, err := r.Float32(); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ArgParserDouble:
+		fl, err := r.ReadByte()
+		if err != nil {
+			return err
+		}
+		if fl&NumArgFlagMin != 0 {
+			if _, err := r.Float64(); err != nil {
+				return err
+			}
+		}
+		if fl&NumArgFlagMax != 0 {
+			if _, err := r.Float64(); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ArgParserInteger:
+		fl, err := r.ReadByte()
+		if err != nil {
+			return err
+		}
+		if fl&NumArgFlagMin != 0 {
+			if _, err := r.Int32(); err != nil {
+				return err
+			}
+		}
+		if fl&NumArgFlagMax != 0 {
+			if _, err := r.Int32(); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ArgParserLong:
+		fl, err := r.ReadByte()
+		if err != nil {
+			return err
+		}
+		if fl&NumArgFlagMin != 0 {
+			if _, err := r.Int64(); err != nil {
+				return err
+			}
+		}
+		if fl&NumArgFlagMax != 0 {
+			if _, err := r.Int64(); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ArgParserString:
+		_, err := r.VarInt()
+		return err
+	case ArgParserEntity, ArgParserScoreHolder:
+		_, err := r.ReadByte()
+		return err
+	case ArgParserTime:
+		_, err := r.Int32()
+		return err
+	case ArgParserResourceOrTag, ArgParserResourceOrTagKey,
+		ArgParserResource, ArgParserResourceKey, ArgParserResourceSelector:
+		_, err := r.String()
+		return err
+	default:
+		return fmt.Errorf("unexpected parserID %d", parserID)
+	}
+}
+
 func (h *handler) sendCommands() error {
 	isAdmin := true
 	if h.srv != nil && h.session != nil {
@@ -553,7 +991,14 @@ func (h *handler) handleChatCommand(pkt protocol.Packet) error {
 	}
 	reply := ExecuteCommand(h.srv, h.session, cmd)
 	if reply != "" && (h.srv == nil || h.srv.SendCommandFeedback()) {
-		return h.srv.SendSystemChat(h.session, reply)
+		if err := h.srv.SendSystemChat(h.session, reply); err != nil {
+			return err
+		}
+	}
+	if reply == "Reloading!" {
+		if parsed, err := ParseCommandLine(cmd); err == nil && parsed.Name == "reload" {
+			ReconfigureServerPlayers(h.srv)
+		}
 	}
 	return nil
 }
@@ -879,6 +1324,16 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 			return "You do not have permission to use this command"
 		}
 		return execPlace(srv, ctx, parsed.Args)
+	case "waypoint":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execWaypoint(srv, ctx, parsed.Args)
+	case "dialog":
+		if !hasOpLevel(srv, permSender, 2) {
+			return "You do not have permission to use this command"
+		}
+		return execDialog(srv, ctx, parsed.Args)
 	case "random":
 		if strings.EqualFold(firstArg(parsed.Args), "reset") && !srv.HasAdminPermission(permSender) {
 			return "You do not have permission to use this command"
@@ -1077,6 +1532,11 @@ func RunConsole(ctx context.Context, r io.Reader, srv *server.Server, log *slog.
 			if reply != "" && log != nil {
 				log.Info("console", "cmd", line, "reply", reply)
 			}
+			if reply == "Reloading!" {
+				if parsed, err := ParseCommandLine(line); err == nil && parsed.Name == "reload" {
+					ReconfigureServerPlayers(srv)
+				}
+			}
 		}
 	}
 }
@@ -1091,7 +1551,7 @@ func firstArg(args []string) string {
 var allVanillaCommandNames = []string{
 	"advancement", "attribute", "ban", "ban-ip", "banlist", "bossbar",
 	"clear", "clone", "damage", "data", "datapack", "defaultgamemode", "deop",
-	"difficulty", "effect", "enchant", "execute", "experience",
+	"dialog", "difficulty", "effect", "enchant", "execute", "experience",
 	"fill", "fillbiome", "forceload", "function", "gamemode", "gamerule", "give",
 	"help", "item", "kick", "kill", "list", "locate", "loot", "me",
 	"msg", "op", "pardon", "pardon-ip", "particle", "place", "playsound",
@@ -1099,5 +1559,5 @@ var allVanillaCommandNames = []string{
 	"seed", "setblock", "setworldspawn", "spawnpoint", "spectate",
 	"spreadplayers", "stop", "stopsound", "stopwatch", "summon", "swing", "tag", "team",
 	"teammsg", "teleport", "tell", "tellraw", "tick", "time", "title",
-	"tm", "tp", "transfer", "trigger", "version", "w", "weather", "whitelist", "worldborder", "xp",
+	"tm", "tp", "transfer", "trigger", "version", "w", "waypoint", "weather", "whitelist", "worldborder", "xp",
 }

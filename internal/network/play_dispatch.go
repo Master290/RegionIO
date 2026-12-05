@@ -70,11 +70,105 @@ func (h *handler) horizontalCollision() bool {
 	return PlayerHorizontalCollision(h.session)
 }
 
+// blockStepSoundName maps a stepped-on block name to its Vanilla 26.1.2
+// SoundEvent ID for multiplayer footstep broadcasts.
+func blockStepSoundName(blockName string) string {
+	short := strings.TrimPrefix(strings.ToLower(blockName), "minecraft:")
+	switch {
+	case short == "" || short == "air" || short == "cave_air" || short == "void_air" || short == "water" || short == "lava":
+		return ""
+	case strings.Contains(short, "wool") || strings.Contains(short, "carpet"):
+		return "minecraft:block.wool.step"
+	case strings.Contains(short, "snow") || strings.Contains(short, "powder_snow"):
+		return "minecraft:block.snow.step"
+	case strings.Contains(short, "sand") && !strings.Contains(short, "sandstone"):
+		return "minecraft:block.sand.step"
+	case strings.Contains(short, "gravel") || strings.Contains(short, "dirt") || strings.Contains(short, "farmland") || strings.Contains(short, "mud"):
+		return "minecraft:block.gravel.step"
+	case strings.Contains(short, "grass") || strings.Contains(short, "moss") || strings.Contains(short, "leaves") || strings.Contains(short, "azalea") || strings.Contains(short, "podzol") || strings.Contains(short, "mycelium"):
+		return "minecraft:block.grass.step"
+	case strings.Contains(short, "log") || strings.Contains(short, "planks") || strings.Contains(short, "wood") || strings.Contains(short, "slab") && strings.Contains(short, "oak") ||
+		strings.Contains(short, "chest") || strings.Contains(short, "barrel") || strings.Contains(short, "bookshelf") || strings.Contains(short, "crafting_table") ||
+		strings.Contains(short, "fence") || strings.Contains(short, "sign") || strings.Contains(short, "door") && !strings.Contains(short, "iron") && !strings.Contains(short, "copper"):
+		return "minecraft:block.wood.step"
+	case strings.Contains(short, "iron") || strings.Contains(short, "gold") || strings.Contains(short, "copper") || strings.Contains(short, "netherite") || strings.Contains(short, "anvil") || strings.Contains(short, "chain"):
+		return "minecraft:block.metal.step"
+	case strings.Contains(short, "glass") || strings.Contains(short, "ice") || strings.Contains(short, "sea_lantern") || strings.Contains(short, "glowstone"):
+		return "minecraft:block.glass.step"
+	case strings.Contains(short, "deepslate"):
+		return "minecraft:block.deepslate.step"
+	case strings.Contains(short, "amethyst"):
+		return "minecraft:block.amethyst_block.step"
+	case strings.Contains(short, "sculk"):
+		return "minecraft:block.sculk.step"
+	default:
+		return "minecraft:block.stone.step"
+	}
+}
+
+// maybeBroadcastPlayerStepSound mirrors Vanilla Entity.playStepSound for
+// multiplayer observers: when a non-sneaking, non-spectator player walks on
+// ground across ~1.6 blocks, broadcast the stepped block's step sound to nearby
+// players in the same dimension (excluding self, who plays footsteps locally).
+func (h *handler) maybeBroadcastPlayerStepSound(prev server.PlayerSnapshot, x, y, z float64, onGround bool) {
+	if h == nil || h.srv == nil || h.session == nil || !onGround {
+		return
+	}
+	if prev.GameMode == server.GameModeSpectator || h.session.IsSneaking() || h.session.IsDead() {
+		return
+	}
+	dx := x - prev.X
+	dz := z - prev.Z
+	dist := math.Hypot(dx, dz)
+	if dist < 1e-4 || dist > 16.0 {
+		return
+	}
+	st := h.getReconfigState()
+	st.mu.Lock()
+	st.stepDist += dist
+	shouldEmit := false
+	if st.stepDist >= 1.6 {
+		st.stepDist = math.Mod(st.stepDist, 1.6)
+		shouldEmit = true
+	}
+	st.mu.Unlock()
+	if !shouldEmit {
+		return
+	}
+	dim := world.NormalizeDimension(h.session.Dimension())
+	cache := h.srv.DimensionChunks(dim)
+	if cache == nil {
+		return
+	}
+	bx := int(math.Floor(x))
+	by := int(math.Floor(y - 0.2))
+	bz := int(math.Floor(z))
+	below := cache.GetBlock(bx, by, bz)
+	sound := blockStepSoundName(world.BlockName(below))
+	if sound == "" {
+		return
+	}
+	cx := int32(int64(bx) >> 4)
+	cz := int32(int64(bz) >> 4)
+	h.srv.BroadcastDimensionChunkExcept(
+		dim, cx, cz,
+		h.session.Profile.UUID,
+		protocol.PlaySound,
+		server.EncodeSoundPacket(sound, server.SoundSourcePlayers, x, y, z, 0.15, 1.0, 0),
+	)
+}
+
 // handlePlay dispatches serverbound play packets. Most are tolerated for now;
 // teleport and keep-alive are acknowledged/logged.
 func (h *handler) handlePlay(pkt protocol.Packet) error {
 	if err := h.checkPacketRateLimit(time.Now()); err != nil {
 		return err
+	}
+	// While awaiting PlayConfigurationAcknowledged (0x10) after sending
+	// PlayStartConfiguration (0x76), drop late in-flight Play packets so no
+	// outbound Play responses are emitted after PlayStartConfiguration.
+	if h.IsReconfigurationPending() && pkt.ID != protocol.PlayConfigurationAcknowledged {
+		return nil
 	}
 	switch pkt.ID {
 	case protocol.PlayAcceptTeleport:
@@ -127,7 +221,11 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
 		setPlayerHorizontalCollision(h.session, horizontalCollision)
-		return h.onPlayerMove(x, y, z, yaw, pitch, onGround)
+		if err := h.onPlayerMove(x, y, z, yaw, pitch, onGround); err != nil {
+			return err
+		}
+		h.maybeBroadcastPlayerStepSound(snapshot, x, y, z, onGround)
+		return nil
 
 	case protocol.PlayMoveRot:
 		r := pkt.Body()
@@ -527,7 +625,14 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 
 	case protocol.PlaySwingSB:
 		if h.srv != nil && h.session != nil {
-			return h.srv.HandlePlayerSwingPacket(h.session, pkt.Body())
+			hand, err := server.DecodeSwingSBPacket(pkt.Body())
+			if err != nil {
+				return err
+			}
+			if hand != server.HandMain && hand != server.HandOffHand {
+				return errors.New("swing: invalid hand")
+			}
+			return h.srv.HandlePlayerSwingPacket(h.session, protocol.NewReader(server.EncodeSwingSBPacket(hand)))
 		}
 		return nil
 
@@ -626,9 +731,11 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 	case protocol.PlayJigsawGenerateSB:
 		return h.handleJigsawGenerate(pkt)
 
+	case protocol.PlayConfigurationAcknowledged:
+		return h.handleConfigurationAcknowledged()
+
 	case protocol.PlayClientTickEnd,
 		protocol.PlayPongSB,
-		protocol.PlayConfigurationAcknowledged,
 		protocol.PlayCustomPayload, protocol.PlayDebugSubscriptionRequestSB,
 		protocol.PlayCustomClickActionSB,
 		protocol.PlaySetTestBlockSB, protocol.PlayTestInstanceBlockActionSB:
