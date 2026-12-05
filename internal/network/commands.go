@@ -1233,7 +1233,7 @@ func ExecuteCommandWithContext(srv *server.Server, ctx CommandContext, rawLine s
 		if !hasOpLevel(srv, permSender, 2) {
 			return "You do not have permission to use this command"
 		}
-		return execDatapack(parsed.Args)
+		return execDatapackWithContext(srv, ctx, parsed.Args)
 	case "stopwatch":
 		if !hasOpLevel(srv, permSender, 2) {
 			return "You do not have permission to use this command"
