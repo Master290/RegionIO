@@ -121,6 +121,67 @@ func (session *PlayerSession) SetAirSupply(ticks int32) {
 	playerAirSupplyMap.Store(session, ticks)
 }
 
+// EntityDataAirSupplyID is Entity.DATA_AIR_SUPPLY_ID (index 1, INT/VarInt serializer 1).
+const EntityDataAirSupplyID byte = 1
+
+// EncodeEntityAirSupplyDataPacket encodes a clientbound PlaySetEntityData (0x61)
+// packet setting Entity.DATA_AIR_SUPPLY_ID (index 1, VarInt serializer 1) to airTicks.
+func EncodeEntityAirSupplyDataPacket(entityID int32, airTicks int32) []byte {
+	w := protocol.NewWriter(12)
+	w.VarInt(entityID)
+	w.Byte(EntityDataAirSupplyID)
+	w.VarInt(EntityDataSerializerInt)
+	w.VarInt(airTicks)
+	w.Byte(0xFF)
+	return w.Bytes()
+}
+
+// DecodeEntityAirSupplyDataPacket decodes a PlaySetEntityData packet produced by
+// EncodeEntityAirSupplyDataPacket.
+func DecodeEntityAirSupplyDataPacket(r *protocol.Reader) (entityID int32, airTicks int32, ok bool, err error) {
+	entityID, err = r.VarInt()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	for r.Remaining() > 0 {
+		idx, err := r.ReadByte()
+		if err != nil {
+			return entityID, 0, false, err
+		}
+		if idx == 0xFF {
+			break
+		}
+		ser, err := r.VarInt()
+		if err != nil {
+			return entityID, 0, false, err
+		}
+		if idx == EntityDataAirSupplyID && ser == EntityDataSerializerInt {
+			v, err := r.VarInt()
+			if err != nil {
+				return entityID, 0, false, err
+			}
+			return entityID, v, true, nil
+		}
+		return entityID, 0, false, nil
+	}
+	return entityID, 0, false, nil
+}
+
+// SyncPlayerAirSupply sends Entity.DATA_AIR_SUPPLY_ID to session and nearby viewers.
+func (s *Server) SyncPlayerAirSupply(session *PlayerSession, airTicks int32) {
+	if s == nil || session == nil {
+		return
+	}
+	snap := session.Snapshot()
+	pkt := EncodeEntityAirSupplyDataPacket(snap.EntityID, airTicks)
+	if session.send != nil {
+		_ = session.send(protocol.PlaySetEntityData, pkt)
+	}
+	cx := int32(int64(math.Floor(snap.X)) >> 4)
+	cz := int32(int64(math.Floor(snap.Z)) >> 4)
+	s.BroadcastDimensionChunkExcept(snap.Dimension, cx, cz, session.Profile.UUID, protocol.PlaySetEntityData, pkt)
+}
+
 // TotalArmorPoints returns the total armor defense points worn by session.
 func (session *PlayerSession) TotalArmorPoints() float32 {
 	def, _ := session.ArmorDefense()

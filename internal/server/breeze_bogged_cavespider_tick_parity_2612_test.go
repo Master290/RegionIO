@@ -598,6 +598,7 @@ func TestBoggedAndCaveSpiderTickByTickParity2612(t *testing.T) {
 		srv.SetDifficulty(tc.diff)
 		srv.SetPlayerTransform(player, -4.5, 64.0, -8.5, 0, 0, true)
 		srv.SetPlayerHealth(player, 20.0, 20, 5.0)
+		player.SetInvulnerableTicks(0)
 		var shooterID int32
 		if tc.mobType == MobTypeBogged {
 			shooterID, _ = srv.SpawnBogged(world.DimensionOverworld, -12.5, 64.0, -8.5)

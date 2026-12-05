@@ -298,6 +298,7 @@ func TestWardenSonicBoom40TickCooldownMeleeResetAndKnockbackResistance2612(t *te
 		t.Fatalf("SonicBoomCooldown after melee hit = %d, want 40", stAfterMelee.SonicBoomCooldown)
 	}
 	srv.HealPlayer(player, 20.0)
+	player.SetInvulnerableTicks(0)
 	mgr := srv.wardenManager()
 	mgr.mu.Lock()
 	delete(mgr.shieldLocks, player)
@@ -354,6 +355,7 @@ func TestWardenSonicBoom40TickCooldownMeleeResetAndKnockbackResistance2612(t *te
 		}
 	}
 	srv.HealPlayer(player, 20.0)
+	player.SetInvulnerableTicks(0)
 	srv.AddWardenAnger(wardenID, player.EntityID, player, 9.5, feetY, 2.5, 90, true)
 	for i := 0; i < WardenRoarDurationTicks; i++ {
 		srv.TickWardens(rng)

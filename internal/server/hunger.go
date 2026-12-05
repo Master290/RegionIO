@@ -305,6 +305,22 @@ type playerHungerState struct {
 	usingItemName       string
 	usingTicksRemaining int
 	usingTotalTicks     int
+
+	// Hurt invulnerability and environmental hazard state.
+	lastSeenCombatInvuln int
+	lastSeenCombatHurt   float32
+	invulnTickedMask     uint8
+	lastDamageCause      string
+	respirationTick      int
+	voidDamageTick       int
+	lastSyncedAir        int32
+	airSyncedInit        bool
+	lastSyncedOnFire     bool
+	lastSyncedSwimming   bool
+	hasLastEnvPos        bool
+	lastEnvX             float64
+	lastEnvY             float64
+	lastEnvZ             float64
 }
 
 var playerHungerStates sync.Map // map[*PlayerSession]*playerHungerState
@@ -736,6 +752,21 @@ func (s *Server) tickPlayerHungerWithRules(session *PlayerSession, diff Difficul
 		return 0, 0
 	}
 	s.tickPlayerCombatCooldown(session)
+	if hs := peekHungerState(session); hs != nil {
+		cs := getCombatState(session)
+		cs.mu.Lock()
+		invuln := cs.invulnerableTicks
+		lastHurt := cs.lastHurtDamage
+		hs.mu.Lock()
+		hs.lastSeenCombatInvuln = invuln
+		hs.lastSeenCombatHurt = lastHurt
+		hs.invulnTickedMask = invulnTickBitHunger
+		if invuln <= InvulnerableHalfPeriodTicks {
+			hs.lastDamageCause = ""
+		}
+		hs.mu.Unlock()
+		cs.mu.Unlock()
+	}
 
 	session.mu.RLock()
 	gm = session.gameMode

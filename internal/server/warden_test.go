@@ -339,6 +339,7 @@ func TestWardenMeleeShieldDisableSonicBoomAndDarknessPulse(t *testing.T) {
 	// 2. Restore player health to 20.0, move player 8 blocks away (out of melee reach, inside 15-block sonic boom range),
 	// and fire Sonic Boom: must deal 10.0 damage bypassing full diamond armor!
 	srv.HealPlayer(player, 20.0)
+	player.SetInvulnerableTicks(0)
 	srv.SetPlayerTransform(player, 18.5, feetY, 10.5, 0, 0, true)
 	dealtSonic := srv.FireWardenSonicBoom(wardenID, player.EntityID)
 	if math.Abs(float64(dealtSonic-WardenSonicBoomDamage)) > 1e-4 {

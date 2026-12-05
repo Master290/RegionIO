@@ -237,6 +237,7 @@ func TestDrownedTridentProjectileIntervalAndSpawnEquipmentParity2612(t *testing.
 
 	// 3. Close range (`<= ZombieAttackReach`): trident-holding Drowned switches from ranged to melee!
 	srv.SetPlayerHealth(swimmer, 20.0, 20, 5.0)
+	swimmer.SetInvulnerableTicks(0)
 	srv.SetPlayerTransform(swimmer, 2.5, 62.0, 1.5, 0, 0, false) // 1.0 block <= ZombieAttackReach
 	srv.TickUndeadAndSilverfish(rng)
 	dSt, _ := srv.GetUndeadState(drownedID)

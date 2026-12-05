@@ -300,6 +300,7 @@ func TestPiglinGoldArmorBarterGuardRepellentCrossbowZombifyParity2612(t *testing
 
 	// 10. Crossbow Piglin (`CrossbowAttack`): charges 25 ticks (`ChargingCrossbow=true`), holds charged for `20..39` ticks (`ChargingCrossbow=false`), then shoots!
 	player.SetInventorySlot(8, world.ItemStack{}) // remove golden_boots so Piglin targets player
+	player.SetInvulnerableTicks(0)
 	s.SetPlayerTransform(player, 10.5, surfaceY, 70.5, 0, 0, true)
 	xbowPigID, _ := s.SpawnPiglinWithWeapon(netherDim, 16.5, surfaceY, 70.5, false, "minecraft:crossbow")
 	s.TickPiglinsHoglinsAndStriders(rng) // tick 1: UNCHARGED -> CHARGING (`ChargingCrossbow = true`)

@@ -435,6 +435,10 @@ func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy,
 	send := session.send
 	session.mu.RUnlock()
 	if health <= 0 || gm == GameModeSpectator {
+		if session.IsSwimming() {
+			session.SetSwimming(false)
+			s.syncPlayerEntityFlagsAndPose(session)
+		}
 		return 0, 0, 0, false, false
 	}
 	dim := session.Dimension()
@@ -443,16 +447,21 @@ func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy,
 	}
 	cache := s.chunksForDim(dim)
 	if cache == nil {
+		if session.IsSwimming() {
+			session.SetSwimming(false)
+			s.syncPlayerEntityFlagsAndPose(session)
+		}
 		return 0, 0, 0, false, false
 	}
 	bx, by, bz := int(math.Floor(px)), int(math.Floor(py)), int(math.Floor(pz))
-	maxY := world.MinY + world.WorldHeight
+	minY := cache.MinY()
+	maxY := cache.MaxY()
 	blk0 := world.StateAir
-	if by >= world.MinY && by < maxY {
+	if by >= minY && by < maxY {
 		blk0 = cache.GetBlock(bx, by, bz)
 	}
 	blk1 := world.StateAir
-	if by+1 >= world.MinY && by+1 < maxY {
+	if by+1 >= minY && by+1 < maxY {
 		blk1 = cache.GetBlock(bx, by+1, bz)
 	}
 
@@ -465,6 +474,10 @@ func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy,
 			st.bubbleVZ = 0
 			st.inBubble.Store(false)
 			st.mu.Unlock()
+		}
+		if session.IsSwimming() {
+			session.SetSwimming(false)
+			s.syncPlayerEntityFlagsAndPose(session)
 		}
 		return 0, 0, 0, false, false
 	}
@@ -491,6 +504,11 @@ func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy,
 			st.mu.Unlock()
 			if s.PlayerFireTicks(session) > 0 {
 				s.SetPlayerFireTicks(session, 0)
+			}
+			wantSwim := session.IsSprinting() && !session.IsFlying() && !session.IsFallFlying() && s.PlayerMountedVehicle(session) == 0
+			if session.IsSwimming() != wantSwim {
+				session.SetSwimming(wantSwim)
+				s.syncPlayerEntityFlagsAndPose(session)
 			}
 			if send != nil {
 				_ = send(protocol.PlaySetEntityMotion, EncodeSetEntityMotionPacket(session.EntityID, nx, ny, nz))
@@ -539,6 +557,11 @@ func (s *Server) StepPlayerFluidAndBubbleColumn(session *PlayerSession) (vx, vy,
 		if s.PlayerFireTicks(session) > 0 {
 			s.SetPlayerFireTicks(session, 0)
 		}
+	}
+	wantSwim := inWater && session.IsSprinting() && !session.IsFlying() && !session.IsFallFlying() && s.PlayerMountedVehicle(session) == 0
+	if session.IsSwimming() != wantSwim {
+		session.SetSwimming(wantSwim)
+		s.syncPlayerEntityFlagsAndPose(session)
 	}
 	return 0, 0, 0, false, inWater
 }

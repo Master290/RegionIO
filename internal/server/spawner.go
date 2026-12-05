@@ -121,6 +121,7 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			s.TickWeather(rng)
 			s.TrySkipNightBySleep()
 			s.TickAllPlayersHunger()
+			s.TickAllPlayersEnvironment()
 			s.TickAllPlayersBlockBreaking()
 			s.TickBrewingStands()
 			s.TickLingeringClouds()
@@ -194,6 +195,9 @@ func canonicalNameFast(name string) string {
 // TickAndBroadcast steps all entities in s and broadcasts resulting visibility
 // and delta-movement packets.
 func (t *EntityTracker) TickAndBroadcast(s *Server, rng *rand.Rand) {
+	if s != nil {
+		s.tickAllPlayersInvulnForEntities()
+	}
 	t.mu.Lock()
 	projHits, creeperExplosions, present := t.stepEntitiesLocked(s, rng)
 	t.mu.Unlock()

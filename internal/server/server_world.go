@@ -503,9 +503,6 @@ func (s *Server) TickCauldrons(rng *rand.Rand) {
 		if p == nil || p.IsDead() {
 			continue
 		}
-		if ft := s.PlayerFireTicks(p); ft > 0 {
-			s.SetPlayerFireTicks(p, ft-1)
-		}
 		dim := fastNormalizeDim(p.Dimension())
 		cache := s.dimensionChunksFast(dim)
 		if cache == nil {

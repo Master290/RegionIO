@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -514,13 +515,11 @@ func (s *Server) HandlePlayerInteractPacket(session *PlayerSession, r *protocol.
 				s.RefreshItemFrameComparators(pkt.EntityID)
 				return nil
 			}
-			if pkt.Hand == 0 {
-				if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
-					return err
-				}
-				if handled, err := s.InteractWithEquineEntity(session, pkt.EntityID, pkt.UsingSecondaryAction || session.IsSneaking()); handled || err != nil {
-					return err
-				}
+			if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
+				return err
+			}
+			if handled, err := s.interactWithEquineEntityHand(session, pkt.EntityID, pkt.UsingSecondaryAction || session.IsSneaking(), pkt.Hand); handled || err != nil {
+				return err
 			}
 		default:
 			if isSpectator {
@@ -529,28 +528,34 @@ func (s *Server) HandlePlayerInteractPacket(session *PlayerSession, r *protocol.
 			if s.InteractWithZombieVillager(session, pkt.EntityID, nil) {
 				return nil
 			}
-			if pkt.Hand == 0 {
-				if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
-					return err
-				}
-				sneaking := pkt.UsingSecondaryAction || session.IsSneaking()
-				if handled, err := s.InteractWithEquineEntity(session, pkt.EntityID, sneaking); handled || err != nil {
-					return err
-				}
-				_, isVil := s.VillagerState(pkt.EntityID)
-				if sneaking && isVil && s.TryFeedVillager(session, pkt.EntityID) {
-					return nil
-				}
-				opened, _, _ := s.InteractWithEntity(session, pkt.EntityID)
-				if opened {
-					snap := session.Snapshot()
-					s.FaceVillagerTowardPlayer(pkt.EntityID, snap.X, snap.Z)
-					s.RecordTalkedToVillager(session)
-				} else if isVil {
-					s.TryFeedVillager(session, pkt.EntityID)
-				}
-				s.RefreshItemFrameComparators(pkt.EntityID)
+			if handled, _, err := s.InteractWithVehicle(session, pkt.EntityID); handled || err != nil {
+				return err
 			}
+			sneaking := pkt.UsingSecondaryAction || session.IsSneaking()
+			if handled, err := s.interactWithEquineEntityHand(session, pkt.EntityID, sneaking, pkt.Hand); handled || err != nil {
+				return err
+			}
+			if s.entities != nil {
+				if ent := s.entities.Get(pkt.EntityID); ent != nil && IsDecorationEntity(ent.TypeName) {
+					if s.InteractWithDecoration(session, pkt.EntityID, pkt.Hand) {
+						s.RefreshItemFrameComparators(pkt.EntityID)
+						return nil
+					}
+				}
+			}
+			_, isVil := s.VillagerState(pkt.EntityID)
+			if sneaking && isVil && s.tryFeedVillagerWithHand(session, pkt.EntityID, pkt.Hand) {
+				return nil
+			}
+			opened, _, _ := s.InteractWithEntity(session, pkt.EntityID)
+			if opened {
+				snap := session.Snapshot()
+				s.FaceVillagerTowardPlayer(pkt.EntityID, snap.X, snap.Z)
+				s.RecordTalkedToVillager(session)
+			} else if isVil {
+				s.tryFeedVillagerWithHand(session, pkt.EntityID, pkt.Hand)
+			}
+			s.RefreshItemFrameComparators(pkt.EntityID)
 		}
 	}
 	return nil
@@ -560,13 +565,17 @@ func (s *Server) HandlePlayerInteractPacket(session *PlayerSession, r *protocol.
 // potato, beetroot) from session's main hand to a non-sleeping villager entity,
 // advancing its FoodLevel via AddVillagerFood and consuming 1 item in Survival.
 func (s *Server) TryFeedVillager(session *PlayerSession, entityID int32) bool {
+	return s.tryFeedVillagerWithHand(session, entityID, HandMain)
+}
+
+func (s *Server) tryFeedVillagerWithHand(session *PlayerSession, entityID int32, hand int32) bool {
 	if s == nil || session == nil || session.IsDead() || s.IsVillagerSleeping(entityID) {
 		return false
 	}
 	if _, ok := s.VillagerState(entityID); !ok {
 		return false
 	}
-	slot, stack := session.handSlotAndStack(0)
+	slot, stack := session.handSlotAndStack(hand)
 	if stack.IsEmpty() {
 		return false
 	}
@@ -594,6 +603,10 @@ func (s *Server) TryFeedVillager(session *PlayerSession, entityID int32) bool {
 //   - If sneaking or holding equipment/food/chest/shears, delegates to InteractWithTameableMob.
 //   - Otherwise (not sneaking, adult, unridden), mounts the player onto the equine/llama.
 func (s *Server) InteractWithEquineEntity(session *PlayerSession, entityID int32, sneaking bool) (bool, error) {
+	return s.interactWithEquineEntityHand(session, entityID, sneaking, HandMain)
+}
+
+func (s *Server) interactWithEquineEntityHand(session *PlayerSession, entityID int32, sneaking bool, hand int32) (bool, error) {
 	if s == nil || s.entities == nil || session == nil || session.IsDead() {
 		return false, nil
 	}
@@ -601,7 +614,7 @@ func (s *Server) InteractWithEquineEntity(session *PlayerSession, entityID int32
 	if ent == nil || !IsHorseLikeMob(ent.TypeName) {
 		return false, nil
 	}
-	held := session.HeldItem()
+	_, held := session.handSlotAndStack(hand)
 	if sneaking && held.IsEmpty() && s.IsMobTamed(entityID) {
 		cid, err := s.OpenEquineInventory(session, entityID)
 		return cid > 0 || err != nil, err
@@ -670,8 +683,68 @@ func (s *Server) DamagePlayer(session *PlayerSession, amount float32, cause stri
 	}
 
 	isKillCommand := cause == "kill" || cause == "generic_kill"
+	isOutOfWorld := cause == "out_of_world" || cause == "void"
 	isOutOfBorder := cause == "out_of_border" || cause == "outside_border" || cause == "world_border"
-	if !isOutOfBorder && !isKillCommand {
+
+	// Check game mode & alive state before mutating invulnerability frames.
+	session.mu.RLock()
+	gm := session.gameMode
+	curHP := session.health
+	session.mu.RUnlock()
+	if curHP <= 0 {
+		return false
+	}
+	if !isKillCommand {
+		if gm == GameModeSpectator || (gm == GameModeCreative && !isOutOfWorld) {
+			return false
+		}
+	}
+
+	// Enforce vanilla 20-tick invulnerability window (10-tick half-period immunity,
+	// with stronger-hit delta upgrade) for all non-bypassing damage causes.
+	if !isKillCommand && !isOutOfWorld && !isOutOfBorder {
+		cs := getCombatState(session)
+		hs := getHungerState(session)
+		cs.mu.Lock()
+		hs.mu.Lock()
+		alreadyEvaluated := cs.invulnerableTicks > InvulnerableHalfPeriodTicks &&
+			(cs.invulnerableTicks > hs.lastSeenCombatInvuln || cs.lastHurtDamage != hs.lastSeenCombatHurt)
+		if alreadyEvaluated {
+			hs.lastSeenCombatInvuln = cs.invulnerableTicks
+			hs.lastSeenCombatHurt = cs.lastHurtDamage
+			hs.lastDamageCause = cause
+			hs.mu.Unlock()
+			cs.mu.Unlock()
+		} else if cs.invulnerableTicks > InvulnerableHalfPeriodTicks &&
+			hs.lastDamageCause == "indirect_magic" && cause == "mob" {
+			// Guardian laser fires indirect_magic followed on the same tick by its
+			// pre-subtracted mobAttack residual; allow the paired residual once and
+			// keep the active 10-tick i-frame window for all subsequent hits.
+			cs.lastHurtDamage += amount
+			hs.lastSeenCombatInvuln = cs.invulnerableTicks
+			hs.lastSeenCombatHurt = cs.lastHurtDamage
+			hs.lastDamageCause = cause
+			hs.mu.Unlock()
+			cs.mu.Unlock()
+		} else {
+			effAmt, nextTicks, nextLastHurt, allowed := EvaluateInvulnerabilityDamage(amount, cause, cs.invulnerableTicks, cs.lastHurtDamage)
+			if !allowed {
+				hs.mu.Unlock()
+				cs.mu.Unlock()
+				return false
+			}
+			cs.invulnerableTicks = nextTicks
+			cs.lastHurtDamage = nextLastHurt
+			hs.lastSeenCombatInvuln = nextTicks
+			hs.lastSeenCombatHurt = nextLastHurt
+			hs.lastDamageCause = cause
+			hs.mu.Unlock()
+			cs.mu.Unlock()
+			amount = effAmt
+		}
+	}
+
+	if !isOutOfBorder && !isKillCommand && !isOutOfWorld {
 		if prot := session.ArmorEnchantmentProtection(cause); prot > 0 {
 			amount *= 1.0 - prot
 			if amount <= 0 {
@@ -682,7 +755,7 @@ func (s *Server) DamagePlayer(session *PlayerSession, amount float32, cause stri
 
 	dim := session.Dimension()
 	session.mu.Lock()
-	if !isKillCommand && (session.gameMode == GameModeCreative || session.gameMode == GameModeSpectator) {
+	if !isKillCommand && (session.gameMode == GameModeSpectator || (session.gameMode == GameModeCreative && !isOutOfWorld)) {
 		session.mu.Unlock()
 		return false
 	}
@@ -847,11 +920,24 @@ func (s *Server) HandlePlayerFall(session *PlayerSession, oldY, newY float64, wa
 
 	if cache := s.DimensionChunks(world.NormalizeDimension(snap.Dimension)); cache != nil {
 		bx, by, bz := int(math.Floor(snap.X)), int(math.Floor(newY)), int(math.Floor(snap.Z))
-		if isWaterOrBubbleOrWaterloggedAt(cache, bx, by, bz) || isWaterOrBubbleOrWaterloggedAt(cache, bx, by+1, bz) {
+		minY, maxY := cache.MinY(), cache.MaxY()
+		var blkFeet, blkHead uint16
+		if by >= minY && by < maxY {
+			blkFeet = cache.GetBlock(bx, by, bz)
+		}
+		if by+1 >= minY && by+1 < maxY {
+			blkHead = cache.GetBlock(bx, by+1, bz)
+		}
+		if isFallResetBlockState(blkFeet) || isFallResetBlockState(blkHead) {
 			st.mu.Lock()
 			st.fallDistance = 0
 			st.mu.Unlock()
 			return 0
+		}
+		if !onGround && (IsLavaFluidBlock2612(blkFeet) || IsLavaFluidBlock2612(blkHead)) {
+			st.mu.Lock()
+			st.fallDistance *= 0.5
+			st.mu.Unlock()
 		}
 	}
 
@@ -893,11 +979,14 @@ func (s *Server) HandlePlayerFall(session *PlayerSession, oldY, newY float64, wa
 	if !s.FallDamage() || session.HasSlowFalling() {
 		return 0
 	}
+	blockMult := float32(1.0)
 	if cache := s.DimensionChunks(world.NormalizeDimension(snap.Dimension)); cache != nil {
 		bx := int(math.Floor(snap.X))
 		bz := int(math.Floor(snap.Z))
+		minY, maxY := cache.MinY(), cache.MaxY()
 		safeFall := FallDamageThreshold + float64(session.JumpBoostLevel())
-		for _, candY := range []int{int(math.Floor(newY - 0.2)), int(math.Floor(newY))} {
+		candYs := [2]int{int(math.Floor(newY - 0.2)), int(math.Floor(newY))}
+		for _, candY := range candYs {
 			if stalagDmg, onStalagmite := cache.StalagmiteFallDamageWithSafeFall(bx, candY, bz, totalFall, safeFall); onStalagmite {
 				if stalagDmg <= 0 {
 					return 0
@@ -908,22 +997,44 @@ func (s *Server) HandlePlayerFall(session *PlayerSession, oldY, newY float64, wa
 				return stalagDmg * resMult * (1.0 - prot)
 			}
 		}
+		sneaking := session.IsSneaking()
+		for _, candY := range [2]int{int(math.Floor(newY)), int(math.Floor(newY - 0.2))} {
+			if candY < minY || candY >= maxY {
+				continue
+			}
+			if m, matched := fallDamageBlockMultiplier(cache.GetBlock(bx, candY, bz), sneaking); matched {
+				blockMult = m
+				break
+			}
+		}
+	}
+	if blockMult <= 0 {
+		return 0
 	}
 	if totalFall <= FallDamageThreshold {
 		return 0
 	}
 	rawDamage := float32(math.Ceil(totalFall - FallDamageThreshold))
+	jb := session.JumpBoostLevel()
 	effectiveBase := rawDamage
-	if jb := session.JumpBoostLevel(); jb > 0 {
+	if jb > 0 {
 		effectiveBase -= float32(jb)
 	}
 	if effectiveBase <= 0 {
 		return 0
 	}
+	scaledBase := effectiveBase * blockMult
+	if scaledBase <= 0 {
+		return 0
+	}
 	prot := session.ArmorEnchantmentProtection("fall")
 	resMult := session.ResistanceDamageMultiplier("fall")
-	s.DamagePlayerWithEffects(session, rawDamage, "fall")
-	return effectiveBase * resMult * (1.0 - prot)
+	passAmount := scaledBase
+	if jb > 0 {
+		passAmount += float32(jb)
+	}
+	s.DamagePlayerWithEffects(session, passAmount, "fall")
+	return scaledBase * resMult * (1.0 - prot)
 }
 
 // RespawnPlayer restores a dead (or respawning) player's health and hunger to
@@ -970,9 +1081,34 @@ func (s *Server) RespawnPlayer(session *PlayerSession) error {
 	st.deathTicks = 0
 	st.removedAfterDeath = false
 	st.fallDistance = 0
+	st.ticksFrozen = 0
+	st.freezeTickCounter = 0
 	st.respawnSeq++
 	st.mu.Unlock()
 
+	cs := getCombatState(session)
+	hs := getHungerState(session)
+	cs.mu.Lock()
+	cs.invulnerableTicks = 0
+	cs.lastHurtDamage = 0
+	hs.mu.Lock()
+	hs.lastSeenCombatInvuln = 0
+	hs.lastSeenCombatHurt = 0
+	hs.invulnTickedMask = 0
+	hs.lastDamageCause = ""
+	hs.voidDamageTick = 0
+	hs.respirationTick = 0
+	hs.lastSyncedAir = 300
+	hs.airSyncedInit = false
+	hs.lastSyncedOnFire = false
+	hs.lastSyncedSwimming = false
+	hs.hasLastEnvPos = false
+	hs.mu.Unlock()
+	cs.mu.Unlock()
+
+	session.SetAirSupply(300)
+	session.SetSwimming(false)
+	s.SetPlayerFireTicks(session, 0)
 	session.SetFoodExhaustion(0)
 	session.SetFoodTickTimer(0)
 	session.SetBlockingWithShield(false)
@@ -1275,4 +1411,534 @@ func (s *Server) StepPlayerPowderSnow(session *PlayerSession) (ticksFrozen int, 
 		s.DamagePlayer(session, world.PowderSnowFreezeDamage, "freeze")
 	}
 	return nextFrozen, frozen
+}
+
+func isFallResetBlockState(st uint16) bool {
+	if st == world.StateAir {
+		return false
+	}
+	if isWaterOrBubbleOrWaterloggedState(st) {
+		return true
+	}
+	switch world.BlockName(st) {
+	case "minecraft:cobweb",
+		"minecraft:powder_snow",
+		"minecraft:vine",
+		"minecraft:ladder",
+		"minecraft:scaffolding",
+		"minecraft:sweet_berry_bush",
+		"minecraft:weeping_vines",
+		"minecraft:weeping_vines_plant",
+		"minecraft:twisting_vines",
+		"minecraft:twisting_vines_plant",
+		"minecraft:cave_vines",
+		"minecraft:cave_vines_plant":
+		return true
+	}
+	return false
+}
+
+func fallDamageBlockMultiplier(st uint16, sneaking bool) (float32, bool) {
+	if st == world.StateAir {
+		return 1.0, false
+	}
+	if isFallResetBlockState(st) {
+		return 0.0, true
+	}
+	if IsLavaFluidBlock2612(st) {
+		return 0.5, true
+	}
+	name := world.BlockName(st)
+	switch name {
+	case "minecraft:slime_block":
+		if !sneaking {
+			return 0.0, true
+		}
+		return 1.0, false
+	case "minecraft:hay_block", "minecraft:honey_block":
+		return 0.2, true
+	}
+	if strings.HasSuffix(name, "_bed") {
+		return 0.5, true
+	}
+	return 1.0, false
+}
+
+func isSuffocatingBlock(state uint16) bool {
+	if state == world.StateAir {
+		return false
+	}
+	if world.LightOpacity(state) < 15 {
+		return false
+	}
+	name, props, ok := world.BlockStateProperties(state)
+	if !ok || name == "" {
+		return false
+	}
+	switch name {
+	case "minecraft:glass", "minecraft:tinted_glass", "minecraft:ice", "minecraft:frosted_ice",
+		"minecraft:slime_block", "minecraft:honey_block", "minecraft:tnt", "minecraft:barrier",
+		"minecraft:spawner", "minecraft:trial_spawner", "minecraft:beacon", "minecraft:mangrove_roots",
+		"minecraft:shulker_box", "minecraft:moving_piston", "minecraft:piston_head":
+		return false
+	case "minecraft:piston", "minecraft:sticky_piston":
+		if props["extended"] == "true" {
+			return false
+		}
+	}
+	if strings.HasSuffix(name, "_stained_glass") ||
+		strings.HasSuffix(name, "_leaves") ||
+		strings.HasSuffix(name, "_copper_grate") ||
+		strings.HasSuffix(name, "_shulker_box") {
+		return false
+	}
+	boxes := world.BlockCollisionBoxes(state)
+	if len(boxes) != 1 {
+		return false
+	}
+	b := boxes[0]
+	return b.MinX <= 0 && b.MinY <= 0 && b.MinZ <= 0 && b.MaxX >= 1 && b.MaxY >= 1 && b.MaxZ >= 1
+}
+
+func hasFrostWalkerBoots(session *PlayerSession) bool {
+	if session == nil || session.InventorySlot(ArmorSlotFeet).IsEmpty() {
+		return false
+	}
+	return GetSlotItemMeta(session, ArmorSlotFeet).EnchantmentLevel(EnchantFrostWalker) > 0
+}
+
+func isPlayerTouchingCactus(cache *world.Cache, minY, maxY int, px, py, pz, height float64) bool {
+	if cache == nil {
+		return false
+	}
+	const halfW = 0.31
+	minBX := int(math.Floor(px - halfW))
+	maxBX := int(math.Floor(px + halfW))
+	minBY := int(math.Floor(py - 0.05))
+	maxBY := int(math.Floor(py + height))
+	minBZ := int(math.Floor(pz - halfW))
+	maxBZ := int(math.Floor(pz + halfW))
+	if minBY < minY {
+		minBY = minY
+	}
+	if maxBY >= maxY {
+		maxBY = maxY - 1
+	}
+	for by := minBY; by <= maxBY; by++ {
+		for bx := minBX; bx <= maxBX; bx++ {
+			for bz := minBZ; bz <= maxBZ; bz++ {
+				blk := cache.GetBlock(bx, by, bz)
+				if blk != world.StateAir && world.BlockName(blk) == "minecraft:cactus" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isPricklySweetBerryBush(state uint16) bool {
+	if state == world.StateAir {
+		return false
+	}
+	name, props, ok := world.BlockStateProperties(state)
+	if !ok || name != "minecraft:sweet_berry_bush" {
+		return false
+	}
+	age := props["age"]
+	return age != "" && age != "0"
+}
+
+func (s *Server) computePlayerEntityFlagsAndPose(session *PlayerSession) (flags byte, pose byte) {
+	if session == nil {
+		return 0, PoseStanding
+	}
+	flags = ComputePlayerSharedFlags(session)
+	if s != nil && s.PlayerFireTicks(session) > 0 {
+		flags |= EntitySharedFlagOnFire
+	}
+	swimming := session.IsSwimming()
+	if swimming {
+		flags |= EntitySharedFlagSwimming
+	}
+	pose = ComputePlayerPose(session)
+	if s != nil && s.IsPlayerSleeping(session) {
+		pose = PoseSleeping
+	} else if swimming && !session.IsFallFlying() {
+		pose = PoseSwimming
+	}
+	return flags, pose
+}
+
+func (s *Server) syncPlayerEntityFlagsAndPose(session *PlayerSession) {
+	if s == nil || session == nil {
+		return
+	}
+	snap := session.Snapshot()
+	flags, pose := s.computePlayerEntityFlagsAndPose(session)
+	pkt := EncodePlayerSharedFlagsAndPoseDataPacket(snap.EntityID, flags, pose)
+	if session.send != nil {
+		_ = session.send(protocol.PlaySetEntityData, pkt)
+	}
+	cx := int32(int64(math.Floor(snap.X)) >> 4)
+	cz := int32(int64(math.Floor(snap.Z)) >> 4)
+	s.BroadcastDimensionChunkExcept(snap.Dimension, cx, cz, session.Profile.UUID, protocol.PlaySetEntityData, pkt)
+}
+
+const (
+	invulnTickBitHunger   uint8 = 1 << 0
+	invulnTickBitEnv      uint8 = 1 << 1
+	invulnTickBitEntities uint8 = 1 << 2
+)
+
+// advancePlayerInvulnTick decrements session's hurt invulnerability counter by 1
+// tick at most once per server tick across hunger, environment, and entity loops.
+func advancePlayerInvulnTick(session *PlayerSession, phaseBit uint8) {
+	if session == nil {
+		return
+	}
+	hs := peekHungerState(session)
+	if hs == nil {
+		return
+	}
+	cs := getCombatState(session)
+	cs.mu.Lock()
+	hs.mu.Lock()
+	shouldDecrement := hs.invulnTickedMask == 0 || (hs.invulnTickedMask&phaseBit) != 0
+	if shouldDecrement {
+		if cs.invulnerableTicks > 0 {
+			cs.invulnerableTicks--
+			if cs.invulnerableTicks <= 0 {
+				cs.invulnerableTicks = 0
+				cs.lastHurtDamage = 0
+			}
+		}
+		hs.invulnTickedMask = phaseBit
+	} else {
+		hs.invulnTickedMask |= phaseBit
+	}
+	hs.lastSeenCombatInvuln = cs.invulnerableTicks
+	hs.lastSeenCombatHurt = cs.lastHurtDamage
+	if cs.invulnerableTicks <= InvulnerableHalfPeriodTicks {
+		hs.lastDamageCause = ""
+	}
+	hs.mu.Unlock()
+	cs.mu.Unlock()
+}
+
+func (s *Server) tickAllPlayersInvulnForEntities() {
+	if s == nil {
+		return
+	}
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p != nil {
+			players = append(players, p)
+		}
+	}
+	s.playersMu.RUnlock()
+	for _, p := range players {
+		advancePlayerInvulnTick(p, invulnTickBitEntities)
+	}
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
+}
+
+// TickAllPlayersEnvironment runs one 20-TPS server tick of environmental survival
+// hazards for all connected players: invulnerability countdown (when not already
+// advanced by TickAllPlayersHunger), void damage, fluid/bubble-column/swimming
+// state, drowning with Respiration & DATA_AIR_SUPPLY_ID sync, lava, fire/campfire/
+// powder-snow contact, burning over time with EntitySharedFlagOnFire sync,
+// suffocation, magma block, cactus, sweet berry bush, wither rose, and death timers.
+func (s *Server) TickAllPlayersEnvironment() {
+	if s == nil {
+		return
+	}
+	bufPtr := playerSessionSlicePool.Get().(*[]*PlayerSession)
+	players := (*bufPtr)[:0]
+	s.playersMu.RLock()
+	for _, p := range s.players {
+		if p != nil {
+			players = append(players, p)
+		}
+	}
+	s.playersMu.RUnlock()
+
+	for _, sess := range players {
+		if sess == nil || sess.IsDead() {
+			continue
+		}
+		hs := getHungerState(sess)
+
+		// Advance hurt invulnerability timer once per tick if not already decremented
+		// on this tick by TickAllPlayersHunger or TickEntities.
+		advancePlayerInvulnTick(sess, invulnTickBitEnv)
+
+		snap := sess.Snapshot()
+		if snap.Health <= 0 {
+			continue
+		}
+		dim := world.NormalizeDimension(snap.Dimension)
+		cache := s.DimensionChunks(dim)
+		dimMinY := world.MinY
+		dimMaxY := world.MinY + world.WorldHeight
+		if cache != nil {
+			dimMinY = cache.MinY()
+			dimMaxY = cache.MaxY()
+		} else if dim == world.DimensionNether || dim == world.DimensionEnd {
+			dimMinY = 0
+			dimMaxY = 256
+		}
+
+		// 1. Void damage (out_of_world): Y < dimMinY - 64.0 -> 4.0 HP every 10 ticks,
+		// bypassing armor, invulnerability frames, and Creative (only Spectator is exempt).
+		if snap.Y < float64(dimMinY)-64.0 && snap.GameMode != GameModeSpectator {
+			hs.mu.Lock()
+			shouldVoidHit := hs.voidDamageTick <= 0
+			if shouldVoidHit {
+				hs.voidDamageTick = 9
+			} else {
+				hs.voidDamageTick--
+			}
+			hs.mu.Unlock()
+			if shouldVoidHit {
+				s.DamagePlayer(sess, 4.0, "out_of_world")
+				if sess.IsDead() {
+					continue
+				}
+			}
+		} else {
+			hs.mu.Lock()
+			hs.voidDamageTick = 0
+			hs.mu.Unlock()
+		}
+
+		if snap.GameMode == GameModeSpectator {
+			if sess.IsSwimming() {
+				sess.SetSwimming(false)
+				s.syncPlayerEntityFlagsAndPose(sess)
+			}
+			if s.PlayerFireTicks(sess) > 0 {
+				s.SetPlayerFireTicks(sess, 0)
+			}
+			continue
+		}
+
+		// 2. Fluid, bubble column, and swimming pose/flags state.
+		_, _, _, inBubble, inWater := s.StepPlayerFluidAndBubbleColumn(sess)
+
+		eyeHeight := 1.62
+		if sess.IsSwimming() || sess.IsFallFlying() {
+			eyeHeight = 0.4
+		} else if sess.IsSneaking() {
+			eyeHeight = 1.27
+		}
+		bx := int(math.Floor(snap.X))
+		by := int(math.Floor(snap.Y))
+		bz := int(math.Floor(snap.Z))
+		eyeBY := int(math.Floor(snap.Y + eyeHeight))
+
+		getBlk := func(x, y, z int) uint16 {
+			if cache == nil || y < dimMinY || y >= dimMaxY {
+				return world.StateAir
+			}
+			return cache.GetBlock(x, y, z)
+		}
+		feetState := getBlk(bx, by, bz)
+		headState := getBlk(bx, by+1, bz)
+		eyeState := getBlk(bx, eyeBY, bz)
+
+		// 3. Drowning: decrement AirSupply (respecting Respiration) when eyes are in water
+		// (outside bubble columns and without Water Breathing / Conduit Power / Creative).
+		eyesInBubble := world.IsBubbleColumnBlock(eyeState)
+		eyesInWater := !eyesInBubble && isWaterOrBubbleOrWaterloggedState(eyeState)
+		air := sess.AirSupply()
+		if eyesInWater {
+			if snap.GameMode != GameModeCreative && !sess.HasWaterBreathing() && !sess.HasPlayerEffect(EffectConduitPower) {
+				respLvl := 0
+				if !sess.InventorySlot(ArmorSlotHead).IsEmpty() {
+					respLvl = GetSlotItemMeta(sess, ArmorSlotHead).EnchantmentLevel(EnchantRespiration)
+				}
+				shouldDec := true
+				if respLvl > 0 {
+					hs.mu.Lock()
+					hs.respirationTick++
+					shouldDec = hs.respirationTick%(respLvl+1) == 0
+					hs.mu.Unlock()
+				}
+				if shouldDec {
+					air--
+					if air <= -20 {
+						air = 0
+						sess.SetAirSupply(air)
+						s.DamagePlayerWithEffects(sess, 2.0, "drown")
+					} else {
+						sess.SetAirSupply(air)
+					}
+				}
+			}
+		} else {
+			if air < 300 {
+				air += 4
+				if air > 300 {
+					air = 300
+				}
+				sess.SetAirSupply(air)
+			}
+			hs.mu.Lock()
+			hs.respirationTick = 0
+			hs.mu.Unlock()
+		}
+		hs.mu.Lock()
+		syncAir := (!hs.airSyncedInit && air != 300) || (hs.airSyncedInit && hs.lastSyncedAir != air)
+		if syncAir {
+			hs.airSyncedInit = true
+			hs.lastSyncedAir = air
+		}
+		hs.mu.Unlock()
+		if syncAir {
+			s.SyncPlayerAirSupply(sess, air)
+		}
+		if sess.IsDead() {
+			continue
+		}
+
+		// 4. Lava contact: 4.0 HP lava damage, 300 fire ticks (15s), halve fall distance.
+		inLava := IsLavaFluidBlock2612(feetState) || IsLavaFluidBlock2612(headState)
+		if inLava {
+			if fd := sess.FallDistance(); fd > 0 {
+				sess.SetFallDistance(fd * 0.5)
+			}
+			if snap.GameMode != GameModeCreative {
+				if s.PlayerFireTicks(sess) < 300 {
+					s.SetPlayerFireTicks(sess, 300)
+				}
+				s.DamagePlayerWithArmor(sess, 4.0, "lava")
+				if sess.IsDead() {
+					continue
+				}
+			}
+		}
+
+		// 5. Fire block contact, lit campfire contact, and powder snow freezing.
+		inFireBlock := world.IsFireBlock(feetState) || world.IsFireBlock(headState)
+		if inFireBlock && snap.GameMode != GameModeCreative {
+			s.ApplyPlayerFireBlockContactDamage(sess)
+			if s.PlayerFireTicks(sess) < 160 {
+				s.SetPlayerFireTicks(sess, 160)
+			}
+			if sess.IsDead() {
+				continue
+			}
+		}
+		s.ApplyCampfireContactDamageToPlayer(sess)
+		if sess.IsDead() {
+			continue
+		}
+		s.StepPlayerPowderSnow(sess)
+		if sess.IsDead() {
+			continue
+		}
+
+		// 6. Burning over time (on_fire): extinguish in water/rain (unless in lava/fire),
+		// decrement fire ticks, deal 1.0 HP every 20 ticks, and sync EntitySharedFlagOnFire.
+		ft := s.PlayerFireTicks(sess)
+		if ft > 0 {
+			inRain := s.IsRaining() && dim == world.DimensionOverworld && s.CanSeeSkyInDim(dim, bx, by, bz)
+			if !inLava && !inFireBlock && (inWater || inBubble || inRain) {
+				s.SetPlayerFireTicks(sess, 0)
+				ft = 0
+			} else {
+				shouldBurnDmg := (ft%20 == 0) && !inLava && snap.GameMode != GameModeCreative && !sess.HasFireResistance()
+				ft--
+				s.SetPlayerFireTicks(sess, ft)
+				if shouldBurnDmg {
+					s.DamagePlayerWithEffects(sess, 1.0, "on_fire")
+				}
+			}
+		}
+		isOnFire := s.PlayerFireTicks(sess) > 0
+		hs.mu.Lock()
+		fireTransition := hs.lastSyncedOnFire != isOnFire
+		if fireTransition {
+			hs.lastSyncedOnFire = isOnFire
+		}
+		hs.mu.Unlock()
+		if fireTransition {
+			s.syncPlayerEntityFlagsAndPose(sess)
+		}
+		if sess.IsDead() {
+			continue
+		}
+
+		// 7. Suffocation (in_wall): head inside a full opaque solid suffocating block.
+		if snap.GameMode != GameModeCreative && isSuffocatingBlock(eyeState) {
+			s.DamagePlayerWithEffects(sess, 1.0, "in_wall")
+			if sess.IsDead() {
+				continue
+			}
+		}
+
+		// 8. Magma block (hot_floor): standing on magma_block while not sneaking,
+		// not Fire Resistance, and not wearing Frost Walker boots.
+		if snap.GameMode != GameModeCreative && snap.OnGround && !sess.IsSneaking() && !sess.HasFireResistance() && !hasFrostWalkerBoots(sess) {
+			belowY := int(math.Floor(snap.Y - 0.05))
+			if world.BlockName(getBlk(bx, belowY, bz)) == "minecraft:magma_block" {
+				s.DamagePlayerWithArmor(sess, 1.0, "hot_floor")
+				if sess.IsDead() {
+					continue
+				}
+			}
+		}
+
+		// 9. Cactus contact damage.
+		if snap.GameMode != GameModeCreative && cache != nil {
+			bodyHeight := 1.8
+			if sess.IsSwimming() || sess.IsFallFlying() {
+				bodyHeight = 0.6
+			} else if sess.IsSneaking() {
+				bodyHeight = 1.5
+			}
+			if isPlayerTouchingCactus(cache, dimMinY, dimMaxY, snap.X, snap.Y, snap.Z, bodyHeight) {
+				s.DamagePlayerWithArmor(sess, 1.0, "cactus")
+				if sess.IsDead() {
+					continue
+				}
+			}
+		}
+
+		// 10. Sweet Berry Bush: moving inside sweet_berry_bush with age >= 1.
+		hs.mu.Lock()
+		movedInBush := hs.hasLastEnvPos && (math.Abs(snap.X-hs.lastEnvX) >= 0.003 ||
+			math.Abs(snap.Y-hs.lastEnvY) >= 0.003 ||
+			math.Abs(snap.Z-hs.lastEnvZ) >= 0.003)
+		hs.hasLastEnvPos = true
+		hs.lastEnvX = snap.X
+		hs.lastEnvY = snap.Y
+		hs.lastEnvZ = snap.Z
+		hs.mu.Unlock()
+		if snap.GameMode != GameModeCreative && movedInBush && (isPricklySweetBerryBush(feetState) || isPricklySweetBerryBush(headState)) {
+			s.DamagePlayerWithArmor(sess, 1.0, "sweet_berry_bush")
+			if sess.IsDead() {
+				continue
+			}
+		}
+
+		// 11. Wither Rose: touching wither_rose applies Wither I for 40 ticks (2s).
+		if snap.GameMode != GameModeCreative && s.Difficulty() != DifficultyPeaceful &&
+			(world.BlockName(feetState) == "minecraft:wither_rose" || world.BlockName(headState) == "minecraft:wither_rose") {
+			if cur, ok := sess.PlayerEffect(EffectWither); !ok || (cur.Amplifier == 0 && cur.Duration < 40) {
+				s.ApplyPlayerEffect(sess, NewStatusEffectInstance(EffectWither, 40, 0))
+			}
+		}
+	}
+
+	clear(players)
+	*bufPtr = players[:0]
+	playerSessionSlicePool.Put(bufPtr)
+
+	s.TickAllPlayerDeaths()
 }
