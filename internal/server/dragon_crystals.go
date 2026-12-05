@@ -427,16 +427,17 @@ func (s *Server) DestroyEndCrystal(crystalID int32, attacker *PlayerSession) boo
 	// Radius 6.0 block-category explosion (not Wither/mob, so death messages aren't
 	// attributed to Wither and mobGriefing=false doesn't suppress crystal blast destruction).
 	s.DetonateExplosion(ExplosionOptions{
-		Dimension:      snap.Dimension,
-		X:              snap.X,
-		Y:              snap.Y,
-		Z:              snap.Z,
-		Radius:         EndCrystalExplosionRadius,
-		Category:       ExplosionSourceBlock,
-		DamageCause:    "explosion",
-		SourceEntityID: crystalID,
-		Activator:      attacker,
-		CausesFire:     false,
+		Dimension:       snap.Dimension,
+		X:               snap.X,
+		Y:               snap.Y,
+		Z:               snap.Z,
+		Radius:          EndCrystalExplosionRadius,
+		Category:        ExplosionSourceBlock,
+		DamageCause:     "explosion",
+		SourceEntityID:  crystalID,
+		Activator:       attacker,
+		CausesFire:      false,
+		SkipEnderDragon: dragonToDamage > 0,
 	})
 
 	// If the Ender Dragon was linked to this crystal, deal 10.0 damage to the dragon!

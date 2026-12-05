@@ -26,17 +26,18 @@ const LevelEventParticlesExplosion int32 = 2008
 
 // ExplosionOptions configures a server-side explosion detonation.
 type ExplosionOptions struct {
-	Dimension      string
-	X, Y, Z        float64
-	Radius         float64
-	Category       ExplosionSourceCategory
-	DamageCause    string
-	SourceEntityID int32
-	SourceMobType  string
-	Activator      *PlayerSession
-	CausesFire     bool
-	BreakBlocks    *bool // nil = automatic (true for TNT/Block, s.MobGriefing() for Mob)
-	Rng            *rand.Rand
+	Dimension       string
+	X, Y, Z         float64
+	Radius          float64
+	Category        ExplosionSourceCategory
+	DamageCause     string
+	SourceEntityID  int32
+	SourceMobType   string
+	Activator       *PlayerSession
+	CausesFire      bool
+	BreakBlocks     *bool // nil = automatic (true for TNT/Block, s.MobGriefing() for Mob)
+	SkipEnderDragon bool  // true when a tethered End Crystal handles its own 10.0 backlash damage
+	Rng             *rand.Rand
 }
 
 // ExplosionResult summarizes the effects of a detonated explosion.
@@ -787,9 +788,11 @@ func (s *Server) applyExplosionEntityEffects(dim string, cache *world.Cache, opt
 				continue
 			}
 			if normType == MobTypeEnderDragon {
-				dealt, _ := s.DamageEnderDragon(ent.ID, baseDmg, opts.Activator, false)
-				if dealt > 0 {
-					result.MobsDamaged++
+				if !opts.SkipEnderDragon {
+					dealt, _ := s.DamageEnderDragon(ent.ID, baseDmg, opts.Activator, false)
+					if dealt > 0 {
+						result.MobsDamaged++
+					}
 				}
 				continue
 			}

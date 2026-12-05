@@ -520,6 +520,7 @@ type mobDamageOptions struct {
 	boaLevel         int
 	damageType       string
 	attackerEntityID int32
+	bypassInvuln     bool
 }
 
 // DamageMobWithSource damages entityID by rawDamage under a named vanilla
@@ -688,11 +689,13 @@ func (s *Server) applyDamageToMobWithOptions(
 			return 0, false
 		}
 	}
-	effDamage, allowed := s.evaluateMobHurtInvulnerability(target.ID, damage)
-	if !allowed || effDamage <= 0 {
-		return 0, false
+	if !opts.bypassInvuln {
+		effDamage, allowed := s.evaluateMobHurtInvulnerability(target.ID, damage)
+		if !allowed || effDamage <= 0 {
+			return 0, false
+		}
+		damage = effDamage
 	}
-	damage = effDamage
 
 	wasArmadilloScared := canonicalResourceName(target.TypeName) == MobTypeArmadillo && s.IsArmadilloRolledUp(target.ID)
 	if !alreadyReducedArmadillo && wasArmadilloScared {

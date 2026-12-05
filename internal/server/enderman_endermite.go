@@ -1275,7 +1275,10 @@ func (s *Server) tickSingleEnderman(entityID int32, rng *rand.Rand) {
 				cur.WaterDamageTimer = EndermanWaterDamageIntervalTicks - 1
 			}
 			mgr.mu.Unlock()
-			killed := s.applyDamageToMob(ent, EndermanWaterDamage, nil, 0, false, false)
+			_, killed := s.applyDamageToMobWithOptions(ent, EndermanWaterDamage, nil, 0, false, false, false, false, false, mobDamageOptions{
+				damageType:   "drown",
+				bypassInvuln: true,
+			})
 			if killed {
 				s.OnEndermanKilled(entityID)
 				return
