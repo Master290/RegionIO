@@ -519,7 +519,7 @@ func (h *handler) sendInitialWeatherAndRules() error {
 	ruleValues := make(map[string]string, len(ruleNames))
 	for _, name := range ruleNames {
 		if canon, val, ok := h.srv.GameRuleString(name); ok {
-			ruleValues["minecraft:"+canon] = val
+			ruleValues[server.GameRuleRegistryKey(canon)] = val
 		}
 	}
 	if len(ruleValues) > 0 {

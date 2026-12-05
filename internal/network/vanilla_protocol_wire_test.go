@@ -550,7 +550,7 @@ func TestBeginPlayInitialSyncCreativeGroundedAbilitiesAndFallbackHungerTick(t *t
 			if err != nil {
 				t.Fatalf("DecodeGameRuleValuesPacket: %v", err)
 			}
-			if rules["minecraft:doImmediateRespawn"] == "true" && rules["minecraft:doLimitedCrafting"] == "true" {
+			if rules["minecraft:immediate_respawn"] == "true" && rules["minecraft:limited_crafting"] == "true" {
 				sawGameRuleValues = true
 			}
 		case protocol.PlayTickingState:

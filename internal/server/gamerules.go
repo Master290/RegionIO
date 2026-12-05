@@ -151,6 +151,7 @@ const (
 // GameRuleDef describes one vanilla 26.1.2 game rule and its default value.
 type GameRuleDef struct {
 	Name        string
+	RegistryKey string // MC 26.1.2 snake_case registry path (without "minecraft:")
 	Type        GameRuleType
 	DefaultBool bool
 	DefaultInt  int
@@ -158,76 +159,114 @@ type GameRuleDef struct {
 
 var vanillaGameRules = []GameRuleDef{
 	// Boolean game rules
-	{Name: "allowEnteringNetherUsingPortals", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "announceAdvancements", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "blockExplosionDropDecay", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "commandBlockOutput", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "disableElytraMovementCheck", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "disablePlayerMovementCheck", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "disableRaids", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "doDaylightCycle", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doEntityDrops", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doFireTick", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doImmediateRespawn", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "doInsomnia", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doLimitedCrafting", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "doMobLoot", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doMobSpawning", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doPatrolSpawning", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doTileDrops", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doTraderSpawning", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doVinesSpread", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doWardenSpawning", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "doWeatherCycle", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "drowningDamage", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "enderPearlsVanishOnDeath", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "fallDamage", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "fireDamage", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "forgiveDeadPlayers", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "freezeDamage", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "globalSoundEvents", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "keepInventory", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "lavaSourceConversion", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "locatorBar", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "logAdminCommands", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "mobExplosionDropDecay", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "mobGriefing", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "naturalRegeneration", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "projectilesCanBreakBlocks", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "pvp", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "reducedDebugInfo", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "sendCommandFeedback", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "showDeathMessages", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "spawnMonsters", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "spectatorsGenerateChunks", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "tntExplodes", Type: GameRuleTypeBool, DefaultBool: true},
-	{Name: "tntExplosionDropDecay", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "universalAnger", Type: GameRuleTypeBool, DefaultBool: false},
-	{Name: "waterSourceConversion", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "allowEnteringNetherUsingPortals", RegistryKey: "allow_entering_nether_using_portals", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "announceAdvancements", RegistryKey: "show_advancement_messages", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "blockExplosionDropDecay", RegistryKey: "block_explosion_drop_decay", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "commandBlockOutput", RegistryKey: "command_block_output", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "disableElytraMovementCheck", RegistryKey: "elytra_movement_check", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "disablePlayerMovementCheck", RegistryKey: "player_movement_check", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "disableRaids", RegistryKey: "raids", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "doDaylightCycle", RegistryKey: "advance_time", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doEntityDrops", RegistryKey: "entity_drops", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doFireTick", RegistryKey: "fire_spread_radius_around_player", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doImmediateRespawn", RegistryKey: "immediate_respawn", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "doInsomnia", RegistryKey: "spawn_phantoms", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doLimitedCrafting", RegistryKey: "limited_crafting", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "doMobLoot", RegistryKey: "mob_drops", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doMobSpawning", RegistryKey: "spawn_mobs", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doPatrolSpawning", RegistryKey: "spawn_patrols", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doTileDrops", RegistryKey: "block_drops", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doTraderSpawning", RegistryKey: "spawn_wandering_traders", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doVinesSpread", RegistryKey: "spread_vines", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doWardenSpawning", RegistryKey: "spawn_wardens", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "doWeatherCycle", RegistryKey: "advance_weather", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "drowningDamage", RegistryKey: "drowning_damage", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "enderPearlsVanishOnDeath", RegistryKey: "ender_pearls_vanish_on_death", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "fallDamage", RegistryKey: "fall_damage", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "fireDamage", RegistryKey: "fire_damage", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "forgiveDeadPlayers", RegistryKey: "forgive_dead_players", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "freezeDamage", RegistryKey: "freeze_damage", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "globalSoundEvents", RegistryKey: "global_sound_events", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "keepInventory", RegistryKey: "keep_inventory", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "lavaSourceConversion", RegistryKey: "lava_source_conversion", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "locatorBar", RegistryKey: "locator_bar", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "logAdminCommands", RegistryKey: "log_admin_commands", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "mobExplosionDropDecay", RegistryKey: "mob_explosion_drop_decay", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "mobGriefing", RegistryKey: "mob_griefing", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "naturalRegeneration", RegistryKey: "natural_health_regeneration", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "projectilesCanBreakBlocks", RegistryKey: "projectiles_can_break_blocks", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "pvp", RegistryKey: "pvp", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "reducedDebugInfo", RegistryKey: "reduced_debug_info", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "sendCommandFeedback", RegistryKey: "send_command_feedback", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "showDeathMessages", RegistryKey: "show_death_messages", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "spawnMonsters", RegistryKey: "spawn_monsters", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "spectatorsGenerateChunks", RegistryKey: "spectators_generate_chunks", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "tntExplodes", RegistryKey: "tnt_explodes", Type: GameRuleTypeBool, DefaultBool: true},
+	{Name: "tntExplosionDropDecay", RegistryKey: "tnt_explosion_drop_decay", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "universalAnger", RegistryKey: "universal_anger", Type: GameRuleTypeBool, DefaultBool: false},
+	{Name: "waterSourceConversion", RegistryKey: "water_source_conversion", Type: GameRuleTypeBool, DefaultBool: true},
 
 	// Integer game rules
-	{Name: "commandModificationBlockLimit", Type: GameRuleTypeInt, DefaultInt: 32768},
-	{Name: "maxCommandChainLength", Type: GameRuleTypeInt, DefaultInt: 65536},
-	{Name: "maxCommandForkCount", Type: GameRuleTypeInt, DefaultInt: 65536},
-	{Name: "maxEntityCramming", Type: GameRuleTypeInt, DefaultInt: 24},
-	{Name: "minecartMaxSpeed", Type: GameRuleTypeInt, DefaultInt: 8},
-	{Name: "playersNetherPortalCreativeDelay", Type: GameRuleTypeInt, DefaultInt: 1},
-	{Name: "playersNetherPortalDefaultDelay", Type: GameRuleTypeInt, DefaultInt: 80},
-	{Name: "playersSleepingPercentage", Type: GameRuleTypeInt, DefaultInt: 100},
-	{Name: "randomTickSpeed", Type: GameRuleTypeInt, DefaultInt: 3},
-	{Name: "snowAccumulationHeight", Type: GameRuleTypeInt, DefaultInt: 1},
-	{Name: "spawnChunkRadius", Type: GameRuleTypeInt, DefaultInt: 2},
-	{Name: "spawnRadius", Type: GameRuleTypeInt, DefaultInt: 10},
+	{Name: "commandModificationBlockLimit", RegistryKey: "max_block_modifications", Type: GameRuleTypeInt, DefaultInt: 32768},
+	{Name: "maxCommandChainLength", RegistryKey: "max_command_sequence_length", Type: GameRuleTypeInt, DefaultInt: 65536},
+	{Name: "maxCommandForkCount", RegistryKey: "max_command_forks", Type: GameRuleTypeInt, DefaultInt: 65536},
+	{Name: "maxEntityCramming", RegistryKey: "max_entity_cramming", Type: GameRuleTypeInt, DefaultInt: 24},
+	{Name: "minecartMaxSpeed", RegistryKey: "max_minecart_speed", Type: GameRuleTypeInt, DefaultInt: 8},
+	{Name: "playersNetherPortalCreativeDelay", RegistryKey: "players_nether_portal_creative_delay", Type: GameRuleTypeInt, DefaultInt: 1},
+	{Name: "playersNetherPortalDefaultDelay", RegistryKey: "players_nether_portal_default_delay", Type: GameRuleTypeInt, DefaultInt: 80},
+	{Name: "playersSleepingPercentage", RegistryKey: "players_sleeping_percentage", Type: GameRuleTypeInt, DefaultInt: 100},
+	{Name: "randomTickSpeed", RegistryKey: "random_tick_speed", Type: GameRuleTypeInt, DefaultInt: 3},
+	{Name: "snowAccumulationHeight", RegistryKey: "max_snow_accumulation_height", Type: GameRuleTypeInt, DefaultInt: 1},
+	{Name: "spawnChunkRadius", RegistryKey: "spawn_chunk_radius", Type: GameRuleTypeInt, DefaultInt: 2},
+	{Name: "spawnRadius", RegistryKey: "respawn_radius", Type: GameRuleTypeInt, DefaultInt: 10},
 }
 
 var gameRuleByNormalizedKey map[string]GameRuleDef
 
 func init() {
-	gameRuleByNormalizedKey = make(map[string]GameRuleDef, len(vanillaGameRules)*2)
+	gameRuleByNormalizedKey = make(map[string]GameRuleDef, len(vanillaGameRules)*3)
 	for _, def := range vanillaGameRules {
 		key := normalizeGameRuleKey(def.Name)
 		gameRuleByNormalizedKey[key] = def
+		if def.RegistryKey != "" {
+			rk := normalizeGameRuleKey(def.RegistryKey)
+			if _, exists := gameRuleByNormalizedKey[rk]; !exists {
+				gameRuleByNormalizedKey[rk] = def
+			}
+		}
 	}
+}
+
+// GameRuleRegistryKey returns the strict lowercase MC 26.1.2 ResourceLocation
+// ("minecraft:<snake_case>") for any game rule name, guaranteeing valid
+// ResourceKey<GameRule<?>> wire encoding in ClientboundGameRuleValuesPacket.
+func GameRuleRegistryKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if def, ok := LookupGameRule(trimmed); ok && def.RegistryKey != "" {
+		return "minecraft:" + def.RegistryKey
+	}
+	ns := "minecraft"
+	path := trimmed
+	if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
+		ns = strings.ToLower(trimmed[:idx])
+		path = trimmed[idx+1:]
+	}
+	var b strings.Builder
+	b.Grow(len(ns) + 1 + len(path) + 8)
+	b.WriteString(ns)
+	b.WriteByte(':')
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 && path[i-1] != '_' && !(path[i-1] >= 'A' && path[i-1] <= 'Z') {
+				b.WriteByte('_')
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == '/' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func normalizeGameRuleKey(raw string) string {

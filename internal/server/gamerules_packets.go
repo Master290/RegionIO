@@ -189,20 +189,29 @@ func DecodeSetGameRuleSBPacket(r *protocol.Reader) (map[string]string, error) {
 // EncodeGameRuleValuesPacket encodes ClientboundGameRuleValuesPacket (0x27):
 // VarInt(count), followed by (ResourceKey<GameRule>, String value) entries.
 func EncodeGameRuleValuesPacket(values map[string]string) []byte {
-	keys := make([]string, 0, len(values))
-	for k := range values {
+	normalized := make(map[string]string, len(values))
+	for k, v := range values {
+		rk := GameRuleRegistryKey(k)
+		// In MC 26.1.2, fire_spread_radius_around_player is an integer (128 default, 0 disabled).
+		if rk == "minecraft:fire_spread_radius_around_player" {
+			if strings.EqualFold(v, "true") {
+				v = "128"
+			} else if strings.EqualFold(v, "false") {
+				v = "0"
+			}
+		}
+		normalized[rk] = v
+	}
+	keys := make([]string, 0, len(normalized))
+	for k := range normalized {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	w := protocol.NewWriter(32 * (len(keys) + 1))
 	w.VarInt(int32(len(keys)))
-	for _, k := range keys {
-		rk := k
-		if !strings.Contains(rk, ":") {
-			rk = "minecraft:" + rk
-		}
+	for _, rk := range keys {
 		w.String(rk)
-		w.String(values[k])
+		w.String(normalized[rk])
 	}
 	return w.Bytes()
 }

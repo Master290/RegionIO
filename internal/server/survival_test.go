@@ -1144,7 +1144,7 @@ func TestProtocol775ServerboundHandlers_SwingPingChangeGameModeSetGameRuleSpecta
 			}
 		}
 	}
-	if gotRules["minecraft:keepInventory"] != "true" || gotRules["minecraft:randomTickSpeed"] != "7" {
+	if gotRules["minecraft:keep_inventory"] != "true" || gotRules["minecraft:random_tick_speed"] != "7" {
 		t.Fatalf("unexpected GameRuleValues broadcast: %+v", gotRules)
 	}
 }
