@@ -256,7 +256,15 @@ func (t *EntityTracker) syncEntityForViewerLocked(
 					_ = viewer.send(PlaySetEntityDataCB, metaPkt)
 				}
 			} else if IsTameableMob(ent.TypeName) {
-				if metaPkt := s.TamedMobEntityDataPacket(ent.ID, ent.TypeName); len(metaPkt) > 0 {
+				var wolfHP float32
+				if canonicalResourceName(ent.TypeName) == MobTypeWolf {
+					if mem := t.mobStates[ent.ID]; mem != nil && mem.healthInit {
+						wolfHP = mem.health
+					} else {
+						wolfHP = MobMaxHealth(ent.TypeName)
+					}
+				}
+				if metaPkt := s.tamedMobEntityDataPacketWithHealth(ent.ID, ent.TypeName, wolfHP); len(metaPkt) > 0 {
 					_ = viewer.send(PlaySetEntityDataCB, metaPkt)
 				}
 				if eqPkt := s.EquineBodyEquipmentPacket(ent.ID); len(eqPkt) > 0 {

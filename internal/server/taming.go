@@ -451,14 +451,25 @@ func (s *Server) broadcastTamedMobMetadata(ent *world.Entity, snap TamedMobState
 // TamedMobEntityDataPacket returns the initial SynchedEntityData packet payload
 // when a viewer begins tracking a tameable mob.
 func (s *Server) TamedMobEntityDataPacket(entityID int32, typeName string) []byte {
+	var wolfHP float32
+	if canonicalResourceName(typeName) == MobTypeWolf {
+		wolfHP = s.MobHealth(entityID)
+	}
+	return s.tamedMobEntityDataPacketWithHealth(entityID, typeName, wolfHP)
+}
+
+// tamedMobEntityDataPacketWithHealth builds the initial SynchedEntityData packet
+// payload for a tameable mob using a pre-read wolfHealth so callers already
+// holding EntityTracker.mu (e.g. syncEntityForViewerLocked) never re-enter
+// Server.MobHealth and self-deadlock.
+func (s *Server) tamedMobEntityDataPacketWithHealth(entityID int32, typeName string, wolfHealth float32) []byte {
 	st, ok := s.GetTamedMobState(entityID)
 	if !ok {
 		return nil
 	}
 	switch canonicalResourceName(typeName) {
 	case MobTypeWolf:
-		hp := s.MobHealth(entityID)
-		return EncodeWolfEntityDataPacket(entityID, hp, st.Tamed, st.Sitting, st.CollarColor, int32(st.AngerTicks))
+		return EncodeWolfEntityDataPacket(entityID, wolfHealth, st.Tamed, st.Sitting, st.CollarColor, int32(st.AngerTicks))
 	case MobTypeCat, MobTypeParrot:
 		return EncodeTamableMobDataPacket(entityID, st.Tamed, st.Sitting)
 	case MobTypeHorse, MobTypeDonkey, MobTypeMule, MobTypeSkeletonHorse, MobTypeZombieHorse, MobTypeLlama, MobTypeTraderLlama:
