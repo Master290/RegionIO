@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
@@ -596,118 +597,16 @@ func (s *Server) TurnCopperGolemIntoStatue(dim string, x, y, z int, facing, pose
 // CopperGolemStatueBlockEntity stores persistent block-entity metadata for a
 // `minecraft:*copper_golem_statue` block (pose, oxidation stage, waxed flag,
 // optional CustomName, and original golem EntityUUID).
-type CopperGolemStatueBlockEntity struct {
-	Dimension  string
-	X, Y, Z    int
-	Pose       string
-	Stage      world.CopperOxidationStage
-	Waxed      bool
-	CustomName string
-	EntityUUID [16]byte
-	HasUUID    bool
-}
-
-// Clone returns a copy of b.
-func (b *CopperGolemStatueBlockEntity) Clone() *CopperGolemStatueBlockEntity {
-	if b == nil {
-		return nil
-	}
-	cp := *b
-	if cp.Dimension == "" {
-		cp.Dimension = world.DimensionOverworld
-	}
-	if cp.Pose == "" {
-		cp.Pose = "standing"
-	}
-	return &cp
-}
+type CopperGolemStatueBlockEntity = persistence.CopperGolemStatueBlockEntity
 
 // EncodeCopperGolemStatueBlockEntityNBT serializes a CopperGolemStatueBlockEntity to NBT.
 func EncodeCopperGolemStatueBlockEntityNBT(b *CopperGolemStatueBlockEntity) *nbt.Compound {
-	if b == nil {
-		return nbt.NewCompound()
-	}
-	dim := b.Dimension
-	if dim == "" {
-		dim = world.DimensionOverworld
-	}
-	pose := b.Pose
-	if pose == "" {
-		pose = "standing"
-	}
-	var waxedByte nbt.Byte
-	if b.Waxed {
-		waxedByte = 1
-	}
-	comp := nbt.NewCompound().
-		Set("id", nbt.String("minecraft:copper_golem_statue")).
-		Set("Dimension", nbt.String(world.NormalizeDimension(dim))).
-		Set("x", nbt.Int(int32(b.X))).
-		Set("y", nbt.Int(int32(b.Y))).
-		Set("z", nbt.Int(int32(b.Z))).
-		Set("Pose", nbt.String(pose)).
-		Set("Stage", nbt.Int(int32(b.Stage))).
-		Set("Waxed", waxedByte)
-	if b.CustomName != "" {
-		comp.Set("CustomName", nbt.String(b.CustomName))
-	}
-	if b.HasUUID {
-		comp.Set("EntityUUID", uuidToNBTIntArray(b.EntityUUID))
-	}
-	return comp
+	return persistence.EncodeCopperGolemStatueBlockEntityNBT(b)
 }
 
 // DecodeCopperGolemStatueBlockEntityNBT parses a CopperGolemStatueBlockEntity from NBT.
 func DecodeCopperGolemStatueBlockEntityNBT(comp *nbt.Compound) (*CopperGolemStatueBlockEntity, bool) {
-	if comp == nil {
-		return nil, false
-	}
-	if idStr, ok := nbtStringTag(comp, "id"); ok && idStr != "" {
-		if canonicalResourceName(idStr) != "minecraft:copper_golem_statue" {
-			return nil, false
-		}
-	}
-	dim, _ := nbtStringTag(comp, "Dimension")
-	if dim == "" {
-		dim, _ = nbtStringTag(comp, "dimension")
-	}
-	if dim == "" {
-		dim = world.DimensionOverworld
-	}
-	x, _ := nbtIntTag(comp, "x")
-	y, _ := nbtIntTag(comp, "y")
-	z, _ := nbtIntTag(comp, "z")
-	pose, _ := nbtStringTag(comp, "Pose")
-	if pose == "" {
-		pose = "standing"
-	}
-	stageInt, _ := nbtIntTag(comp, "Stage")
-	var waxed bool
-	if rawW, ok := comp.Get("Waxed"); ok {
-		if bv, ok := rawW.(nbt.Byte); ok {
-			waxed = bv != 0
-		}
-	}
-	customName, _ := nbtStringTag(comp, "CustomName")
-	b := &CopperGolemStatueBlockEntity{
-		Dimension:  world.NormalizeDimension(dim),
-		X:          int(x),
-		Y:          int(y),
-		Z:          int(z),
-		Pose:       pose,
-		Stage:      world.CopperOxidationStage(stageInt),
-		Waxed:      waxed,
-		CustomName: customName,
-	}
-	if rawUUID, ok := comp.Get("EntityUUID"); ok {
-		if arr, ok := rawUUID.(nbt.IntArray); ok {
-			if u, valid := uuidFromNBTIntArray(arr); valid {
-				b.EntityUUID = u
-				b.HasUUID = true
-			}
-		}
-	}
-	return b, true
+	return persistence.DecodeCopperGolemStatueBlockEntityNBT(comp)
 }
 
 type serverCopperBlockEntityStore struct {

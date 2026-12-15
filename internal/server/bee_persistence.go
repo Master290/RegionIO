@@ -9,106 +9,22 @@ import (
 	"strings"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
 // --- Beehive BlockEntity NBT & File Persistence ---
 
 func isBeehiveBlockEntityID(id string) bool {
-	return canonicalResourceName(id) == "minecraft:beehive"
-}
-
-// vanillaIgnoredBeeEntityTags mirrors BeehiveBlockEntity.IGNORED_BEE_TAGS in
-// Minecraft 26.1.2 (26 transient entity tags stripped when storing a bee inside
-// a beehive's `entity_data` TypedEntityData).
-var vanillaIgnoredBeeEntityTags = map[string]bool{
-	"Air":                        true,
-	"drop_chances":               true,
-	"equipment":                  true,
-	"Brain":                      true,
-	"CanPickUpLoot":              true,
-	"DeathTime":                  true,
-	"fall_distance":              true,
-	"FallFlying":                 true,
-	"Fire":                       true,
-	"HurtByTimestamp":            true,
-	"HurtTime":                   true,
-	"LeftHanded":                 true,
-	"Motion":                     true,
-	"NoGravity":                  true,
-	"OnGround":                   true,
-	"PortalCooldown":             true,
-	"Pos":                        true,
-	"Rotation":                   true,
-	"sleeping_pos":               true,
-	"CannotEnterHiveTicks":       true,
-	"TicksSincePollination":      true,
-	"CropsGrownSincePollination": true,
-	"hive_pos":                   true,
-	"Passengers":                 true,
-	"leash":                      true,
-	"UUID":                       true,
+	return persistence.IsBeehiveBlockEntityID(id)
 }
 
 func cloneBeeEntityDataFiltered(src *nbt.Compound) *nbt.Compound {
-	dst := nbt.NewCompound()
-	if src == nil {
-		return dst
-	}
-	for _, k := range src.Keys() {
-		if vanillaIgnoredBeeEntityTags[k] {
-			continue
-		}
-		if v, ok := src.Get(k); ok && v != nil {
-			dst.Set(k, world.CloneNBTTag(v))
-		}
-	}
-	return dst
+	return persistence.CloneBeeEntityDataFiltered(src)
 }
 
 func encodeBeeOccupantEntityData(occ BeehiveOccupant) *nbt.Compound {
-	var ed *nbt.Compound
-	if occ.EntityData != nil {
-		ed = cloneBeeEntityDataFiltered(occ.EntityData)
-	} else {
-		ed = nbt.NewCompound()
-	}
-	typeName := occ.TypeName
-	if typeName == "" {
-		typeName = MobTypeBee
-	}
-	ed.Set("id", nbt.String(canonicalResourceName(typeName)))
-
-	if occ.EntityData == nil {
-		if occ.HasNectar {
-			ed.Set("HasNectar", nbt.Byte(1))
-		}
-		if occ.Health > 0 && occ.Health != DefaultBeeMaxHealth {
-			ed.Set("Health", nbt.Float(occ.Health))
-		}
-		if occ.IsBaby || occ.AgeTicks != 0 {
-			age := occ.AgeTicks
-			if occ.IsBaby && age >= 0 {
-				age = -24000
-			}
-			ed.Set("Age", nbt.Int(int32(age)))
-		}
-		if occ.CustomName != "" {
-			ed.Set("CustomName", nbt.String(occ.CustomName))
-		}
-	} else {
-		if occ.HasNectar {
-			ed.Set("HasNectar", nbt.Byte(1))
-		} else if _, hasKey := ed.Get("HasNectar"); hasKey {
-			ed.Set("HasNectar", nbt.Byte(0))
-		}
-		if occ.CustomName != "" {
-			if _, hasCN := ed.Get("CustomName"); !hasCN {
-				ed.Set("CustomName", nbt.String(occ.CustomName))
-			}
-		}
-	}
-	return ed
+	return persistence.EncodeBeeOccupantEntityData(occ)
 }
 
 // EncodeBeehiveBlockEntityNBT encodes a `BeehiveBlockEntity` into an exact
@@ -118,185 +34,13 @@ func encodeBeeOccupantEntityData(occ BeehiveOccupant) *nbt.Compound {
 //   - `bees`: list of `{entity_data, ticks_in_hive, min_ticks_in_hive}`
 //   - optional `flower_pos`: `IntArray[3]`
 func EncodeBeehiveBlockEntityNBT(be *BeehiveBlockEntity) *nbt.Compound {
-	if be == nil {
-		return nil
-	}
-	c := nbt.NewCompound()
-	c.Set("id", nbt.String("minecraft:beehive"))
-	c.Set("x", nbt.Int(int32(be.X)))
-	c.Set("y", nbt.Int(int32(be.Y)))
-	c.Set("z", nbt.Int(int32(be.Z)))
-	c.Set("keepPacked", nbt.Byte(0))
-	if be.FlowerPos != nil {
-		c.Set("flower_pos", nbt.IntArray{int32(be.FlowerPos[0]), int32(be.FlowerPos[1]), int32(be.FlowerPos[2])})
-	}
-	beeTags := make([]nbt.Tag, 0, len(be.Occupants))
-	for _, occ := range be.Occupants {
-		bc := nbt.NewCompound()
-		bc.Set("entity_data", encodeBeeOccupantEntityData(occ))
-		bc.Set("ticks_in_hive", nbt.Int(int32(occ.TicksInHive)))
-		minTicks := occ.MinOccupationTicks
-		if minTicks <= 0 {
-			if occ.HasNectar {
-				minTicks = BeeMinOccupationTicksNectar
-			} else {
-				minTicks = BeeMinOccupationTicksNoNectar
-			}
-		}
-		bc.Set("min_ticks_in_hive", nbt.Int(int32(minTicks)))
-		beeTags = append(beeTags, bc)
-	}
-	elemID := byte(nbt.TagEnd)
-	if len(beeTags) > 0 {
-		elemID = nbt.TagCompound
-	}
-	c.Set("bees", nbt.List{ElemID: elemID, Elems: beeTags})
-	if be.ComponentsTag != nil && be.ComponentsTag.Len() > 0 {
-		c.Set("components", world.CloneNBTCompound(be.ComponentsTag))
-	}
-	return c
+	return persistence.EncodeBeehiveBlockEntityNBT(be)
 }
 
 // DecodeBeehiveBlockEntityNBT decodes a `BeehiveBlockEntity` from a vanilla
 // 26.1.2 `minecraft:beehive` NBT compound.
 func DecodeBeehiveBlockEntityNBT(dimension string, comp *nbt.Compound) (*BeehiveBlockEntity, bool) {
-	if comp == nil {
-		return nil, false
-	}
-	idTag, ok := comp.Get("id")
-	if !ok {
-		return nil, false
-	}
-	idStr, ok := idTag.(nbt.String)
-	if !ok || canonicalResourceName(string(idStr)) != "minecraft:beehive" {
-		return nil, false
-	}
-	xTag, okX := comp.Get("x")
-	yTag, okY := comp.Get("y")
-	zTag, okZ := comp.Get("z")
-	xi, okX := xTag.(nbt.Int)
-	yi, okY := yTag.(nbt.Int)
-	zi, okZ := zTag.(nbt.Int)
-	if !okX || !okY || !okZ {
-		return nil, false
-	}
-	be := &BeehiveBlockEntity{
-		Dimension: world.NormalizeDimension(dimension),
-		X:         int(xi),
-		Y:         int(yi),
-		Z:         int(zi),
-		BlockName: "minecraft:beehive",
-	}
-	if bnTag, ok := comp.Get("block_name"); ok {
-		if bnStr, ok := bnTag.(nbt.String); ok && bnStr != "" {
-			be.BlockName = canonicalResourceName(string(bnStr))
-		}
-	}
-	if fpTag, ok := comp.Get("flower_pos"); ok {
-		if arr, ok := fpTag.(nbt.IntArray); ok && len(arr) == 3 {
-			fp := [3]int{int(arr[0]), int(arr[1]), int(arr[2])}
-			be.FlowerPos = &fp
-		}
-	}
-	if rawComp, ok := comp.Get("components"); ok {
-		if cc, isComp := rawComp.(*nbt.Compound); isComp && cc != nil && cc.Len() > 0 {
-			be.ComponentsTag = world.CloneNBTCompound(cc)
-		}
-	}
-	if beesTag, ok := comp.Get("bees"); ok {
-		if list, ok := beesTag.(nbt.List); ok {
-			for _, elem := range list.Elems {
-				bc, ok := elem.(*nbt.Compound)
-				if !ok || bc == nil || len(be.Occupants) >= BeeMaxHiveOccupants {
-					continue
-				}
-				occ := BeehiveOccupant{
-					TypeName:           MobTypeBee,
-					MinOccupationTicks: BeeMinOccupationTicksNoNectar,
-					Health:             DefaultBeeMaxHealth,
-				}
-				if tTag, ok := bc.Get("ticks_in_hive"); ok {
-					if ti, ok := tTag.(nbt.Int); ok {
-						occ.TicksInHive = int(ti)
-					}
-				}
-				if mTag, ok := bc.Get("min_ticks_in_hive"); ok {
-					if mi, ok := mTag.(nbt.Int); ok && mi > 0 {
-						occ.MinOccupationTicks = int(mi)
-					}
-				} else if mLegacy, ok := bc.Get("min_occupation_ticks"); ok {
-					if mi, ok := mLegacy.(nbt.Int); ok && mi > 0 {
-						occ.MinOccupationTicks = int(mi)
-					}
-				}
-				if edTag, ok := bc.Get("entity_data"); ok {
-					if edComp, isComp := edTag.(*nbt.Compound); isComp && edComp != nil {
-						occ.EntityData = cloneBeeEntityDataFiltered(edComp)
-						if idVal, ok := nbtGetString(edComp, "id"); ok && idVal != "" {
-							occ.TypeName = canonicalResourceName(idVal)
-						}
-						if nTag, ok := edComp.Get("HasNectar"); ok {
-							if nb, ok := nTag.(nbt.Byte); ok && nb != 0 {
-								occ.HasNectar = true
-							}
-						}
-						if hTag, ok := edComp.Get("Health"); ok {
-							switch hv := hTag.(type) {
-							case nbt.Float:
-								if hv > 0 {
-									occ.Health = float32(hv)
-								}
-							case nbt.Double:
-								if hv > 0 {
-									occ.Health = float32(hv)
-								}
-							}
-						}
-						if aTag, ok := edComp.Get("Age"); ok {
-							if ai, ok := aTag.(nbt.Int); ok {
-								occ.AgeTicks = int(ai)
-								if ai < 0 {
-									occ.IsBaby = true
-								}
-							}
-						}
-						if cnTag, ok := edComp.Get("CustomName"); ok && cnTag != nil {
-							occ.CustomName = world.ExtractCustomNameFromNBTTag(cnTag)
-						}
-					}
-				} else {
-					if idVal, ok := nbtGetString(bc, "id"); ok && idVal != "" {
-						occ.TypeName = canonicalResourceName(idVal)
-					}
-					if nTag, ok := bc.Get("has_nectar"); ok {
-						if nb, ok := nTag.(nbt.Byte); ok && nb != 0 {
-							occ.HasNectar = true
-						}
-					}
-					if bTag, ok := bc.Get("is_baby"); ok {
-						if bb, ok := bTag.(nbt.Byte); ok && bb != 0 {
-							occ.IsBaby = true
-						}
-					}
-					if aTag, ok := bc.Get("age_ticks"); ok {
-						if ai, ok := aTag.(nbt.Int); ok {
-							occ.AgeTicks = int(ai)
-						}
-					}
-					if hTag, ok := bc.Get("health"); ok {
-						if hf, ok := hTag.(nbt.Float); ok && hf > 0 {
-							occ.Health = float32(hf)
-						}
-					}
-					if cnTag, ok := bc.Get("CustomName"); ok && cnTag != nil {
-						occ.CustomName = world.ExtractCustomNameFromNBTTag(cnTag)
-					}
-				}
-				be.Occupants = append(be.Occupants, occ)
-			}
-		}
-	}
-	return be, true
+	return persistence.DecodeBeehiveBlockEntityNBT(dimension, comp)
 }
 
 func (s *Server) ensureBeehivesLoaded() {

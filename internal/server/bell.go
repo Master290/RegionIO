@@ -1,17 +1,17 @@
 package server
 
 import (
-	"errors"
 	"strings"
 	"sync"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
 // Bell block entity constants matching vanilla 26.1.2 BellBlockEntity.
 const (
-	BellBlockEntityID = "minecraft:bell"
+	BellBlockEntityID = persistence.BellBlockEntityID
 
 	BellShakeDuration           = 50   // DURATION = 50 ticks
 	BellTicksBeforeResonation   = 5    // TICKS_BEFORE_RESONATION = 5 ticks
@@ -26,71 +26,12 @@ const (
 
 // BellBlockEntity represents the runtime state of a `minecraft:bell` block
 // entity matching vanilla 26.1.2 `net.minecraft.world.level.block.entity.BellBlockEntity`.
-type BellBlockEntity struct {
-	Dimension         string
-	X, Y, Z           int
-	LastRingTimestamp int64
-	Ticks             int
-	Shaking           bool
-	ClickDirection    string
-	Resonating        bool
-	ResonationTicks   int
-}
-
-// Clone returns a copy of the BellBlockEntity.
-func (be *BellBlockEntity) Clone() *BellBlockEntity {
-	if be == nil {
-		return nil
-	}
-	cp := *be
-	return &cp
-}
-
-// ToNBT serializes the BellBlockEntity into a chunk `block_entities` NBT compound.
-func (be *BellBlockEntity) ToNBT() *nbt.Compound {
-	if be == nil {
-		return nil
-	}
-	c := nbt.NewCompound()
-	c.Set("id", nbt.String(BellBlockEntityID))
-	c.Set("x", nbt.Int(int32(be.X)))
-	c.Set("y", nbt.Int(int32(be.Y)))
-	c.Set("z", nbt.Int(int32(be.Z)))
-	return c
-}
+type BellBlockEntity = persistence.BellBlockEntity
 
 // BellBlockEntityFromNBT decodes a `minecraft:bell` block entity from a chunk
 // `block_entities` NBT compound.
 func BellBlockEntityFromNBT(comp *nbt.Compound) (*BellBlockEntity, error) {
-	if comp == nil {
-		return nil, errors.New("server: nil bell block entity NBT")
-	}
-	idTag, ok := comp.Get("id")
-	if !ok {
-		return nil, errors.New("server: bell block entity missing id")
-	}
-	idStr, ok := idTag.(nbt.String)
-	if !ok || canonicalResourceName(string(idStr)) != BellBlockEntityID {
-		return nil, errors.New("server: not a minecraft:bell block entity")
-	}
-	xTag, okX := comp.Get("x")
-	yTag, okY := comp.Get("y")
-	zTag, okZ := comp.Get("z")
-	if !okX || !okY || !okZ {
-		return nil, errors.New("server: bell block entity missing coordinates")
-	}
-	xi, okX := xTag.(nbt.Int)
-	yi, okY := yTag.(nbt.Int)
-	zi, okZ := zTag.(nbt.Int)
-	if !okX || !okY || !okZ {
-		return nil, errors.New("server: bell block entity invalid coordinate tags")
-	}
-	return &BellBlockEntity{
-		Dimension: world.DimensionOverworld,
-		X:         int(xi),
-		Y:         int(yi),
-		Z:         int(zi),
-	}, nil
+	return persistence.BellBlockEntityFromNBT(comp)
 }
 
 type serverBellStore struct {

@@ -14,12 +14,13 @@ import (
 	"sync"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
 // Campfire cooking and damage constants matching vanilla Minecraft 26.1.2.
 const (
-	CampfireSlotCount             = 4
+	CampfireSlotCount             = persistence.CampfireSlotCount
 	CampfireDefaultCookTime       = DefaultCampfireCookTime // 600 game ticks (30 seconds)
 	CampfireRegularDamage         = float32(1.0)
 	CampfireSoulDamage            = float32(2.0)
@@ -41,26 +42,7 @@ const (
 
 // CampfireBlockEntity represents the persistent and runtime state of a
 // minecraft:campfire or minecraft:soul_campfire block entity.
-type CampfireBlockEntity struct {
-	ID              string // "minecraft:campfire" or "minecraft:soul_campfire"
-	Dimension       string
-	X, Y, Z         int
-	Items           [CampfireSlotCount]world.ItemStack
-	SlotComponents  [CampfireSlotCount]*nbt.Compound
-	CookingProgress [CampfireSlotCount]int16 // NBT "CookingTimes" (4 ints)
-	CookingTime     [CampfireSlotCount]int16 // NBT "CookingTotalTimes" (4 ints)
-	ComponentsTag   *nbt.Compound
-}
-
-// Clone returns a copy of be.
-func (be CampfireBlockEntity) Clone() CampfireBlockEntity {
-	cp := be
-	for i := 0; i < CampfireSlotCount; i++ {
-		cp.SlotComponents[i] = world.CloneNBTCompound(be.SlotComponents[i])
-	}
-	cp.ComponentsTag = world.CloneNBTCompound(be.ComponentsTag)
-	return cp
-}
+type CampfireBlockEntity = persistence.CampfireBlockEntity
 
 const (
 	campfireMetaIsCampfire    uint8 = 1 << 0
@@ -104,15 +86,7 @@ func initCampfireLookupTables() {
 
 // IsCampfireBlockID reports whether id is "minecraft:campfire" or "minecraft:soul_campfire".
 func IsCampfireBlockID(id string) bool {
-	if id == "minecraft:campfire" || id == "minecraft:soul_campfire" {
-		return true
-	}
-	switch canonicalResourceName(id) {
-	case "minecraft:campfire", "minecraft:soul_campfire":
-		return true
-	default:
-		return false
-	}
+	return persistence.IsCampfireBlockID(id)
 }
 
 // IsCampfireBlock reports whether state is a campfire or soul_campfire block.
@@ -1200,170 +1174,13 @@ func (s *Server) ApplyCampfireContactDamageToPlayer(session *PlayerSession) (flo
 // EncodeCampfireBlockEntityNBT serializes a CampfireBlockEntity into its
 // vanilla 26.1.2 block entity NBT compound (`Items`, `CookingTimes`, `CookingTotalTimes`).
 func EncodeCampfireBlockEntityNBT(be CampfireBlockEntity) *nbt.Compound {
-	id := canonicalResourceName(be.ID)
-	if !IsCampfireBlockID(id) {
-		id = "minecraft:campfire"
-	}
-	c := nbt.NewCompound().
-		Set("id", nbt.String(id)).
-		Set("x", nbt.Int(int32(be.X))).
-		Set("y", nbt.Int(int32(be.Y))).
-		Set("z", nbt.Int(int32(be.Z))).
-		Set("keepPacked", nbt.Byte(0))
-
-	if be.ComponentsTag != nil && be.ComponentsTag.Len() > 0 {
-		c.Set("components", world.CloneNBTCompound(be.ComponentsTag))
-	}
-
-	items := nbt.List{ElemID: nbt.TagCompound}
-	for slot := 0; slot < CampfireSlotCount; slot++ {
-		st := be.Items[slot]
-		if st.IsEmpty() {
-			continue
-		}
-		itemName := st.ResolvedID()
-		if itemName == "" || itemName == "minecraft:air" {
-			continue
-		}
-		entry := nbt.NewCompound().
-			Set("Slot", nbt.Byte(int8(slot))).
-			Set("id", nbt.String(itemName)).
-			Set("count", nbt.Int(st.Count))
-		if be.SlotComponents[slot] != nil && be.SlotComponents[slot].Len() > 0 {
-			entry.Set("components", world.CloneNBTCompound(be.SlotComponents[slot]))
-		}
-		items.Elems = append(items.Elems, entry)
-	}
-	c.Set("Items", items)
-
-	cookingTimes := make(nbt.IntArray, CampfireSlotCount)
-	cookingTotalTimes := make(nbt.IntArray, CampfireSlotCount)
-	for i := 0; i < CampfireSlotCount; i++ {
-		cookingTimes[i] = int32(be.CookingProgress[i])
-		cookingTotalTimes[i] = int32(be.CookingTime[i])
-	}
-	c.Set("CookingTimes", cookingTimes)
-	c.Set("CookingTotalTimes", cookingTotalTimes)
-	return c
+	return persistence.EncodeCampfireBlockEntityNBT(be)
 }
 
 // DecodeCampfireBlockEntityNBT decodes a vanilla 26.1.2 campfire block entity
 // NBT compound (`minecraft:campfire` or `minecraft:soul_campfire`).
 func DecodeCampfireBlockEntityNBT(c *nbt.Compound) (CampfireBlockEntity, bool) {
-	if c == nil {
-		return CampfireBlockEntity{}, false
-	}
-	idTag, ok := c.Get("id")
-	if !ok {
-		return CampfireBlockEntity{}, false
-	}
-	idStr, ok := idTag.(nbt.String)
-	if !ok || !IsCampfireBlockID(string(idStr)) {
-		return CampfireBlockEntity{}, false
-	}
-	dim := world.DimensionOverworld
-	if dimTag, ok := c.Get("Dimension"); ok {
-		if ds, ok := dimTag.(nbt.String); ok && string(ds) != "" {
-			dim = normalizeCampfireDim(string(ds))
-		}
-	} else if dimTagLower, ok := c.Get("dimension"); ok {
-		if ds, ok := dimTagLower.(nbt.String); ok && string(ds) != "" {
-			dim = normalizeCampfireDim(string(ds))
-		}
-	}
-	be := CampfireBlockEntity{
-		ID:        canonicalResourceName(string(idStr)),
-		Dimension: dim,
-		X:         int(campfireNBTInt(c, "x")),
-		Y:         int(campfireNBTInt(c, "y")),
-		Z:         int(campfireNBTInt(c, "z")),
-	}
-	if rawComp, ok := c.Get("components"); ok {
-		if compTag, ok := rawComp.(*nbt.Compound); ok && compTag != nil {
-			be.ComponentsTag = world.CloneNBTCompound(compTag)
-		}
-	}
-
-	if itemsTag, ok := c.Get("Items"); ok {
-		if list, ok := itemsTag.(nbt.List); ok && list.ElemID == nbt.TagCompound {
-			for _, elem := range list.Elems {
-				ic, ok := elem.(*nbt.Compound)
-				if !ok {
-					continue
-				}
-				var slot int
-				if sbTag, ok := ic.Get("Slot"); ok {
-					if sb, ok := sbTag.(nbt.Byte); ok {
-						slot = int(uint8(sb))
-					} else {
-						slot = int(campfireNBTInt(ic, "Slot"))
-					}
-				} else {
-					continue
-				}
-				if slot < 0 || slot >= CampfireSlotCount {
-					continue
-				}
-				var itemIDStr string
-				if sTag, ok := ic.Get("id"); ok {
-					if ns, ok := sTag.(nbt.String); ok {
-						itemIDStr = string(ns)
-					}
-				}
-				count := campfireNBTInt(ic, "count")
-				if count <= 0 {
-					count = campfireNBTInt(ic, "Count")
-				}
-				if count <= 0 || itemIDStr == "" || itemIDStr == "minecraft:air" {
-					continue
-				}
-				be.Items[slot] = world.NewNamedItemStack(itemIDStr, count)
-				if rawSlotComp, ok := ic.Get("components"); ok {
-					if slotComp, ok := rawSlotComp.(*nbt.Compound); ok && slotComp != nil {
-						be.SlotComponents[slot] = world.CloneNBTCompound(slotComp)
-					}
-				}
-			}
-		}
-	}
-
-	if ctTag, ok := c.Get("CookingTimes"); ok {
-		if arr, ok := ctTag.(nbt.IntArray); ok {
-			for i := 0; i < len(arr) && i < CampfireSlotCount; i++ {
-				be.CookingProgress[i] = int16(arr[i])
-			}
-		}
-	}
-	if cttTag, ok := c.Get("CookingTotalTimes"); ok {
-		if arr, ok := cttTag.(nbt.IntArray); ok {
-			for i := 0; i < len(arr) && i < CampfireSlotCount; i++ {
-				be.CookingTime[i] = int16(arr[i])
-			}
-		}
-	}
-	for i := 0; i < CampfireSlotCount; i++ {
-		if !be.Items[i].IsEmpty() && be.CookingTime[i] <= 0 {
-			be.CookingTime[i] = int16(CampfireDefaultCookTime)
-		}
-	}
-	return be, true
-}
-
-func campfireNBTInt(c *nbt.Compound, key string) int32 {
-	tag, ok := c.Get(key)
-	if !ok {
-		return 0
-	}
-	switch v := tag.(type) {
-	case nbt.Int:
-		return int32(v)
-	case nbt.Short:
-		return int32(v)
-	case nbt.Byte:
-		return int32(v)
-	default:
-		return 0
-	}
+	return persistence.DecodeCampfireBlockEntityNBT(c)
 }
 
 func (s *Server) campfiresFilePath() string {

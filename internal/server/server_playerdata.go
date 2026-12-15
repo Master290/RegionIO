@@ -4,10 +4,8 @@
 package server
 
 import (
-	"os"
-	"path/filepath"
-
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
@@ -24,16 +22,7 @@ func (s *Server) SavePlayerData(session *PlayerSession) error {
 			return err
 		}
 	} else if s.cfg.WorldDir != "" {
-		playerDir := filepath.Join(s.cfg.WorldDir, "playerdata")
-		if err := os.MkdirAll(playerDir, 0o755); err != nil {
-			return err
-		}
-		encoded, err := world.MarshalPlayerDataNBT(session.PlayerData())
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(playerDir, world.FormatPlayerUUID(session.Profile.UUID)+".dat")
-		if err := writeFileAtomic(target, encoded, 0o644); err != nil {
+		if err := persistence.SavePlayerDataFile(s.cfg.WorldDir, session.Profile.UUID, session.PlayerData()); err != nil {
 			return err
 		}
 	}
