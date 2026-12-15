@@ -161,9 +161,6 @@ func (h *handler) maybeBroadcastPlayerStepSound(prev server.PlayerSnapshot, x, y
 // handlePlay dispatches serverbound play packets. Most are tolerated for now;
 // teleport and keep-alive are acknowledged/logged.
 func (h *handler) handlePlay(pkt protocol.Packet) error {
-	if err := h.checkPacketRateLimit(time.Now()); err != nil {
-		return err
-	}
 	// While awaiting PlayConfigurationAcknowledged (0x10) after sending
 	// PlayStartConfiguration (0x76), drop late in-flight Play packets so no
 	// outbound Play responses are emitted after PlayStartConfiguration.

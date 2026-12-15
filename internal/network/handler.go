@@ -56,6 +56,8 @@ type handler struct {
 	rateLimitMaxPerSec int
 	rateWindowStart    time.Time
 	ratePacketCount    int
+	rateState          protocol.State
+	rateStateSet       bool
 	chatRateLimit      bool
 	chatSpamPoints     int
 	lastChatAt         time.Time
@@ -79,6 +81,12 @@ const (
 	handshakePhaseWindow = 10 * time.Second
 	loginPhaseWindow     = 30 * time.Second
 	configPhaseWindow    = 60 * time.Second
+
+	handshakeRateLimitPerSec = 1
+	statusRateLimitPerSec    = 2
+	loginRateLimitPerSec     = 8
+	configRateLimitPerSec    = 64
+	defaultPlayRateLimit     = 500
 )
 
 const (
@@ -144,14 +152,72 @@ func (h *handler) stopPhaseTimer() {
 	h.phaseTimerGroup = phaseGroupNone
 }
 
+func (h *handler) rateLimitDisabled() bool {
+	if h == nil {
+		return true
+	}
+	if h.rateLimitMaxPerSec < 0 {
+		return true
+	}
+	if h.rateLimitMaxPerSec == 0 && h.srv != nil && h.srv.Config().RateLimit < 0 {
+		return true
+	}
+	return false
+}
+
+func (h *handler) effectivePlayRateLimit() int {
+	if h.rateLimitDisabled() {
+		return 0
+	}
+	if h.rateLimitMaxPerSec > 0 {
+		return h.rateLimitMaxPerSec
+	}
+	if h.srv != nil && h.srv.Config().RateLimit > 0 {
+		return h.srv.Config().RateLimit
+	}
+	return defaultPlayRateLimit
+}
+
+func (h *handler) packetRateLimitForState(state protocol.State) int {
+	if h.rateLimitDisabled() {
+		return 0
+	}
+	switch state {
+	case protocol.StateHandshaking:
+		return handshakeRateLimitPerSec
+	case protocol.StateStatus:
+		return statusRateLimitPerSec
+	case protocol.StateLogin:
+		return loginRateLimitPerSec
+	case protocol.StateConfiguration:
+		return configRateLimitPerSec
+	default:
+		return h.effectivePlayRateLimit()
+	}
+}
+
+func (h *handler) sendRateLimitDisconnect(state protocol.State) {
+	if h == nil || h.conn == nil {
+		return
+	}
+	comp := server.TranslatableComponent("disconnect.exceeded_packet_rate")
+	switch state {
+	case protocol.StateLogin:
+		h.sendLoginDisconnect(comp)
+	case protocol.StateConfiguration:
+		_ = h.conn.Send(protocol.ConfigDisconnect, server.EncodeDisconnectPacket(comp))
+	case protocol.StatePlay:
+		_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(comp))
+	}
+}
+
+// checkPacketRateLimit enforces the effective Play/configured per-second packet
+// rate limit (using defaultPlayRateLimit when configured as 0; <0 disables).
 func (h *handler) checkPacketRateLimit(now time.Time) error {
 	if h == nil {
 		return nil
 	}
-	limit := h.rateLimitMaxPerSec
-	if limit == 0 && h.srv != nil {
-		limit = h.srv.Config().RateLimit
-	}
+	limit := h.effectivePlayRateLimit()
 	if limit <= 0 {
 		return nil
 	}
@@ -161,9 +227,34 @@ func (h *handler) checkPacketRateLimit(now time.Time) error {
 	}
 	h.ratePacketCount++
 	if h.ratePacketCount > limit {
-		if h.conn != nil && h.conn.State() == protocol.StatePlay {
-			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("disconnect.exceeded_packet_rate")))
+		if h.conn != nil {
+			h.sendRateLimitDisconnect(h.conn.State())
 		}
+		return ErrPacketRateLimitExceeded
+	}
+	return nil
+}
+
+// checkPacketRateLimitForState enforces state-specific packet rate limits across
+// all protocol phases (Handshaking 1/s, Status 2/s, Login 8/s, Config 64/s,
+// Play configured or defaultPlayRateLimit; <0 disables).
+func (h *handler) checkPacketRateLimitForState(state protocol.State, now time.Time) error {
+	if h == nil {
+		return nil
+	}
+	limit := h.packetRateLimitForState(state)
+	if limit <= 0 {
+		return nil
+	}
+	if !h.rateStateSet || h.rateState != state || h.rateWindowStart.IsZero() || now.Sub(h.rateWindowStart) >= time.Second {
+		h.rateState = state
+		h.rateStateSet = true
+		h.rateWindowStart = now
+		h.ratePacketCount = 0
+	}
+	h.ratePacketCount++
+	if h.ratePacketCount > limit {
+		h.sendRateLimitDisconnect(state)
 		return ErrPacketRateLimitExceeded
 	}
 	return nil
@@ -243,7 +334,11 @@ func (h *handler) serve() {
 // dispatch routes a packet to the handler for the current state. The Play
 // handler reads h.ctx (the connection lifetime context) to launch the streamer.
 func (h *handler) dispatch(pkt protocol.Packet) error {
-	switch h.conn.State() {
+	state := h.conn.State()
+	if err := h.checkPacketRateLimitForState(state, time.Now()); err != nil {
+		return err
+	}
+	switch state {
 	case protocol.StateHandshaking:
 		return h.handleHandshake(pkt)
 	case protocol.StateStatus:
