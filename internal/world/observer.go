@@ -18,31 +18,24 @@ type observerTracker struct {
 	retriggerOnFinish map[BlockPos]bool
 }
 
-var observerTrackers sync.Map // map[*Cache]*observerTracker
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		observerTrackers.Delete(c)
-	})
-}
-
 func (c *Cache) getObserverTracker() *observerTracker {
-	if v, ok := observerTrackers.Load(c); ok {
-		return v.(*observerTracker)
+	if tr := c.sub.observer.Load(); tr != nil {
+		return tr
 	}
-	created := &observerTracker{
-		retriggerOnFinish: make(map[BlockPos]bool),
+	c.sub.mu.Lock()
+	tr := c.sub.observer.Load()
+	if tr == nil {
+		tr = &observerTracker{
+			retriggerOnFinish: make(map[BlockPos]bool),
+		}
+		c.sub.observer.Store(tr)
 	}
-	actual, _ := observerTrackers.LoadOrStore(c, created)
-	return actual.(*observerTracker)
+	c.sub.mu.Unlock()
+	return tr
 }
 
 func (c *Cache) clearObserverStateAt(pos BlockPos) {
-	if c == nil {
-		return
-	}
-	if v, ok := observerTrackers.Load(c); ok && v != nil {
-		tr := v.(*observerTracker)
+	if tr := c.peekObserverTracker(); tr != nil {
 		tr.mu.Lock()
 		delete(tr.retriggerOnFinish, pos)
 		tr.mu.Unlock()

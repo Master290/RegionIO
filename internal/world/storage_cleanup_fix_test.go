@@ -342,27 +342,30 @@ func TestCacheClosePurgesAllSubsystemMaps(t *testing.T) {
 		c.SetNoteBlockPlayListener(func(x, y, z, note int, instrument string) {})
 		_ = c.getObserverTracker()
 		_ = c.pistonTracker()
-		pistonBlockEventHandlers.Store(c, func(BlockPos, bool, byte, string) {})
-		pistonMoveEntitiesHandlers.Store(c, func(BlockPos, string, bool, []BlockPos, []uint16) {})
-		pistonDestroyBlockHandlers.Store(c, func(BlockPos, uint16) {})
-		copperChestOpenCounts.Store(copperChestOpenKey{c: c, x: 2, y: 64, z: 3}, 1)
-		commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: 1, y: 64, z: 1}, CommandBlockEntityData{Command: "say hi"})
+		c.SetPistonBlockEventListener(func(BlockPos, bool, byte, string) {})
+		c.SetPistonMoveEntitiesListener(func(BlockPos, string, bool, []BlockPos, []uint16) {})
+		c.SetPistonDestroyBlockListener(func(BlockPos, uint16) {})
+		c.SetCopperChestOpenCount(2, 64, 3, 1)
+		c.storeCommandBlockEntity(1, 64, 1, CommandBlockEntityData{Command: "say hi"})
 		c.SetCommandBlockExecutor(func(x, y, z int, command, customName string) (int, string) { return 1, "" })
 		c.SetCommandBlockGameTimeProvider(func() int64 { return 10 })
 		c.SetMaxCommandChainLength(64)
-		commandBlockAutoTicks.Store(c, int64(5))
-		structureBlockEntities.Store(cacheBlockEntityKey{c: c, x: 2, y: 64, z: 2}, StructureBlockEntityData{Name: "minecraft:test"})
-		jigsawBlockEntities.Store(cacheBlockEntityKey{c: c, x: 3, y: 64, z: 3}, JigsawBlockEntityData{Name: "minecraft:empty"})
-		pressurePlateCounters.Store(c, func(x, y, z int) int { return 0 })
-		buttonProjectileChecks.Store(c, func(x, y, z int) bool { return false })
-		tripwireEntityChecks.Store(c, TripwireEntityCheckFunc(func(x, y, z int) bool { return false }))
-		comparatorSignalProviders.Store(c, func(x, y, z int) int { return 0 })
-		jukeboxPowerProviders.Store(c, func(x, y, z int) int { return 0 })
-		dispenserFireListeners.Store(c, func(x, y, z int, isDropper bool) {})
-		crafterFireListeners.Store(c, func(x, y, z int) {})
-		railPowerChangeListeners.Store(c, func(x, y, z int, railName string, powered bool) {})
-		daylightContextProviders.Store(c, DaylightContextProvider(func() (int64, bool, bool) { return 0, false, false }))
-		trappedChestOpenCounts.Store(trappedChestOpenKey{c: c, x: 4, y: 64, z: 5}, 2)
+		c.sub.mu.Lock()
+		c.sub.commandBlockAutoTick = 5
+		c.sub.jigsawBlockEntities = map[[3]int]JigsawBlockEntityData{{3, 64, 3}: {Name: "minecraft:empty"}}
+		c.sub.savedStructures = map[string]SavedStructureTemplate{"minecraft:test": {Name: "minecraft:test"}}
+		c.sub.mu.Unlock()
+		c.storeStructureBlockEntity(2, 64, 2, StructureBlockEntityData{Name: "minecraft:test"})
+		c.SetPressurePlateEntityCounter(func(x, y, z int) int { return 0 })
+		c.SetButtonProjectileCheck(func(x, y, z int) bool { return false })
+		c.SetTripwireEntityCheck(TripwireEntityCheckFunc(func(x, y, z int) bool { return false }))
+		c.SetComparatorSignalProvider(func(x, y, z int) int { return 0 })
+		c.SetJukeboxPowerProvider(func(x, y, z int) int { return 0 })
+		c.SetDispenserFireListener(func(x, y, z int, isDropper bool) {})
+		c.SetCrafterFireListener(func(x, y, z int) {})
+		c.SetRailPowerChangeListener(func(x, y, z int, railName string, powered bool) {})
+		c.SetDaylightContextProvider(DaylightContextProvider(func() (int64, bool, bool) { return 0, false, false }))
+		c.SetTrappedChestOpenCount(4, 64, 5, 2)
 		_ = c.torchTracker()
 		_ = c.tntState()
 		_ = c.snowRules()
@@ -371,64 +374,129 @@ func TestCacheClosePurgesAllSubsystemMaps(t *testing.T) {
 	populate(c1)
 	populate(c2)
 
-	type directMap struct {
-		name string
-		m    *sync.Map
-	}
-	directMaps := []directMap{
-		{"bellRingListeners", &bellRingListeners},
-		{"cacheSchedulers", &cacheSchedulers},
-		{"cachePortalPOIs", &cachePortalPOIs},
-		{"sculkTrackers", &sculkTrackers},
-		{"cacheFluidRuleMap", &cacheFluidRuleMap},
-		{"cacheFarmingStates", &cacheFarmingStates},
-		{"cacheFireStates", &cacheFireStates},
-		{"noteBlockListeners", &noteBlockListeners},
-		{"observerTrackers", &observerTrackers},
-		{"pistonTrackers", &pistonTrackers},
-		{"pistonBlockEventHandlers", &pistonBlockEventHandlers},
-		{"pistonMoveEntitiesHandlers", &pistonMoveEntitiesHandlers},
-		{"pistonDestroyBlockHandlers", &pistonDestroyBlockHandlers},
-		{"commandBlockExecutors", &commandBlockExecutors},
-		{"commandBlockGameTimeGetters", &commandBlockGameTimeGetters},
-		{"commandBlockChainLimits", &commandBlockChainLimits},
-		{"commandBlockAutoTicks", &commandBlockAutoTicks},
-		{"pressurePlateCounters", &pressurePlateCounters},
-		{"buttonProjectileChecks", &buttonProjectileChecks},
-		{"tripwireEntityChecks", &tripwireEntityChecks},
-		{"comparatorSignalProviders", &comparatorSignalProviders},
-		{"jukeboxPowerProviders", &jukeboxPowerProviders},
-		{"dispenserFireListeners", &dispenserFireListeners},
-		{"crafterFireListeners", &crafterFireListeners},
-		{"railPowerChangeListeners", &railPowerChangeListeners},
-		{"daylightContextProviders", &daylightContextProviders},
-		{"cacheTorchTrackers", &cacheTorchTrackers},
-		{"cacheTNTStates", &cacheTNTStates},
-		{"cacheSnowRuleMap", &cacheSnowRuleMap},
-	}
-
 	assertHasEntries := func(c *Cache, want bool, label string) {
 		t.Helper()
-		for _, dm := range directMaps {
-			_, ok := dm.m.Load(c)
-			if ok != want {
-				t.Errorf("%s: %s.Load(c) = %v, want %v", label, dm.name, ok, want)
+		checks := []struct {
+			name string
+			got  bool
+		}{
+			{"scheduler", c.sub.scheduler.Load() != nil},
+			{"portalPOIs", c.sub.portalPOIs.Load() != nil},
+			{"farming", c.sub.farming.Load() != nil},
+			{"fire", c.sub.fire.Load() != nil},
+			{"fluidRules", c.sub.fluidRules.Load() != nil},
+			{"observer", c.sub.observer.Load() != nil},
+			{"piston", c.sub.piston.Load() != nil},
+			{"torch", c.sub.torch.Load() != nil},
+			{"sculk", c.sub.sculk.Load() != nil},
+			{"snowRules", c.sub.snowRules.Load() != nil},
+			{"tnt", c.sub.tnt.Load() != nil},
+		}
+		c.sub.mu.RLock()
+		checks = append(checks,
+			struct {
+				name string
+				got  bool
+			}{"bellRingListener", c.sub.bellRingListener != nil},
+			struct {
+				name string
+				got  bool
+			}{"noteBlockListener", c.sub.noteBlockListener != nil},
+			struct {
+				name string
+				got  bool
+			}{"pistonBlockEventHandler", c.sub.pistonBlockEventHandler != nil},
+			struct {
+				name string
+				got  bool
+			}{"pistonMoveEntitiesHandler", c.sub.pistonMoveEntitiesHandler != nil},
+			struct {
+				name string
+				got  bool
+			}{"pistonDestroyBlockHandler", c.sub.pistonDestroyBlockHandler != nil},
+			struct {
+				name string
+				got  bool
+			}{"commandBlockExecutor", c.sub.commandBlockExecutor != nil},
+			struct {
+				name string
+				got  bool
+			}{"commandBlockGameTimeGetter", c.sub.commandBlockGameTimeGetter != nil},
+			struct {
+				name string
+				got  bool
+			}{"commandBlockChainLimitSet", c.sub.commandBlockChainLimitSet},
+			struct {
+				name string
+				got  bool
+			}{"commandBlockAutoTick", c.sub.commandBlockAutoTick != 0},
+			struct {
+				name string
+				got  bool
+			}{"pressurePlateCounter", c.sub.pressurePlateCounter != nil},
+			struct {
+				name string
+				got  bool
+			}{"buttonProjectileCheck", c.sub.buttonProjectileCheck != nil},
+			struct {
+				name string
+				got  bool
+			}{"tripwireEntityCheck", c.sub.tripwireEntityCheck != nil},
+			struct {
+				name string
+				got  bool
+			}{"comparatorSignalProvider", c.sub.comparatorSignalProvider != nil},
+			struct {
+				name string
+				got  bool
+			}{"jukeboxPowerProvider", c.sub.jukeboxPowerProvider != nil},
+			struct {
+				name string
+				got  bool
+			}{"dispenserFireListener", c.sub.dispenserFireListener != nil},
+			struct {
+				name string
+				got  bool
+			}{"crafterFireListener", c.sub.crafterFireListener != nil},
+			struct {
+				name string
+				got  bool
+			}{"railPowerChangeListener", c.sub.railPowerChangeListener != nil},
+			struct {
+				name string
+				got  bool
+			}{"daylightContextProvider", c.sub.daylightContextProvider != nil},
+			struct {
+				name string
+				got  bool
+			}{"copperChestOpenCounts", len(c.sub.copperChestOpenCounts) > 0},
+			struct {
+				name string
+				got  bool
+			}{"trappedChestOpenCounts", len(c.sub.trappedChestOpenCounts) > 0},
+			struct {
+				name string
+				got  bool
+			}{"commandBlockEntities", len(c.sub.commandBlockEntities) > 0},
+			struct {
+				name string
+				got  bool
+			}{"structureBlockEntities", len(c.sub.structureBlockEntities) > 0},
+			struct {
+				name string
+				got  bool
+			}{"jigsawBlockEntities", len(c.sub.jigsawBlockEntities) > 0},
+			struct {
+				name string
+				got  bool
+			}{"savedStructures", len(c.sub.savedStructures) > 0},
+		)
+		c.sub.mu.RUnlock()
+
+		for _, chk := range checks {
+			if chk.got != want {
+				t.Errorf("%s: sub.%s present = %v, want %v", label, chk.name, chk.got, want)
 			}
-		}
-		if _, ok := copperChestOpenCounts.Load(copperChestOpenKey{c: c, x: 2, y: 64, z: 3}); ok != want {
-			t.Errorf("%s: copperChestOpenCounts present = %v, want %v", label, ok, want)
-		}
-		if _, ok := commandBlockEntities.Load(cacheBlockEntityKey{c: c, x: 1, y: 64, z: 1}); ok != want {
-			t.Errorf("%s: commandBlockEntities present = %v, want %v", label, ok, want)
-		}
-		if _, ok := structureBlockEntities.Load(cacheBlockEntityKey{c: c, x: 2, y: 64, z: 2}); ok != want {
-			t.Errorf("%s: structureBlockEntities present = %v, want %v", label, ok, want)
-		}
-		if _, ok := jigsawBlockEntities.Load(cacheBlockEntityKey{c: c, x: 3, y: 64, z: 3}); ok != want {
-			t.Errorf("%s: jigsawBlockEntities present = %v, want %v", label, ok, want)
-		}
-		if _, ok := trappedChestOpenCounts.Load(trappedChestOpenKey{c: c, x: 4, y: 64, z: 5}); ok != want {
-			t.Errorf("%s: trappedChestOpenCounts present = %v, want %v", label, ok, want)
 		}
 	}
 

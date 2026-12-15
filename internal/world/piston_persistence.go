@@ -433,11 +433,10 @@ func (c *Cache) syncChunkPistonBlockEntitiesToSnapshot(cx, cz int32, snapshot *C
 	}
 	snapshot.blockEntities = dstStruct
 
-	v, ok := pistonTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekPistonTracker()
+	if tr == nil {
 		return
 	}
-	tr := v.(*pistonRuntimeTracker)
 	tr.mu.Lock()
 	var active []PistonMovingBlockEntity
 	for pos, be := range tr.movingBlocks {

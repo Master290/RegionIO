@@ -34,25 +34,22 @@ type cacheFluidRules struct {
 	rng                   *rand.Rand
 }
 
-var cacheFluidRuleMap sync.Map // map[*Cache]*cacheFluidRules
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheFluidRuleMap.Delete(c)
-	})
-}
-
 func (c *Cache) fluidRules() *cacheFluidRules {
-	if v, ok := cacheFluidRuleMap.Load(c); ok {
-		return v.(*cacheFluidRules)
+	if r := c.sub.fluidRules.Load(); r != nil {
+		return r
 	}
-	created := &cacheFluidRules{
-		waterSourceConversion: true,  // Vanilla 26.1.2 default for waterSourceConversion
-		lavaSourceConversion:  false, // Vanilla 26.1.2 default for lavaSourceConversion
-		rng:                   rand.New(rand.NewSource(1)),
+	c.sub.mu.Lock()
+	r := c.sub.fluidRules.Load()
+	if r == nil {
+		r = &cacheFluidRules{
+			waterSourceConversion: true,  // Vanilla 26.1.2 default for waterSourceConversion
+			lavaSourceConversion:  false, // Vanilla 26.1.2 default for lavaSourceConversion
+			rng:                   rand.New(rand.NewSource(1)),
+		}
+		c.sub.fluidRules.Store(r)
 	}
-	actual, _ := cacheFluidRuleMap.LoadOrStore(c, created)
-	return actual.(*cacheFluidRules)
+	c.sub.mu.Unlock()
+	return r
 }
 
 // SetFluidRandomSeed resets the PRNG used by fluid ticks on c (e.g.

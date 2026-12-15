@@ -101,25 +101,23 @@ type worldSculkTracker struct {
 	importedChunks map[[2]int32]bool
 }
 
-var sculkTrackers sync.Map // map[*Cache]*worldSculkTracker
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		sculkTrackers.Delete(c)
-	})
-}
-
 func (c *Cache) getSculkTracker() *worldSculkTracker {
-	if v, ok := sculkTrackers.Load(c); ok {
-		return v.(*worldSculkTracker)
+	if tr := c.sub.sculk.Load(); tr != nil {
+		return tr
 	}
-	actual, _ := sculkTrackers.LoadOrStore(c, &worldSculkTracker{
-		sensors:        make(map[BlockPos]*WorldSculkSensorState),
-		shriekers:      make(map[BlockPos]*WorldSculkShriekerState),
-		catalysts:      make(map[BlockPos]*WorldSculkCatalystState),
-		importedChunks: make(map[[2]int32]bool),
-	})
-	return actual.(*worldSculkTracker)
+	c.sub.mu.Lock()
+	tr := c.sub.sculk.Load()
+	if tr == nil {
+		tr = &worldSculkTracker{
+			sensors:        make(map[BlockPos]*WorldSculkSensorState),
+			shriekers:      make(map[BlockPos]*WorldSculkShriekerState),
+			catalysts:      make(map[BlockPos]*WorldSculkCatalystState),
+			importedChunks: make(map[[2]int32]bool),
+		}
+		c.sub.sculk.Store(tr)
+	}
+	c.sub.mu.Unlock()
+	return tr
 }
 
 // SetWorldSculkSensorState updates c's sculk sensor block entity state at (x, y, z).
@@ -140,11 +138,10 @@ func (c *Cache) GetWorldSculkSensorState(x, y, z int) (WorldSculkSensorState, bo
 	if c == nil {
 		return WorldSculkSensorState{}, false
 	}
-	v, ok := sculkTrackers.Load(c)
-	if !ok {
+	tr := c.peekSculkTracker()
+	if tr == nil {
 		return WorldSculkSensorState{}, false
 	}
-	tr := v.(*worldSculkTracker)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	s := tr.sensors[BlockPos{X: x, Y: y, Z: z}]
@@ -161,8 +158,7 @@ func (c *Cache) DeleteWorldSculkSensorState(x, y, z int) {
 	if c == nil {
 		return
 	}
-	if v, ok := sculkTrackers.Load(c); ok {
-		tr := v.(*worldSculkTracker)
+	if tr := c.peekSculkTracker(); tr != nil {
 		tr.mu.Lock()
 		delete(tr.sensors, BlockPos{X: x, Y: y, Z: z})
 		tr.mu.Unlock()
@@ -187,11 +183,10 @@ func (c *Cache) GetWorldSculkShriekerState(x, y, z int) (WorldSculkShriekerState
 	if c == nil {
 		return WorldSculkShriekerState{}, false
 	}
-	v, ok := sculkTrackers.Load(c)
-	if !ok {
+	tr := c.peekSculkTracker()
+	if tr == nil {
 		return WorldSculkShriekerState{}, false
 	}
-	tr := v.(*worldSculkTracker)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	s := tr.shriekers[BlockPos{X: x, Y: y, Z: z}]
@@ -208,8 +203,7 @@ func (c *Cache) DeleteWorldSculkShriekerState(x, y, z int) {
 	if c == nil {
 		return
 	}
-	if v, ok := sculkTrackers.Load(c); ok {
-		tr := v.(*worldSculkTracker)
+	if tr := c.peekSculkTracker(); tr != nil {
 		tr.mu.Lock()
 		delete(tr.shriekers, BlockPos{X: x, Y: y, Z: z})
 		tr.mu.Unlock()
@@ -242,11 +236,10 @@ func (c *Cache) GetWorldSculkCatalystState(x, y, z int) (WorldSculkCatalystState
 	if c == nil {
 		return WorldSculkCatalystState{}, false
 	}
-	v, ok := sculkTrackers.Load(c)
-	if !ok {
+	tr := c.peekSculkTracker()
+	if tr == nil {
 		return WorldSculkCatalystState{}, false
 	}
-	tr := v.(*worldSculkTracker)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	s := tr.catalysts[BlockPos{X: x, Y: y, Z: z}]
@@ -271,8 +264,7 @@ func (c *Cache) DeleteWorldSculkCatalystState(x, y, z int) {
 	if c == nil {
 		return
 	}
-	if v, ok := sculkTrackers.Load(c); ok {
-		tr := v.(*worldSculkTracker)
+	if tr := c.peekSculkTracker(); tr != nil {
 		tr.mu.Lock()
 		delete(tr.catalysts, BlockPos{X: x, Y: y, Z: z})
 		tr.mu.Unlock()
@@ -285,11 +277,10 @@ func (c *Cache) DrainImportedSculkSnapshots() (sensors []WorldSculkSensorState, 
 	if c == nil {
 		return nil, nil, nil
 	}
-	v, ok := sculkTrackers.Load(c)
-	if !ok {
+	tr := c.peekSculkTracker()
+	if tr == nil {
 		return nil, nil, nil
 	}
-	tr := v.(*worldSculkTracker)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if len(tr.importedChunks) == 0 {
@@ -365,11 +356,10 @@ func (c *Cache) activeSculkChunks() [][2]int32 {
 	if c == nil {
 		return nil
 	}
-	v, ok := sculkTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekSculkTracker()
+	if tr == nil {
 		return nil
 	}
-	tr := v.(*worldSculkTracker)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	seen := make(map[[2]int32]bool)
@@ -397,11 +387,10 @@ func (c *Cache) syncChunkSculkToSnapshot(cx, cz int32, snapshot *Chunk) {
 	if c == nil || snapshot == nil {
 		return
 	}
-	v, hasTracker := sculkTrackers.Load(c)
-	if !hasTracker || v == nil {
+	tr := c.peekSculkTracker()
+	if tr == nil {
 		return
 	}
-	tr := v.(*worldSculkTracker)
 	tr.mu.Lock()
 	var sensors []WorldSculkSensorState
 	for pos, s := range tr.sensors {

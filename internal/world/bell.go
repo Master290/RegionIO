@@ -2,7 +2,6 @@ package world
 
 import (
 	"strings"
-	"sync"
 )
 
 // Bell attachment constants matching vanilla 26.1.2 BellAttachType.
@@ -22,35 +21,26 @@ const BellHitMaxLocalY = 0.8124
 // redstone signal.
 type BellRingListener func(x, y, z int, direction string)
 
-var bellRingListeners sync.Map // map[*Cache]BellRingListener
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		bellRingListeners.Delete(c)
-	})
-}
-
 // SetBellRingListener registers an optional callback invoked when a bell in c
 // is rung by a rising-edge redstone signal.
 func (c *Cache) SetBellRingListener(fn BellRingListener) {
 	if c == nil {
 		return
 	}
-	if fn == nil {
-		bellRingListeners.Delete(c)
-		return
-	}
-	bellRingListeners.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.bellRingListener = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) notifyBellRung(x, y, z int, direction string) {
 	if c == nil {
 		return
 	}
-	if v, ok := bellRingListeners.Load(c); ok {
-		if fn, ok := v.(BellRingListener); ok && fn != nil {
-			fn(x, y, z, direction)
-		}
+	c.sub.mu.RLock()
+	fn := c.sub.bellRingListener
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		fn(x, y, z, direction)
 	}
 }
 

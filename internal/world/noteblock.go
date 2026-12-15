@@ -4,7 +4,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // NoteBlockRegistryID is the BuiltInRegistries.BLOCK numeric ID for
@@ -53,35 +52,26 @@ const (
 // note (via right-click tuning, left-click attack, or rising-edge redstone).
 type NoteBlockPlayListener func(x, y, z, note int, instrument string)
 
-var noteBlockListeners sync.Map // map[*Cache]NoteBlockPlayListener
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		noteBlockListeners.Delete(c)
-	})
-}
-
 // SetNoteBlockPlayListener registers an optional callback invoked when a note
 // block at (x, y, z) triggers in c.
 func (c *Cache) SetNoteBlockPlayListener(fn NoteBlockPlayListener) {
 	if c == nil {
 		return
 	}
-	if fn == nil {
-		noteBlockListeners.Delete(c)
-		return
-	}
-	noteBlockListeners.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.noteBlockListener = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) notifyNoteBlockPlayed(x, y, z, note int, instrument string) {
 	if c == nil {
 		return
 	}
-	if v, ok := noteBlockListeners.Load(c); ok && v != nil {
-		if fn, ok := v.(NoteBlockPlayListener); ok && fn != nil {
-			fn(x, y, z, note, instrument)
-		}
+	c.sub.mu.RLock()
+	fn := c.sub.noteBlockListener
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		fn(x, y, z, note, instrument)
 	}
 }
 

@@ -312,11 +312,10 @@ func (c *Cache) HasBrushableRuntimeAt(x, y, z int) bool {
 	if c == nil || y < c.minY() || y >= c.maxY() {
 		return false
 	}
-	raw, ok := cacheSchedulers.Load(c)
-	if !ok {
+	s := c.peekScheduler()
+	if s == nil {
 		return false
 	}
-	s := raw.(*BlockUpdateScheduler)
 	s.mu.Lock()
 	_, tracked := s.brushableResets[BlockPos{X: x, Y: y, Z: z}]
 	s.mu.Unlock()
@@ -417,11 +416,10 @@ func (c *Cache) activeFallingBlockChunks() [][2]int32 {
 	if c == nil {
 		return nil
 	}
-	raw, ok := cacheSchedulers.Load(c)
-	if !ok {
+	s := c.peekScheduler()
+	if s == nil {
 		return nil
 	}
-	s := raw.(*BlockUpdateScheduler)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.fallingEntities) == 0 {

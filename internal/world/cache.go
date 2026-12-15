@@ -77,6 +77,7 @@ type Cache struct {
 	frameLoads    map[[2]int32]*frameLoad
 	batchAnchor   func(int32, int32) [2]int32
 	filteredBatch FilteredBatchGenerator
+	sub           cacheSubsystems
 }
 
 // SetPersistGenerated enables persisting newly generated chunks to disk on
@@ -1533,8 +1534,7 @@ func (c *Cache) StartAutosave(ctx context.Context, log *slog.Logger, interval ti
 func (c *Cache) flushDirty() error {
 	var pendingTickChunks [][2]int32
 	seenTickChunk := make(map[[2]int32]bool)
-	if rawSched, hasSched := cacheSchedulers.Load(c); hasSched {
-		sched := rawSched.(*BlockUpdateScheduler)
+	if sched := c.peekScheduler(); sched != nil {
 		sched.mu.Lock()
 		for _, u := range sched.pending {
 			ck := [2]int32{int32(u.pos.X >> 4), int32(u.pos.Z >> 4)}
@@ -1610,7 +1610,7 @@ func (c *Cache) flushDirty() error {
 		byRegion[rk] = append(byRegion[rk], k)
 	}
 
-	_, hasSched := cacheSchedulers.Load(c)
+	hasSched := c.peekScheduler() != nil
 	var firstErr error
 	for _, rk := range regionOrder {
 		rKeys := byRegion[rk]
@@ -1672,35 +1672,14 @@ func (c *Cache) SaveAll() error {
 	return firstErr
 }
 
-var (
-	cacheCleanupMu    sync.RWMutex
-	cacheCleanupHooks []func(*Cache)
-)
-
-// registerCacheCleanup registers a subsystem hook called by Cache.Close to
-// purge per-cache state from package-level registries.
-func registerCacheCleanup(fn func(*Cache)) {
-	if fn == nil {
-		return
-	}
-	cacheCleanupMu.Lock()
-	cacheCleanupHooks = append(cacheCleanupHooks, fn)
-	cacheCleanupMu.Unlock()
-}
-
-// Close releases per-cache subsystem state held in package-level registries so
-// discarded Cache instances can be garbage collected. It is safe to call on a
-// nil receiver or multiple times. Close does not close the underlying Store.
+// Close releases per-cache subsystem state held on c so discarded Cache
+// instances and their subsystem trackers can be garbage collected. It is safe
+// to call on a nil receiver or multiple times. Close does not close the
+// underlying Store.
 func (c *Cache) Close() {
 	if c == nil {
 		return
 	}
 	c.onChunkEvict.Store(nil)
-	cacheCleanupMu.RLock()
-	hooks := make([]func(*Cache), len(cacheCleanupHooks))
-	copy(hooks, cacheCleanupHooks)
-	cacheCleanupMu.RUnlock()
-	for _, fn := range hooks {
-		fn(c)
-	}
+	c.sub.reset(c)
 }
