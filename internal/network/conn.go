@@ -34,9 +34,69 @@ const (
 	maxRetainedEncBufCap     = 64 * 1024
 	maxPooledFrameCap        = 64 * 1024
 	connReadBufSize          = 16 * 1024
+	streamingReadChunkSize   = 16 * 1024
 	maxCompressedHeaderLen   = protocol.MaxVarIntLen * 2
 	adler32Mod               = 65521
+
+	// Phase-specific inbound packet size caps (both wire frame and uncompressed).
+	maxHandshakeStatusPacketSize = 4 * 1024
+	maxLoginPacketSize           = 32 * 1024
+	maxConfigPacketSize          = 256 * 1024
 )
+
+func maxPacketSizeForState(state protocol.State) int {
+	switch state {
+	case protocol.StateHandshaking, protocol.StateStatus:
+		return maxHandshakeStatusPacketSize
+	case protocol.StateLogin:
+		return maxLoginPacketSize
+	case protocol.StateConfiguration:
+		return maxConfigPacketSize
+	default:
+		return protocol.MaxPacketSize
+	}
+}
+
+// readExactChunked reads exactly n bytes from r while capping upfront
+// allocations at streamingReadChunkSize (16 KiB) and growing incrementally
+// (16 KiB -> 32 KiB -> ... -> n) as bytes actually arrive.
+func readExactChunked(r io.Reader, n int) ([]byte, error) {
+	if n == 0 {
+		return emptyPacketData, nil
+	}
+	if n <= streamingReadChunkSize {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	buf := make([]byte, 0, streamingReadChunkSize)
+	remaining := n
+	for remaining > 0 {
+		chunk := cap(buf) - len(buf)
+		if chunk == 0 {
+			nextCap := cap(buf) * 2
+			if nextCap > n {
+				nextCap = n
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+			chunk = cap(buf) - len(buf)
+		}
+		if chunk > remaining {
+			chunk = remaining
+		}
+		start := len(buf)
+		buf = buf[:start+chunk]
+		if _, err := io.ReadFull(r, buf[start:]); err != nil {
+			return nil, err
+		}
+		remaining -= chunk
+	}
+	return buf, nil
+}
 
 var (
 	ErrOutboundFull = errors.New("network: outbound queue full")
@@ -258,11 +318,13 @@ func (c *Conn) ReadPacket() (protocol.Packet, error) {
 }
 
 func (c *Conn) readPacketFast(threshold int32) (protocol.Packet, error) {
+	maxSize := maxPacketSizeForState(c.state)
+
 	length, _, err := readVarIntBufio(c.br)
 	if err != nil {
 		return protocol.Packet{}, err
 	}
-	if length < 0 || int(length) > protocol.MaxPacketSize {
+	if length < 0 || int(length) > maxSize {
 		return protocol.Packet{}, protocol.ErrPacketTooLarge
 	}
 	if length == 0 {
@@ -289,8 +351,8 @@ func (c *Conn) readPacketFast(threshold int32) (protocol.Packet, error) {
 			copy(body, peek[idLen:])
 			return protocol.Packet{ID: id, Data: body}, nil
 		}
-		frame := make([]byte, n)
-		if _, err := io.ReadFull(c.br, frame); err != nil {
+		frame, err := readExactChunked(c.br, n)
+		if err != nil {
 			return protocol.Packet{}, err
 		}
 		id, idLen, err := readVarIntSlice(frame)
@@ -311,24 +373,25 @@ func (c *Conn) readPacketFast(threshold int32) (protocol.Packet, error) {
 		return pkt, err
 	}
 
-	var frame []byte
-	copyUncompressed := false
-	if n <= maxRetainedEncBufCap {
+	if n <= streamingReadChunkSize {
 		if cap(c.readBuf) < n {
 			c.readBuf = make([]byte, n)
 		}
-		frame = c.readBuf[:n]
-		copyUncompressed = true
-	} else {
-		frame = make([]byte, n)
-		if cap(c.readBuf) > maxRetainedEncBufCap {
-			c.readBuf = nil
+		frame := c.readBuf[:n]
+		if _, err := io.ReadFull(c.br, frame); err != nil {
+			return protocol.Packet{}, err
 		}
+		return c.parseCompressedFrame(frame, threshold, true)
 	}
-	if _, err := io.ReadFull(c.br, frame); err != nil {
+
+	if cap(c.readBuf) > maxRetainedEncBufCap {
+		c.readBuf = nil
+	}
+	frame, err := readExactChunked(c.br, n)
+	if err != nil {
 		return protocol.Packet{}, err
 	}
-	return c.parseCompressedFrame(frame, threshold, copyUncompressed)
+	return c.parseCompressedFrame(frame, threshold, false)
 }
 
 func (c *Conn) parseCompressedFrame(frame []byte, threshold int32, copyUncompressed bool) (protocol.Packet, error) {
@@ -359,7 +422,8 @@ func (c *Conn) parseCompressedFrame(frame []byte, threshold int32, copyUncompres
 		return protocol.Packet{ID: id, Data: owned}, nil
 	}
 
-	if dataLen < 0 || int(dataLen) > protocol.MaxPacketSize {
+	maxSize := maxPacketSizeForState(c.state)
+	if dataLen < 0 || int(dataLen) > maxSize {
 		return protocol.Packet{}, protocol.ErrPacketTooLarge
 	}
 	if dataLen < threshold {
@@ -426,15 +490,53 @@ func (c *Conn) parseCompressedFrame(frame []byte, threshold int32, copyUncompres
 
 	bodyLen := int(dataLen) - idLen
 	var body []byte
-	if bodyLen > 0 {
+	var gotSum uint32
+	if bodyLen == 0 {
+		body = emptyPacketData
+		gotSum = adler32.Checksum(c.zidBuf[:idLen])
+	} else if bodyLen <= streamingReadChunkSize {
 		body = make([]byte, bodyLen)
 		if _, err := io.ReadFull(c.fr, body); err != nil {
 			_ = c.fr.Close()
 			c.zbr.Reset(nil)
 			return protocol.Packet{}, err
 		}
+		gotSum = adler32Combine(adler32.Checksum(c.zidBuf[:idLen]), adler32.Checksum(body), bodyLen)
 	} else {
-		body = emptyPacketData
+		// Stream decompression in growing chunks (16 KiB -> 32 KiB -> ... -> bodyLen)
+		// via io.LimitReader and incremental Adler-32 so a forged large dataLen
+		// cannot trigger an upfront multi-megabyte allocation before failing.
+		sum := adler32.New()
+		_, _ = sum.Write(c.zidBuf[:idLen])
+		lr := io.LimitReader(c.fr, int64(bodyLen))
+		body = make([]byte, 0, streamingReadChunkSize)
+		remaining := bodyLen
+		for remaining > 0 {
+			chunk := cap(body) - len(body)
+			if chunk == 0 {
+				nextCap := cap(body) * 2
+				if nextCap > bodyLen {
+					nextCap = bodyLen
+				}
+				grown := make([]byte, len(body), nextCap)
+				copy(grown, body)
+				body = grown
+				chunk = cap(body) - len(body)
+			}
+			if chunk > remaining {
+				chunk = remaining
+			}
+			start := len(body)
+			body = body[:start+chunk]
+			if _, err := io.ReadFull(lr, body[start:]); err != nil {
+				_ = c.fr.Close()
+				c.zbr.Reset(nil)
+				return protocol.Packet{}, err
+			}
+			_, _ = sum.Write(body[start:])
+			remaining -= chunk
+		}
+		gotSum = sum.Sum32()
 	}
 
 	if rn, rerr := c.fr.Read(c.zextra[:]); rn != 0 || rerr != io.EOF {
@@ -454,10 +556,6 @@ func (c *Conn) parseCompressedFrame(frame []byte, threshold int32, copyUncompres
 	c.zbr.Reset(nil)
 
 	wantSum := binary.BigEndian.Uint32(payload[len(payload)-4:])
-	gotSum := adler32.Checksum(c.zidBuf[:idLen])
-	if bodyLen > 0 {
-		gotSum = adler32Combine(gotSum, adler32.Checksum(body), bodyLen)
-	}
 	if gotSum != wantSum {
 		return protocol.Packet{}, protocol.ErrBadCompression
 	}
