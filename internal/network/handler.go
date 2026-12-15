@@ -37,8 +37,12 @@ type handler struct {
 	spawnY          float64
 	protocolVersion int32
 	handshakeIntent int32
-	cookies         map[string][]byte
-	clientInfo      server.ClientInformationState
+	cookies               map[string][]byte
+	pendingCookies        map[string]struct{}
+	strictCookieResponses bool
+	pendingLoginPlugins   map[int32]struct{}
+	configStep            uint8
+	clientInfo            server.ClientInformationState
 	hasClientInfo   bool
 	lastPackID      [16]byte
 	lastPackAction  int32
@@ -87,6 +91,16 @@ const (
 	loginRateLimitPerSec     = 8
 	configRateLimitPerSec    = 64
 	defaultPlayRateLimit     = 500
+
+	maxCookiesPerConn = 32
+	maxCookieBytes    = 5 * 1024
+)
+
+const (
+	configStepNone uint8 = iota
+	configStepWaitKnownPacks
+	configStepWaitFinish
+	configStepDone
 )
 
 const (
@@ -460,8 +474,71 @@ func (h *handler) remoteIP() string {
 	return addrStr
 }
 
+func (h *handler) requestCookie(key string) error {
+	if h == nil || h.conn == nil || key == "" {
+		return errors.New("network: invalid cookie request")
+	}
+	if h.pendingCookies == nil {
+		h.pendingCookies = make(map[string]struct{})
+	}
+	if _, exists := h.pendingCookies[key]; !exists && len(h.pendingCookies) >= maxCookiesPerConn {
+		return errors.New("network: pending cookie request limit reached")
+	}
+	h.pendingCookies[key] = struct{}{}
+	body := server.EncodeCookieRequestPacket(key)
+	switch h.conn.State() {
+	case protocol.StateLogin:
+		return h.conn.Send(protocol.CookieRequestLogin, body)
+	case protocol.StateConfiguration:
+		return h.conn.Send(protocol.ConfigCookieRequest, body)
+	case protocol.StatePlay:
+		return h.conn.Send(protocol.PlayCookieRequest, body)
+	default:
+		delete(h.pendingCookies, key)
+		return errors.New("network: cookie request not valid in current state")
+	}
+}
+
+func (h *handler) consumePendingCookie(key string) bool {
+	if h == nil || len(h.pendingCookies) == 0 {
+		return false
+	}
+	if _, ok := h.pendingCookies[key]; !ok {
+		return false
+	}
+	delete(h.pendingCookies, key)
+	return true
+}
+
+func (h *handler) handleRequestedCookieResponse(key string, payload []byte) {
+	if !h.consumePendingCookie(key) {
+		if h != nil && h.log != nil {
+			h.log.Debug("dropping unsolicited cookie response", "key", key)
+		}
+		return
+	}
+	h.storeCookie(key, payload)
+}
+
 func (h *handler) setCookie(key string, payload []byte) {
 	if h == nil {
+		return
+	}
+	if h.strictCookieResponses {
+		h.handleRequestedCookieResponse(key, payload)
+		return
+	}
+	h.storeCookie(key, payload)
+}
+
+func (h *handler) storeCookie(key string, payload []byte) {
+	if h == nil || key == "" {
+		return
+	}
+	if len(payload) > maxCookieBytes {
+		if h.log != nil {
+			h.log.Debug("dropping oversized cookie payload", "key", key, "len", len(payload))
+		}
 		return
 	}
 	if h.cookies == nil {
@@ -470,6 +547,12 @@ func (h *handler) setCookie(key string, payload []byte) {
 	if payload == nil {
 		delete(h.cookies, key)
 	} else {
+		if _, exists := h.cookies[key]; !exists && len(h.cookies) >= maxCookiesPerConn {
+			if h.log != nil {
+				h.log.Debug("dropping cookie: per-connection cookie limit reached", "key", key)
+			}
+			return
+		}
 		h.cookies[key] = append([]byte(nil), payload...)
 	}
 	if h.srv != nil && h.session != nil {

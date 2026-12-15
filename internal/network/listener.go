@@ -177,10 +177,11 @@ func (l *Listener) serveConn(raw net.Conn, ip string) {
 	defer l.releaseConn(raw, ip)
 	conn := NewConn(raw)
 	h := &handler{
-		conn:          conn,
-		srv:           l.srv,
-		log:           l.log.With("peer", raw.RemoteAddr().String()),
-		chatRateLimit: true,
+		conn:                  conn,
+		srv:                   l.srv,
+		log:                   l.log.With("peer", raw.RemoteAddr().String()),
+		chatRateLimit:         true,
+		strictCookieResponses: true,
 	}
 	h.serve()
 }

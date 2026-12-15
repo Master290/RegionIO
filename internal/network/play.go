@@ -166,6 +166,7 @@ func (h *handler) handleConfigurationAcknowledged() error {
 	if h.streamer != nil {
 		h.streamer.prepareDimensionSwitch()
 	}
+	h.configStep = configStepNone
 	h.conn.SetState(protocol.StateConfiguration)
 	if h.log != nil {
 		h.log.Info("re-entered configuration phase", "name", h.conn.Profile.Name)
