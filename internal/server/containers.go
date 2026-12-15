@@ -122,10 +122,6 @@ type playerContainerTracker struct {
 	hasRemoteCarried  bool
 }
 
-var (
-	playerContainers sync.Map // map[*PlayerSession]*playerContainerTracker
-)
-
 func (s *Server) chestState() *serverChestState {
 	if s == nil {
 		return &serverChestState{
@@ -143,11 +139,9 @@ func getContainerTracker(session *PlayerSession) *playerContainerTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerContainers.Load(session); ok {
-		return v.(*playerContainerTracker)
-	}
-	actual, _ := playerContainers.LoadOrStore(session, &playerContainerTracker{})
-	return actual.(*playerContainerTracker)
+	return loadOrInitCore(&session.state.containers, func() *playerContainerTracker {
+		return &playerContainerTracker{}
+	})
 }
 
 // OpenContainer returns a snapshot of the player's currently open container,
@@ -1433,17 +1427,13 @@ type sessionCarriedBookTracker struct {
 	written  *WrittenBookContent
 }
 
-var playerCarriedBooks sync.Map // map[*PlayerSession]*sessionCarriedBookTracker
-
 func getCarriedBookTracker(session *PlayerSession) *sessionCarriedBookTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerCarriedBooks.Load(session); ok {
-		return v.(*sessionCarriedBookTracker)
-	}
-	actual, _ := playerCarriedBooks.LoadOrStore(session, &sessionCarriedBookTracker{})
-	return actual.(*sessionCarriedBookTracker)
+	return loadOrInitCore(&session.state.carriedBooks, func() *sessionCarriedBookTracker {
+		return &sessionCarriedBookTracker{}
+	})
 }
 
 // ClearSlotWritableBook clears any WritableBookContent on player inventory slot (0..45).

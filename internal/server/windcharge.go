@@ -90,24 +90,24 @@ var windChargeTickScratchPool = sync.Pool{
 	},
 }
 
-var windChargeManagers sync.Map // map[*Server]*serverWindChargeManager
-
 func (s *Server) peekWindChargeManager() *serverWindChargeManager {
-	if v, ok := windChargeManagers.Load(s); ok {
-		return v.(*serverWindChargeManager)
+	if s == nil {
+		return nil
 	}
-	return nil
+	return s.worldManagers.windCharges.Load()
 }
 
 func (s *Server) windChargeManager() *serverWindChargeManager {
-	if v, ok := windChargeManagers.Load(s); ok {
-		return v.(*serverWindChargeManager)
+	initFn := func() *serverWindChargeManager {
+		return &serverWindChargeManager{
+			charges:         make(map[int32]*WindChargeProjectileState),
+			playerCooldowns: make(map[[16]byte]int64),
+		}
 	}
-	actual, _ := windChargeManagers.LoadOrStore(s, &serverWindChargeManager{
-		charges:         make(map[int32]*WindChargeProjectileState),
-		playerCooldowns: make(map[[16]byte]int64),
-	})
-	return actual.(*serverWindChargeManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.windCharges, initFn)
 }
 
 // SetWindChargeRedstoneHook registers a callback invoked whenever a wind charge

@@ -189,20 +189,20 @@ type petDetailManager struct {
 	tamedCatCatalogue map[[16]byte]map[string]struct{} // ownerUUID -> set of tamed cat variants
 }
 
-var serverPetDetailManagers sync.Map // map[*Server]*petDetailManager
-
 func (s *Server) petDetails() *petDetailManager {
-	if v, ok := serverPetDetailManagers.Load(s); ok {
-		return v.(*petDetailManager)
+	initFn := func() *petDetailManager {
+		return &petDetailManager{
+			wolves:            make(map[int32]*WolfDetailState),
+			cats:              make(map[int32]*CatDetailState),
+			parrots:           make(map[int32]*ParrotDetailState),
+			shoulderVariants:  make(map[[16]byte][2]int32),
+			tamedCatCatalogue: make(map[[16]byte]map[string]struct{}),
+		}
 	}
-	actual, _ := serverPetDetailManagers.LoadOrStore(s, &petDetailManager{
-		wolves:            make(map[int32]*WolfDetailState),
-		cats:              make(map[int32]*CatDetailState),
-		parrots:           make(map[int32]*ParrotDetailState),
-		shoulderVariants:  make(map[[16]byte][2]int32),
-		tamedCatCatalogue: make(map[[16]byte]map[string]struct{}),
-	})
-	return actual.(*petDetailManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.petDetails, initFn)
 }
 
 // --- Wolf Variants & Wolf Armor ---

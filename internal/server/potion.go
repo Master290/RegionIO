@@ -614,19 +614,15 @@ type serverDroppedPotionTracker struct {
 	potions map[int32]string
 }
 
-var serverDroppedPotions sync.Map // map[*Server]*serverDroppedPotionTracker
-
 func (s *Server) droppedPotionTracker() *serverDroppedPotionTracker {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverDroppedPotions.Load(s); ok {
-		return v.(*serverDroppedPotionTracker)
-	}
-	actual, _ := serverDroppedPotions.LoadOrStore(s, &serverDroppedPotionTracker{
-		potions: make(map[int32]string),
+	return loadOrInitCore(&s.worldManagers.droppedPotions, func() *serverDroppedPotionTracker {
+		return &serverDroppedPotionTracker{
+			potions: make(map[int32]string),
+		}
 	})
-	return actual.(*serverDroppedPotionTracker)
 }
 
 // AssociateDroppedPotionEntity records the canonical potion ID (e.g. "minecraft:poison")
@@ -1161,8 +1157,6 @@ type serverLingeringCloudState struct {
 	clouds map[int32]*LingeringPotionCloud
 }
 
-var serverLingeringClouds sync.Map // map[*Server]*serverLingeringCloudState
-
 type dueLingeringCloud struct {
 	id            int32
 	dimension     string
@@ -1199,20 +1193,23 @@ var lingeringTickScratchPool = sync.Pool{
 }
 
 func (s *Server) peekLingeringCloudState() *serverLingeringCloudState {
-	if v, ok := serverLingeringClouds.Load(s); ok {
-		return v.(*serverLingeringCloudState)
+	if s == nil {
+		return nil
 	}
-	return nil
+	return s.worldManagers.lingeringClouds.Load()
 }
 
 func (s *Server) lingeringCloudState() *serverLingeringCloudState {
-	if v, ok := serverLingeringClouds.Load(s); ok {
-		return v.(*serverLingeringCloudState)
+	if s == nil {
+		return &serverLingeringCloudState{
+			clouds: make(map[int32]*LingeringPotionCloud),
+		}
 	}
-	actual, _ := serverLingeringClouds.LoadOrStore(s, &serverLingeringCloudState{
-		clouds: make(map[int32]*LingeringPotionCloud),
+	return loadOrInitCore(&s.worldManagers.lingeringClouds, func() *serverLingeringCloudState {
+		return &serverLingeringCloudState{
+			clouds: make(map[int32]*LingeringPotionCloud),
+		}
 	})
-	return actual.(*serverLingeringCloudState)
 }
 
 // ThrowLingeringPotion consumes one minecraft:lingering_potion from session's

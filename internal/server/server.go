@@ -207,6 +207,7 @@ type Server struct {
 	core          serverCoreState
 	blockEntities serverBlockEntityState
 	mobManagers   serverMobManagerState
+	worldManagers serverWorldManagerState
 }
 
 var (

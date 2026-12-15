@@ -151,11 +151,10 @@ func openBrewingStandForSession(sess *PlayerSession) (containerID int32, bx, by,
 	if sess == nil {
 		return 0, 0, 0, 0, false
 	}
-	v, loaded := playerContainers.Load(sess)
-	if !loaded {
+	tr := sess.state.containers.Load()
+	if tr == nil {
 		return 0, 0, 0, 0, false
 	}
-	tr := v.(*playerContainerTracker)
 	tr.mu.Lock()
 	open := tr.open
 	if open != nil && open.MenuType == MenuTypeBrewingStand {

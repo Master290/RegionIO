@@ -69,17 +69,13 @@ type playerElytraState struct {
 	vz          float64
 }
 
-var playerElytraStates sync.Map // map[*PlayerSession]*playerElytraState
-
 func getElytraState(session *PlayerSession) *playerElytraState {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerElytraStates.Load(session); ok {
-		return v.(*playerElytraState)
-	}
-	actual, _ := playerElytraStates.LoadOrStore(session, &playerElytraState{})
-	return actual.(*playerElytraState)
+	return loadOrInitCore(&session.state.elytra, func() *playerElytraState {
+		return &playerElytraState{}
+	})
 }
 
 // IsElytraItem reports whether itemName is minecraft:elytra.

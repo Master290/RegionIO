@@ -158,21 +158,12 @@ func TestServerClosePurgesGlobalMapsWithoutAffectingSibling(t *testing.T) {
 	// Close s1; s2 must remain completely untouched.
 	s1.Close()
 
-	// Check remaining *Server sync.Maps purged for s1 and preserved for s2.
-	serverSyncChecks := []struct {
-		name string
-		m    *sync.Map
-	}{
-		{"serverWardens", &serverWardens},
-		{"serverVehicleManagers", &serverVehicleManagers},
+	// Check migrated per-Server worldManagers slots reset for s1 and preserved for s2.
+	if s1.worldManagers.wardens.Load() != nil || s2.worldManagers.wardens.Load() == nil {
+		t.Errorf("worldManagers.wardens: s1=%v s2=%v", s1.worldManagers.wardens.Load() != nil, s2.worldManagers.wardens.Load() != nil)
 	}
-	for _, tc := range serverSyncChecks {
-		if _, ok := tc.m.Load(s1); ok {
-			t.Errorf("%s still holds entry for closed s1", tc.name)
-		}
-		if _, ok := tc.m.Load(s2); !ok {
-			t.Errorf("%s lost entry for live sibling s2", tc.name)
-		}
+	if s1.worldManagers.vehicles.Load() != nil || s2.worldManagers.vehicles.Load() == nil {
+		t.Errorf("worldManagers.vehicles: s1=%v s2=%v", s1.worldManagers.vehicles.Load() != nil, s2.worldManagers.vehicles.Load() != nil)
 	}
 	if s1.blockEntities.sculkStates.Load() != nil || s2.blockEntities.sculkStates.Load() == nil {
 		t.Errorf("blockEntities.sculkStates: s1=%v s2=%v", s1.blockEntities.sculkStates.Load() != nil, s2.blockEntities.sculkStates.Load() != nil)
@@ -270,11 +261,11 @@ func TestServerClosePurgesGlobalMapsWithoutAffectingSibling(t *testing.T) {
 	}
 
 	// Check remaining player p1 was cleaned up by s1.Close(), while p2 remains intact.
-	if _, ok := playerXPStates.Load(p1); ok {
-		t.Errorf("playerXPStates still holds p1 after s1.Close()")
+	if p1.state.xp.Load() != nil {
+		t.Errorf("p1.state.xp still holds state after s1.Close()")
 	}
-	if _, ok := playerXPStates.Load(p2); !ok {
-		t.Errorf("playerXPStates lost p2 after s1.Close()")
+	if p2.state.xp.Load() == nil {
+		t.Errorf("p2.state.xp lost state after s1.Close()")
 	}
 	playerArmorTrimMu.Lock()
 	_, p1Trim := playerArmorTrims[p1]
@@ -386,21 +377,8 @@ func TestPlayerCleanupOnUnregisterWithoutAffectingSibling(t *testing.T) {
 		name string
 		m    *sync.Map
 	}{
-		{"playerAdvancements", &playerAdvancements},
-		{"playerBannerMetas", &playerBannerMetas},
 		{"playerActiveBeds", &playerActiveBeds},
-		{"playerBookMetas", &playerBookMetas},
-		{"playerDyedColors", &playerDyedColors},
-		{"playerCombatStates", &playerCombatStates},
-		{"playerContainers", &playerContainers},
-		{"playerBundles", &playerBundles},
-		{"playerCarriedBooks", &playerCarriedBooks},
 		{"playerDimensions", &playerDimensions},
-		{"playerEffects", &playerEffects},
-		{"playerElytraStates", &playerElytraStates},
-		{"playerItemMetas", &playerItemMetas},
-		{"playerXPStates", &playerXPStates},
-		{"playerFireworkSlots", &playerFireworkSlots},
 		{"activePlayerEnderPearls", &activePlayerEnderPearls},
 		{"playerClientInfoStore", &playerClientInfoStore},
 		{"playerHungerStates", &playerHungerStates},
@@ -701,15 +679,15 @@ func TestUnregisterPlayerSavesBeforeCleanup(t *testing.T) {
 
 	srv.UnregisterPlayer(sess1)
 
-	// In-memory maps must be purged for sess1.
-	if _, ok := playerXPStates.Load(sess1); ok {
-		t.Fatalf("playerXPStates was not cleaned up for disconnected sess1")
+	// In-memory maps and per-session state must be purged for sess1.
+	if sess1.state.xp.Load() != nil {
+		t.Fatalf("sess1.state.xp was not cleaned up for disconnected sess1")
 	}
 	if _, ok := playerStatsMap.Load(sess1); ok {
 		t.Fatalf("playerStatsMap was not cleaned up for disconnected sess1")
 	}
-	if _, ok := playerAdvancements.Load(sess1); ok {
-		t.Fatalf("playerAdvancements was not cleaned up for disconnected sess1")
+	if sess1.state.advancements.Load() != nil {
+		t.Fatalf("sess1.state.advancements was not cleaned up for disconnected sess1")
 	}
 
 	// Reconnecting must restore the data that was persisted before cleanup.
@@ -741,17 +719,14 @@ func TestPlayerCleanupDoesNotLazilyAllocateManagers(t *testing.T) {
 	srv.UnregisterPlayer(sess)
 
 	// None of these unused subsystem managers should have been allocated by UnregisterPlayer.
-	for _, tc := range []struct {
-		name string
-		m    *sync.Map
-	}{
-		{"serverRangedManagers", &serverRangedManagers},
-		{"tadpoleManagers", &tadpoleManagers},
-		{"serverWardens", &serverWardens},
-	} {
-		if _, ok := tc.m.Load(srv); ok {
-			t.Errorf("UnregisterPlayer lazily allocated unused subsystem %s", tc.name)
-		}
+	if srv.worldManagers.rangedWeapons.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem worldManagers.rangedWeapons")
+	}
+	if srv.worldManagers.tadpoles.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem worldManagers.tadpoles")
+	}
+	if srv.worldManagers.wardens.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem worldManagers.wardens")
 	}
 	if srv.mobManagers.aquatic.Load() != nil {
 		t.Errorf("UnregisterPlayer lazily allocated unused subsystem mobManagers.aquatic")
@@ -932,8 +907,8 @@ func TestAllGlobalMapsHaveCleanupHooks(t *testing.T) {
 	if parsedFiles < 50 {
 		t.Fatalf("parsed only %d files; expected full internal/server package", parsedFiles)
 	}
-	if syncMapCount < 55 {
-		t.Fatalf("found only %d package-level sync.Maps; expected >= 55", syncMapCount)
+	if syncMapCount < 20 || syncMapCount > 28 {
+		t.Fatalf("found %d package-level sync.Maps; expected in [20, 28]", syncMapCount)
 	}
 	if goMapCount < 6 {
 		t.Fatalf("found only %d scoped package-level Go maps; expected >= 6", goMapCount)

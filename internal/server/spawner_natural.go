@@ -1139,7 +1139,7 @@ func (s *Server) mobDespawnPersistenceFlags(entityID int32, norm string) (persis
 			}
 		}
 	case MobTypeWarden:
-		if _, ok := serverWardens.Load(s); ok {
+		if s.worldManagers.wardens.Load() != nil {
 			if st, found := s.GetWardenState(entityID); found && st.PersistenceRequired {
 				persistent = true
 			}
@@ -1176,7 +1176,7 @@ func (s *Server) isMobTamedFast(entityID int32) bool {
 	if s == nil || entityID <= 0 {
 		return false
 	}
-	if _, ok := serverTamedManagers.Load(s); !ok {
+	if s.worldManagers.tamedMobs.Load() == nil {
 		return false
 	}
 	return s.IsMobTamed(entityID)
@@ -1198,8 +1198,7 @@ func (s *Server) isMobRidingOrRiddenFast(entityID int32, norm string) bool {
 	if s == nil || entityID <= 0 {
 		return false
 	}
-	if raw, ok := serverVehicleManagers.Load(s); ok {
-		vm := raw.(*serverVehicleManager)
+	if vm := s.worldManagers.vehicles.Load(); vm != nil {
 		vm.mu.Lock()
 		riding := vm.byPassengerEntity[entityID] > 0
 		ridden := false

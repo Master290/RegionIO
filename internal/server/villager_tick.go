@@ -252,15 +252,14 @@ func (s *Server) TickVillagers() {
 	if s == nil || s.entities == nil {
 		return
 	}
-	if _, hasSocial := serverVillagerSocial.Load(s); hasSocial {
+	if s.worldManagers.villagerSocial.Load() != nil {
 		s.TickZombieVillagers(nil)
 	}
 
-	vRaw, hasVillagers := serverVillagers.Load(s)
-	if !hasVillagers {
+	vtr := s.worldManagers.villagers.Load()
+	if vtr == nil {
 		return
 	}
-	vtr := vRaw.(*serverVillagerTracker)
 	vtr.mu.Lock()
 	if len(vtr.villagers) == 0 {
 		vtr.mu.Unlock()

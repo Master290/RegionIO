@@ -444,22 +444,16 @@ type playerCombatState struct {
 	lastHurtDamage       float32
 }
 
-var playerCombatStates sync.Map // map[*PlayerSession]*playerCombatState
-
 func getCombatState(session *PlayerSession) *playerCombatState {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerCombatStates.Load(session); ok {
-		return v.(*playerCombatState)
-	}
-	sel := session.SelectedSlot()
-	initState := &playerCombatState{
-		attackStrengthTicker: 100, // Start fully charged before the first swing
-		lastSelectedSlot:     sel,
-	}
-	actual, _ := playerCombatStates.LoadOrStore(session, initState)
-	return actual.(*playerCombatState)
+	return loadOrInitCore(&session.state.combat, func() *playerCombatState {
+		return &playerCombatState{
+			attackStrengthTicker: 100, // Start fully charged before the first swing
+			lastSelectedSlot:     session.SelectedSlot(),
+		}
+	})
 }
 
 // SetBlockingWithShield sets whether session is actively raising a shield to block attacks/projectiles.

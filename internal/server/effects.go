@@ -514,16 +514,11 @@ type entityEffectTracker struct {
 	liveSet     map[int32]struct{}
 }
 
-var playerEffects sync.Map // map[*PlayerSession]*playerEffectTracker
-
 func peekPlayerEffectTracker(session *PlayerSession) *playerEffectTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerEffects.Load(session); ok {
-		return v.(*playerEffectTracker)
-	}
-	return nil
+	return session.state.effects.Load()
 }
 
 func (session *PlayerSession) hasAnyPlayerEffects() bool {
@@ -538,11 +533,9 @@ func getPlayerEffectTracker(session *PlayerSession) *playerEffectTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerEffects.Load(session); ok {
-		return v.(*playerEffectTracker)
-	}
-	actual, _ := playerEffects.LoadOrStore(session, &playerEffectTracker{})
-	return actual.(*playerEffectTracker)
+	return loadOrInitCore(&session.state.effects, func() *playerEffectTracker {
+		return &playerEffectTracker{}
+	})
 }
 
 func (s *Server) peekEntityEffectState() *entityEffectTracker {

@@ -18,18 +18,13 @@ type serverShowcaseTracker struct {
 	loadedChunk map[showcaseChunkKey]bool
 }
 
-var showcaseTrackers sync.Map // map[*Server]*serverShowcaseTracker
-
 func (s *Server) showcaseTracker() *serverShowcaseTracker {
 	if s == nil {
 		return &serverShowcaseTracker{loadedChunk: make(map[showcaseChunkKey]bool)}
 	}
-	if v, ok := showcaseTrackers.Load(s); ok {
-		return v.(*serverShowcaseTracker)
-	}
-	tr := &serverShowcaseTracker{loadedChunk: make(map[showcaseChunkKey]bool)}
-	actual, _ := showcaseTrackers.LoadOrStore(s, tr)
-	return actual.(*serverShowcaseTracker)
+	return loadOrInitCore(&s.worldManagers.showcases, func() *serverShowcaseTracker {
+		return &serverShowcaseTracker{loadedChunk: make(map[showcaseChunkKey]bool)}
+	})
 }
 
 // IsShowcaseBlockEntityID reports whether id is one of the 9 showcase /

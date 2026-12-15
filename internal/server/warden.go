@@ -362,21 +362,25 @@ type serverWardenManager struct {
 	shieldLocks map[*PlayerSession]int // remaining ticks of disabled shield
 }
 
-var serverWardens sync.Map // map[*Server]*serverWardenManager
-
 func (s *Server) wardenManager() *serverWardenManager {
-	if v, ok := serverWardens.Load(s); ok {
-		return v.(*serverWardenManager)
+	if s == nil {
+		return &serverWardenManager{
+			wardens:     make(map[int32]*WardenState),
+			shieldLocks: make(map[*PlayerSession]int),
+		}
+	}
+	if mgr := s.worldManagers.wardens.Load(); mgr != nil {
+		return mgr
 	}
 	mgr := &serverWardenManager{
 		wardens:     make(map[int32]*WardenState),
 		shieldLocks: make(map[*PlayerSession]int),
 	}
-	actual, loaded := serverWardens.LoadOrStore(s, mgr)
-	if !loaded && s != nil {
+	if s.worldManagers.wardens.CompareAndSwap(nil, mgr) {
 		s.EnsureWardenSummonHook()
+		return mgr
 	}
-	return actual.(*serverWardenManager)
+	return s.worldManagers.wardens.Load()
 }
 
 // EnsureWardenSummonHook registers s.SummonWardenFromShrieker and

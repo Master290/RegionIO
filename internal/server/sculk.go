@@ -867,11 +867,10 @@ func (s *Server) hasAnyActiveWardens() bool {
 	if s == nil {
 		return false
 	}
-	v, ok := serverWardens.Load(s)
-	if !ok {
+	mgr := s.worldManagers.wardens.Load()
+	if mgr == nil {
 		return false
 	}
-	mgr := v.(*serverWardenManager)
 	mgr.mu.RLock()
 	n := len(mgr.wardens)
 	mgr.mu.RUnlock()

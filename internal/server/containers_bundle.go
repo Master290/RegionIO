@@ -175,23 +175,17 @@ type serverDroppedBundleStore struct {
 	items map[int32][]world.ItemStack
 }
 
-var (
-	playerBundles sync.Map // map[*PlayerSession]*sessionBundleTracker
-)
-
 func getBundleTracker(session *PlayerSession) *sessionBundleTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerBundles.Load(session); ok {
-		return v.(*sessionBundleTracker)
-	}
-	tr := &sessionBundleTracker{}
-	for i := range tr.selectedIdx {
-		tr.selectedIdx[i] = -1
-	}
-	actual, _ := playerBundles.LoadOrStore(session, tr)
-	return actual.(*sessionBundleTracker)
+	return loadOrInitCore(&session.state.bundles, func() *sessionBundleTracker {
+		tr := &sessionBundleTracker{}
+		for i := range tr.selectedIdx {
+			tr.selectedIdx[i] = -1
+		}
+		return tr
+	})
 }
 
 func (s *Server) droppedBundleStore() *serverDroppedBundleStore {

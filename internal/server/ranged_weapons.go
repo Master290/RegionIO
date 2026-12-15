@@ -114,22 +114,17 @@ type rangedWeaponsManager struct {
 	players  map[*PlayerSession]*playerRangedDrawState
 }
 
-var serverRangedManagers sync.Map // map[*Server]*rangedWeaponsManager
-
 func (s *Server) rangedManager() *rangedWeaponsManager {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverRangedManagers.Load(s); ok {
-		return v.(*rangedWeaponsManager)
-	}
-	mgr := &rangedWeaponsManager{
-		arrows:   make(map[int32]*GroundedArrowState),
-		tridents: make(map[int32]*ThrownTridentState),
-		players:  make(map[*PlayerSession]*playerRangedDrawState),
-	}
-	actual, _ := serverRangedManagers.LoadOrStore(s, mgr)
-	return actual.(*rangedWeaponsManager)
+	return loadOrInitCore(&s.worldManagers.rangedWeapons, func() *rangedWeaponsManager {
+		return &rangedWeaponsManager{
+			arrows:   make(map[int32]*GroundedArrowState),
+			tridents: make(map[int32]*ThrownTridentState),
+			players:  make(map[*PlayerSession]*playerRangedDrawState),
+		}
+	})
 }
 
 func (s *Server) playerDrawState(session *PlayerSession) *playerRangedDrawState {

@@ -53,17 +53,13 @@ type sessionItemMetaTracker struct {
 	resultTrim   ArmorTrim
 }
 
-var playerItemMetas sync.Map // map[*PlayerSession]*sessionItemMetaTracker
-
 func getItemMetaTracker(session *PlayerSession) *sessionItemMetaTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerItemMetas.Load(session); ok {
-		return v.(*sessionItemMetaTracker)
-	}
-	actual, _ := playerItemMetas.LoadOrStore(session, &sessionItemMetaTracker{})
-	return actual.(*sessionItemMetaTracker)
+	return loadOrInitCore(&session.state.itemMetas, func() *sessionItemMetaTracker {
+		return &sessionItemMetaTracker{}
+	})
 }
 
 // GetSlotItemMeta returns the ItemMeta associated with player inventory slot (0..45).

@@ -233,17 +233,13 @@ type sessionBannerMetaTracker struct {
 	loomResult       BannerPatternsComponent
 }
 
-var playerBannerMetas sync.Map // map[*PlayerSession]*sessionBannerMetaTracker
-
 func getBannerMetaTracker(session *PlayerSession) *sessionBannerMetaTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerBannerMetas.Load(session); ok {
-		return v.(*sessionBannerMetaTracker)
-	}
-	actual, _ := playerBannerMetas.LoadOrStore(session, &sessionBannerMetaTracker{})
-	return actual.(*sessionBannerMetaTracker)
+	return loadOrInitCore(&session.state.bannerMetas, func() *sessionBannerMetaTracker {
+		return &sessionBannerMetaTracker{}
+	})
 }
 
 // GetSlotBannerPatterns returns the BannerPatternsComponent stored on player inventory slot (0..45).

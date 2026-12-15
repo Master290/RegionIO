@@ -232,8 +232,7 @@ type netherMobManager struct {
 }
 
 var (
-	serverNetherMobManagers sync.Map // map[*Server]*netherMobManager
-	piglinAdvancementsOnce  sync.Once
+	piglinAdvancementsOnce sync.Once
 )
 
 func init() {
@@ -267,7 +266,7 @@ func ensurePiglinAdvancementsRegistered() {
 }
 
 func (s *Server) netherMobs() *netherMobManager {
-	if s == nil {
+	initFn := func() *netherMobManager {
 		return &netherMobManager{
 			piglins:          make(map[int32]*PiglinState),
 			zombifiedPiglins: make(map[int32]*ZombifiedPiglinState),
@@ -275,16 +274,10 @@ func (s *Server) netherMobs() *netherMobManager {
 			striders:         make(map[int32]*StriderState),
 		}
 	}
-	if v, ok := serverNetherMobManagers.Load(s); ok {
-		return v.(*netherMobManager)
+	if s == nil {
+		return initFn()
 	}
-	actual, _ := serverNetherMobManagers.LoadOrStore(s, &netherMobManager{
-		piglins:          make(map[int32]*PiglinState),
-		zombifiedPiglins: make(map[int32]*ZombifiedPiglinState),
-		hoglins:          make(map[int32]*HoglinState),
-		striders:         make(map[int32]*StriderState),
-	})
-	return actual.(*netherMobManager)
+	return loadOrInitCore(&s.worldManagers.netherMobs, initFn)
 }
 
 // EncodePiglinEquipmentPacket encodes a ClientboundSetEquipmentPacket (0x66)

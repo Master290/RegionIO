@@ -53,24 +53,17 @@ type serverTadpoleManager struct {
 	bucketedAge map[*PlayerSession]int
 }
 
-var tadpoleManagers sync.Map // map[*Server]*serverTadpoleManager
-
 func (s *Server) tadpoleManager() *serverTadpoleManager {
-	if s == nil {
+	initFn := func() *serverTadpoleManager {
 		return &serverTadpoleManager{
 			tadpoles:    make(map[int32]*TadpoleBehaviorState),
 			bucketedAge: make(map[*PlayerSession]int),
 		}
 	}
-	if v, ok := tadpoleManagers.Load(s); ok {
-		return v.(*serverTadpoleManager)
+	if s == nil {
+		return initFn()
 	}
-	mgr := &serverTadpoleManager{
-		tadpoles:    make(map[int32]*TadpoleBehaviorState),
-		bucketedAge: make(map[*PlayerSession]int),
-	}
-	actual, _ := tadpoleManagers.LoadOrStore(s, mgr)
-	return actual.(*serverTadpoleManager)
+	return loadOrInitCore(&s.worldManagers.tadpoles, initFn)
 }
 
 func (s *Server) ensureTadpoleState(entityID int32) *TadpoleBehaviorState {

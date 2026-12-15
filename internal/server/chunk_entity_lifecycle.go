@@ -205,12 +205,10 @@ func (s *Server) evictLiveEntityState(e world.Entity) {
 		delete(mgr.meta, id)
 		mgr.mu.Unlock()
 	}
-	if v, ok := serverTamedManagers.Load(s); ok {
-		if mgr, ok := v.(*tamedMobManager); ok && mgr != nil {
-			mgr.mu.Lock()
-			delete(mgr.mobs, id)
-			mgr.mu.Unlock()
-		}
+	if mgr := s.worldManagers.tamedMobs.Load(); mgr != nil {
+		mgr.mu.Lock()
+		delete(mgr.mobs, id)
+		mgr.mu.Unlock()
 	}
 	if dt := s.mobManagers.decorations.Load(); dt != nil {
 		dt.mu.Lock()
@@ -219,20 +217,16 @@ func (s *Server) evictLiveEntityState(e world.Entity) {
 		delete(dt.armorStands, id)
 		dt.mu.Unlock()
 	}
-	if v, ok := serverVehicleManagers.Load(s); ok {
-		if vm, ok := v.(*serverVehicleManager); ok && vm != nil {
-			vm.mu.Lock()
-			delete(vm.vehicles, id)
-			vm.vehicleCount.Store(int32(len(vm.vehicles)))
-			vm.mu.Unlock()
-		}
+	if vm := s.worldManagers.vehicles.Load(); vm != nil {
+		vm.mu.Lock()
+		delete(vm.vehicles, id)
+		vm.vehicleCount.Store(int32(len(vm.vehicles)))
+		vm.mu.Unlock()
 	}
-	if v, ok := serverVillagers.Load(s); ok {
-		if vt, ok := v.(*serverVillagerTracker); ok && vt != nil {
-			vt.mu.Lock()
-			delete(vt.villagers, id)
-			vt.mu.Unlock()
-		}
+	if vt := s.worldManagers.villagers.Load(); vt != nil {
+		vt.mu.Lock()
+		delete(vt.villagers, id)
+		vt.mu.Unlock()
 	}
 }
 

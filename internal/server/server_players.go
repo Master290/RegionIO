@@ -60,6 +60,7 @@ type PlayerSession struct {
 	recenterFn       func(cx, cz int32)
 	joined           atomic.Bool
 	lastActivityUnix atomic.Int64
+	state            playerSessionState
 }
 
 // PlayerSnapshot is an immutable view of one play-state session.

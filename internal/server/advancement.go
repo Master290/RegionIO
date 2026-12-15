@@ -321,24 +321,20 @@ type playerAdvancementTracker struct {
 	selectedTab string
 }
 
-var playerAdvancements sync.Map // map[*PlayerSession]*playerAdvancementTracker
-
 func getAdvancementTracker(session *PlayerSession) *playerAdvancementTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerAdvancements.Load(session); ok {
-		return v.(*playerAdvancementTracker)
-	}
-	tr := &playerAdvancementTracker{
-		progress: make(map[string]*AdvancementProgress),
-		sentDefs: make(map[string]bool),
-	}
-	for _, def := range DefaultAdvancementRegistry().All() {
-		tr.progress[def.ID] = NewAdvancementProgress(def)
-	}
-	actual, _ := playerAdvancements.LoadOrStore(session, tr)
-	return actual.(*playerAdvancementTracker)
+	return loadOrInitCore(&session.state.advancements, func() *playerAdvancementTracker {
+		tr := &playerAdvancementTracker{
+			progress: make(map[string]*AdvancementProgress),
+			sentDefs: make(map[string]bool),
+		}
+		for _, def := range DefaultAdvancementRegistry().All() {
+			tr.progress[def.ID] = NewAdvancementProgress(def)
+		}
+		return tr
+	})
 }
 
 // AdvancementProgressFor returns a copy of session's progress on advancementID.

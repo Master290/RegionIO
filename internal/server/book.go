@@ -130,17 +130,13 @@ type sessionBookMetaTracker struct {
 	carriedSign *WrittenBookContent
 }
 
-var playerBookMetas sync.Map // map[*PlayerSession]*sessionBookMetaTracker
-
 func getBookMetaTracker(session *PlayerSession) *sessionBookMetaTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerBookMetas.Load(session); ok {
-		return v.(*sessionBookMetaTracker)
-	}
-	actual, _ := playerBookMetas.LoadOrStore(session, &sessionBookMetaTracker{})
-	return actual.(*sessionBookMetaTracker)
+	return loadOrInitCore(&session.state.bookMetas, func() *sessionBookMetaTracker {
+		return &sessionBookMetaTracker{}
+	})
 }
 
 // GetSlotWritableBook returns the WritableBookContent stored on player inventory slot (0..45).

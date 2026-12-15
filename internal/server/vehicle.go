@@ -492,8 +492,6 @@ type serverVehicleManager struct {
 	detectorRailCount   atomic.Int32
 }
 
-var serverVehicleManagers sync.Map // map[*Server]*serverVehicleManager
-
 func newServerVehicleManager() *serverVehicleManager {
 	return &serverVehicleManager{
 		vehicles:            make(map[int32]*VehicleState),
@@ -509,22 +507,14 @@ func (s *Server) vehicleManager() *serverVehicleManager {
 	if s == nil {
 		return newServerVehicleManager()
 	}
-	if v, ok := serverVehicleManagers.Load(s); ok {
-		return v.(*serverVehicleManager)
-	}
-	initMgr := newServerVehicleManager()
-	actual, _ := serverVehicleManagers.LoadOrStore(s, initMgr)
-	return actual.(*serverVehicleManager)
+	return loadOrInitCore(&s.worldManagers.vehicles, newServerVehicleManager)
 }
 
 func (s *Server) peekVehicleManager() *serverVehicleManager {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverVehicleManagers.Load(s); ok {
-		return v.(*serverVehicleManager)
-	}
-	return nil
+	return s.worldManagers.vehicles.Load()
 }
 
 // addVehiclePlayerLocked records session in byVehiclePlayers[vehicleID]. Caller must hold mgr.mu.

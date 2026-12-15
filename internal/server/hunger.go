@@ -991,7 +991,7 @@ func (s *Server) TickAllPlayersHunger() {
 	s.TickAllEntityEffects()
 	for _, p := range players {
 		if p != nil && p.IsJoined() {
-			if _, ok := playerElytraStates.Load(p); ok && p.IsFallFlying() {
+			if p.state.elytra.Load() != nil && p.IsFallFlying() {
 				s.TickPlayerElytra(p)
 			}
 		}

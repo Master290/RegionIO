@@ -83,8 +83,7 @@ func (s *Server) hasVillagePresenceAtFast(dim string, centerX, centerY, centerZ,
 	}
 
 	hasJobSite := false
-	if v, ok := serverVillagerSocial.Load(s); ok {
-		sm := v.(*serverVillagerSocialManager)
+	if sm := s.worldManagers.villagerSocial.Load(); sm != nil {
 		sm.mu.Lock()
 		for _, site := range sm.bedByEntity {
 			if world.NormalizeDimension(site.Dimension) != normDim {

@@ -382,17 +382,17 @@ type serverVillagerTracker struct {
 	rng       *rand.Rand
 }
 
-var serverVillagers sync.Map // map[*Server]*serverVillagerTracker
-
 func (s *Server) villagerTracker() *serverVillagerTracker {
-	if v, ok := serverVillagers.Load(s); ok {
-		return v.(*serverVillagerTracker)
+	initFn := func() *serverVillagerTracker {
+		return &serverVillagerTracker{
+			villagers: make(map[int32]*VillagerState),
+			rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
+		}
 	}
-	actual, _ := serverVillagers.LoadOrStore(s, &serverVillagerTracker{
-		villagers: make(map[int32]*VillagerState),
-		rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
-	})
-	return actual.(*serverVillagerTracker)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.villagers, initFn)
 }
 
 func (s *Server) ensureVillagerState(entityID int32) *VillagerState {

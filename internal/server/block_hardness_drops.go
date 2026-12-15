@@ -33,11 +33,10 @@ func playerSlotEnchantmentLevelFast(session *PlayerSession, slot int, canonKey s
 	if session == nil || slot < 0 || slot >= world.PlayerInventorySlots {
 		return 0
 	}
-	v, ok := playerItemMetas.Load(session)
-	if !ok {
+	tr := session.state.itemMetas.Load()
+	if tr == nil {
 		return 0
 	}
-	tr := v.(*sessionItemMetaTracker)
 	tr.mu.Lock()
 	lvl := tr.invMeta[slot].Enchantments[canonKey]
 	tr.mu.Unlock()

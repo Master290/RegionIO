@@ -319,17 +319,13 @@ type sessionDyedColorTracker struct {
 	carriedHas   bool
 }
 
-var playerDyedColors sync.Map // map[*PlayerSession]*sessionDyedColorTracker
-
 func getDyedColorTracker(session *PlayerSession) *sessionDyedColorTracker {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerDyedColors.Load(session); ok {
-		return v.(*sessionDyedColorTracker)
-	}
-	actual, _ := playerDyedColors.LoadOrStore(session, &sessionDyedColorTracker{})
-	return actual.(*sessionDyedColorTracker)
+	return loadOrInitCore(&session.state.dyedColors, func() *sessionDyedColorTracker {
+		return &sessionDyedColorTracker{}
+	})
 }
 
 // SetSlotDyedColor sets the custom RGB dye color (`minecraft:dyed_color`) on

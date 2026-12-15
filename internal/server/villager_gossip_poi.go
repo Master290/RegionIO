@@ -258,26 +258,26 @@ type serverVillagerSocialManager struct {
 	rng               *rand.Rand
 }
 
-var serverVillagerSocial sync.Map // map[*Server]*serverVillagerSocialManager
-
 func (s *Server) villagerSocial() *serverVillagerSocialManager {
-	if v, ok := serverVillagerSocial.Load(s); ok {
-		return v.(*serverVillagerSocialManager)
+	initFn := func() *serverVillagerSocialManager {
+		return &serverVillagerSocialManager{
+			jobSiteByEntity:   make(map[int32]VillagerPOISite),
+			entityByJobSite:   make(map[dimBlockKey]int32),
+			jobSiteLost:       make(map[int32]bool),
+			bedByEntity:       make(map[int32]VillagerPOISite),
+			entityByBed:       make(map[dimBlockKey]int32),
+			meetingByEntity:   make(map[int32]VillagerPOISite),
+			entitiesByMeeting: make(map[dimBlockKey]map[int32]struct{}),
+			gossips:           make(map[int32]map[[16]byte]map[GossipType]int),
+			lastDecayDay:      make(map[int32]int64),
+			zombieVillagers:   make(map[int32]*ZombieVillagerState),
+			rng:               rand.New(rand.NewSource(time.Now().UnixNano())),
+		}
 	}
-	actual, _ := serverVillagerSocial.LoadOrStore(s, &serverVillagerSocialManager{
-		jobSiteByEntity:   make(map[int32]VillagerPOISite),
-		entityByJobSite:   make(map[dimBlockKey]int32),
-		jobSiteLost:       make(map[int32]bool),
-		bedByEntity:       make(map[int32]VillagerPOISite),
-		entityByBed:       make(map[dimBlockKey]int32),
-		meetingByEntity:   make(map[int32]VillagerPOISite),
-		entitiesByMeeting: make(map[dimBlockKey]map[int32]struct{}),
-		gossips:           make(map[int32]map[[16]byte]map[GossipType]int),
-		lastDecayDay:      make(map[int32]int64),
-		zombieVillagers:   make(map[int32]*ZombieVillagerState),
-		rng:               rand.New(rand.NewSource(time.Now().UnixNano())),
-	})
-	return actual.(*serverVillagerSocialManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.villagerSocial, initFn)
 }
 
 // VillagerJobSite returns the workstation POI currently claimed by the villager

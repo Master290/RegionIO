@@ -162,18 +162,17 @@ type serverWitherManager struct {
 	skulls  map[int32]*WitherSkullProjectile
 }
 
-var serverWithers sync.Map // map[*Server]*serverWitherManager
-
 func (s *Server) witherManager() *serverWitherManager {
-	if v, ok := serverWithers.Load(s); ok {
-		return v.(*serverWitherManager)
+	initFn := func() *serverWitherManager {
+		return &serverWitherManager{
+			withers: make(map[int32]*WitherState),
+			skulls:  make(map[int32]*WitherSkullProjectile),
+		}
 	}
-	mgr := &serverWitherManager{
-		withers: make(map[int32]*WitherState),
-		skulls:  make(map[int32]*WitherSkullProjectile),
+	if s == nil {
+		return initFn()
 	}
-	actual, _ := serverWithers.LoadOrStore(s, mgr)
-	return actual.(*serverWitherManager)
+	return loadOrInitCore(&s.worldManagers.withers, initFn)
 }
 
 // IsWitherBaseBlock reports whether blockName is soul_sand or soul_soil.

@@ -24,34 +24,13 @@ func cleanupServerGlobalRegistries(s *Server) {
 		return
 	}
 
-	// Reset per-Server core, block-entity & mob-manager subsystem state (closes
-	// lazily created non-overworld dimension caches and drops references to all
-	// migrated stores).
+	// Reset per-Server core, block-entity, mob-manager & world-manager subsystem
+	// state (closes lazily created non-overworld dimension caches and drops
+	// references to all migrated stores; 0 simple *Server sync.Maps remain).
 	s.core.reset(s)
 	s.blockEntities.reset()
 	s.mobManagers.reset()
-
-	// Package-level sync.Maps keyed by *Server.
-	serverNetherMobManagers.Delete(s)    // piglin_hoglin_strider_barter.go
-	serverDroppedPotions.Delete(s)       // potion.go
-	serverLingeringClouds.Delete(s)      // potion.go
-	serverRangedManagers.Delete(s)       // ranged_weapons.go
-	showcaseTrackers.Delete(s)           // showcase_persistence.go
-	snifferManagers.Delete(s)            // sniffer.go
-	serverStorages.Delete(s)             // storage_block_entities.go
-	serverDroppedShulkers.Delete(s)      // storage_block_entities.go
-	tadpoleManagers.Delete(s)            // tadpole.go
-	serverTamedManagers.Delete(s)        // taming.go
-	serverTrialVaultStates.Delete(s)     // trial_spawner_vault.go
-	undeadManagers.Delete(s)             // undead_silverfish.go
-	serverVehicleManagers.Delete(s)      // vehicle.go
-	serverVillagers.Delete(s)            // villager.go
-	serverVillagerSocial.Delete(s)       // villager_gossip_poi.go
-	serverWardens.Delete(s)              // warden.go
-	windChargeManagers.Delete(s)         // windcharge.go
-	serverWithers.Delete(s)              // wither.go
-	serverWildCatScareTrackers.Delete(s) // wolf_cat_fox_axolotl_tick_parity_2612.go
-	serverPetDetailManagers.Delete(s)    // wolf_cat_parrot.go
+	s.worldManagers.reset()
 
 	// Package-level sync.Maps with composite keys containing *Server.
 	playerDiggingStates.Range(func(k, _ any) bool {
@@ -97,22 +76,12 @@ func cleanupPlayerGlobalRegistries(session *PlayerSession) {
 		return
 	}
 
-	// Package-level sync.Maps keyed by *PlayerSession.
-	playerAdvancements.Delete(session)      // advancement.go
-	playerBannerMetas.Delete(session)       // banner.go
+	// Reset migrated per-PlayerSession subsystem trackers directly on session.
+	session.state.reset()
+
+	// Remaining package-level sync.Maps keyed by *PlayerSession.
 	playerActiveBeds.Delete(session)        // bed_respawn.go
-	playerBookMetas.Delete(session)         // book.go
-	playerDyedColors.Delete(session)        // cauldron.go
-	playerCombatStates.Delete(session)      // combat.go
-	playerContainers.Delete(session)        // containers.go
-	playerBundles.Delete(session)           // containers.go
-	playerCarriedBooks.Delete(session)      // containers.go
 	playerDimensions.Delete(session)        // dimension.go
-	playerEffects.Delete(session)           // effects.go
-	playerElytraStates.Delete(session)      // elytra.go
-	playerItemMetas.Delete(session)         // enchanting.go
-	playerXPStates.Delete(session)          // experience.go
-	playerFireworkSlots.Delete(session)     // firework.go
 	activePlayerEnderPearls.Delete(session) // gamerules.go
 	playerClientInfoStore.Delete(session)   // gamerules.go
 	playerHungerStates.Delete(session)      // hunger.go
@@ -202,27 +171,23 @@ func cleanupServerPlayerSubMaps(s *Server, session *PlayerSession) {
 		delete(st.holding, session)
 		st.mu.Unlock()
 	}
-	if v, ok := serverRangedManagers.Load(s); ok {
-		mgr := v.(*rangedWeaponsManager)
+	if mgr := s.worldManagers.rangedWeapons.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.players, session)
 		mgr.mu.Unlock()
 	}
-	if v, ok := tadpoleManagers.Load(s); ok {
-		mgr := v.(*serverTadpoleManager)
+	if mgr := s.worldManagers.tadpoles.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.bucketedAge, session)
 		mgr.mu.Unlock()
 	}
-	if v, ok := serverVehicleManagers.Load(s); ok {
-		mgr := v.(*serverVehicleManager)
+	if mgr := s.worldManagers.vehicles.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.byPassengerPlayer, session)
 		delete(mgr.playerInputs, session)
 		mgr.mu.Unlock()
 	}
-	if v, ok := serverWardens.Load(s); ok {
-		mgr := v.(*serverWardenManager)
+	if mgr := s.worldManagers.wardens.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.shieldLocks, session)
 		mgr.mu.Unlock()

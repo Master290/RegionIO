@@ -110,17 +110,17 @@ type tamedMobManager struct {
 	shoulders map[[16]byte]*ShoulderParrotState
 }
 
-var serverTamedManagers sync.Map // map[*Server]*tamedMobManager
-
 func (s *Server) tamedManager() *tamedMobManager {
-	if v, ok := serverTamedManagers.Load(s); ok {
-		return v.(*tamedMobManager)
+	initFn := func() *tamedMobManager {
+		return &tamedMobManager{
+			mobs:      make(map[int32]*TamedMobState),
+			shoulders: make(map[[16]byte]*ShoulderParrotState),
+		}
 	}
-	actual, _ := serverTamedManagers.LoadOrStore(s, &tamedMobManager{
-		mobs:      make(map[int32]*TamedMobState),
-		shoulders: make(map[[16]byte]*ShoulderParrotState),
-	})
-	return actual.(*tamedMobManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.tamedMobs, initFn)
 }
 
 // IsTameableMob reports whether typeName is a tameable animal (wolf, cat,

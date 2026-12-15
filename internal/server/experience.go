@@ -310,20 +310,15 @@ func broadcastXPChunkRemove(players []xpPlayerSnap, sc *xpTickScratch, dim strin
 	}
 }
 
-var playerXPStates sync.Map // map[*PlayerSession]*playerXPState
-
 func getPlayerXPState(session *PlayerSession) *playerXPState {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerXPStates.Load(session); ok {
-		return v.(*playerXPState)
-	}
-	seed := initialEnchantmentSeed(session)
-	actual, _ := playerXPStates.LoadOrStore(session, &playerXPState{
-		enchantSeed: seed,
+	return loadOrInitCore(&session.state.xp, func() *playerXPState {
+		return &playerXPState{
+			enchantSeed: initialEnchantmentSeed(session),
+		}
 	})
-	return actual.(*playerXPState)
 }
 
 func initialEnchantmentSeed(session *PlayerSession) int32 {

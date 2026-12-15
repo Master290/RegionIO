@@ -168,26 +168,18 @@ type serverUndeadManager struct {
 	drownedTridents map[int32]*DrownedThrownTridentState2612
 }
 
-var undeadManagers sync.Map // map[*Server]*serverUndeadManager
-
 func (s *Server) undeadManager() *serverUndeadManager {
-	if s == nil {
+	initFn := func() *serverUndeadManager {
 		return &serverUndeadManager{
 			undead:          make(map[int32]*UndeadGearState),
 			silverfish:      make(map[int32]*SilverfishState),
 			drownedTridents: make(map[int32]*DrownedThrownTridentState2612),
 		}
 	}
-	if v, ok := undeadManagers.Load(s); ok {
-		return v.(*serverUndeadManager)
+	if s == nil {
+		return initFn()
 	}
-	mgr := &serverUndeadManager{
-		undead:          make(map[int32]*UndeadGearState),
-		silverfish:      make(map[int32]*SilverfishState),
-		drownedTridents: make(map[int32]*DrownedThrownTridentState2612),
-	}
-	actual, _ := undeadManagers.LoadOrStore(s, mgr)
-	return actual.(*serverUndeadManager)
+	return loadOrInitCore(&s.worldManagers.undead, initFn)
 }
 
 // IsZombieFamilyMob reports whether typeName is a Zombie-family mob (`zombie`,

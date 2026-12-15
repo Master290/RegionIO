@@ -143,17 +143,17 @@ type serverSnifferManager struct {
 	eggs     map[snifferEggPosKey]*SnifferEggTrackerState
 }
 
-var snifferManagers sync.Map // map[*Server]*serverSnifferManager
-
 func (s *Server) snifferManager() *serverSnifferManager {
-	if v, ok := snifferManagers.Load(s); ok {
-		return v.(*serverSnifferManager)
+	initFn := func() *serverSnifferManager {
+		return &serverSnifferManager{
+			sniffers: make(map[int32]*SnifferBehaviorState),
+			eggs:     make(map[snifferEggPosKey]*SnifferEggTrackerState),
+		}
 	}
-	actual, _ := snifferManagers.LoadOrStore(s, &serverSnifferManager{
-		sniffers: make(map[int32]*SnifferBehaviorState),
-		eggs:     make(map[snifferEggPosKey]*SnifferEggTrackerState),
-	})
-	return actual.(*serverSnifferManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.sniffers, initFn)
 }
 
 // SnifferStateName returns the vanilla name for a SnifferState ordinal.

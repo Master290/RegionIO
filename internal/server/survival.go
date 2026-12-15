@@ -654,8 +654,7 @@ func (s *Server) TryPickupItems(session *PlayerSession) int32 {
 			}
 		}
 	}
-	if v, ok := serverRangedManagers.Load(s); ok {
-		mgr := v.(*rangedWeaponsManager)
+	if mgr := s.worldManagers.rangedWeapons.Load(); mgr != nil {
 		mgr.mu.Lock()
 		hasProj := len(mgr.arrows) > 0 || len(mgr.tridents) > 0
 		mgr.mu.Unlock()

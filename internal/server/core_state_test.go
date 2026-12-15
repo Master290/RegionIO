@@ -1,6 +1,7 @@
 package server
 
 import (
+	"sync"
 	"testing"
 
 	"regionio/internal/world"
@@ -337,4 +338,144 @@ func TestServerMobManagerStateIsolationAndCloseCleanup(t *testing.T) {
 	checkReset("mobSystems", s1.mobManagers.mobSystems.Load() == nil, s2.mobManagers.mobSystems.Load() != nil)
 	checkReset("leashes", s1.mobManagers.leashes.Load() == nil, s2.mobManagers.leashes.Load() != nil)
 	checkReset("phantoms", s1.mobManagers.phantoms.Load() == nil, s2.mobManagers.phantoms.Load() != nil)
+}
+
+func TestServerWorldManagerAndPlayerStateIsolationAndCloseCleanup(t *testing.T) {
+	newSrv := func() *Server {
+		cfg := DefaultConfig()
+		cfg.WorldDir = ""
+		cfg.CompressionThreshold = -1
+		s, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
+		if err != nil {
+			t.Fatalf("NewWithCache: %v", err)
+		}
+		return s
+	}
+
+	s1 := newSrv()
+	s2 := newSrv()
+	defer s2.Close()
+
+	p1, err := s1.RegisterPlayer(Profile{UUID: OfflineUUID("W5P1"), Name: "W5P1"}, nil)
+	if err != nil {
+		t.Fatalf("RegisterPlayer p1: %v", err)
+	}
+	p2, err := s2.RegisterPlayer(Profile{UUID: OfflineUUID("W5P2"), Name: "W5P2"}, nil)
+	if err != nil {
+		t.Fatalf("RegisterPlayer p2: %v", err)
+	}
+
+	// Concurrently initialize all 20 Server.worldManagers + 13 PlayerSession.state slots on both servers
+	// so -race verifies atomic.Pointer CAS initialization and strict isolation.
+	var wg sync.WaitGroup
+	for _, pair := range []struct {
+		s *Server
+		p *PlayerSession
+	}{{s1, p1}, {s2, p2}} {
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(s *Server, p *PlayerSession) {
+				defer wg.Done()
+				_ = s.netherMobs()
+				_ = s.droppedPotionTracker()
+				_ = s.lingeringCloudState()
+				_ = s.rangedManager()
+				_ = s.showcaseTracker()
+				_ = s.snifferManager()
+				_ = s.storageState()
+				_ = s.droppedShulkerStore()
+				_ = s.tadpoleManager()
+				_ = s.tamedManager()
+				_ = s.trialVaultState()
+				_ = s.undeadManager()
+				_ = s.vehicleManager()
+				_ = s.villagerTracker()
+				_ = s.villagerSocial()
+				_ = s.wardenManager()
+				_ = s.windChargeManager()
+				_ = s.witherManager()
+				_ = s.wildCatScareMgr()
+				_ = s.petDetails()
+
+				_ = getAdvancementTracker(p)
+				_ = getBannerMetaTracker(p)
+				_ = getBookMetaTracker(p)
+				_ = getDyedColorTracker(p)
+				_ = getCombatState(p)
+				_ = getContainerTracker(p)
+				_ = getBundleTracker(p)
+				_ = getCarriedBookTracker(p)
+				_ = getItemMetaTracker(p)
+				_ = getPlayerEffectTracker(p)
+				_ = getElytraState(p)
+				_ = getPlayerXPState(p)
+				_ = getFireworkSlotState(p)
+			}(pair.s, pair.p)
+		}
+	}
+	wg.Wait()
+
+	if s1.wardenManager() == s2.wardenManager() || s1.vehicleManager() == s2.vehicleManager() || s1.villagerTracker() == s2.villagerTracker() {
+		t.Fatal("s1 and s2 unexpectedly share worldManagers store pointers")
+	}
+	if getItemMetaTracker(p1) == getItemMetaTracker(p2) || getContainerTracker(p1) == getContainerTracker(p2) {
+		t.Fatal("p1 and p2 unexpectedly share playerSessionState pointers")
+	}
+
+	// Close s1: all 20 worldManagers on s1 and all 13 state trackers on p1 must be released,
+	// while s2 and p2 stay 100% intact.
+	s1.Close()
+
+	checkSrv := func(name string, cleared, siblingLive bool) {
+		t.Helper()
+		if !cleared {
+			t.Errorf("s1.Close() failed to clear worldManagers.%s", name)
+		}
+		if !siblingLive {
+			t.Errorf("s1.Close() unexpectedly cleared sibling s2.worldManagers.%s", name)
+		}
+	}
+	checkSrv("netherMobs", s1.worldManagers.netherMobs.Load() == nil, s2.worldManagers.netherMobs.Load() != nil)
+	checkSrv("droppedPotions", s1.worldManagers.droppedPotions.Load() == nil, s2.worldManagers.droppedPotions.Load() != nil)
+	checkSrv("lingeringClouds", s1.worldManagers.lingeringClouds.Load() == nil, s2.worldManagers.lingeringClouds.Load() != nil)
+	checkSrv("rangedWeapons", s1.worldManagers.rangedWeapons.Load() == nil, s2.worldManagers.rangedWeapons.Load() != nil)
+	checkSrv("showcases", s1.worldManagers.showcases.Load() == nil, s2.worldManagers.showcases.Load() != nil)
+	checkSrv("sniffers", s1.worldManagers.sniffers.Load() == nil, s2.worldManagers.sniffers.Load() != nil)
+	checkSrv("storages", s1.worldManagers.storages.Load() == nil, s2.worldManagers.storages.Load() != nil)
+	checkSrv("droppedShulkers", s1.worldManagers.droppedShulkers.Load() == nil, s2.worldManagers.droppedShulkers.Load() != nil)
+	checkSrv("tadpoles", s1.worldManagers.tadpoles.Load() == nil, s2.worldManagers.tadpoles.Load() != nil)
+	checkSrv("tamedMobs", s1.worldManagers.tamedMobs.Load() == nil, s2.worldManagers.tamedMobs.Load() != nil)
+	checkSrv("trialVaults", s1.worldManagers.trialVaults.Load() == nil, s2.worldManagers.trialVaults.Load() != nil)
+	checkSrv("undead", s1.worldManagers.undead.Load() == nil, s2.worldManagers.undead.Load() != nil)
+	checkSrv("vehicles", s1.worldManagers.vehicles.Load() == nil, s2.worldManagers.vehicles.Load() != nil)
+	checkSrv("villagers", s1.worldManagers.villagers.Load() == nil, s2.worldManagers.villagers.Load() != nil)
+	checkSrv("villagerSocial", s1.worldManagers.villagerSocial.Load() == nil, s2.worldManagers.villagerSocial.Load() != nil)
+	checkSrv("wardens", s1.worldManagers.wardens.Load() == nil, s2.worldManagers.wardens.Load() != nil)
+	checkSrv("windCharges", s1.worldManagers.windCharges.Load() == nil, s2.worldManagers.windCharges.Load() != nil)
+	checkSrv("withers", s1.worldManagers.withers.Load() == nil, s2.worldManagers.withers.Load() != nil)
+	checkSrv("wildCatScares", s1.worldManagers.wildCatScares.Load() == nil, s2.worldManagers.wildCatScares.Load() != nil)
+	checkSrv("petDetails", s1.worldManagers.petDetails.Load() == nil, s2.worldManagers.petDetails.Load() != nil)
+
+	checkPlayer := func(name string, cleared, siblingLive bool) {
+		t.Helper()
+		if !cleared {
+			t.Errorf("s1.Close() failed to clear p1.state.%s", name)
+		}
+		if !siblingLive {
+			t.Errorf("s1.Close() unexpectedly cleared sibling p2.state.%s", name)
+		}
+	}
+	checkPlayer("advancements", p1.state.advancements.Load() == nil, p2.state.advancements.Load() != nil)
+	checkPlayer("bannerMetas", p1.state.bannerMetas.Load() == nil, p2.state.bannerMetas.Load() != nil)
+	checkPlayer("bookMetas", p1.state.bookMetas.Load() == nil, p2.state.bookMetas.Load() != nil)
+	checkPlayer("dyedColors", p1.state.dyedColors.Load() == nil, p2.state.dyedColors.Load() != nil)
+	checkPlayer("combat", p1.state.combat.Load() == nil, p2.state.combat.Load() != nil)
+	checkPlayer("containers", p1.state.containers.Load() == nil, p2.state.containers.Load() != nil)
+	checkPlayer("bundles", p1.state.bundles.Load() == nil, p2.state.bundles.Load() != nil)
+	checkPlayer("carriedBooks", p1.state.carriedBooks.Load() == nil, p2.state.carriedBooks.Load() != nil)
+	checkPlayer("itemMetas", p1.state.itemMetas.Load() == nil, p2.state.itemMetas.Load() != nil)
+	checkPlayer("effects", p1.state.effects.Load() == nil, p2.state.effects.Load() != nil)
+	checkPlayer("elytra", p1.state.elytra.Load() == nil, p2.state.elytra.Load() != nil)
+	checkPlayer("xp", p1.state.xp.Load() == nil, p2.state.xp.Load() != nil)
+	checkPlayer("fireworkSlots", p1.state.fireworkSlots.Load() == nil, p2.state.fireworkSlots.Load() != nil)
 }

@@ -214,18 +214,17 @@ type serverStorageState struct {
 	blocks      map[storageBlockKey]*StorageBlockEntity
 }
 
-var serverStorages sync.Map // map[*Server]*serverStorageState
-
 func (s *Server) storageState() *serverStorageState {
-	if v, ok := serverStorages.Load(s); ok {
-		return v.(*serverStorageState)
+	initFn := func() *serverStorageState {
+		return &serverStorageState{
+			loadedChunk: make(map[storageChunkKey]bool),
+			blocks:      make(map[storageBlockKey]*StorageBlockEntity),
+		}
 	}
-	st := &serverStorageState{
-		loadedChunk: make(map[storageChunkKey]bool),
-		blocks:      make(map[storageBlockKey]*StorageBlockEntity),
+	if s == nil {
+		return initFn()
 	}
-	actual, _ := serverStorages.LoadOrStore(s, st)
-	return actual.(*serverStorageState)
+	return loadOrInitCore(&s.worldManagers.storages, initFn)
 }
 
 func (s *Server) resolveStorageIDAt(dim string, x, y, z int, fallback string) string {
@@ -1422,21 +1421,18 @@ type sessionShulkerSlotTracker struct {
 }
 
 var (
-	serverDroppedShulkers sync.Map // map[*Server]*serverDroppedShulkerStore
-	playerShulkerSlots    sync.Map // map[*PlayerSession]*sessionShulkerSlotTracker
+	playerShulkerSlots sync.Map // map[*PlayerSession]*sessionShulkerSlotTracker
 )
 
 func (s *Server) droppedShulkerStore() *serverDroppedShulkerStore {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverDroppedShulkers.Load(s); ok {
-		return v.(*serverDroppedShulkerStore)
-	}
-	actual, _ := serverDroppedShulkers.LoadOrStore(s, &serverDroppedShulkerStore{
-		dropped: make(map[int32]*ShulkerBoxItemData),
+	return loadOrInitCore(&s.worldManagers.droppedShulkers, func() *serverDroppedShulkerStore {
+		return &serverDroppedShulkerStore{
+			dropped: make(map[int32]*ShulkerBoxItemData),
+		}
 	})
-	return actual.(*serverDroppedShulkerStore)
 }
 
 func getShulkerSlotTracker(session *PlayerSession) *sessionShulkerSlotTracker {

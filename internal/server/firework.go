@@ -516,22 +516,17 @@ type playerFireworkSlotState struct {
 	carriedFW   *FireworksComponent
 }
 
-var playerFireworkSlots sync.Map // map[*PlayerSession]*playerFireworkSlotState
-
 func getFireworkSlotState(session *PlayerSession) *playerFireworkSlotState {
 	if session == nil {
 		return nil
 	}
-	if v, ok := playerFireworkSlots.Load(session); ok {
-		return v.(*playerFireworkSlotState)
-	}
-	initSt := &playerFireworkSlotState{
-		stars:     make(map[int]FireworkExplosion),
-		fireworks: make(map[int]FireworksComponent),
-		crossbows: make(map[int][]ChargedProjectile),
-	}
-	actual, _ := playerFireworkSlots.LoadOrStore(session, initSt)
-	return actual.(*playerFireworkSlotState)
+	return loadOrInitCore(&session.state.fireworkSlots, func() *playerFireworkSlotState {
+		return &playerFireworkSlotState{
+			stars:     make(map[int]FireworkExplosion),
+			fireworks: make(map[int]FireworksComponent),
+			crossbows: make(map[int][]ChargedProjectile),
+		}
+	})
 }
 
 // GetSlotFireworkStar returns the FireworkExplosion stored in session's inventory slot.

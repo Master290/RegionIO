@@ -135,11 +135,10 @@ func openFurnaceForSession(sess *PlayerSession) (containerID int32, key furnaceK
 	if sess == nil {
 		return 0, furnaceKey{}, false
 	}
-	v, loaded := playerContainers.Load(sess)
-	if !loaded {
+	tr := sess.state.containers.Load()
+	if tr == nil {
 		return 0, furnaceKey{}, false
 	}
-	tr := v.(*playerContainerTracker)
 	tr.mu.Lock()
 	open := tr.open
 	if open != nil && isFurnaceMenuType(open.MenuType) {

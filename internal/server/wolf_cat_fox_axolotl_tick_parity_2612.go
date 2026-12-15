@@ -69,16 +69,17 @@ type wildCatScareTracker struct {
 	scaredUntil map[int32]int // catEntityID -> remaining scare ticks
 }
 
-var serverWildCatScareTrackers sync.Map // map[*Server]*wildCatScareTracker
-
 func (s *Server) wildCatScareMgr() *wildCatScareTracker {
-	if v, ok := serverWildCatScareTrackers.Load(s); ok {
-		return v.(*wildCatScareTracker)
+	if s == nil {
+		return &wildCatScareTracker{
+			scaredUntil: make(map[int32]int),
+		}
 	}
-	actual, _ := serverWildCatScareTrackers.LoadOrStore(s, &wildCatScareTracker{
-		scaredUntil: make(map[int32]int),
+	return loadOrInitCore(&s.worldManagers.wildCatScares, func() *wildCatScareTracker {
+		return &wildCatScareTracker{
+			scaredUntil: make(map[int32]int),
+		}
 	})
-	return actual.(*wildCatScareTracker)
 }
 
 // RollWolfSoundVariant2612 picks a random `minecraft:wolf_sound_variant` per `WolfSoundVariants.pickRandomSoundVariant`.

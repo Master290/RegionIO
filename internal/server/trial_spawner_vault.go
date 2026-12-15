@@ -293,19 +293,19 @@ func releaseTVTickScratch(sc *tvTickScratch) {
 	tvTickScratchPool.Put(sc)
 }
 
-var serverTrialVaultStates sync.Map // map[*Server]*serverTrialVaultState
-
 func (s *Server) trialVaultState() *serverTrialVaultState {
-	if v, ok := serverTrialVaultStates.Load(s); ok {
-		return v.(*serverTrialVaultState)
+	initFn := func() *serverTrialVaultState {
+		return &serverTrialVaultState{
+			rng:         rand.New(rand.NewSource(0x7269616C53706177)),
+			nextSynthID: 900000,
+			spawners:    make(map[brewingKey]*TrialSpawnerBlockEntity),
+			vaults:      make(map[brewingKey]*VaultBlockEntity),
+		}
 	}
-	actual, _ := serverTrialVaultStates.LoadOrStore(s, &serverTrialVaultState{
-		rng:         rand.New(rand.NewSource(0x7269616C53706177)),
-		nextSynthID: 900000,
-		spawners:    make(map[brewingKey]*TrialSpawnerBlockEntity),
-		vaults:      make(map[brewingKey]*VaultBlockEntity),
-	})
-	return actual.(*serverTrialVaultState)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.worldManagers.trialVaults, initFn)
 }
 
 func (s *Server) setTrialOrVaultBlockState(dim string, cache *world.Cache, x, y, z int, nextState uint16) {
