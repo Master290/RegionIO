@@ -3,7 +3,6 @@ package world
 import (
 	"crypto/rand"
 	"math"
-	"sort"
 	"strings"
 	"sync"
 )
@@ -171,39 +170,6 @@ func BlockDropItem(state uint16) (ItemStack, bool) {
 		return ItemStack{}, false
 	}
 	return stack, true
-}
-
-// IsInstantBreakBlock reports whether state has zero hardness in survival mode
-// (e.g. tall grass, flowers, saplings, torches), breaking immediately on
-// START_DESTROY_BLOCK (status 0).
-func IsInstantBreakBlock(state uint16) bool {
-	st, ok := stateByID(state)
-	if !ok || st.Name == "" {
-		return false
-	}
-	if strings.HasPrefix(st.Name, "minecraft:potted_") || st.Name == "minecraft:flower_pot" {
-		return true
-	}
-	for _, suffix := range []string{"_sapling", "_flower", "_tulip", "_mushroom", "_torch"} {
-		if strings.HasSuffix(st.Name, suffix) {
-			return true
-		}
-	}
-	switch st.Name {
-	case "minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern",
-		"minecraft:large_fern", "minecraft:dead_bush", "minecraft:dandelion",
-		"minecraft:poppy", "minecraft:allium", "minecraft:azure_bluet",
-		"minecraft:oxeye_daisy", "minecraft:cornflower",
-		"minecraft:lily_of_the_valley", "minecraft:sunflower", "minecraft:sugar_cane",
-		"minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots",
-		"minecraft:melon_stem", "minecraft:attached_melon_stem",
-		"minecraft:pumpkin_stem", "minecraft:attached_pumpkin_stem",
-		"minecraft:nether_wart", "minecraft:kelp", "minecraft:kelp_plant",
-		"minecraft:bamboo_sapling", "minecraft:torch",
-		"minecraft:fire", "minecraft:soul_fire":
-		return true
-	}
-	return false
 }
 
 // ChunkPos returns the chunk coordinates containing the entity's X/Z position.
@@ -562,58 +528,4 @@ func (em *EntityManager) Count() int {
 	n := len(em.slots)
 	em.mu.RUnlock()
 	return n
-}
-
-var (
-	blockRegOnce     sync.Once
-	blockNameToRegID map[string]int32
-	blockRegIDToName []string
-)
-
-func buildBlockRegistryTable() {
-	stateByIDOnce.Do(buildStateTable)
-	type entry struct {
-		name  string
-		minID uint16
-	}
-	entries := make([]entry, 0, len(idsByName))
-	for name, states := range idsByName {
-		if len(states) == 0 {
-			continue
-		}
-		minID := states[0]
-		for _, id := range states[1:] {
-			if id < minID {
-				minID = id
-			}
-		}
-		entries = append(entries, entry{name: name, minID: minID})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].minID < entries[j].minID
-	})
-	blockNameToRegID = make(map[string]int32, len(entries))
-	blockRegIDToName = make([]string, len(entries))
-	for i, e := range entries {
-		blockNameToRegID[e.name] = int32(i)
-		blockRegIDToName[i] = e.name
-	}
-}
-
-// BlockRegistryID returns the 0-based BuiltInRegistries.BLOCK numeric ID for a
-// canonical block identifier (e.g. "minecraft:stone" -> 1).
-func BlockRegistryID(name string) (int32, bool) {
-	blockRegOnce.Do(buildBlockRegistryTable)
-	id, ok := blockNameToRegID[normalizeItemName(name)]
-	return id, ok
-}
-
-// BlockRegistryName returns the canonical block identifier for a 0-based
-// BuiltInRegistries.BLOCK numeric ID.
-func BlockRegistryName(id int32) (string, bool) {
-	blockRegOnce.Do(buildBlockRegistryTable)
-	if id < 0 || int(id) >= len(blockRegIDToName) {
-		return "", false
-	}
-	return blockRegIDToName[id], true
 }

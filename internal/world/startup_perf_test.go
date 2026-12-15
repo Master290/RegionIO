@@ -80,7 +80,7 @@ func buildBlockStateLookupReference(table *[totalBlockStates]stateName, defaultI
 	axes := make([]propAxis, len(keys))
 	valMaps := make([]map[string]int, len(keys))
 	for i, k := range keys {
-		axes[i].key = k
+		axes[i].Key = k
 		valMaps[i] = make(map[string]int, 4)
 	}
 	for _, id := range ids {
@@ -94,20 +94,20 @@ func buildBlockStateLookupReference(table *[totalBlockStates]stateName, defaultI
 				continue
 			}
 			if _, seen := valMaps[i][v]; !seen {
-				valMaps[i][v] = len(axes[i].values)
-				axes[i].values = append(axes[i].values, v)
+				valMaps[i][v] = len(axes[i].Values)
+				axes[i].Values = append(axes[i].Values, v)
 			}
 		}
 	}
 
 	totalSize := 1
 	for i := len(axes) - 1; i >= 0; i-- {
-		axes[i].stride = totalSize
-		axes[i].defaultIdx = valMaps[i][base[axes[i].key]]
-		if len(axes[i].values) > 8 {
-			axes[i].valueMap = valMaps[i]
+		axes[i].Stride = totalSize
+		axes[i].DefaultIdx = valMaps[i][base[axes[i].Key]]
+		if len(axes[i].Values) > 8 {
+			axes[i].ValueMap = valMaps[i]
 		}
-		totalSize *= len(axes[i].values)
+		totalSize *= len(axes[i].Values)
 	}
 
 	flatTable := make([]uint16, totalSize)
@@ -129,7 +129,7 @@ func buildBlockStateLookupReference(table *[totalBlockStates]stateName, defaultI
 				valid = false
 				break
 			}
-			flat += vi * axes[i].stride
+			flat += vi * axes[i].Stride
 		}
 		if valid && flat < len(flatTable) && flatTable[flat] == 0 {
 			flatTable[flat] = id + 1
@@ -137,10 +137,10 @@ func buildBlockStateLookupReference(table *[totalBlockStates]stateName, defaultI
 	}
 
 	return &blockStateLookup{
-		defaultID:  defaultID,
-		sortedKeys: keys,
-		axes:       axes,
-		table:      flatTable,
+		DefaultID:  defaultID,
+		SortedKeys: keys,
+		Axes:       axes,
+		Table:      flatTable,
 	}
 }
 
@@ -284,49 +284,49 @@ func assertStateTablesEqual(t *testing.T, got, want *parsedStateTables) {
 		if !ok || gl == nil {
 			t.Fatalf("blockLookupByName[%q] missing", name)
 		}
-		if gl.defaultID != wl.defaultID {
-			t.Fatalf("lookup[%q].defaultID = %d, want %d", name, gl.defaultID, wl.defaultID)
+		if gl.DefaultID != wl.DefaultID {
+			t.Fatalf("lookup[%q].DefaultID = %d, want %d", name, gl.DefaultID, wl.DefaultID)
 		}
-		if len(gl.sortedKeys) != len(wl.sortedKeys) {
-			t.Fatalf("lookup[%q].sortedKeys = %v, want %v", name, gl.sortedKeys, wl.sortedKeys)
+		if len(gl.SortedKeys) != len(wl.SortedKeys) {
+			t.Fatalf("lookup[%q].SortedKeys = %v, want %v", name, gl.SortedKeys, wl.SortedKeys)
 		}
-		for i := range wl.sortedKeys {
-			if gl.sortedKeys[i] != wl.sortedKeys[i] {
-				t.Fatalf("lookup[%q].sortedKeys[%d] = %q, want %q", name, i, gl.sortedKeys[i], wl.sortedKeys[i])
+		for i := range wl.SortedKeys {
+			if gl.SortedKeys[i] != wl.SortedKeys[i] {
+				t.Fatalf("lookup[%q].SortedKeys[%d] = %q, want %q", name, i, gl.SortedKeys[i], wl.SortedKeys[i])
 			}
 		}
-		if len(gl.axes) != len(wl.axes) {
-			t.Fatalf("lookup[%q].axes len = %d, want %d", name, len(gl.axes), len(wl.axes))
+		if len(gl.Axes) != len(wl.Axes) {
+			t.Fatalf("lookup[%q].Axes len = %d, want %d", name, len(gl.Axes), len(wl.Axes))
 		}
-		for i := range wl.axes {
-			ga, wa := gl.axes[i], wl.axes[i]
-			if ga.key != wa.key || ga.defaultIdx != wa.defaultIdx || ga.stride != wa.stride {
-				t.Fatalf("lookup[%q].axes[%d] = (%q,%d,%d), want (%q,%d,%d)",
-					name, i, ga.key, ga.defaultIdx, ga.stride, wa.key, wa.defaultIdx, wa.stride)
+		for i := range wl.Axes {
+			ga, wa := gl.Axes[i], wl.Axes[i]
+			if ga.Key != wa.Key || ga.DefaultIdx != wa.DefaultIdx || ga.Stride != wa.Stride {
+				t.Fatalf("lookup[%q].Axes[%d] = (%q,%d,%d), want (%q,%d,%d)",
+					name, i, ga.Key, ga.DefaultIdx, ga.Stride, wa.Key, wa.DefaultIdx, wa.Stride)
 			}
-			if len(ga.values) != len(wa.values) {
-				t.Fatalf("lookup[%q].axes[%d].values = %v, want %v", name, i, ga.values, wa.values)
+			if len(ga.Values) != len(wa.Values) {
+				t.Fatalf("lookup[%q].Axes[%d].Values = %v, want %v", name, i, ga.Values, wa.Values)
 			}
-			for j := range wa.values {
-				if ga.values[j] != wa.values[j] {
-					t.Fatalf("lookup[%q].axes[%d].values[%d] = %q, want %q", name, i, j, ga.values[j], wa.values[j])
+			for j := range wa.Values {
+				if ga.Values[j] != wa.Values[j] {
+					t.Fatalf("lookup[%q].Axes[%d].Values[%d] = %q, want %q", name, i, j, ga.Values[j], wa.Values[j])
 				}
 			}
-			if (ga.valueMap == nil) != (wa.valueMap == nil) || len(ga.valueMap) != len(wa.valueMap) {
-				t.Fatalf("lookup[%q].axes[%d].valueMap = %v, want %v", name, i, ga.valueMap, wa.valueMap)
+			if (ga.ValueMap == nil) != (wa.ValueMap == nil) || len(ga.ValueMap) != len(wa.ValueMap) {
+				t.Fatalf("lookup[%q].Axes[%d].ValueMap = %v, want %v", name, i, ga.ValueMap, wa.ValueMap)
 			}
-			for k, v := range wa.valueMap {
-				if gv, ok := ga.valueMap[k]; !ok || gv != v {
-					t.Fatalf("lookup[%q].axes[%d].valueMap[%q] = (%d,%v), want %d", name, i, k, gv, ok, v)
+			for k, v := range wa.ValueMap {
+				if gv, ok := ga.ValueMap[k]; !ok || gv != v {
+					t.Fatalf("lookup[%q].Axes[%d].ValueMap[%q] = (%d,%v), want %d", name, i, k, gv, ok, v)
 				}
 			}
 		}
-		if len(gl.table) != len(wl.table) {
-			t.Fatalf("lookup[%q].table len = %d, want %d", name, len(gl.table), len(wl.table))
+		if len(gl.Table) != len(wl.Table) {
+			t.Fatalf("lookup[%q].Table len = %d, want %d", name, len(gl.Table), len(wl.Table))
 		}
-		for i := range wl.table {
-			if gl.table[i] != wl.table[i] {
-				t.Fatalf("lookup[%q].table[%d] = %d, want %d", name, i, gl.table[i], wl.table[i])
+		for i := range wl.Table {
+			if gl.Table[i] != wl.Table[i] {
+				t.Fatalf("lookup[%q].Table[%d] = %d, want %d", name, i, gl.Table[i], wl.Table[i])
 			}
 		}
 	}

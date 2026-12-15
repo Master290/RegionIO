@@ -7,6 +7,8 @@ package world
 import (
 	"strings"
 	"sync"
+
+	"regionio/internal/world/blockstate"
 )
 
 const (
@@ -271,50 +273,7 @@ func buWireConnIdx(s string) uint8 {
 }
 
 func lookupSinglePropOverride(lookup *blockStateLookup, props map[string]string, key, value string) (uint16, bool) {
-	if lookup == nil {
-		return StateAir, false
-	}
-	idx := 0
-	for i := range lookup.axes {
-		ax := &lookup.axes[i]
-		valIdx := ax.defaultIdx
-		var override string
-		var present bool
-		if ax.key == key {
-			override = value
-			present = true
-		} else if props != nil {
-			override, present = props[ax.key]
-		}
-		if present {
-			if ax.valueMap != nil {
-				vi, ok := ax.valueMap[override]
-				if !ok {
-					return lookup.defaultID, true
-				}
-				valIdx = vi
-			} else {
-				found := -1
-				for j, v := range ax.values {
-					if v == override {
-						found = j
-						break
-					}
-				}
-				if found < 0 {
-					return lookup.defaultID, true
-				}
-				valIdx = found
-			}
-		}
-		idx += valIdx * ax.stride
-	}
-	if idx < len(lookup.table) {
-		if encoded := lookup.table[idx]; encoded != 0 {
-			return encoded - 1, true
-		}
-	}
-	return lookup.defaultID, true
+	return blockstate.LookupSinglePropOverride(lookup, props, key, value)
 }
 
 func computeCanWireConnectHorizontally(name string, props map[string]string, dirFromWireToNeighbor string) bool {

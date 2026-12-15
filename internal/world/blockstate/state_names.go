@@ -1,4 +1,4 @@
-package world
+package blockstate
 
 import (
 	_ "embed"
@@ -23,8 +23,8 @@ import (
 //go:embed blocks.json
 var blocksReportJSON []byte
 
-// stateName describes one block state for the on-disk palette.
-type stateName struct {
+// StateName describes one block state for the on-disk palette.
+type StateName struct {
 	Name       string
 	Properties map[string]string // nil when the block has no state properties
 }
@@ -35,28 +35,28 @@ const (
 	specialNonSpawnFloor
 )
 
-type propAxis struct {
-	key        string
-	defaultIdx int
-	stride     int
-	values     []string
-	valueMap   map[string]int // populated when len(values) > 8
+type PropAxis struct {
+	Key        string
+	DefaultIdx int
+	Stride     int
+	Values     []string
+	ValueMap   map[string]int // populated when len(values) > 8
 }
 
-type blockStateLookup struct {
-	defaultID  uint16
-	sortedKeys []string
-	axes       []propAxis
-	table      []uint16 // stores stateID + 1; 0 means absent
+type BlockStateLookup struct {
+	DefaultID  uint16
+	SortedKeys []string
+	Axes       []PropAxis
+	Table      []uint16 // stores stateID + 1; 0 means absent
 }
 
 var (
 	stateByIDOnce     sync.Once
-	stateByIDTable    [totalBlockStates]stateName
+	stateByIDTable    [totalBlockStates]StateName
 	stateSpecialTable [totalBlockStates]uint8
 	idsByName         map[string][]uint16
 	defaultByName     map[string]uint16
-	blockLookupByName map[string]*blockStateLookup
+	blockLookupByName map[string]*BlockStateLookup
 )
 
 // stateLabel returns the block name of a state ID for diagnostics, or
@@ -73,10 +73,10 @@ func stateLabel(id uint16) string {
 // is recorded; this matches what our generator emits, where each StateXxx
 // constant is the default-state ID. For multi-state blocks the full ID→state
 // map is loaded so every state round-trips.
-func stateByID(id uint16) (stateName, bool) {
+func stateByID(id uint16) (StateName, bool) {
 	stateByIDOnce.Do(buildStateTable)
 	if int(id) >= totalBlockStates {
-		return stateName{}, false
+		return StateName{}, false
 	}
 	s := stateByIDTable[id]
 	return s, s.Name != ""
@@ -151,16 +151,16 @@ var emptyPropMap = map[string]string{}
 
 func parseBlocksJSONInto(
 	data []byte,
-	byID *[totalBlockStates]stateName,
+	byID *[totalBlockStates]StateName,
 	special *[totalBlockStates]uint8,
-) (map[string][]uint16, map[string]uint16, map[string]*blockStateLookup, error) {
+) (map[string][]uint16, map[string]uint16, map[string]*BlockStateLookup, error) {
 	sc := jsonScanner{data: data}
 	sc.skipWS()
 	if sc.readNull() {
 		if err := sc.expectEOF(); err != nil {
 			return nil, nil, nil, err
 		}
-		return make(map[string][]uint16), make(map[string]uint16), make(map[string]*blockStateLookup), nil
+		return make(map[string][]uint16), make(map[string]uint16), make(map[string]*BlockStateLookup), nil
 	}
 	if err := sc.expect('{'); err != nil {
 		return nil, nil, nil, err
@@ -173,7 +173,7 @@ func parseBlocksJSONInto(
 
 	idsMap := make(map[string][]uint16, blockCap)
 	defMap := make(map[string]uint16, blockCap)
-	lookupMap := make(map[string]*blockStateLookup, lookupCap)
+	lookupMap := make(map[string]*BlockStateLookup, lookupCap)
 	allIDs := make([]uint16, 0, idSlabCap)
 
 	strIntern := make(map[string]propInternEntry, strCap)
@@ -198,16 +198,16 @@ func parseBlocksJSONInto(
 	var prevKVArr [16]propKV
 	var prevKVs []propKV
 	kvFlatCap, stateCap := 64, 16
-	var lookupSlab []blockStateLookup
+	var lookupSlab []BlockStateLookup
 	var keysSlab []string
-	var axesSlab []propAxis
+	var axesSlab []PropAxis
 	var valsSlab []string
 	var tableSlab []uint16
 	if len(data) >= 1<<20 {
 		kvFlatCap, stateCap = 6500, 1300
-		lookupSlab = make([]blockStateLookup, 0, 784)
+		lookupSlab = make([]BlockStateLookup, 0, 784)
 		keysSlab = make([]string, 0, 2000)
-		axesSlab = make([]propAxis, 0, 2000)
+		axesSlab = make([]PropAxis, 0, 2000)
 		valsSlab = make([]string, 0, 5400)
 		tableSlab = make([]uint16, 0, totalBlockStates)
 	}
@@ -293,7 +293,7 @@ func parseBlocksJSONInto(
 									if sc.readNull() {
 										// Null state entry -> zero value {ID: 0}
 										const id = uint16(0)
-										byID[id] = stateName{Name: name}
+										byID[id] = StateName{Name: name}
 										special[id] = sp
 										allIDs = append(allIDs, id)
 										blockStateOffs = append(blockStateOffs, len(blockKVFlat))
@@ -373,7 +373,7 @@ func parseBlocksJSONInto(
 										}
 										if stateID >= 0 && stateID < totalBlockStates {
 											id := uint16(stateID)
-											byID[id] = stateName{Name: name, Properties: props}
+											byID[id] = StateName{Name: name, Properties: props}
 											special[id] = sp
 											allIDs = append(allIDs, id)
 											blockStateOffs = append(blockStateOffs, len(blockKVFlat))
@@ -585,19 +585,19 @@ func (s *jsonScanner) readStateProperties(
 }
 
 func buildBlockStateLookupFast(
-	byID *[totalBlockStates]stateName,
+	byID *[totalBlockStates]StateName,
 	defaultID uint16,
 	ids []uint16,
 	defaultStateIdx int,
 	kvFlat []propKV,
 	stateOffs []int,
 	stateLens []int,
-	lookupSlab *[]blockStateLookup,
+	lookupSlab *[]BlockStateLookup,
 	keysSlab *[]string,
-	axesSlab *[]propAxis,
+	axesSlab *[]PropAxis,
 	valsSlab *[]string,
 	tableSlab *[]uint16,
-) *blockStateLookup {
+) *BlockStateLookup {
 	if defaultStateIdx < 0 || defaultStateIdx >= len(stateLens) {
 		return buildBlockStateLookupFrom(byID, defaultID, ids)
 	}
@@ -635,13 +635,13 @@ func buildBlockStateLookupFast(
 	} else {
 		keys = make([]string, numKeys)
 	}
-	var axes []propAxis
+	var axes []PropAxis
 	if len(*axesSlab)+numKeys <= cap(*axesSlab) {
 		aStart := len(*axesSlab)
 		*axesSlab = (*axesSlab)[:aStart+numKeys]
 		axes = (*axesSlab)[aStart : aStart+numKeys : aStart+numKeys]
 	} else {
-		axes = make([]propAxis, numKeys)
+		axes = make([]PropAxis, numKeys)
 	}
 
 	var smallValIDs [16][8]uint16
@@ -651,7 +651,7 @@ func buildBlockStateLookupFast(
 
 	for i := 0; i < numKeys; i++ {
 		keys[i] = defKVs[i].key
-		axes[i].key = defKVs[i].key
+		axes[i].Key = defKVs[i].key
 	}
 
 	for si := range ids {
@@ -661,10 +661,10 @@ func buildBlockStateLookupFast(
 			vid := stKVs[i].valID
 			if valIDMaps[i] != nil {
 				if _, seen := valIDMaps[i][vid]; !seen {
-					idx := len(axes[i].values)
+					idx := len(axes[i].Values)
 					valIDMaps[i][vid] = idx
-					axes[i].valueMap[stKVs[i].val] = idx
-					axes[i].values = append(axes[i].values, stKVs[i].val)
+					axes[i].ValueMap[stKVs[i].val] = idx
+					axes[i].Values = append(axes[i].Values, stKVs[i].val)
 				}
 				continue
 			}
@@ -695,8 +695,8 @@ func buildBlockStateLookupFast(
 					vmStr[stKVs[i].val] = 8
 					vals[8] = stKVs[i].val
 					valIDMaps[i] = vmID
-					axes[i].valueMap = vmStr
-					axes[i].values = vals
+					axes[i].ValueMap = vmStr
+					axes[i].Values = vals
 				}
 			}
 		}
@@ -715,27 +715,27 @@ func buildBlockStateLookupFast(
 				vals = make([]string, n)
 			}
 			copy(vals, smallValStrs[i][:n])
-			axes[i].values = vals
+			axes[i].Values = vals
 		}
 	}
 
 	totalSize := 1
 	for i := numKeys - 1; i >= 0; i-- {
 		ax := &axes[i]
-		ax.stride = totalSize
+		ax.Stride = totalSize
 		defVID := defKVs[i].valID
 		if valIDMaps[i] != nil {
-			ax.defaultIdx = valIDMaps[i][defVID]
+			ax.DefaultIdx = valIDMaps[i][defVID]
 		} else {
 			n := smallCounts[i]
 			for j := 0; j < n; j++ {
 				if smallValIDs[i][j] == defVID {
-					ax.defaultIdx = j
+					ax.DefaultIdx = j
 					break
 				}
 			}
 		}
-		totalSize *= len(ax.values)
+		totalSize *= len(ax.Values)
 	}
 
 	var table []uint16
@@ -765,35 +765,35 @@ func buildBlockStateLookupFast(
 					}
 				}
 			}
-			flat += vi * axes[i].stride
+			flat += vi * axes[i].Stride
 		}
 		if flat < len(table) && table[flat] == 0 {
 			table[flat] = id + 1
 		}
 	}
 
-	var out *blockStateLookup
+	var out *BlockStateLookup
 	if len(*lookupSlab) < cap(*lookupSlab) {
 		lIdx := len(*lookupSlab)
 		*lookupSlab = (*lookupSlab)[:lIdx+1]
 		out = &(*lookupSlab)[lIdx]
 	} else {
-		out = &blockStateLookup{}
+		out = &BlockStateLookup{}
 	}
-	*out = blockStateLookup{
-		defaultID:  defaultID,
-		sortedKeys: keys,
-		axes:       axes,
-		table:      table,
+	*out = BlockStateLookup{
+		DefaultID:  defaultID,
+		SortedKeys: keys,
+		Axes:       axes,
+		Table:      table,
 	}
 	return out
 }
 
-func buildBlockStateLookup(defaultID uint16, ids []uint16) *blockStateLookup {
+func buildBlockStateLookup(defaultID uint16, ids []uint16) *BlockStateLookup {
 	return buildBlockStateLookupFrom(&stateByIDTable, defaultID, ids)
 }
 
-func buildBlockStateLookupFrom(byID *[totalBlockStates]stateName, defaultID uint16, ids []uint16) *blockStateLookup {
+func buildBlockStateLookupFrom(byID *[totalBlockStates]StateName, defaultID uint16, ids []uint16) *BlockStateLookup {
 	base := byID[defaultID].Properties
 	keys := make([]string, 0, len(base))
 	for k := range base {
@@ -801,9 +801,9 @@ func buildBlockStateLookupFrom(byID *[totalBlockStates]stateName, defaultID uint
 	}
 	sort.Strings(keys)
 
-	axes := make([]propAxis, len(keys))
+	axes := make([]PropAxis, len(keys))
 	for i, k := range keys {
-		axes[i].key = k
+		axes[i].Key = k
 	}
 	for _, id := range ids {
 		p := byID[id].Properties
@@ -816,30 +816,30 @@ func buildBlockStateLookupFrom(byID *[totalBlockStates]stateName, defaultID uint
 				continue
 			}
 			ax := &axes[i]
-			if ax.valueMap != nil {
-				if _, seen := ax.valueMap[v]; !seen {
-					ax.valueMap[v] = len(ax.values)
-					ax.values = append(ax.values, v)
+			if ax.ValueMap != nil {
+				if _, seen := ax.ValueMap[v]; !seen {
+					ax.ValueMap[v] = len(ax.Values)
+					ax.Values = append(ax.Values, v)
 				}
 				continue
 			}
 			found := false
-			for _, existing := range ax.values {
+			for _, existing := range ax.Values {
 				if existing == v {
 					found = true
 					break
 				}
 			}
 			if !found {
-				if len(ax.values) == 8 {
+				if len(ax.Values) == 8 {
 					vm := make(map[string]int, 16)
-					for j, existing := range ax.values {
+					for j, existing := range ax.Values {
 						vm[existing] = j
 					}
 					vm[v] = 8
-					ax.valueMap = vm
+					ax.ValueMap = vm
 				}
-				ax.values = append(ax.values, v)
+				ax.Values = append(ax.Values, v)
 			}
 		}
 	}
@@ -847,19 +847,19 @@ func buildBlockStateLookupFrom(byID *[totalBlockStates]stateName, defaultID uint
 	totalSize := 1
 	for i := len(axes) - 1; i >= 0; i-- {
 		ax := &axes[i]
-		ax.stride = totalSize
-		defVal := base[ax.key]
-		if ax.valueMap != nil {
-			ax.defaultIdx = ax.valueMap[defVal]
+		ax.Stride = totalSize
+		defVal := base[ax.Key]
+		if ax.ValueMap != nil {
+			ax.DefaultIdx = ax.ValueMap[defVal]
 		} else {
-			for j, existing := range ax.values {
+			for j, existing := range ax.Values {
 				if existing == defVal {
-					ax.defaultIdx = j
+					ax.DefaultIdx = j
 					break
 				}
 			}
 		}
-		totalSize *= len(ax.values)
+		totalSize *= len(ax.Values)
 	}
 
 	table := make([]uint16, totalSize)
@@ -878,12 +878,12 @@ func buildBlockStateLookupFrom(byID *[totalBlockStates]stateName, defaultID uint
 			}
 			ax := &axes[i]
 			vi := -1
-			if ax.valueMap != nil {
-				if idx, found := ax.valueMap[v]; found {
+			if ax.ValueMap != nil {
+				if idx, found := ax.ValueMap[v]; found {
 					vi = idx
 				}
 			} else {
-				for j, existing := range ax.values {
+				for j, existing := range ax.Values {
 					if existing == v {
 						vi = j
 						break
@@ -894,18 +894,18 @@ func buildBlockStateLookupFrom(byID *[totalBlockStates]stateName, defaultID uint
 				valid = false
 				break
 			}
-			flat += vi * ax.stride
+			flat += vi * ax.Stride
 		}
 		if valid && flat < len(table) && table[flat] == 0 {
 			table[flat] = id + 1
 		}
 	}
 
-	return &blockStateLookup{
-		defaultID:  defaultID,
-		sortedKeys: keys,
-		axes:       axes,
-		table:      table,
+	return &BlockStateLookup{
+		DefaultID:  defaultID,
+		SortedKeys: keys,
+		Axes:       axes,
+		Table:      table,
 	}
 }
 
@@ -1439,13 +1439,13 @@ func (s *jsonScanner) skipNumber() error {
 func blockPaletteEntry(id uint16) *nbt.Compound {
 	s, ok := stateByID(id)
 	if !ok {
-		s = stateName{Name: "minecraft:air"}
+		s = StateName{Name: "minecraft:air"}
 	}
 	c := nbt.NewCompound().Set("Name", nbt.String(s.Name))
 	if len(s.Properties) > 0 {
 		props := nbt.NewCompound()
-		if lookup := blockLookupByName[s.Name]; lookup != nil && len(lookup.sortedKeys) == len(s.Properties) {
-			for _, k := range lookup.sortedKeys {
+		if lookup := blockLookupByName[s.Name]; lookup != nil && len(lookup.SortedKeys) == len(s.Properties) {
+			for _, k := range lookup.SortedKeys {
 				props.Set(k, nbt.String(s.Properties[k]))
 			}
 		} else {
@@ -1502,38 +1502,38 @@ func nameToStateID(name string, props map[string]string) (uint16, bool) {
 		return defaultID, true
 	}
 	idx := 0
-	for i := range lookup.axes {
-		ax := &lookup.axes[i]
-		valIdx := ax.defaultIdx
-		if override, present := props[ax.key]; present {
-			if ax.valueMap != nil {
-				vi, ok := ax.valueMap[override]
+	for i := range lookup.Axes {
+		ax := &lookup.Axes[i]
+		valIdx := ax.DefaultIdx
+		if override, present := props[ax.Key]; present {
+			if ax.ValueMap != nil {
+				vi, ok := ax.ValueMap[override]
 				if !ok {
-					return lookup.defaultID, true
+					return lookup.DefaultID, true
 				}
 				valIdx = vi
 			} else {
 				found := -1
-				for j, v := range ax.values {
+				for j, v := range ax.Values {
 					if v == override {
 						found = j
 						break
 					}
 				}
 				if found < 0 {
-					return lookup.defaultID, true
+					return lookup.DefaultID, true
 				}
 				valIdx = found
 			}
 		}
-		idx += valIdx * ax.stride
+		idx += valIdx * ax.Stride
 	}
-	if idx < len(lookup.table) {
-		if encoded := lookup.table[idx]; encoded != 0 {
+	if idx < len(lookup.Table) {
+		if encoded := lookup.Table[idx]; encoded != 0 {
 			return encoded - 1, true
 		}
 	}
-	return lookup.defaultID, true
+	return lookup.DefaultID, true
 }
 
 func propsMatchOverlay(cand, base, overrides map[string]string) bool {

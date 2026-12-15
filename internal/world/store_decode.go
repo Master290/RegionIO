@@ -326,40 +326,40 @@ func paletteStateID(name string, entry *nbt.Compound) (uint16, bool) {
 		return id, true
 	}
 	idx := 0
-	for i := range lookup.axes {
-		ax := &lookup.axes[i]
-		valIdx := ax.defaultIdx
-		if tag, present := pc.Get(ax.key); present {
+	for i := range lookup.Axes {
+		ax := &lookup.Axes[i]
+		valIdx := ax.DefaultIdx
+		if tag, present := pc.Get(ax.Key); present {
 			if override, isString := tag.(nbt.String); isString {
-				if ax.valueMap != nil {
-					vi, ok := ax.valueMap[string(override)]
+				if ax.ValueMap != nil {
+					vi, ok := ax.ValueMap[string(override)]
 					if !ok {
-						return lookup.defaultID, true
+						return lookup.DefaultID, true
 					}
 					valIdx = vi
 				} else {
 					found := -1
-					for j, v := range ax.values {
+					for j, v := range ax.Values {
 						if v == string(override) {
 							found = j
 							break
 						}
 					}
 					if found < 0 {
-						return lookup.defaultID, true
+						return lookup.DefaultID, true
 					}
 					valIdx = found
 				}
 			}
 		}
-		idx += valIdx * ax.stride
+		idx += valIdx * ax.Stride
 	}
-	if idx < len(lookup.table) {
-		if encoded := lookup.table[idx]; encoded != 0 {
+	if idx < len(lookup.Table) {
+		if encoded := lookup.Table[idx]; encoded != 0 {
 			return encoded - 1, true
 		}
 	}
-	return lookup.defaultID, true
+	return lookup.DefaultID, true
 }
 
 func readProps(c *nbt.Compound) map[string]string {
@@ -1484,14 +1484,14 @@ func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bo
 		return id, ok, nil
 	}
 
-	nAxes := len(lookup.axes)
+	nAxes := len(lookup.Axes)
 	if nAxes > 16 {
 		return 0, false, errFallbackToTree
 	}
 	var axisVal [16]int
 	var axisInvalid [16]bool
 	for i := 0; i < nAxes; i++ {
-		axisVal[i] = lookup.axes[i].defaultIdx
+		axisVal[i] = lookup.Axes[i].DefaultIdx
 	}
 
 	hasString := false
@@ -1509,7 +1509,7 @@ func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bo
 		}
 		ai := -1
 		for i := 0; i < nAxes; i++ {
-			if lookup.axes[i].key == string(key) {
+			if lookup.Axes[i].Key == string(key) {
 				ai = i
 				break
 			}
@@ -1519,7 +1519,7 @@ func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bo
 				return 0, false, err
 			}
 			if ai >= 0 {
-				axisVal[ai] = lookup.axes[ai].defaultIdx
+				axisVal[ai] = lookup.Axes[ai].DefaultIdx
 				axisInvalid[ai] = false
 			}
 			continue
@@ -1532,9 +1532,9 @@ func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bo
 		if ai < 0 {
 			continue
 		}
-		ax := &lookup.axes[ai]
-		if ax.valueMap != nil {
-			vi, ok := ax.valueMap[string(val)]
+		ax := &lookup.Axes[ai]
+		if ax.ValueMap != nil {
+			vi, ok := ax.ValueMap[string(val)]
 			if ok {
 				axisVal[ai] = vi
 				axisInvalid[ai] = false
@@ -1543,7 +1543,7 @@ func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bo
 			}
 		} else {
 			found := -1
-			for j, v := range ax.values {
+			for j, v := range ax.Values {
 				if v == string(val) {
 					found = j
 					break
@@ -1559,21 +1559,21 @@ func (r *chunkNBTReader) resolvePropertiesCompound(nameBytes []byte) (uint16, bo
 	}
 
 	if !hasString {
-		return lookup.defaultID, true, nil
+		return lookup.DefaultID, true, nil
 	}
 	idx := 0
 	for i := 0; i < nAxes; i++ {
 		if axisInvalid[i] {
-			return lookup.defaultID, true, nil
+			return lookup.DefaultID, true, nil
 		}
-		idx += axisVal[i] * lookup.axes[i].stride
+		idx += axisVal[i] * lookup.Axes[i].Stride
 	}
-	if idx < len(lookup.table) {
-		if encoded := lookup.table[idx]; encoded != 0 {
+	if idx < len(lookup.Table) {
+		if encoded := lookup.Table[idx]; encoded != 0 {
 			return encoded - 1, true, nil
 		}
 	}
-	return lookup.defaultID, true, nil
+	return lookup.DefaultID, true, nil
 }
 
 func (r *chunkNBTReader) readBiomesStream(c *Chunk, si int, biomeSet *bool) error {

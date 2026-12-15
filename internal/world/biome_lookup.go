@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"regionio/internal/registry"
+	"regionio/internal/world/blockstate"
 	"regionio/internal/worldgen"
 )
 
@@ -43,8 +44,22 @@ func possibleBiomeOrder() []string {
 // parseBiomeParametersJSON scans biome_parameters.json directly into quantized
 // BiomeParameters and the first-seen biome order without reflection or
 // intermediate maps/structs.
+
+type biomeJSONScanner struct {
+	blockstate.JSONScanner
+}
+
+func (s *biomeJSONScanner) skipWS()                              { s.SkipWS() }
+func (s *biomeJSONScanner) peek() (byte, bool)                   { return s.Peek() }
+func (s *biomeJSONScanner) expect(want byte) error               { return s.Expect(want) }
+func (s *biomeJSONScanner) expectEOF() error                     { return s.ExpectEOF() }
+func (s *biomeJSONScanner) readNull() bool                       { return s.ReadNull() }
+func (s *biomeJSONScanner) readStringRaw() ([]byte, bool, error) { return s.ReadStringRaw() }
+func (s *biomeJSONScanner) readFloat64() (float64, error)        { return s.ReadFloat64() }
+func (s *biomeJSONScanner) skipValue() error                     { return s.SkipValue() }
+
 func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string, error) {
-	sc := jsonScanner{data: data}
+	sc := biomeJSONScanner{blockstate.NewJSONScanner(data)}
 	sc.skipWS()
 	if sc.readNull() {
 		if err := sc.expectEOF(); err != nil {
@@ -65,7 +80,7 @@ func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string,
 
 	sc.skipWS()
 	if b, ok := sc.peek(); ok && b == '}' {
-		sc.pos++
+		sc.Advance()
 		if err := sc.expectEOF(); err != nil {
 			return nil, nil, err
 		}
@@ -104,7 +119,7 @@ func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string,
 				}
 				sc.skipWS()
 				if b, ok := sc.peek(); ok && b == ']' {
-					sc.pos++
+					sc.Advance()
 				} else {
 					for {
 						sc.skipWS()
@@ -129,14 +144,14 @@ func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string,
 							return nil, nil, fmt.Errorf("unexpected EOF in biomes array")
 						}
 						if b == ',' {
-							sc.pos++
+							sc.Advance()
 							continue
 						}
 						if b == ']' {
-							sc.pos++
+							sc.Advance()
 							break
 						}
-						return nil, nil, fmt.Errorf("expected ',' or ']' in biomes array at offset %d", sc.pos)
+						return nil, nil, fmt.Errorf("expected ',' or ']' in biomes array at offset %d", sc.Pos())
 					}
 				}
 			}
@@ -152,14 +167,14 @@ func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string,
 			return nil, nil, fmt.Errorf("unexpected EOF in root object")
 		}
 		if b == ',' {
-			sc.pos++
+			sc.Advance()
 			continue
 		}
 		if b == '}' {
-			sc.pos++
+			sc.Advance()
 			break
 		}
-		return nil, nil, fmt.Errorf("expected ',' or '}' in root object at offset %d", sc.pos)
+		return nil, nil, fmt.Errorf("expected ',' or '}' in root object at offset %d", sc.Pos())
 	}
 
 	if err := sc.expectEOF(); err != nil {
@@ -168,7 +183,7 @@ func parseBiomeParametersJSON(data []byte) ([]worldgen.BiomeParameter, []string,
 	return params, order, nil
 }
 
-func (s *jsonScanner) readBiomeEntry(biomeIntern map[string]string) (worldgen.BiomeParameter, bool, error) {
+func (s *biomeJSONScanner) readBiomeEntry(biomeIntern map[string]string) (worldgen.BiomeParameter, bool, error) {
 	if err := s.expect('{'); err != nil {
 		return worldgen.BiomeParameter{}, false, err
 	}
@@ -177,7 +192,7 @@ func (s *jsonScanner) readBiomeEntry(biomeIntern map[string]string) (worldgen.Bi
 
 	s.skipWS()
 	if b, ok := s.peek(); ok && b == '}' {
-		s.pos++
+		s.Advance()
 		return out, false, nil
 	}
 
@@ -226,26 +241,26 @@ func (s *jsonScanner) readBiomeEntry(biomeIntern map[string]string) (worldgen.Bi
 			return worldgen.BiomeParameter{}, false, fmt.Errorf("unexpected EOF in biome entry")
 		}
 		if b == ',' {
-			s.pos++
+			s.Advance()
 			continue
 		}
 		if b == '}' {
-			s.pos++
+			s.Advance()
 			break
 		}
-		return worldgen.BiomeParameter{}, false, fmt.Errorf("expected ',' or '}' in biome entry at offset %d", s.pos)
+		return worldgen.BiomeParameter{}, false, fmt.Errorf("expected ',' or '}' in biome entry at offset %d", s.Pos())
 	}
 	return out, depthOK, nil
 }
 
-func (s *jsonScanner) readBiomeParameters(out *worldgen.BiomeParameter) (bool, error) {
+func (s *biomeJSONScanner) readBiomeParameters(out *worldgen.BiomeParameter) (bool, error) {
 	if err := s.expect('{'); err != nil {
 		return false, err
 	}
 	depthOK := false
 	s.skipWS()
 	if b, ok := s.peek(); ok && b == '}' {
-		s.pos++
+		s.Advance()
 		return false, nil
 	}
 	for {
@@ -316,19 +331,19 @@ func (s *jsonScanner) readBiomeParameters(out *worldgen.BiomeParameter) (bool, e
 			return false, fmt.Errorf("unexpected EOF in parameters object")
 		}
 		if b == ',' {
-			s.pos++
+			s.Advance()
 			continue
 		}
 		if b == '}' {
-			s.pos++
+			s.Advance()
 			break
 		}
-		return false, fmt.Errorf("expected ',' or '}' in parameters object at offset %d", s.pos)
+		return false, fmt.Errorf("expected ',' or '}' in parameters object at offset %d", s.Pos())
 	}
 	return depthOK, nil
 }
 
-func (s *jsonScanner) readClimateRange() (worldgen.ClimateRange, error) {
+func (s *biomeJSONScanner) readClimateRange() (worldgen.ClimateRange, error) {
 	s.skipWS()
 	if s.readNull() {
 		return worldgen.ClimateRange{}, nil
@@ -339,7 +354,7 @@ func (s *jsonScanner) readClimateRange() (worldgen.ClimateRange, error) {
 	var vals [2]float64
 	s.skipWS()
 	if b, ok := s.peek(); ok && b == ']' {
-		s.pos++
+		s.Advance()
 		return worldgen.ClimateRange{}, nil
 	}
 	idx := 0
@@ -365,14 +380,14 @@ func (s *jsonScanner) readClimateRange() (worldgen.ClimateRange, error) {
 			return worldgen.ClimateRange{}, fmt.Errorf("unexpected EOF in range array")
 		}
 		if b == ',' {
-			s.pos++
+			s.Advance()
 			continue
 		}
 		if b == ']' {
-			s.pos++
+			s.Advance()
 			break
 		}
-		return worldgen.ClimateRange{}, fmt.Errorf("expected ',' or ']' in range array at offset %d", s.pos)
+		return worldgen.ClimateRange{}, fmt.Errorf("expected ',' or ']' in range array at offset %d", s.Pos())
 	}
 	return worldgen.ClimateRange{
 		Min: worldgen.Quantize(vals[0]),
@@ -385,7 +400,7 @@ func (s *jsonScanner) readClimateRange() (worldgen.ClimateRange, error) {
 // a two-element [min, max] range (used by cave biomes like lush/dripstone_caves
 // whose depth is [0.2, 0.9]). Returns ok=false for valid JSON shapes that do
 // not represent a depth band (matching the defensive skip of encoding/json).
-func (s *jsonScanner) readDepthRange() (worldgen.ClimateRange, bool, error) {
+func (s *biomeJSONScanner) readDepthRange() (worldgen.ClimateRange, bool, error) {
 	s.skipWS()
 	b, ok := s.peek()
 	if !ok {
@@ -400,10 +415,10 @@ func (s *jsonScanner) readDepthRange() (worldgen.ClimateRange, bool, error) {
 		return worldgen.ClimateRange{Min: q, Max: q}, true, nil
 	}
 	if b == '[' {
-		s.pos++
+		s.Advance()
 		s.skipWS()
 		if nb, ok := s.peek(); ok && nb == ']' {
-			s.pos++
+			s.Advance()
 			return worldgen.ClimateRange{}, false, nil
 		}
 		var vals [2]float64
@@ -434,14 +449,14 @@ func (s *jsonScanner) readDepthRange() (worldgen.ClimateRange, bool, error) {
 				return worldgen.ClimateRange{}, false, fmt.Errorf("unexpected EOF in depth array")
 			}
 			if nb == ',' {
-				s.pos++
+				s.Advance()
 				continue
 			}
 			if nb == ']' {
-				s.pos++
+				s.Advance()
 				break
 			}
-			return worldgen.ClimateRange{}, false, fmt.Errorf("expected ',' or ']' in depth array at offset %d", s.pos)
+			return worldgen.ClimateRange{}, false, fmt.Errorf("expected ',' or ']' in depth array at offset %d", s.Pos())
 		}
 		if allNums && count == 1 {
 			q := worldgen.Quantize(vals[0])
