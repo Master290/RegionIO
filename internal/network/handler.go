@@ -65,6 +65,7 @@ type handler struct {
 	chatRateLimit      bool
 	chatSpamPoints     int
 	lastChatAt         time.Time
+	chatValidator      *server.ChatSessionValidator
 
 	statusRequested bool
 	statusDone      bool

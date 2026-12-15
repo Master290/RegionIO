@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -157,9 +158,25 @@ func minecraftHexDigest(sum [sha1.Size]byte) string {
 	return "-" + n.Text(16)
 }
 
+// formatHasJoinedIP normalizes rawIP for Mojang's hasJoined `ip` parameter
+// (prevent-proxy-connections), omitting invalid, loopback, or unspecified IPs.
+func formatHasJoinedIP(rawIP string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap().WithZone("")
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+		return ""
+	}
+	return addr.String()
+}
+
 // verifyMojangSession queries Mojang's session server (hasJoined) to verify
-// that the client authenticated the shared secret with Mojang.
-func verifyMojangSession(ctx context.Context, username, serverHash string) (server.Profile, []sessionProperty, error) {
+// that the client authenticated the shared secret with Mojang. When clientIP
+// is non-empty and non-loopback (prevent-proxy-connections=true), it is passed
+// as the `ip` query parameter so Mojang rejects mismatched proxy IPs.
+func verifyMojangSession(ctx context.Context, username, serverHash, clientIP string) (server.Profile, []sessionProperty, error) {
 	u, err := url.Parse(sessionServerURL)
 	if err != nil {
 		return server.Profile{}, nil, err
@@ -167,6 +184,9 @@ func verifyMojangSession(ctx context.Context, username, serverHash string) (serv
 	q := u.Query()
 	q.Set("username", username)
 	q.Set("serverId", serverHash)
+	if ip := formatHasJoinedIP(clientIP); ip != "" {
+		q.Set("ip", ip)
+	}
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

@@ -671,14 +671,29 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
+		if h.srv != nil && h.srv.Config().OnlineMode {
+			validator, err := server.NewVerifiedChatSessionValidator(h.conn.Profile.UUID, cs, time.Now())
+			if err != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+				return err
+			}
+			h.chatValidator = validator
+		}
 		if h.srv != nil && h.session != nil {
 			h.srv.SetPlayerChatSession(h.session, &cs)
 		}
 		return nil
 
 	case protocol.PlayChatAckSB:
-		if _, err := server.DecodeChatAckPacket(pkt.Body()); err != nil {
+		offset, err := server.DecodeChatAckPacket(pkt.Body())
+		if err != nil {
 			return err
+		}
+		if h.chatValidator != nil {
+			if err := h.chatValidator.ApplyAck(offset); err != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+				return err
+			}
 		}
 		return nil
 
@@ -860,9 +875,21 @@ func (h *handler) handleChat(pkt protocol.Packet) error {
 	if err != nil {
 		return err
 	}
-	if h.srv != nil && h.srv.Config().EnforceSecureChat && chatMsg.Signature == nil {
-		_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))
-		return errors.New("network: unsigned chat rejected by enforce-secure-chat")
+	if h.srv != nil && h.srv.Config().EnforceSecureChat {
+		if chatMsg.Signature == nil {
+			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))
+			return errors.New("network: unsigned chat rejected by enforce-secure-chat")
+		}
+		if h.srv.Config().OnlineMode || h.chatValidator != nil {
+			if h.chatValidator == nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.missing_public_key")))
+				return server.ErrMissingChatSession
+			}
+			if err := h.chatValidator.VerifyChatMessage(chatMsg, time.Now()); err != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+				return err
+			}
+		}
 	}
 	msg := chatMsg.Message
 	line := "<" + h.conn.Profile.Name + "> " + msg

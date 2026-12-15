@@ -191,7 +191,11 @@ func (h *handler) handleEncryptionResponse(pkt protocol.Packet) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	profile, props, err := verifyMojangSession(ctx, h.conn.loginName, serverHash)
+	var clientIP string
+	if h.srv != nil && h.srv.Config().PreventProxyConnections {
+		clientIP = h.remoteIP()
+	}
+	profile, props, err := verifyMojangSession(ctx, h.conn.loginName, serverHash, clientIP)
 	if err != nil {
 		return fmt.Errorf("session verification failed: %w", err)
 	}

@@ -2,6 +2,13 @@ package server
 
 import (
 	"bytes"
+	"crypto"
+	crand "crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -9,6 +16,8 @@ import (
 	"math"
 	"math/rand"
 	"strings"
+	"sync"
+	"time"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -1990,4 +1999,459 @@ func (s *Server) HandleTellrawCommand(sender *PlayerSession, args []string) stri
 		_ = s.SendChatComponent(target, comp, false)
 	}
 	return ""
+}
+
+// Secure chat cryptographic verification (Minecraft Java 1.19.3–26.1.2).
+
+const (
+	// ProfilePublicKeyExpiryGrace matches vanilla ProfilePublicKey.EXPIRY_GRACE_PERIOD (8 hours)
+	// applied to active chat sessions after initial validation.
+	ProfilePublicKeyExpiryGrace = 8 * time.Hour
+
+	chatMessageMaxAge        = 2 * time.Minute
+	chatMessageMaxFutureSkew = 30 * time.Second
+	lastSeenWindowSize       = 20
+	lastSeenMaxPending       = 128
+)
+
+var (
+	// ErrProfilePublicKeyExpired indicates a player's Mojang profile public key has expired.
+	ErrProfilePublicKeyExpired = errors.New("server: profile public key expired")
+	// ErrInvalidProfilePublicKeySignature indicates a player's profile public key failed RSA-SHA1 verification.
+	ErrInvalidProfilePublicKeySignature = errors.New("server: invalid profile public key signature")
+	// ErrMissingChatSession indicates signed chat was attempted without an initialized verified chat session.
+	ErrMissingChatSession = errors.New("server: missing verified chat session")
+	// ErrUnsignedChat indicates an unsigned chat message or chat-bearing command when enforce-secure-chat is enabled.
+	ErrUnsignedChat = errors.New("server: unsigned chat rejected")
+	// ErrChatValidationFailed indicates a chat/command RSA-SHA256 signature, timestamp, chain, or LastSeen check failed.
+	ErrChatValidationFailed = errors.New("server: chat signature validation failed")
+)
+
+// Official Mojang Yggdrasil playerCertificateKeys (4096-bit RSA SPKI DER, base64)
+// served by https://api.minecraftservices.com/publickeys.
+var defaultMojangProfileCertKeysB64 = []string{
+	"MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAylB4B6m5lz7jwrcFz6Fd/fnfUhcvlxsTSn5kIK/2aGG1C3kMy4VjhwlxF6BFUSnfxhNswPjh3ZitkBxEAFY25uzkJFRwHwVA9mdwjashXILtR6OqdLXXFVyUPIURLOSWqGNBtb08EN5fMnG8iFLgEJIBMxs9BvF3s3/FhuHyPKiVTZmXY0WY4ZyYqvoKR+XjaTRPPvBsDa4WI2u1zxXMeHlodT3lnCzVvyOYBLXL6CJgByuOxccJ8hnXfF9yY4F0aeL080Jz/3+EBNG8RO4ByhtBf4Ny8NQ6stWsjfeUIvH7bU/4zCYcYOq4WrInXHqS8qruDmIl7P5XXGcabuzQstPf/h2CRAUpP/PlHXcMlvewjmGU6MfDK+lifScNYwjPxRo4nKTGFZf/0aqHCh/EAsQyLKrOIYRE0lDG3bzBh8ogIMLAugsAfBb6M3mqCqKaTMAf/VAjh5FFJnjS+7bE+bZEV0qwax1CEoPPJL1fIQjOS8zj086gjpGRCtSy9+bTPTfTR/SJ+VUB5G2IeCItkNHpJX2ygojFZ9n5Fnj7R9ZnOM+L8nyIjPu3aePvtcrXlyLhH/hvOfIOjPxOlqW+O5QwSFP4OEcyLAUgDdUgyW36Z5mB285uKW/ighzZsOTevVUG2QwDItObIV6i8RCxFbN2oDHyPaO5j1tTaBNyVt8CAwEAAQ==",
+	"MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAt4t9NPuu7cktclnaH7eZj0omkLcJHeLz5MKsyJEntHZ0INtuBjSSul3Pp3pBeJN8k3ADdcdBLUN90bcAi7WsQqTx3Ft363q3W7TbM8j2iTEdp/0uVspoRt/DP1tkaWFs/w2WwUv9jbVoBUzfUc4pSTIxRwdjmqjZQfvjwKNDbOx3IhP2H0WXodbISejPi1wBZqNW4m1rnZAXp/EpUguxA8mobCa4vUCBkyFDyXdl69/wUSJHyCPmgcMJ364OlAhIqtwVPShBZObvrK/f0BYk6ShJD3N7TFDatSYsIIdcTKRknaIm91s+EsMrdB9U4Yw+ZJ/pyCB4S3vk8zfDCnb0DWIxYH3/EMzaxl77djmTmMzi/JDITup5z3jfWtRZmrAhU2/+W5IO5hEpo3/bCS9PXIY5xb41Lmp2ZO8dXKtyD66Chchy0W129n8vPl2GIruOdrxsjZAHnneyAb9jm0uaGaphwnEnuecX/qgHY6ZMtayvLLsPst8PO6R1vufMy8WqjK+j7LnC1krL7CPDg0NEhyQTmw5l+NCNjSlvB1juM9V4PARg0bYCOkGXm7ydRCjSSH8CJXZpwnd5cBB5WKAX3KPzutRgMi/LFwNSMZzFuUyXaYOZPpD259yqph1LmGqegEdDriACVU+dVEONFMm8eIuBofe7ljmsAFKW9BINwK0CAwEAAQ==",
+}
+
+var (
+	mojangProfileKeysOnce sync.Once
+	defaultMojangPubKeys  []*rsa.PublicKey
+	mojangProfileKeysMu   sync.RWMutex
+	overrideMojangPubKeys []*rsa.PublicKey
+)
+
+func loadDefaultMojangProfilePublicKeys() []*rsa.PublicKey {
+	mojangProfileKeysOnce.Do(func() {
+		for _, b64 := range defaultMojangProfileCertKeysB64 {
+			der, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				continue
+			}
+			parsed, err := x509.ParsePKIXPublicKey(der)
+			if err != nil {
+				continue
+			}
+			if rsaPub, ok := parsed.(*rsa.PublicKey); ok {
+				defaultMojangPubKeys = append(defaultMojangPubKeys, rsaPub)
+			}
+		}
+	})
+	return defaultMojangPubKeys
+}
+
+func activeMojangProfilePublicKeys() []*rsa.PublicKey {
+	mojangProfileKeysMu.RLock()
+	override := overrideMojangPubKeys
+	mojangProfileKeysMu.RUnlock()
+	if override != nil {
+		return override
+	}
+	return loadDefaultMojangProfilePublicKeys()
+}
+
+// SetMojangProfilePublicKeysForTest overrides the root RSA public keys used to
+// verify Mojang ProfilePublicKey certificates and returns a restore function.
+func SetMojangProfilePublicKeysForTest(keys []*rsa.PublicKey) func() {
+	mojangProfileKeysMu.Lock()
+	prev := overrideMojangPubKeys
+	copied := make([]*rsa.PublicKey, len(keys))
+	copy(copied, keys)
+	overrideMojangPubKeys = copied
+	mojangProfileKeysMu.Unlock()
+	return func() {
+		mojangProfileKeysMu.Lock()
+		overrideMojangPubKeys = prev
+		mojangProfileKeysMu.Unlock()
+	}
+}
+
+// ChatValidationDisconnectKey maps a secure-chat verification error to the
+// corresponding vanilla Minecraft disconnect translation key.
+func ChatValidationDisconnectKey(err error) string {
+	switch {
+	case errors.Is(err, ErrProfilePublicKeyExpired):
+		return "multiplayer.disconnect.expired_public_key"
+	case errors.Is(err, ErrInvalidProfilePublicKeySignature):
+		return "multiplayer.disconnect.invalid_public_key_signature"
+	case errors.Is(err, ErrMissingChatSession):
+		return "multiplayer.disconnect.missing_public_key"
+	case errors.Is(err, ErrUnsignedChat):
+		return "multiplayer.disconnect.unsigned_chat"
+	default:
+		return "multiplayer.disconnect.chat_validation_failed"
+	}
+}
+
+func profilePublicKeySHA1Digest(playerUUID [16]byte, expiresAtMilli int64, pubKeyDER []byte) [sha1.Size]byte {
+	h := sha1.New()
+	_, _ = h.Write(playerUUID[:])
+	var expBuf [8]byte
+	binary.BigEndian.PutUint64(expBuf[:], uint64(expiresAtMilli))
+	_, _ = h.Write(expBuf[:])
+	_, _ = h.Write(pubKeyDER)
+	var sum [sha1.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// SignProfilePublicKey signs a player's DER-encoded RSA public key using the
+// Mojang ProfilePublicKey$Data RSA-SHA1 payload format (UUID || expiresAt || pubKeyDER).
+func SignProfilePublicKey(rootPriv *rsa.PrivateKey, playerUUID [16]byte, expiresAtMilli int64, pubKeyDER []byte) ([]byte, error) {
+	if rootPriv == nil {
+		return nil, errors.New("server: nil root private key")
+	}
+	digest := profilePublicKeySHA1Digest(playerUUID, expiresAtMilli, pubKeyDER)
+	return rsa.SignPKCS1v15(crand.Reader, rootPriv, crypto.SHA1, digest[:])
+}
+
+// VerifyProfilePublicKey verifies cs's expiration, DER RSA public key, and
+// RSA-SHA1 KeySignature against the active Mojang profile certificate keys.
+func VerifyProfilePublicKey(playerUUID [16]byte, cs RemoteChatSession, now time.Time) (*rsa.PublicKey, error) {
+	if cs.ExpiresAtEpochMilli <= 0 || now.After(time.UnixMilli(cs.ExpiresAtEpochMilli)) {
+		return nil, ErrProfilePublicKeyExpired
+	}
+	if len(cs.PublicKeyBytes) == 0 || len(cs.KeySignature) == 0 {
+		return nil, ErrInvalidProfilePublicKeySignature
+	}
+	parsed, err := x509.ParsePKIXPublicKey(cs.PublicKeyBytes)
+	if err != nil {
+		return nil, ErrInvalidProfilePublicKeySignature
+	}
+	rsaPub, ok := parsed.(*rsa.PublicKey)
+	if !ok || rsaPub.N == nil || rsaPub.N.BitLen() < 1024 {
+		return nil, ErrInvalidProfilePublicKeySignature
+	}
+
+	digest := profilePublicKeySHA1Digest(playerUUID, cs.ExpiresAtEpochMilli, cs.PublicKeyBytes)
+	for _, rootKey := range activeMojangProfilePublicKeys() {
+		if rootKey == nil {
+			continue
+		}
+		if rsa.VerifyPKCS1v15(rootKey, crypto.SHA1, digest[:], cs.KeySignature) == nil {
+			return rsaPub, nil
+		}
+	}
+	return nil, ErrInvalidProfilePublicKeySignature
+}
+
+// LastSeenMessagesChecksum computes vanilla LastSeenMessages.computeChecksum.
+func LastSeenMessagesChecksum(sigs [][256]byte) byte {
+	var h int32 = 1
+	for i := range sigs {
+		var sigHash int32 = 1
+		for _, b := range sigs[i] {
+			sigHash = 31*sigHash + int32(int8(b))
+		}
+		h = 31*h + sigHash
+	}
+	b := byte(h)
+	if b == 0 {
+		return 1
+	}
+	return b
+}
+
+// ComputeSignedMessageDigest computes the SHA-256 digest verified by vanilla
+// Minecraft SignedMessageLink + SignedMessageBody + LastSeenMessages (1.19.3–26.1.2).
+func ComputeSignedMessageDigest(
+	senderUUID [16]byte,
+	sessionID [16]byte,
+	index int32,
+	salt int64,
+	timestampMilli int64,
+	content string,
+	lastSeen [][256]byte,
+) [sha256.Size]byte {
+	h := sha256.New()
+	var buf [8]byte
+	// Protocol signed-chat format version (1)
+	binary.BigEndian.PutUint32(buf[:4], 1)
+	_, _ = h.Write(buf[:4])
+	// SignedMessageLink: sender UUID, session ID, monotonic index
+	_, _ = h.Write(senderUUID[:])
+	_, _ = h.Write(sessionID[:])
+	binary.BigEndian.PutUint32(buf[:4], uint32(index))
+	_, _ = h.Write(buf[:4])
+	// SignedMessageBody: salt, epoch seconds, length-prefixed UTF-8 content
+	binary.BigEndian.PutUint64(buf[:8], uint64(salt))
+	_, _ = h.Write(buf[:8])
+	binary.BigEndian.PutUint64(buf[:8], uint64(timestampMilli/1000))
+	_, _ = h.Write(buf[:8])
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(content)))
+	_, _ = h.Write(buf[:4])
+	_, _ = h.Write([]byte(content))
+	// LastSeenMessages: count + 256-byte signatures
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(lastSeen)))
+	_, _ = h.Write(buf[:4])
+	for i := range lastSeen {
+		_, _ = h.Write(lastSeen[i][:])
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// SignChatMessagePayload creates a 256-byte RSA-SHA256 chat signature matching
+// vanilla Minecraft SignedMessageLink + SignedMessageBody + LastSeenMessages.
+func SignChatMessagePayload(
+	priv *rsa.PrivateKey,
+	senderUUID [16]byte,
+	sessionID [16]byte,
+	index int32,
+	salt int64,
+	timestampMilli int64,
+	content string,
+	lastSeen [][256]byte,
+) ([256]byte, error) {
+	var out [256]byte
+	if priv == nil {
+		return out, errors.New("server: nil player private key")
+	}
+	digest := ComputeSignedMessageDigest(senderUUID, sessionID, index, salt, timestampMilli, content, lastSeen)
+	sig, err := rsa.SignPKCS1v15(crand.Reader, priv, crypto.SHA256, digest[:])
+	if err != nil {
+		return out, err
+	}
+	if len(sig) != len(out) {
+		return out, fmt.Errorf("server: expected 256-byte RSA-2048 signature, got %d bytes", len(sig))
+	}
+	copy(out[:], sig)
+	return out, nil
+}
+
+// ChatSessionValidator validates a player's signed chat messages, signed
+// command arguments, monotonic timestamps, and LastSeen ack window.
+type ChatSessionValidator struct {
+	senderUUID         [16]byte
+	sessionID          [16]byte
+	pubKey             *rsa.PublicKey
+	expiresAtMilli     int64
+	nextIndex          int32
+	lastTimestampMilli int64
+
+	// Tracked LastSeen window of recently delivered 256-byte message signatures.
+	tracked       [][256]byte
+	pendingOffset int32
+}
+
+// NewVerifiedChatSessionValidator validates cs with VerifyProfilePublicKey and
+// returns a stateful ChatSessionValidator bound to playerUUID.
+func NewVerifiedChatSessionValidator(playerUUID [16]byte, cs RemoteChatSession, now time.Time) (*ChatSessionValidator, error) {
+	pubKey, err := VerifyProfilePublicKey(playerUUID, cs, now)
+	if err != nil {
+		return nil, err
+	}
+	return &ChatSessionValidator{
+		senderUUID:     playerUUID,
+		sessionID:      cs.SessionID,
+		pubKey:         pubKey,
+		expiresAtMilli: cs.ExpiresAtEpochMilli,
+	}, nil
+}
+
+// TrackPendingSignature records an outbound/broadcast 256-byte chat signature
+// into the player's LastSeenMessages window (matching vanilla LastSeenMessagesTracker).
+func (v *ChatSessionValidator) TrackPendingSignature(sig [256]byte) {
+	if v == nil {
+		return
+	}
+	if len(v.tracked) >= lastSeenWindowSize {
+		copy(v.tracked, v.tracked[1:])
+		v.tracked[len(v.tracked)-1] = sig
+	} else {
+		v.tracked = append(v.tracked, sig)
+	}
+	if v.pendingOffset < lastSeenMaxPending {
+		v.pendingOffset++
+	}
+}
+
+// ApplyAck applies a ServerboundChatAckPacket (Play 0x06) offset advance.
+func (v *ChatSessionValidator) ApplyAck(offset int32) error {
+	if v == nil {
+		return nil
+	}
+	if offset < 0 || offset > v.pendingOffset {
+		return ErrChatValidationFailed
+	}
+	v.pendingOffset -= offset
+	return nil
+}
+
+func (v *ChatSessionValidator) applyLastSeenUpdate(u LastSeenMessagesUpdate) ([][256]byte, error) {
+	if u.Offset < 0 || u.Offset > v.pendingOffset {
+		return nil, ErrChatValidationFailed
+	}
+	// Verify unused upper 4 bits of the 3-byte (24-bit) buffer for the 20-bit FixedBitSet.
+	if u.Acknowledged[2]&0xF0 != 0 {
+		return nil, ErrChatValidationFailed
+	}
+	var selected [][256]byte
+	for i := 0; i < lastSeenWindowSize; i++ {
+		if u.Acknowledged[i/8]&(1<<uint(i%8)) == 0 {
+			continue
+		}
+		if i >= len(v.tracked) {
+			return nil, ErrChatValidationFailed
+		}
+		selected = append(selected, v.tracked[i])
+	}
+	if len(selected) > 0 || u.Checksum != 0 {
+		if u.Checksum != LastSeenMessagesChecksum(selected) {
+			return nil, ErrChatValidationFailed
+		}
+	}
+	v.pendingOffset -= u.Offset
+	return selected, nil
+}
+
+func (v *ChatSessionValidator) checkExpiryAndTimestamp(tsMilli int64, now time.Time) error {
+	if v == nil || v.pubKey == nil {
+		return ErrMissingChatSession
+	}
+	if now.After(time.UnixMilli(v.expiresAtMilli).Add(ProfilePublicKeyExpiryGrace)) {
+		return ErrProfilePublicKeyExpired
+	}
+	if tsMilli <= 0 || tsMilli < v.lastTimestampMilli {
+		return ErrChatValidationFailed
+	}
+	ts := time.UnixMilli(tsMilli)
+	if now.Sub(ts) > chatMessageMaxAge || ts.Sub(now) > chatMessageMaxFutureSkew {
+		return ErrChatValidationFailed
+	}
+	return nil
+}
+
+// VerifyChatMessage cryptographically verifies a ServerboundChatMessage's
+// RSA-SHA256 signature, key expiry, timestamp monotonicity, and LastSeen state.
+func (v *ChatSessionValidator) VerifyChatMessage(msg ServerboundChatMessage, now time.Time) error {
+	if msg.Signature == nil {
+		return ErrUnsignedChat
+	}
+	if err := v.checkExpiryAndTimestamp(msg.TimestampEpochMilli, now); err != nil {
+		return err
+	}
+	lastSeen, err := v.applyLastSeenUpdate(msg.LastSeen)
+	if err != nil {
+		return err
+	}
+	digest := ComputeSignedMessageDigest(
+		v.senderUUID, v.sessionID, v.nextIndex,
+		msg.Salt, msg.TimestampEpochMilli, msg.Message, lastSeen,
+	)
+	if err := rsa.VerifyPKCS1v15(v.pubKey, crypto.SHA256, digest[:], msg.Signature[:]); err != nil {
+		return ErrChatValidationFailed
+	}
+	v.nextIndex++
+	v.lastTimestampMilli = msg.TimestampEpochMilli
+	return nil
+}
+
+// CommandRequiresSignedArguments reports whether a vanilla command carries a
+// chat-signed message argument (say, me, msg/tell/w, teammsg/tm).
+func CommandRequiresSignedArguments(command string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(command), "/"))
+	if trimmed == "" {
+		return false
+	}
+	name, rest, hasArgs := strings.Cut(trimmed, " ")
+	if !hasArgs || strings.TrimSpace(rest) == "" {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "say", "me", "teammsg", "tm":
+		return true
+	case "msg", "tell", "w":
+		_, msgRest, hasMsg := strings.Cut(strings.TrimSpace(rest), " ")
+		return hasMsg && strings.TrimSpace(msgRest) != ""
+	default:
+		return false
+	}
+}
+
+func extractSignedCommandArgument(command, argName string) (string, bool) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(command), "/"))
+	name, rest, hasArgs := strings.Cut(trimmed, " ")
+	if !hasArgs {
+		return "", false
+	}
+	rest = strings.TrimLeft(rest, " ")
+	switch strings.ToLower(name) {
+	case "say", "teammsg", "tm":
+		if argName != "message" || rest == "" {
+			return "", false
+		}
+		return rest, true
+	case "me":
+		if argName != "action" || rest == "" {
+			return "", false
+		}
+		return rest, true
+	case "msg", "tell", "w":
+		if argName != "message" {
+			return "", false
+		}
+		_, msg, ok := strings.Cut(rest, " ")
+		msg = strings.TrimLeft(msg, " ")
+		if !ok || msg == "" {
+			return "", false
+		}
+		return msg, true
+	default:
+		return "", false
+	}
+}
+
+// VerifySignedCommand cryptographically verifies a ServerboundSignedCommand's
+// argument RSA-SHA256 signatures, expiry, timestamp monotonicity, and LastSeen.
+func (v *ChatSessionValidator) VerifySignedCommand(cmd ServerboundSignedCommand, now time.Time) error {
+	if err := v.checkExpiryAndTimestamp(cmd.TimestampEpochMilli, now); err != nil {
+		return err
+	}
+	lastSeen, err := v.applyLastSeenUpdate(cmd.LastSeen)
+	if err != nil {
+		return err
+	}
+	if len(cmd.ArgumentSignatures) == 0 && CommandRequiresSignedArguments(cmd.Command) {
+		return ErrUnsignedChat
+	}
+	idx := v.nextIndex
+	for _, entry := range cmd.ArgumentSignatures {
+		argVal, ok := extractSignedCommandArgument(cmd.Command, entry.Name)
+		if !ok {
+			return ErrChatValidationFailed
+		}
+		digest := ComputeSignedMessageDigest(
+			v.senderUUID, v.sessionID, idx,
+			cmd.Salt, cmd.TimestampEpochMilli, argVal, lastSeen,
+		)
+		if err := rsa.VerifyPKCS1v15(v.pubKey, crypto.SHA256, digest[:], entry.Signature[:]); err != nil {
+			return ErrChatValidationFailed
+		}
+		idx++
+	}
+	v.nextIndex = idx
+	v.lastTimestampMilli = cmd.TimestampEpochMilli
+	return nil
 }
