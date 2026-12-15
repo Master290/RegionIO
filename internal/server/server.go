@@ -191,6 +191,7 @@ type Server struct {
 	spawningActive atomic.Int32
 	startupLoaded  atomic.Bool
 	closed         atomic.Bool
+	idleTimeoutMin atomic.Int32
 
 	tickLoopMu       sync.Mutex
 	tickLoop         *serverTickLoopState
@@ -312,6 +313,9 @@ func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entitie
 		whitelist:        make(map[string]WhitelistEntry),
 		enforceWhitelist: cfg.EnforceWhitelist,
 		stopCh:           make(chan struct{}),
+	}
+	if cfg.PlayerIdleTimeout > 0 {
+		s.idleTimeoutMin.Store(int32(cfg.PlayerIdleTimeout))
 	}
 	if chunks != nil {
 		chunks.SetWaterSourceConversion(s.WaterSourceConversion())
@@ -705,8 +709,21 @@ func (s *Server) RequestStop() error {
 	return err
 }
 
+// OpPermissionLevel returns the configured default operator permission level
+// granted by /op and level-0 ops.json entries (clamped to [1..4], default 4).
+func (s *Server) OpPermissionLevel() int {
+	if s == nil || s.cfg.OpPermissionLevel <= 0 {
+		return 4
+	}
+	if s.cfg.OpPermissionLevel > 4 {
+		return 4
+	}
+	return s.cfg.OpPermissionLevel
+}
+
 // SetOps replaces the in-memory operator table.
 func (s *Server) SetOps(entries []OpEntry) {
+	defaultLevel := s.OpPermissionLevel()
 	s.aclMu.Lock()
 	s.ops = make(map[string]OpEntry, len(entries))
 	for _, e := range entries {
@@ -718,7 +735,7 @@ func (s *Server) SetOps(entries []OpEntry) {
 			e.UUID = FormatUUID(OfflineUUID(e.Name))
 		}
 		if e.Level == 0 {
-			e.Level = 4
+			e.Level = defaultLevel
 		}
 		s.ops[key] = e
 	}
@@ -773,11 +790,12 @@ func (s *Server) GrantOp(profile Profile) error {
 	if uuid == ([16]byte{}) {
 		uuid = OfflineUUID(profile.Name)
 	}
+	level := s.OpPermissionLevel()
 	s.aclMu.Lock()
 	s.ops[key] = OpEntry{
 		UUID:  FormatUUID(uuid),
 		Name:  strings.TrimSpace(profile.Name),
-		Level: 4,
+		Level: level,
 	}
 	path := s.cfg.OpsFile
 	s.aclMu.Unlock()

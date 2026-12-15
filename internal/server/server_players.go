@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"regionio/internal/protocol"
 	"regionio/internal/world"
@@ -58,6 +59,7 @@ type PlayerSession struct {
 	cameraEntityID   int32
 	recenterFn       func(cx, cz int32)
 	joined           atomic.Bool
+	lastActivityUnix atomic.Int64
 }
 
 // PlayerSnapshot is an immutable view of one play-state session.
@@ -156,10 +158,18 @@ func (s *Server) registerPlayer(profile Profile, send PacketSender, joined bool)
 		walkSpeed:      0.1,
 	}
 	session.joined.Store(joined)
+	session.lastActivityUnix.Store(time.Now().UnixNano())
 	if hasSaved {
 		session.ApplyPlayerData(persisted)
 		session.mu.Lock()
 		session.loadedFromDisk = true
+		session.mu.Unlock()
+	}
+	if s.cfg.ForceGamemode {
+		mode := s.DefaultGameMode()
+		session.mu.Lock()
+		session.gameMode = mode
+		session.flying = mode == GameModeSpectator
 		session.mu.Unlock()
 	}
 	_ = s.LoadPlayerAdvancementsFile(session)
@@ -184,6 +194,85 @@ func (session *PlayerSession) SetJoined(joined bool) {
 		return
 	}
 	session.joined.Store(joined)
+}
+
+// MarkActive updates the player's last input activity timestamp used for
+// player-idle-timeout enforcement.
+func (session *PlayerSession) MarkActive() {
+	if session == nil {
+		return
+	}
+	session.lastActivityUnix.Store(time.Now().UnixNano())
+}
+
+// SetLastActivityAt overrides the player's last activity timestamp (useful for tests).
+func (session *PlayerSession) SetLastActivityAt(t time.Time) {
+	if session == nil {
+		return
+	}
+	session.lastActivityUnix.Store(t.UnixNano())
+}
+
+// LastActivity returns the player's last recorded activity timestamp.
+func (session *PlayerSession) LastActivity() time.Time {
+	if session == nil {
+		return time.Time{}
+	}
+	ns := session.lastActivityUnix.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// PlayerIdleTimeout returns the configured idle kick timeout in minutes (0 disables).
+func (s *Server) PlayerIdleTimeout() int {
+	if s == nil {
+		return 0
+	}
+	v := int(s.idleTimeoutMin.Load())
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// SetPlayerIdleTimeout updates the idle kick timeout in minutes (<= 0 disables).
+func (s *Server) SetPlayerIdleTimeout(minutes int) {
+	if s == nil {
+		return
+	}
+	if minutes < 0 {
+		minutes = 0
+	}
+	s.idleTimeoutMin.Store(int32(minutes))
+}
+
+// IsPlayerIdleTimedOut reports whether session has been idle for at least
+// PlayerIdleTimeout minutes at timestamp now.
+func (s *Server) IsPlayerIdleTimedOut(session *PlayerSession, now time.Time) bool {
+	if s == nil || session == nil {
+		return false
+	}
+	mins := s.PlayerIdleTimeout()
+	if mins <= 0 {
+		return false
+	}
+	last := session.LastActivity()
+	if last.IsZero() {
+		return false
+	}
+	return now.Sub(last) >= time.Duration(mins)*time.Minute
+}
+
+// CheckAndKickIdlePlayer kicks session with the vanilla idle timeout message
+// if PlayerIdleTimeout is enabled and session has exceeded it at time now.
+func (s *Server) CheckAndKickIdlePlayer(session *PlayerSession, now time.Time) bool {
+	if !s.IsPlayerIdleTimedOut(session, now) {
+		return false
+	}
+	s.KickPlayer(session, "You have been idle for too long!")
+	return true
 }
 
 // UnregisterPlayer saves the session's playerdata and removes the session.

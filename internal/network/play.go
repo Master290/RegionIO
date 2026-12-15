@@ -738,6 +738,10 @@ func (h *handler) keepAliveLoop() {
 			if h.isReconfiguring() {
 				continue
 			}
+			if h.srv != nil && h.session != nil && h.srv.CheckAndKickIdlePlayer(h.session, time.Now()) {
+				_ = h.conn.Close()
+				return
+			}
 			h.keepAliveMu.Lock()
 			if h.keepAlivePending {
 				timedOut := time.Since(h.keepAliveSent) >= 30*time.Second
@@ -813,6 +817,7 @@ func (h *handler) handleClientCommand(pkt protocol.Packet) error {
 		return err
 	}
 	if h.srv != nil && h.session != nil {
+		h.session.MarkActive()
 		switch action {
 		case server.ClientCommandPerformRespawn:
 			if !h.session.IsDead() &&

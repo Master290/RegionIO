@@ -39,6 +39,9 @@ func (h *handler) onPlayerMove(x, y, z float64, yaw, pitch float32, onGround boo
 			_ = h.sendPlayerPosition(0)
 			return nil
 		}
+		if x != prev.X || y != prev.Y || z != prev.Z || yaw != prev.Yaw || pitch != prev.Pitch {
+			h.session.MarkActive()
+		}
 	}
 	h.srv.SetPlayerTransform(h.session, x, y, z, yaw, pitch, onGround)
 	if h.session != nil {

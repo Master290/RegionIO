@@ -17,6 +17,9 @@ import (
 // sends STOP_DESTROY_BLOCK (status 2) when digging finishes and spawns an item
 // drop; RELEASE_USE_ITEM (status 5) aborts active food consumption.
 func (h *handler) handlePlayerAction(pkt protocol.Packet) error {
+	if h.session != nil {
+		h.session.MarkActive()
+	}
 	r := pkt.Body()
 	status, err := r.VarInt()
 	if err != nil {
@@ -147,12 +150,24 @@ func (h *handler) handleUseItemOn(pkt protocol.Packet) error {
 		return errors.New("use_item_on: invalid cursor coordinates")
 	}
 
+	if h.session != nil {
+		h.session.MarkActive()
+	}
 	if h.session != nil && h.session.Snapshot().GameMode == server.GameModeSpectator {
 		return h.sendBlockChangedAck(seq)
 	}
 	if h.srv != nil && h.session != nil && !h.srv.CanInteractWithBlock(h.session, x, y, z) {
 		h.sendUseItemOnRollback(h.srv.PlayerChunks(h.session), x, y, z, face)
 		return h.sendBlockChangedAck(seq)
+	}
+	if h.srv != nil && h.session != nil {
+		dim := h.session.Dimension()
+		tx := x + faceOffsets[face][0]
+		tz := z + faceOffsets[face][2]
+		if h.srv.IsBlockSpawnProtected(h.session, dim, x, z) || h.srv.IsBlockSpawnProtected(h.session, dim, tx, tz) {
+			h.sendUseItemOnRollback(h.srv.PlayerChunks(h.session), x, y, z, face)
+			return h.sendBlockChangedAck(seq)
+		}
 	}
 	isAdventure := h.session != nil && h.session.Snapshot().GameMode == server.GameModeAdventure
 
