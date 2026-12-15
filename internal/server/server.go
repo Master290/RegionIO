@@ -238,6 +238,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	store.SetSyncChunkWrites(cfg.SyncChunkWrites)
 	chunks := world.NewCacheWithLimit(int32(cfg.CompressionThreshold), gen, store, cfg.MaxCachedChunks)
 	if cfg.GenWorkers > 0 {
 		chunks.SetFrameWorkers(cfg.GenWorkers)
@@ -289,6 +290,9 @@ func validateConfig(cfg Config) error {
 func newServerState(cfg Config, chunks *world.Cache, store *world.Store, entities *world.EntityManager) *Server {
 	if store == nil && chunks != nil {
 		store = chunks.Store()
+	}
+	if store != nil {
+		store.SetSyncChunkWrites(cfg.SyncChunkWrites)
 	}
 	s := &Server{
 		cfg:              cfg,
@@ -1241,5 +1245,9 @@ func (s *Server) Close() {
 
 	if s.chunks != nil {
 		s.chunks.Close()
+	}
+	if s.store != nil {
+		_ = s.store.Sync()
+		_ = s.store.Close()
 	}
 }

@@ -53,6 +53,8 @@ func (f FurnaceBlockEntity) Clone() FurnaceBlockEntity {
 		for k, v := range f.RecipesUsed {
 			out.RecipesUsed[k] = v
 		}
+	} else {
+		out.RecipesUsed = nil
 	}
 	return out
 }
@@ -596,10 +598,11 @@ func (s *Store) SaveChunkBlockEntities(cx, cz int32, snapshot *Chunk, matchID fu
 	if s == nil || matchID == nil {
 		return nil
 	}
-	rf, err := s.regionFor(cx, cz)
+	rf, release, err := s.acquireRegion(cx, cz)
 	if err != nil {
 		return err
 	}
+	defer release()
 	_, _, lx, lz := regionIndex(cx, cz)
 
 	byPos := make(map[[3]int]*nbt.Compound)
@@ -679,12 +682,13 @@ func (s *Store) LoadChunkBlockEntities(cx, cz int32, matchID func(string) bool) 
 	if s == nil || matchID == nil {
 		return nil, nil
 	}
-	rf, err := s.regionFor(cx, cz)
+	rf, release, err := s.acquireRegion(cx, cz)
 	if err != nil {
 		return nil, nil
 	}
 	_, _, lx, lz := regionIndex(cx, cz)
 	raw, err := rf.ReadChunk(lx, lz)
+	release()
 	if err != nil {
 		return nil, nil
 	}
@@ -719,7 +723,7 @@ func (s *Store) LoadAllBlockEntities(matchID func(string) bool) ([]*nbt.Compound
 		if !ok {
 			continue
 		}
-		rf, err := s.regionFor(int32(rx*32), int32(rz*32))
+		rf, release, err := s.acquireRegion(int32(rx*32), int32(rz*32))
 		if err != nil {
 			continue
 		}
@@ -743,6 +747,7 @@ func (s *Store) LoadAllBlockEntities(matchID func(string) bool) ([]*nbt.Compound
 				}
 			}
 		}
+		release()
 	}
 	return sortedBlockEntityCompounds(byPos), nil
 }
@@ -880,10 +885,11 @@ func (s *Store) saveChunkWithFurnaces(snapshot *Chunk, furnaces []FurnaceBlockEn
 	if s == nil || snapshot == nil {
 		return nil
 	}
-	rf, err := s.regionFor(snapshot.X, snapshot.Z)
+	rf, release, err := s.acquireRegion(snapshot.X, snapshot.Z)
 	if err != nil {
 		return err
 	}
+	defer release()
 	_, _, lx, lz := regionIndex(snapshot.X, snapshot.Z)
 
 	// Preserve any non-furnace block entities already stored in the chunk NBT.
@@ -957,12 +963,13 @@ func (s *Store) LoadChunkFurnaces(cx, cz int32) ([]FurnaceBlockEntity, error) {
 		}
 	}
 
-	rf, err := s.regionFor(cx, cz)
+	rf, release, err := s.acquireRegion(cx, cz)
 	if err != nil {
 		return mapValuesSorted(byPos), nil
 	}
 	_, _, lx, lz := regionIndex(cx, cz)
 	raw, err := rf.ReadChunk(lx, lz)
+	release()
 	if err != nil {
 		return mapValuesSorted(byPos), nil
 	}
@@ -1006,7 +1013,7 @@ func (s *Store) LoadAllFurnaces() ([]FurnaceBlockEntity, error) {
 		if !ok {
 			continue
 		}
-		rf, err := s.regionFor(int32(rx*32), int32(rz*32))
+		rf, release, err := s.acquireRegion(int32(rx*32), int32(rz*32))
 		if err != nil {
 			continue
 		}
@@ -1029,6 +1036,7 @@ func (s *Store) LoadAllFurnaces() ([]FurnaceBlockEntity, error) {
 				}
 			}
 		}
+		release()
 	}
 	return mapValuesSorted(byPos), nil
 }

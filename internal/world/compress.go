@@ -3,6 +3,7 @@ package world
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"io"
 	"sync"
 )
@@ -25,6 +26,14 @@ import (
 // pool, so one giant chunk (or a corrupt length field) does not pin memory for
 // the process lifetime.
 const maxPooledCodecBufCap = 256 * 1024
+
+// maxChunkDecompressedBytes bounds zlib decompression of on-disk Anvil chunk,
+// entity, and POI payloads to prevent zip-bomb memory exhaustion.
+const maxChunkDecompressedBytes = 16 << 20 // 16 MiB
+
+// ErrChunkPayloadTooLarge is returned when a compressed Anvil chunk payload
+// expands beyond maxChunkDecompressedBytes.
+var ErrChunkPayloadTooLarge = errors.New("world: decompressed chunk payload exceeds maximum size")
 
 var (
 	// codecBufPool holds scratch bytes.Buffers shared by the zlib and gzip
@@ -119,10 +128,16 @@ func zlibInflate(src []byte) ([]byte, error) {
 	// Pre-size to a typical NBT expansion so the common case does not regrow,
 	// without letting a huge source ask for an unbounded up-front allocation.
 	buf.Grow(min(len(src)*4, maxPooledCodecBufCap))
-	if _, err := buf.ReadFrom(p.zr); err != nil {
+	lr := io.LimitReader(p.zr, maxChunkDecompressedBytes+1)
+	n, err := buf.ReadFrom(lr)
+	if err != nil {
 		// Corrupt or truncated stream: do not return the reader to the pool.
 		_ = p.zr.Close()
 		return nil, err
+	}
+	if n > maxChunkDecompressedBytes {
+		_ = p.zr.Close()
+		return nil, ErrChunkPayloadTooLarge
 	}
 	if err := p.zr.Close(); err != nil {
 		return nil, err
