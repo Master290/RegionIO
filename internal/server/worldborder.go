@@ -295,11 +295,15 @@ func (wb *WorldBorder) Center() (float64, float64) {
 	return wb.centerX, wb.centerZ
 }
 
-// SetCenter sets the world border center coordinates, clamped to [-MaxBorderCenterCoord, MaxBorderCenterCoord].
+// SetCenter sets the world border center coordinates, clamped to [-absoluteMaxSize, absoluteMaxSize].
 func (wb *WorldBorder) SetCenter(x, z float64) {
 	wb.mu.Lock()
-	wb.centerX = clampFloat64(x, -MaxBorderCenterCoord, MaxBorderCenterCoord)
-	wb.centerZ = clampFloat64(z, -MaxBorderCenterCoord, MaxBorderCenterCoord)
+	limit := float64(wb.absoluteMaxSize)
+	if limit <= 0 || limit > MaxBorderCenterCoord {
+		limit = MaxBorderCenterCoord
+	}
+	wb.centerX = clampFloat64(x, -limit, limit)
+	wb.centerZ = clampFloat64(z, -limit, limit)
 	wb.mu.Unlock()
 }
 
@@ -361,10 +365,23 @@ func (wb *WorldBorder) Status() BorderStatus {
 	return BorderStatusStationary
 }
 
-// SetSize immediately sets the world border to a static diameter in [MinBorderSize, MaxBorderSize].
+func (wb *WorldBorder) maxDiameterLocked() float64 {
+	maxDiam := MaxBorderSize
+	if wb.absoluteMaxSize > 0 {
+		if d := float64(wb.absoluteMaxSize) * 2.0; d < maxDiam {
+			maxDiam = d
+		}
+	}
+	if maxDiam < MinBorderSize {
+		return MinBorderSize
+	}
+	return maxDiam
+}
+
+// SetSize immediately sets the world border to a static diameter in [MinBorderSize, min(MaxBorderSize, 2*absoluteMaxSize)].
 func (wb *WorldBorder) SetSize(size float64) {
-	clamped := clampFloat64(size, MinBorderSize, MaxBorderSize)
 	wb.mu.Lock()
+	clamped := clampFloat64(size, MinBorderSize, wb.maxDiameterLocked())
 	wb.size = clamped
 	wb.previousSize = clamped
 	wb.lerpFrom = clamped
@@ -378,13 +395,20 @@ func (wb *WorldBorder) SetSize(size float64) {
 // over lerpTicks game ticks (matching WorldBorder.lerpSizeBetween in 26.1.2).
 // If lerpTicks <= 0 or oldSize == newSize, the border snaps immediately to newSize.
 func (wb *WorldBorder) LerpSizeBetween(oldSize, newSize float64, lerpTicks int64) {
-	from := clampFloat64(oldSize, MinBorderSize, MaxBorderSize)
-	to := clampFloat64(newSize, MinBorderSize, MaxBorderSize)
+	wb.mu.Lock()
+	maxDiam := wb.maxDiameterLocked()
+	from := clampFloat64(oldSize, MinBorderSize, maxDiam)
+	to := clampFloat64(newSize, MinBorderSize, maxDiam)
 	if lerpTicks <= 0 || from == to {
-		wb.SetSize(to)
+		wb.size = to
+		wb.previousSize = to
+		wb.lerpFrom = to
+		wb.lerpTarget = to
+		wb.lerpDuration = 0
+		wb.lerpRemaining = 0
+		wb.mu.Unlock()
 		return
 	}
-	wb.mu.Lock()
 	wb.size = from
 	wb.previousSize = from
 	wb.lerpFrom = from
@@ -429,13 +453,25 @@ func (wb *WorldBorder) AbsoluteMaxSize() int32 {
 	return wb.absoluteMaxSize
 }
 
-// SetAbsoluteMaxSize updates the maximum coordinate radius of the border.
+// SetAbsoluteMaxSize updates the maximum coordinate radius of the border and
+// clamps active center and diameter bounds to the new limit.
 func (wb *WorldBorder) SetAbsoluteMaxSize(maxSize int32) {
 	if maxSize < 1 {
 		maxSize = 1
 	}
+	if maxSize > DefaultBorderAbsoluteMaxSize {
+		maxSize = DefaultBorderAbsoluteMaxSize
+	}
 	wb.mu.Lock()
 	wb.absoluteMaxSize = maxSize
+	limit := float64(maxSize)
+	wb.centerX = clampFloat64(wb.centerX, -limit, limit)
+	wb.centerZ = clampFloat64(wb.centerZ, -limit, limit)
+	maxDiam := wb.maxDiameterLocked()
+	wb.size = clampFloat64(wb.size, MinBorderSize, maxDiam)
+	wb.previousSize = clampFloat64(wb.previousSize, MinBorderSize, maxDiam)
+	wb.lerpFrom = clampFloat64(wb.lerpFrom, MinBorderSize, maxDiam)
+	wb.lerpTarget = clampFloat64(wb.lerpTarget, MinBorderSize, maxDiam)
 	wb.mu.Unlock()
 }
 
@@ -880,6 +916,18 @@ type serverWorldBorderState struct {
 
 var serverWorldBorders sync.Map // map[*Server]*serverWorldBorderState
 
+// MaxWorldSize returns the configured maximum world border radius in blocks,
+// clamped to [1..DefaultBorderAbsoluteMaxSize] (default 29999984).
+func (s *Server) MaxWorldSize() int32 {
+	if s == nil || s.cfg.MaxWorldSize <= 0 {
+		return DefaultBorderAbsoluteMaxSize
+	}
+	if s.cfg.MaxWorldSize > DefaultBorderAbsoluteMaxSize {
+		return DefaultBorderAbsoluteMaxSize
+	}
+	return int32(s.cfg.MaxWorldSize)
+}
+
 func (s *Server) worldBorderState() *serverWorldBorderState {
 	if s == nil {
 		return &serverWorldBorderState{border: NewWorldBorder()}
@@ -887,8 +935,10 @@ func (s *Server) worldBorderState() *serverWorldBorderState {
 	if v, ok := serverWorldBorders.Load(s); ok {
 		return v.(*serverWorldBorderState)
 	}
+	wb := NewWorldBorder()
+	wb.SetAbsoluteMaxSize(s.MaxWorldSize())
 	created := &serverWorldBorderState{
-		border: NewWorldBorder(),
+		border: wb,
 	}
 	actual, _ := serverWorldBorders.LoadOrStore(s, created)
 	return actual.(*serverWorldBorderState)

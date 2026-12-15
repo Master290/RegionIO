@@ -385,6 +385,41 @@ func (s *Server) clearActiveDiggingForSession(session *PlayerSession) {
 // ServerPlayerGameMode.handleBlockBreakAction for wire PlayPlayerAction
 // START_DESTROY_BLOCK (0), ABORT_DESTROY_BLOCK (1), and STOP_DESTROY_BLOCK (2).
 // Direct unit tests may still call BreakBlock directly without multi-tick setup.
+// IsBlockSpawnProtected reports whether block edits at (dim, x, z) by session
+// are denied by server.properties spawn-protection. Matches vanilla
+// DedicatedServer.isUnderSpawnProtection: applies only in the Overworld when
+// SpawnProtection > 0 and at least one operator is configured; operators bypass
+// spawn protection. Distance uses Chebyshev radius max(|x-spawnX|, |z-spawnZ|).
+func (s *Server) IsBlockSpawnProtected(session *PlayerSession, dim string, x, z int) bool {
+	if s == nil || session == nil || s.cfg.SpawnProtection <= 0 {
+		return false
+	}
+	if world.NormalizeDimension(dim) != world.DimensionOverworld {
+		return false
+	}
+	s.aclMu.RLock()
+	hasOps := len(s.ops) > 0
+	_, isOp := s.ops[strings.ToLower(strings.TrimSpace(session.Profile.Name))]
+	s.aclMu.RUnlock()
+	if !hasOps || isOp {
+		return false
+	}
+	sx, _, sz, _ := s.WorldSpawn()
+	dx := x - int(sx)
+	if dx < 0 {
+		dx = -dx
+	}
+	dz := z - int(sz)
+	if dz < 0 {
+		dz = -dz
+	}
+	dist := dx
+	if dz > dist {
+		dist = dz
+	}
+	return dist <= s.cfg.SpawnProtection
+}
+
 func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z int, status int32, face byte) (broken bool, dropEntityID int32) {
 	if s == nil {
 		return false, 0
@@ -400,7 +435,7 @@ func (s *Server) HandlePlayerBlockBreakAction(session *PlayerSession, x, y, z in
 		return false, 0
 	}
 
-	if y < world.MinY || y >= world.MinY+world.WorldHeight || !s.CanInteractWithBlock(session, x, y, z) {
+	if y < world.MinY || y >= world.MinY+world.WorldHeight || !s.CanInteractWithBlock(session, x, y, z) || s.IsBlockSpawnProtected(session, dim, x, z) {
 		if y >= world.MinY && y < world.MinY+world.WorldHeight {
 			s.SendPlayerBlockUpdate(session, x, y, z, cache.GetBlock(x, y, z))
 		}

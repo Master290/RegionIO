@@ -34,9 +34,9 @@ func (s *Server) entityTracker() *EntityTracker {
 	return actual.(*EntityTracker)
 }
 
-// StartSpawning begins the entity tick and spawn loops. log matches
-// Cache.StartAutosave's convention: these are background loops that have to be
-// able to report a failure nobody is waiting on.
+// StartSpawning begins the unified server tick and natural mob spawn loops.
+// log matches Cache.StartAutosave's convention: these are background loops that
+// have to be able to report a failure nobody is waiting on.
 func (s *Server) StartSpawning(ctx context.Context, log *slog.Logger) {
 	if !s.startupLoaded.Swap(true) {
 		_ = s.LoadAllMaps()
@@ -48,18 +48,6 @@ func (s *Server) StartSpawning(ctx context.Context, log *slog.Logger) {
 		_ = s.LoadRaids()
 		_ = s.LoadBrewingStands()
 	}
-	s.spawningActive.Add(1)
-	go s.entityTickLoop(ctx, log)
-	go s.mobSpawnLoop(ctx)
-}
-
-func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
-	defer s.spawningActive.Add(-1)
-	stopCh := s.StopCh()
-	var ctxDone <-chan struct{}
-	if ctx != nil {
-		ctxDone = ctx.Done()
-	}
 	saveAll := func(reason string) {
 		if s.closed.Load() {
 			return
@@ -68,41 +56,46 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			log.Warn(reason, "err", err)
 		}
 	}
-	saveOnStop := func() {
-		saveAll("saving world on stop")
+	s.spawningActive.Add(1)
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
 	}
 	select {
 	case <-ctxDone:
-		saveOnStop()
+		saveAll("saving world on stop")
+		s.spawningActive.Add(-1)
 		return
 	case <-stopCh:
-		saveOnStop()
+		saveAll("saving world on stop")
+		s.spawningActive.Add(-1)
 		return
 	default:
 	}
-	ticker := time.NewTicker(50 * time.Millisecond) // 20 TPS
-	defer ticker.Stop()
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	opts := tickOnceOptions{
-		tracker:            s.entityTracker(),
-		onPeriodicAutosave: saveAll,
-		includeWorldBlocks: false,
-	}
-	for {
+
+	lease := s.acquireTickLeaseInternal(log, saveAll)
+	go func() {
+		defer s.spawningActive.Add(-1)
 		select {
 		case <-ctxDone:
-			saveOnStop()
-			return
 		case <-stopCh:
-			saveOnStop()
-			return
-		case <-ticker.C:
-			if s.closed.Load() {
-				return
-			}
-			s.tickOnceWithOptions(rng, opts)
 		}
-	}
+		if lease != nil {
+			lease.Release()
+			if lease.state != nil {
+				select {
+				case <-lease.state.stopCh:
+					<-lease.Done()
+				case <-stopCh:
+					<-lease.Done()
+				default:
+				}
+			}
+		}
+		saveAll("saving world on stop")
+	}()
+	go s.mobSpawnLoop(ctx)
 }
 
 // TickAllMobSpawners advances all registered active `minecraft:spawner` block

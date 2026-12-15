@@ -1589,7 +1589,10 @@ func (c *Cache) flushDirty() error {
 	}
 	c.mu.Unlock()
 
-	var firstErr error
+	// Group keys by region (rx, rz) so each region flushes all its dirty chunks
+	// in a single batched RegionFile write (at most 2 fsyncs per region).
+	byRegion := make(map[[2]int][][2]int32)
+	var regionOrder [][2]int
 	for _, k := range keys {
 		ch := chunks[k]
 		if ch == nil {
@@ -1599,23 +1602,54 @@ func (c *Cache) flushDirty() error {
 			c.mu.Unlock()
 			continue
 		}
-		snapshot, savedRevision := ch.snapshot()
-		if _, hasSched := cacheSchedulers.Load(c); hasSched {
-			snapshot.persistedTicks = c.ExportChunkScheduledBlockTicks(k[0], k[1])
-			snapshot.persistedFallingBlocks = c.ExportChunkFallingBlocks(k[0], k[1])
+		rx, rz, _, _ := regionIndex(k[0], k[1])
+		rk := [2]int{rx, rz}
+		if _, exists := byRegion[rk]; !exists {
+			regionOrder = append(regionOrder, rk)
 		}
-		c.syncChunkPistonBlockEntitiesToSnapshot(k[0], k[1], snapshot)
-		c.syncChunkSculkToSnapshot(k[0], k[1], snapshot)
-		if err := c.store.saveSnapshot(snapshot); err != nil {
+		byRegion[rk] = append(byRegion[rk], k)
+	}
+
+	_, hasSched := cacheSchedulers.Load(c)
+	var firstErr error
+	for _, rk := range regionOrder {
+		rKeys := byRegion[rk]
+		type pendingSave struct {
+			key           [2]int32
+			savedRevision uint64
+		}
+		snapshots := make([]*Chunk, 0, len(rKeys))
+		meta := make([]pendingSave, 0, len(rKeys))
+		for _, k := range rKeys {
+			ch := chunks[k]
+			if ch == nil {
+				continue
+			}
+			snapshot, savedRevision := ch.snapshot()
+			if hasSched {
+				snapshot.persistedTicks = c.ExportChunkScheduledBlockTicks(k[0], k[1])
+				snapshot.persistedFallingBlocks = c.ExportChunkFallingBlocks(k[0], k[1])
+			}
+			c.syncChunkPistonBlockEntitiesToSnapshot(k[0], k[1], snapshot)
+			c.syncChunkSculkToSnapshot(k[0], k[1], snapshot)
+			snapshots = append(snapshots, snapshot)
+			meta = append(meta, pendingSave{key: k, savedRevision: savedRevision})
+		}
+		if len(snapshots) == 0 {
+			continue
+		}
+		if err := c.store.saveRegionSnapshotsBatch(snapshots); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
 		c.mu.Lock()
-		delete(c.unsavedGen, k)
-		if dirtyRevision, ok := c.dirty[k]; ok && dirtyRevision <= savedRevision {
-			delete(c.dirty, k)
+		for _, m := range meta {
+			delete(c.unsavedGen, m.key)
+			if dirtyRevision, ok := c.dirty[m.key]; ok && dirtyRevision <= m.savedRevision {
+				delete(c.dirty, m.key)
+			}
 		}
 		evicted := c.evictIfNeededCollect()
 		c.mu.Unlock()
@@ -1624,13 +1658,18 @@ func (c *Cache) flushDirty() error {
 	return firstErr
 }
 
-// SaveAll synchronously persists every chunk currently in memory. Used at
-// shutdown to guarantee no edit is lost.
+// SaveAll synchronously persists every chunk currently in memory and ensures
+// buffered region writes are synced to disk. Used at shutdown to guarantee no
+// edit is lost.
 func (c *Cache) SaveAll() error {
 	if c.store == nil {
 		return nil
 	}
-	return c.flushDirty()
+	firstErr := c.flushDirty()
+	if err := c.store.Sync(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
 var (

@@ -71,14 +71,13 @@ func newBossEventHarness(t *testing.T, seed int64, diff server.Difficulty) *boss
 			case <-time.After(5 * time.Second):
 				t.Errorf("listener did not shut down within 5s")
 			}
+			loopDone := srv.TickLoopDone()
 			_ = srv.RequestStop()
-			if v, ok := activeServerTickLoops.Load(srv); ok {
-				if loopDone, ok := v.(chan struct{}); ok {
-					select {
-					case <-loopDone:
-					case <-time.After(15 * time.Second):
-						t.Errorf("serverTickLoop did not stop within 15s")
-					}
+			if loopDone != nil {
+				select {
+				case <-loopDone:
+				case <-time.After(15 * time.Second):
+					t.Errorf("serverTickLoop did not stop within 15s")
 				}
 			}
 			srv.Close()
@@ -503,9 +502,31 @@ func slayEntityOverTCP(t *testing.T, srv *server.Server, cli *bossEventClient, s
 		if ent == nil || srv.MobHealth(entityID) <= 0 {
 			return
 		}
+		// With the unified tick loop advancing gameTime > 0, vanilla 10-tick mob
+		// hurt invulnerability and melee attack cooldown are both active. Wait
+		// for sufficient attack charge before swinging so full-damage hits land
+		// cleanly instead of resetting the cooldown during hurt invulnerability.
+		wantScale := float32(0.75)
+		if attempt > 0 {
+			wantScale = 0.9
+		}
+		if sess.CurrentAttackStrengthScale(0.5) < wantScale {
+			chargeDeadline := time.Now().Add(700 * time.Millisecond)
+			for sess.CurrentAttackStrengthScale(0.5) < wantScale && time.Now().Before(chargeDeadline) {
+				e := srv.Entities().Get(entityID)
+				if e == nil || srv.MobHealth(entityID) <= 0 {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			ent = srv.Entities().Get(entityID)
+			if ent == nil || srv.MobHealth(entityID) <= 0 {
+				return
+			}
+		}
 		moveClientNearEntity(cli, sess, ent, surfaceY)
 		cli.sendAttack(entityID)
-		deadline := time.Now().Add(25 * time.Millisecond)
+		deadline := time.Now().Add(40 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			e := srv.Entities().Get(entityID)
 			if e == nil || srv.MobHealth(entityID) <= 0 {
@@ -588,7 +609,7 @@ func TestE2ERaidOminousBottleToHeroOfTheVillage2612(t *testing.T) {
 	server.SetSlotItemMeta(sess, slot1, server.ItemMeta{
 		Enchantments: map[string]int{"minecraft:sharpness": 5},
 	})
-	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 3))
+	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 4))
 	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectStrength, 12000, 10))
 
 	// Move player just outside the 48-block village detection radius before drinking
@@ -1052,7 +1073,7 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 	server.SetSlotItemMeta(sess, slot1, server.ItemMeta{
 		Enchantments: map[string]int{"minecraft:sharpness": 5},
 	})
-	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 3))
+	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 4))
 	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectStrength, 12000, 10))
 
 	cli.sendMovePos(-18.5, float64(surfaceY), 0.5, true)

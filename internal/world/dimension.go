@@ -505,7 +505,7 @@ func (s *Store) DimensionStore(dim string) (*Store, error) {
 	if existing, ok := s.dimStores[norm]; ok {
 		return existing, nil
 	}
-	sub, err := newStore(dimDir, nil)
+	sub, err := newStoreWithPool(dimDir, nil, s.ensurePool())
 	if err != nil {
 		return nil, err
 	}

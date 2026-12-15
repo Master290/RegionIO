@@ -1006,12 +1006,28 @@ func (h *handler) handleChatCommand(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
+		if h.srv != nil && h.srv.Config().EnforceSecureChat && (h.srv.Config().OnlineMode || h.chatValidator != nil) {
+			if len(signedCmd.ArgumentSignatures) > 0 || server.CommandRequiresSignedArguments(signedCmd.Command) {
+				if h.chatValidator == nil {
+					_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.missing_public_key")))
+					return server.ErrMissingChatSession
+				}
+				if err := h.chatValidator.VerifySignedCommand(signedCmd, time.Now()); err != nil {
+					_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+					return err
+				}
+			}
+		}
 		cmd = signedCmd.Command
 	} else {
 		var err error
 		cmd, err = pkt.Body().String()
 		if err != nil {
 			return err
+		}
+		if h.srv != nil && h.srv.Config().OnlineMode && h.srv.Config().EnforceSecureChat && server.CommandRequiresSignedArguments(cmd) {
+			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))
+			return server.ErrUnsignedChat
 		}
 	}
 	if h.log != nil {

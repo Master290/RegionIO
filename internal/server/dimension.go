@@ -198,6 +198,11 @@ func (s *Server) SaveAllDimensions() error {
 			firstErr = err
 		}
 	}
+	if s.store != nil {
+		if err := s.store.Sync(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 

@@ -14,6 +14,11 @@ import (
 // known-packs negotiation. The client's known-packs reply triggers the registry
 // data (see handleKnownPacks).
 func (h *handler) beginConfiguration() error {
+	h.configStep = configStepWaitKnownPacks
+	h.hasPackStatus = false
+	h.lastPackID = [16]byte{}
+	h.lastPackAction = 0
+
 	if err := h.sendBrand(); err != nil {
 		return err
 	}
@@ -74,7 +79,7 @@ func (h *handler) handleConfiguration(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
-		h.setCookie(key, payload)
+		h.handleRequestedCookieResponse(key, payload)
 		return nil
 
 	case protocol.ConfigKeepAliveServer:
@@ -107,6 +112,21 @@ func (h *handler) handleConfiguration(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.ConfigFinishServerbound:
+		if pkt.Body().Remaining() != 0 {
+			return errors.New("network: trailing bytes in finish_configuration")
+		}
+		if h.configStep != configStepWaitFinish {
+			return errors.New("network: premature finish_configuration packet")
+		}
+		if h.srv != nil {
+			if rp := h.srv.ResourcePack(); rp != nil && rp.Required {
+				if !h.hasPackStatus || h.lastPackID != rp.NormalizedID() || h.lastPackAction != server.ResourcePackActionSuccessfullyLoaded {
+					_ = h.conn.Send(protocol.ConfigDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.requiredTexturePrompt.disconnect")))
+					return errors.New("network: finish_configuration before required resource pack loaded")
+				}
+			}
+		}
+		h.configStep = configStepDone
 		h.conn.SetState(protocol.StatePlay)
 		h.log.Info("entered play phase", "name", h.conn.Profile.Name)
 		return h.beginPlay()
@@ -183,6 +203,9 @@ func (h *handler) handleConfigCustomPayload(pkt protocol.Packet) error {
 // handleKnownPacks reads the client's known packs and, once we know what it
 // already has, sends the registry data followed by finish_configuration.
 func (h *handler) handleKnownPacks(pkt protocol.Packet) error {
+	if h.configStep != configStepWaitKnownPacks {
+		return errors.New("network: unexpected known_packs packet")
+	}
 	r := pkt.Body()
 	count, err := r.VarInt()
 	if err != nil {
@@ -211,6 +234,9 @@ func (h *handler) handleKnownPacks(pkt protocol.Packet) error {
 		}
 		h.log.Debug("client known pack", "namespace", ns, "id", id, "version", ver)
 	}
+	if r.Remaining() != 0 {
+		return errors.New("network: trailing bytes in known_packs")
+	}
 	if !hasCore {
 		// Without the matching pack the client cannot fill in registry data
 		// from its built-in copy; sending has_data=false would desync it.
@@ -224,7 +250,11 @@ func (h *handler) handleKnownPacks(pkt protocol.Packet) error {
 	if err := h.sendUpdateTags(); err != nil {
 		return err
 	}
-	return h.sendFinishConfiguration()
+	if err := h.sendFinishConfiguration(); err != nil {
+		return err
+	}
+	h.configStep = configStepWaitFinish
+	return nil
 }
 
 // sendKnownPacks advertises the vanilla core pack to the client.

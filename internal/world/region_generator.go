@@ -1,6 +1,7 @@
 package world
 
 import (
+	"container/list"
 	"fmt"
 	"runtime"
 	"sync"
@@ -124,13 +125,19 @@ type terrainEntry struct {
 	topY  *worldgenTopY
 }
 
+type terrainLRUItem struct {
+	key   [2]int32
+	entry terrainEntry
+}
+
 // vanillaTerrainCache stores immutable, undecorated terrain snapshots shared
 // by overlapping region requests. A region generator must still clone these
 // chunks before mutable feature replay, but neighboring cache misses no longer
 // rerun the expensive density/carver stage for the same coordinates.
 type vanillaTerrainCache struct {
 	mu      sync.Mutex
-	entries map[[2]int32]terrainEntry
+	entries map[[2]int32]*list.Element
+	order   *list.List // MRU front -> LRU back
 	loads   map[[2]int32]*terrainLoad
 	max     int
 	pool    *genWorkerPool
@@ -146,12 +153,34 @@ func newVanillaTerrainCache(max int) *vanillaTerrainCache {
 }
 
 func newVanillaTerrainCacheWithPool(max int, pool *genWorkerPool) *vanillaTerrainCache {
+	if max <= 0 {
+		max = 1024
+	}
 	return &vanillaTerrainCache{
-		entries: make(map[[2]int32]terrainEntry, max),
+		entries: make(map[[2]int32]*list.Element, max),
+		order:   list.New(),
 		loads:   make(map[[2]int32]*terrainLoad),
 		max:     max,
 		pool:    pool,
 	}
+}
+
+func (c *vanillaTerrainCache) putLocked(key [2]int32, entry terrainEntry) {
+	if el, ok := c.entries[key]; ok {
+		el.Value.(*terrainLRUItem).entry = entry
+		c.order.MoveToFront(el)
+		return
+	}
+	for len(c.entries) >= c.max {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		c.order.Remove(back)
+		delete(c.entries, back.Value.(*terrainLRUItem).key)
+	}
+	el := c.order.PushFront(&terrainLRUItem{key: key, entry: entry})
+	c.entries[key] = el
 }
 
 func (c *vanillaTerrainCache) get(key [2]int32, build func() *Chunk) *Chunk {
@@ -160,9 +189,13 @@ func (c *vanillaTerrainCache) get(key [2]int32, build func() *Chunk) *Chunk {
 
 func (c *vanillaTerrainCache) getEntry(key [2]int32, build func() *Chunk) terrainEntry {
 	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok && entry.chunk != nil {
-		c.mu.Unlock()
-		return entry
+	if el, ok := c.entries[key]; ok {
+		entry := el.Value.(*terrainLRUItem).entry
+		if entry.chunk != nil {
+			c.order.MoveToFront(el)
+			c.mu.Unlock()
+			return entry
+		}
 	}
 	if load := c.loads[key]; load != nil {
 		c.mu.Unlock()
@@ -181,22 +214,18 @@ func (c *vanillaTerrainCache) getEntry(key [2]int32, build func() *Chunk) terrai
 	entry := terrainEntry{chunk: chunk, topY: topY}
 
 	c.mu.Lock()
-	if existing, ok := c.entries[key]; ok && existing.chunk != nil {
-		load.entry = existing
-		delete(c.loads, key)
-		close(load.done)
-		c.mu.Unlock()
-		return existing
-	}
-	if len(c.entries) >= c.max {
-		// The cache is an optimization only. Evict one arbitrary old entry when
-		// full; correctness never depends on retaining a particular chunk.
-		for oldKey := range c.entries {
-			delete(c.entries, oldKey)
-			break
+	if el, ok := c.entries[key]; ok {
+		existing := el.Value.(*terrainLRUItem).entry
+		if existing.chunk != nil {
+			c.order.MoveToFront(el)
+			load.entry = existing
+			delete(c.loads, key)
+			close(load.done)
+			c.mu.Unlock()
+			return existing
 		}
 	}
-	c.entries[key] = entry
+	c.putLocked(key, entry)
 	load.entry = entry
 	delete(c.loads, key)
 	close(load.done)
@@ -206,9 +235,13 @@ func (c *vanillaTerrainCache) getEntry(key [2]int32, build func() *Chunk) terrai
 
 func (c *vanillaTerrainCache) tryClaim(key [2]int32) (terrainEntry, *terrainLoad, bool) {
 	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok && entry.chunk != nil {
-		c.mu.Unlock()
-		return entry, nil, false
+	if el, ok := c.entries[key]; ok {
+		entry := el.Value.(*terrainLRUItem).entry
+		if entry.chunk != nil {
+			c.order.MoveToFront(el)
+			c.mu.Unlock()
+			return entry, nil, false
+		}
 	}
 	if load := c.loads[key]; load != nil {
 		c.mu.Unlock()
@@ -228,20 +261,18 @@ func (c *vanillaTerrainCache) finishClaim(key [2]int32, load *terrainLoad, chunk
 	entry := terrainEntry{chunk: chunk, topY: topY}
 
 	c.mu.Lock()
-	if existing, ok := c.entries[key]; ok && existing.chunk != nil {
-		load.entry = existing
-		delete(c.loads, key)
-		close(load.done)
-		c.mu.Unlock()
-		return existing
-	}
-	if len(c.entries) >= c.max {
-		for oldKey := range c.entries {
-			delete(c.entries, oldKey)
-			break
+	if el, ok := c.entries[key]; ok {
+		existing := el.Value.(*terrainLRUItem).entry
+		if existing.chunk != nil {
+			c.order.MoveToFront(el)
+			load.entry = existing
+			delete(c.loads, key)
+			close(load.done)
+			c.mu.Unlock()
+			return existing
 		}
 	}
-	c.entries[key] = entry
+	c.putLocked(key, entry)
 	load.entry = entry
 	delete(c.loads, key)
 	close(load.done)
@@ -254,11 +285,15 @@ func (c *vanillaTerrainCache) getEntriesParallel(keys [][2]int32, build func(cx,
 	var missing [][2]int32
 	c.mu.Lock()
 	for _, k := range keys {
-		if entry, ok := c.entries[k]; ok && entry.chunk != nil {
-			out[k] = entry
-		} else {
-			missing = append(missing, k)
+		if el, ok := c.entries[k]; ok {
+			entry := el.Value.(*terrainLRUItem).entry
+			if entry.chunk != nil {
+				c.order.MoveToFront(el)
+				out[k] = entry
+				continue
+			}
 		}
+		missing = append(missing, k)
 	}
 	c.mu.Unlock()
 	if len(missing) == 0 {

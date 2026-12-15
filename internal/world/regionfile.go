@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // regionfile.go implements the Anvil .mca (RegionFile) container format: an
@@ -44,11 +45,27 @@ var ErrChunkNotFound = errors.New("world: chunk not found in region")
 // ReadAt/WriteAt do not mutate the file offset, so an RWMutex lets concurrent
 // readers read and decompress in parallel while writes and Close stay exclusive.
 type RegionFile struct {
-	path       string
-	f          *os.File
-	mu         sync.RWMutex
-	offsets    [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
-	sectorRefs []uint16                // reference count per 4KiB sector; 0 = free
+	path           string
+	f              *os.File
+	mu             sync.RWMutex
+	offsets        [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
+	timestamps     [chunksPerRegion]uint32 // Unix epoch seconds per chunk slot
+	sectorRefs     []uint16                // reference count per 4KiB sector; 0 = free
+	syncWrites     bool                    // when true, fsync payloads and header per write/batch
+	dirty          bool                    // true if writes occurred since last durable Sync
+	pendingRelease []uint32                // old sector locations pinned until next durable Sync
+	closed         bool
+
+	// Optional hooks used by tests to count or inject failures on fsync / clock.
+	onSync  func() error
+	nowUnix func() uint32
+}
+
+// RegionChunkWrite describes one chunk payload in a batched region write.
+type RegionChunkWrite struct {
+	LocalX int
+	LocalZ int
+	NBT    []byte
 }
 
 // OpenRegion opens (creating if needed) r.<regionX>.<regionZ>.mca under dir.
@@ -62,7 +79,11 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	rf := &RegionFile{path: path, f: f}
+	rf := &RegionFile{
+		path:       path,
+		f:          f,
+		syncWrites: true,
+	}
 
 	// Initialize or load the header.
 	info, err := f.Stat()
@@ -85,6 +106,7 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 		}
 		for i := 0; i < chunksPerRegion; i++ {
 			rf.offsets[i] = binary.BigEndian.Uint32(hdr[i*4:])
+			rf.timestamps[i] = binary.BigEndian.Uint32(hdr[sectorSize+i*4:])
 		}
 		if sectors := int((info.Size() + sectorSize - 1) / sectorSize); sectors > totalSectors {
 			totalSectors = sectors
@@ -92,6 +114,86 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 	}
 	rf.initSectorRefsLocked(totalSectors)
 	return rf, nil
+}
+
+// SetSyncWrites controls whether chunk writes fsync synchronously (true by
+// default). When false, old sector locations remain pinned in sectorRefs until
+// Sync or Close completes so copy-on-write crash safety is preserved.
+func (r *RegionFile) SetSyncWrites(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.syncWrites = enabled
+	r.mu.Unlock()
+}
+
+// SyncWrites reports whether synchronous fsync is enabled on this RegionFile.
+func (r *RegionFile) SyncWrites() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	v := r.syncWrites
+	r.mu.RUnlock()
+	return v
+}
+
+// Timestamp returns the last-modified Unix timestamp (seconds) recorded in the
+// region header for local chunk (localX, localZ), or 0 if unset/out of bounds.
+func (r *RegionFile) Timestamp(localX, localZ int) uint32 {
+	if r == nil || localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
+		return 0
+	}
+	r.mu.RLock()
+	ts := r.timestamps[locationIndex(localX, localZ)]
+	r.mu.RUnlock()
+	return ts
+}
+
+// Sync flushes any buffered writes to disk and releases old copy-on-write
+// sector allocations that were awaiting a durable fsync.
+func (r *RegionFile) Sync() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.f == nil {
+		return nil
+	}
+	if !r.dirty && len(r.pendingRelease) == 0 {
+		return nil
+	}
+	if err := r.syncFileLocked(); err != nil {
+		return err
+	}
+	for _, oldLoc := range r.pendingRelease {
+		r.releaseLocationLocked(oldLoc)
+	}
+	r.pendingRelease = r.pendingRelease[:0]
+	r.dirty = false
+	return nil
+}
+
+func (r *RegionFile) syncFileLocked() error {
+	if r.onSync != nil {
+		if err := r.onSync(); err != nil {
+			return err
+		}
+	}
+	return r.f.Sync()
+}
+
+func (r *RegionFile) currentUnixTimestampLocked() uint32 {
+	if r.nowUnix != nil {
+		return r.nowUnix()
+	}
+	now := time.Now().Unix()
+	if now < 0 {
+		return 0
+	}
+	return uint32(now)
 }
 
 // locationIndex maps a chunk's in-region coords to its offset-table slot.
@@ -168,9 +270,15 @@ func zlibInflateInto(dst *bytes.Buffer, src []byte) error {
 		wantCap = maxPooledCodecBufCap
 	}
 	dst.Grow(wantCap)
-	if _, err := dst.ReadFrom(p.zr); err != nil {
+	lr := io.LimitReader(p.zr, maxChunkDecompressedBytes+1)
+	n, err := dst.ReadFrom(lr)
+	if err != nil {
 		_ = p.zr.Close()
 		return err
+	}
+	if n > maxChunkDecompressedBytes {
+		_ = p.zr.Close()
+		return ErrChunkPayloadTooLarge
 	}
 	if err := p.zr.Close(); err != nil {
 		return err
@@ -233,72 +341,212 @@ func (r *RegionFile) readRecord(localX, localZ int, dst *bytes.Buffer) (int, err
 // WriteChunk stores the NBT payload for the chunk, allocating (or reusing)
 // sectors and updating the offset + timestamp tables.
 func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
-	if localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
-		return fmt.Errorf("world: local coordinates out of bounds")
+	var single [1]RegionChunkWrite
+	single[0] = RegionChunkWrite{LocalX: localX, LocalZ: localZ, NBT: nbt}
+	return r.WriteChunksBatch(single[:])
+}
+
+// WriteChunksBatch atomically stores multiple chunk payloads into this region
+// using copy-on-write sector allocation. When syncWrites is true, it performs
+// at most 2 fsync calls for the entire batch (one after all payloads are
+// written, one after the offset+timestamp header is written) before releasing
+// previous sectors. When syncWrites is false, old sectors stay pinned in
+// sectorRefs until the next durable Sync or Close.
+func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
+	if len(items) == 0 {
+		return nil
 	}
-	// Assemble the on-disk record in one pooled buffer: 4-byte length,
-	// compression byte, zlib stream, then zero padding to a sector boundary.
-	rec := acquireCodecBuf()
-	defer releaseCodecBuf(rec)
-	var hdr [5]byte
-	hdr[4] = compressionZlib
-	rec.Write(hdr[:])
-	if err := zlibDeflateInto(rec, nbt); err != nil {
-		return err
+
+	// Deduplicate repeated chunk slots within a single batch (last write wins)
+	// while validating coordinates and compressing outside r.mu.
+	type preparedWrite struct {
+		idx           int
+		rec           *bytes.Buffer
+		sectorsNeeded int
 	}
-	// +4 for the length prefix; sectors needed to hold everything.
-	totalLen := rec.Len()
-	sectorsNeeded := (totalLen + sectorSize - 1) / sectorSize
-	if sectorsNeeded > 255 {
-		return fmt.Errorf("world: chunk too large: %d bytes (%d sectors)", totalLen, sectorsNeeded)
+
+	dedup := items
+	if len(items) > 1 {
+		lastPos := make(map[int]int, len(items))
+		for i, it := range items {
+			if it.LocalX < 0 || it.LocalX > 31 || it.LocalZ < 0 || it.LocalZ > 31 {
+				return fmt.Errorf("world: local coordinates out of bounds")
+			}
+			lastPos[locationIndex(it.LocalX, it.LocalZ)] = i
+		}
+		if len(lastPos) < len(items) {
+			filtered := make([]RegionChunkWrite, 0, len(lastPos))
+			for i, it := range items {
+				if lastPos[locationIndex(it.LocalX, it.LocalZ)] == i {
+					filtered = append(filtered, it)
+				}
+			}
+			dedup = filtered
+		}
+	} else {
+		if items[0].LocalX < 0 || items[0].LocalX > 31 || items[0].LocalZ < 0 || items[0].LocalZ > 31 {
+			return fmt.Errorf("world: local coordinates out of bounds")
+		}
 	}
-	// The length field covers the compression byte and the compressed payload.
-	binary.BigEndian.PutUint32(rec.Bytes(), uint32(totalLen-4))
-	rec.Write(zeroSector[:sectorsNeeded*sectorSize-totalLen])
+
+	var stackPrepared [1]preparedWrite
+	var prepared []preparedWrite
+	if len(dedup) == 1 {
+		prepared = stackPrepared[:0]
+	} else {
+		prepared = make([]preparedWrite, 0, len(dedup))
+	}
+	defer func() {
+		for _, p := range prepared {
+			releaseCodecBuf(p.rec)
+		}
+	}()
+
+	for _, it := range dedup {
+		rec := acquireCodecBuf()
+		var hdr [5]byte
+		hdr[4] = compressionZlib
+		rec.Write(hdr[:])
+		if err := zlibDeflateInto(rec, it.NBT); err != nil {
+			releaseCodecBuf(rec)
+			return err
+		}
+		totalLen := rec.Len()
+		sectorsNeeded := (totalLen + sectorSize - 1) / sectorSize
+		if sectorsNeeded > 255 {
+			releaseCodecBuf(rec)
+			return fmt.Errorf("world: chunk too large: %d bytes (%d sectors)", totalLen, sectorsNeeded)
+		}
+		binary.BigEndian.PutUint32(rec.Bytes(), uint32(totalLen-4))
+		rec.Write(zeroSector[:sectorsNeeded*sectorSize-totalLen])
+		prepared = append(prepared, preparedWrite{
+			idx:           locationIndex(it.LocalX, it.LocalZ),
+			rec:           rec,
+			sectorsNeeded: sectorsNeeded,
+		})
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed || r.f == nil {
+		return os.ErrClosed
+	}
 
 	if len(r.sectorRefs) < headerSectors {
 		r.initSectorRefsLocked(r.endSectorLocked())
 	}
 
-	idx := locationIndex(localX, localZ)
-	oldLoc := r.offsets[idx]
-	// Copy-on-write over already-unreferenced sectors: oldLoc's sectors stay
-	// referenced until the new header offset is durably synced, so a crash at
-	// any point during WriteAt or Sync leaves the old readable copy intact.
-	offset := r.findFreeSectorsLocked(sectorsNeeded)
-	if offset > 0xFFFFFF {
-		return fmt.Errorf("world: region file offset overflow: %d", offset)
+	type plannedSlot struct {
+		idx    int
+		oldLoc uint32
+		newLoc uint32
+	}
+	var stackPlanned [1]plannedSlot
+	var planned []plannedSlot
+	if len(prepared) == 1 {
+		planned = stackPlanned[:0]
+	} else {
+		planned = make([]plannedSlot, 0, len(prepared))
 	}
 
-	off := int64(offset) * sectorSize
-	if _, err := r.f.WriteAt(rec.Bytes(), off); err != nil {
-		return err
-	}
-	// Publish the new location only after the complete record is durable. A
-	// crash before this sync leaves the old header slot intact.
-	if err := r.f.Sync(); err != nil {
-		return err
+	// Copy-on-write over already-unreferenced sectors: oldLoc's sectors (and
+	// any pendingRelease sectors from earlier unsynced writes) stay referenced
+	// until the new header is durably synced.
+	rollbackAllocated := func() {
+		for _, pl := range planned {
+			r.releaseLocationLocked(pl.newLoc)
+		}
 	}
 
-	location := uint32(offset<<8) | uint32(sectorsNeeded)
-	var locationBytes [4]byte
-	binary.BigEndian.PutUint32(locationBytes[:], location)
-	if _, err := r.f.WriteAt(locationBytes[:], int64(idx*4)); err != nil {
-		return err
+	for _, p := range prepared {
+		offset := r.findFreeSectorsLocked(p.sectorsNeeded)
+		if offset > 0xFFFFFF {
+			rollbackAllocated()
+			return fmt.Errorf("world: region file offset overflow: %d", offset)
+		}
+		newLoc := uint32(offset<<8) | uint32(p.sectorsNeeded)
+		if _, err := r.f.WriteAt(p.rec.Bytes(), int64(offset)*sectorSize); err != nil {
+			rollbackAllocated()
+			return err
+		}
+		// Mark used immediately so subsequent items in this batch never overlap.
+		r.markSectorsUsedLocked(offset, p.sectorsNeeded)
+		planned = append(planned, plannedSlot{
+			idx:    p.idx,
+			oldLoc: r.offsets[p.idx],
+			newLoc: newLoc,
+		})
 	}
-	// Mark the new sectors referenced before syncing the header so even if
-	// Sync returns an error we never overwrite sectors the header may reference.
-	r.markSectorsUsedLocked(offset, sectorsNeeded)
-	if err := r.f.Sync(); err != nil {
-		return err
+
+	// Publish new header locations only after all complete records are durable.
+	if r.syncWrites {
+		if err := r.syncFileLocked(); err != nil {
+			rollbackAllocated()
+			return err
+		}
 	}
-	r.offsets[idx] = location
-	// Only release the previous sectors for future reuse once the new header
-	// entry is durably synced on disk.
-	r.releaseLocationLocked(oldLoc)
+
+	ts := r.currentUnixTimestampLocked()
+	if len(planned) == 1 {
+		pl := planned[0]
+		var locBytes [4]byte
+		binary.BigEndian.PutUint32(locBytes[:], pl.newLoc)
+		if _, err := r.f.WriteAt(locBytes[:], int64(pl.idx*4)); err != nil {
+			// Keep new sectors referenced: the header write may have partially landed.
+			return err
+		}
+		var tsBytes [4]byte
+		binary.BigEndian.PutUint32(tsBytes[:], ts)
+		if _, err := r.f.WriteAt(tsBytes[:], int64(sectorSize+pl.idx*4)); err != nil {
+			return err
+		}
+	} else {
+		var hdr [headerSectors * sectorSize]byte
+		for i, loc := range r.offsets {
+			binary.BigEndian.PutUint32(hdr[i*4:], loc)
+		}
+		for i, t := range r.timestamps {
+			binary.BigEndian.PutUint32(hdr[sectorSize+i*4:], t)
+		}
+		for _, pl := range planned {
+			binary.BigEndian.PutUint32(hdr[pl.idx*4:], pl.newLoc)
+			binary.BigEndian.PutUint32(hdr[sectorSize+pl.idx*4:], ts)
+		}
+		if _, err := r.f.WriteAt(hdr[:], 0); err != nil {
+			// Keep new sectors referenced: the header write may have partially landed.
+			return err
+		}
+	}
+
+	if r.syncWrites {
+		if err := r.syncFileLocked(); err != nil {
+			// Header write landed on OS cache but Sync failed; keep both old
+			// and new sectors referenced so neither can be overwritten.
+			return err
+		}
+		for _, pl := range planned {
+			r.offsets[pl.idx] = pl.newLoc
+			r.timestamps[pl.idx] = ts
+			r.releaseLocationLocked(pl.oldLoc)
+		}
+		for _, oldLoc := range r.pendingRelease {
+			r.releaseLocationLocked(oldLoc)
+		}
+		r.pendingRelease = r.pendingRelease[:0]
+		r.dirty = false
+		return nil
+	}
+
+	// Deferred sync mode (SyncChunkWrites=false): commit in-memory header view,
+	// but keep oldLoc sectors pinned in pendingRelease until Sync or Close.
+	for _, pl := range planned {
+		r.offsets[pl.idx] = pl.newLoc
+		r.timestamps[pl.idx] = ts
+		if pl.oldLoc != 0 {
+			r.pendingRelease = append(r.pendingRelease, pl.oldLoc)
+		}
+	}
+	r.dirty = true
 	return nil
 }
 
@@ -416,8 +664,9 @@ func (r *RegionFile) writeTablesLocked() error {
 	for i, loc := range r.offsets {
 		binary.BigEndian.PutUint32(hdr[i*4:], loc)
 	}
-	// Timestamps: leave as zero (we don't track per-chunk save time precisely;
-	// the field is informational and vanilla tolerates 0).
+	for i, ts := range r.timestamps {
+		binary.BigEndian.PutUint32(hdr[sectorSize+i*4:], ts)
+	}
 	if _, err := r.f.WriteAt(hdr[:], 0); err != nil {
 		return err
 	}
@@ -445,11 +694,35 @@ func (r *RegionFile) endSectorLocked() int {
 	return maxUsed
 }
 
-// Close releases the underlying file handle.
+// Close flushes any pending unsynced writes and releases the underlying file handle.
 func (r *RegionFile) Close() error {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.f.Close()
+	if r.closed {
+		return nil
+	}
+	var firstErr error
+	if r.f != nil && (r.dirty || len(r.pendingRelease) > 0) {
+		if err := r.syncFileLocked(); err != nil {
+			firstErr = err
+		} else {
+			for _, oldLoc := range r.pendingRelease {
+				r.releaseLocationLocked(oldLoc)
+			}
+			r.pendingRelease = r.pendingRelease[:0]
+			r.dirty = false
+		}
+	}
+	r.closed = true
+	if r.f != nil {
+		if err := r.f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // regionIndex computes world-chunk → (region, local) coordinates with proper
