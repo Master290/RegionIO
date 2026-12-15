@@ -930,23 +930,40 @@ func TestRegionFileConcurrentReadWrite(t *testing.T) {
 	}
 }
 
-func TestRegionFileRejectsOversizedChunk(t *testing.T) {
-	rf, err := OpenRegion(t.TempDir(), 0, 0)
+func TestRegionFileSpillsOversizedChunkToMCC(t *testing.T) {
+	dir := t.TempDir()
+	rf, err := OpenRegion(dir, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rf.Close()
-	// ~1.2 MiB of incompressible data needs more than 255 sectors.
-	if err := rf.WriteChunk(0, 0, incompressiblePayload(99, 1200*1024)); err == nil {
-		t.Fatal("WriteChunk accepted a record needing more than 255 sectors")
+	// ~1.2 MiB of incompressible data needs more than 255 sectors and spills
+	// atomically into external c.0.0.mcc per the vanilla Anvil specification.
+	big := incompressiblePayload(99, 1200*1024)
+	if err := rf.WriteChunk(0, 0, big); err != nil {
+		t.Fatalf("WriteChunk oversized (>255 sectors): %v", err)
 	}
-	// The failed write must not have published anything, and the region must
-	// still accept a normal chunk afterwards.
-	if _, err := rf.ReadChunk(0, 0); !errors.Is(err, ErrChunkNotFound) {
-		t.Fatalf("ReadChunk after rejected write = %v, want ErrChunkNotFound", err)
+	mccPath := ExternalChunkPath(dir, 0, 0)
+	if _, err := os.Stat(mccPath); err != nil {
+		t.Fatalf("expected external chunk file %s: %v", mccPath, err)
 	}
+	got, err := rf.ReadChunk(0, 0)
+	if err != nil {
+		t.Fatalf("ReadChunk oversized: %v", err)
+	}
+	if !bytes.Equal(got, big) {
+		t.Fatalf("ReadChunk oversized payload mismatch: got %d bytes, want %d", len(got), len(big))
+	}
+	// Overwriting back to a small inline chunk must clean up the stale .mcc file.
 	if err := rf.WriteChunk(0, 0, []byte("ok")); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(mccPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale external chunk %s remained after inline overwrite: %v", mccPath, err)
+	}
+	gotSmall, err := rf.ReadChunk(0, 0)
+	if err != nil || !bytes.Equal(gotSmall, []byte("ok")) {
+		t.Fatalf("ReadChunk after shrink = %q, err=%v", gotSmall, err)
 	}
 }
 

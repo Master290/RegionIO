@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -16,19 +17,24 @@ import (
 // regionfile.go implements the Anvil .mca (RegionFile) container format: an
 // 8192-byte header (1024-entry offset table + 1024-entry timestamp table)
 // followed by 4096-byte-aligned chunk data records. Each record is a 4-byte
-// big-endian length, a 1-byte compression type (2 = zlib), and the compressed
-// NBT payload. This is the on-disk transport only; chunk NBT encoding lives in
-// store.go.
+// big-endian length, a 1-byte compression type (1 = gzip, 2 = zlib,
+// 3 = uncompressed; bit 0x80 = external c.<cx>.<cz>.mcc file), and the
+// compressed NBT payload (inline when bit 0x80 is clear). This is the on-disk
+// transport only; chunk NBT encoding lives in store.go.
 //
 // A region covers 32×32 chunks. The offset table index for a chunk is
 // (localZ<<5)|localX, with localX/localZ in 0..31. Offset value 0 means the
 // chunk is absent.
 
 const (
-	sectorSize      = 4096
-	headerSectors   = 2 // offset table + timestamp table = 8192 bytes
-	chunksPerRegion = 32 * 32
-	compressionZlib = 2
+	sectorSize              = 4096
+	headerSectors           = 2 // offset table + timestamp table = 8192 bytes
+	chunksPerRegion         = 32 * 32
+	maxInlineSectors        = 255 // 255 * 4096 = 1,044,480 bytes (1 MiB - 4 KiB)
+	compressionGzip         = 1
+	compressionZlib         = 2
+	compressionNone         = 3
+	compressionExternalFlag = 0x80
 )
 
 // zeroSector supplies the zero padding that rounds a record up to a sector.
@@ -45,20 +51,29 @@ var ErrChunkNotFound = errors.New("world: chunk not found in region")
 // ReadAt/WriteAt do not mutate the file offset, so an RWMutex lets concurrent
 // readers read and decompress in parallel while writes and Close stay exclusive.
 type RegionFile struct {
-	path           string
-	f              *os.File
-	mu             sync.RWMutex
-	offsets        [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
-	timestamps     [chunksPerRegion]uint32 // Unix epoch seconds per chunk slot
-	sectorRefs     []uint16                // reference count per 4KiB sector; 0 = free
-	syncWrites     bool                    // when true, fsync payloads and header per write/batch
-	dirty          bool                    // true if writes occurred since last durable Sync
-	pendingRelease []uint32                // old sector locations pinned until next durable Sync
-	closed         bool
+	dir              string
+	regionX          int
+	regionZ          int
+	path             string
+	f                *os.File
+	mu               sync.RWMutex
+	offsets          [chunksPerRegion]uint32 // packed: bits 0-7 sector count, 8-31 sector offset
+	timestamps       [chunksPerRegion]uint32 // Unix epoch seconds per chunk slot
+	external         [chunksPerRegion]bool   // tracks slots known to use external c.<cx>.<cz>.mcc
+	sectorRefs       []uint16                // reference count per 4KiB sector; 0 = free
+	syncWrites       bool                    // when true, fsync payloads and header per write/batch
+	dirty            bool                    // true if writes occurred since last durable Sync
+	dirDirty         bool                    // true if .mcc files were created/removed without dir sync
+	pendingRelease   []uint32                // old sector locations pinned until next durable Sync
+	pendingSyncMCC   map[string]struct{}     // external .mcc paths awaiting fsync (SyncChunkWrites=false)
+	pendingDeleteMCC map[string]struct{}     // stale .mcc paths awaiting deletion after durable .mca Sync
+	closed           bool
 
-	// Optional hooks used by tests to count or inject failures on fsync / clock.
-	onSync  func() error
-	nowUnix func() uint32
+	// Optional hooks used by tests to count or inject failures on fsync / clock / .mcc writes.
+	onSync          func() error
+	onDirSync       func(dir string) error
+	onExternalWrite func(path string) error
+	nowUnix         func() uint32
 }
 
 // RegionChunkWrite describes one chunk payload in a batched region write.
@@ -74,12 +89,16 @@ func OpenRegion(dir string, regionX, regionZ int) (*RegionFile, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("r.%d.%d.mca", regionX, regionZ))
+	cleanDir := filepath.Clean(dir)
+	path := filepath.Join(cleanDir, fmt.Sprintf("r.%d.%d.mca", regionX, regionZ))
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	rf := &RegionFile{
+		dir:        cleanDir,
+		regionX:    regionX,
+		regionZ:    regionZ,
 		path:       path,
 		f:          f,
 		syncWrites: true,
@@ -151,8 +170,9 @@ func (r *RegionFile) Timestamp(localX, localZ int) uint32 {
 	return ts
 }
 
-// Sync flushes any buffered writes to disk and releases old copy-on-write
-// sector allocations that were awaiting a durable fsync.
+// Sync flushes any buffered writes to disk, syncs deferred external .mcc files
+// before syncing the .mca header, releases old copy-on-write sector
+// allocations, and removes stale .mcc files once the .mca header is durable.
 func (r *RegionFile) Sync() error {
 	if r == nil {
 		return nil
@@ -162,17 +182,64 @@ func (r *RegionFile) Sync() error {
 	if r.closed || r.f == nil {
 		return nil
 	}
-	if !r.dirty && len(r.pendingRelease) == 0 {
+	return r.syncPendingLocked()
+}
+
+func (r *RegionFile) syncPendingLocked() error {
+	if !r.dirty && !r.dirDirty && len(r.pendingRelease) == 0 && len(r.pendingSyncMCC) == 0 && len(r.pendingDeleteMCC) == 0 {
 		return nil
 	}
-	if err := r.syncFileLocked(); err != nil {
-		return err
+	// 1. Flush any deferred external .mcc files before syncing the .mca header
+	//    that references them.
+	if len(r.pendingSyncMCC) > 0 {
+		for mccPath := range r.pendingSyncMCC {
+			if err := syncExistingFile(mccPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		if err := r.syncDirLocked(); err != nil {
+			return err
+		}
+		clear(r.pendingSyncMCC)
+		r.dirDirty = false
+	} else if r.dirDirty {
+		if err := r.syncDirLocked(); err != nil {
+			return err
+		}
+		r.dirDirty = false
 	}
+
+	// 2. Sync the .mca container so all headers and inline records are durable.
+	if r.dirty || len(r.pendingRelease) > 0 || len(r.pendingDeleteMCC) > 0 {
+		if err := r.syncFileLocked(); err != nil {
+			return err
+		}
+	}
+
+	// 3. Release old CoW sector allocations now that the new header is durable.
 	for _, oldLoc := range r.pendingRelease {
 		r.releaseLocationLocked(oldLoc)
 	}
 	r.pendingRelease = r.pendingRelease[:0]
 	r.dirty = false
+
+	// 4. Remove stale .mcc files only after the new .mca header is durable.
+	if len(r.pendingDeleteMCC) > 0 {
+		removedAny := false
+		for mccPath := range r.pendingDeleteMCC {
+			if err := os.Remove(mccPath); err == nil {
+				removedAny = true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			delete(r.pendingDeleteMCC, mccPath)
+		}
+		if removedAny {
+			if err := r.syncDirLocked(); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -183,6 +250,110 @@ func (r *RegionFile) syncFileLocked() error {
 		}
 	}
 	return r.f.Sync()
+}
+
+func (r *RegionFile) syncDirLocked() error {
+	if r.onDirSync != nil {
+		if err := r.onDirSync(r.dir); err != nil {
+			return err
+		}
+	}
+	if r.dir == "" || runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(r.dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func syncExistingFile(path string) error {
+	// Open O_RDWR (without O_CREATE/O_TRUNC): Windows FlushFileBuffers requires write access.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+// ExternalChunkPath returns the canonical vanilla Anvil external chunk path
+// (`c.<cx>.<cz>.mcc`) inside dir for world chunk coordinates (cx, cz).
+func ExternalChunkPath(dir string, cx, cz int32) string {
+	return filepath.Join(filepath.Clean(dir), fmt.Sprintf("c.%d.%d.mcc", cx, cz))
+}
+
+// externalChunkPath resolves and validates the external chunk path for local
+// coordinates (localX, localZ) within this region, enforcing strict directory
+// containment inside r.dir.
+func (r *RegionFile) externalChunkPath(localX, localZ int) (string, error) {
+	if localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
+		return "", fmt.Errorf("world: local coordinates out of bounds")
+	}
+	if r.dir == "" {
+		return "", fmt.Errorf("world: region directory is empty")
+	}
+	cx := r.regionX*32 + localX
+	cz := r.regionZ*32 + localZ
+	name := fmt.Sprintf("c.%d.%d.mcc", cx, cz)
+	full := filepath.Clean(filepath.Join(r.dir, name))
+	if filepath.Dir(full) != r.dir || filepath.Base(full) != name {
+		return "", fmt.Errorf("world: invalid external chunk path for (%d,%d)", cx, cz)
+	}
+	return full, nil
+}
+
+// writeExternalFileLocked atomically writes payload to mccPath via a temporary
+// file in r.dir, fsyncing the temp file and directory when syncNow is true.
+func (r *RegionFile) writeExternalFileLocked(mccPath string, payload []byte, syncNow bool) error {
+	tmp, err := os.CreateTemp(r.dir, ".c.*.mcc.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if syncNow {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if r.onExternalWrite != nil {
+		if err := r.onExternalWrite(mccPath); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmpName, mccPath); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	if syncNow {
+		return r.syncDirLocked()
+	}
+	return nil
 }
 
 func (r *RegionFile) currentUnixTimestampLocked() uint32 {
@@ -200,25 +371,19 @@ func (r *RegionFile) currentUnixTimestampLocked() uint32 {
 func locationIndex(localX, localZ int) int { return (localZ << 5) | localX }
 
 // ReadChunk returns the decompressed NBT payload for the chunk, or
-// ErrChunkNotFound when the chunk is absent.
+// ErrChunkNotFound when the chunk is absent. Supports Anvil codecs 1 (gzip),
+// 2 (zlib), and 3 (uncompressed), as well as external c.<cx>.<cz>.mcc chunks
+// marked with compression bit 0x80.
 func (r *RegionFile) ReadChunk(localX, localZ int) ([]byte, error) {
 	if localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
 		return nil, fmt.Errorf("world: local coordinates out of bounds")
 	}
-
-	// Only the file read needs the read lock; inflating the payload does not
-	// touch the region, so concurrent readers read and decompress in parallel.
-	record := acquireCodecBuf()
-	defer releaseCodecBuf(record)
-	payloadLen, err := r.readRecord(localX, localZ, record)
-	if err != nil {
+	dst := acquireCodecBuf()
+	defer releaseCodecBuf(dst)
+	if err := r.readChunkInto(localX, localZ, dst); err != nil {
 		return nil, err
 	}
-	raw := record.Bytes()[4 : 4+payloadLen]
-	if raw[0] != compressionZlib {
-		return nil, fmt.Errorf("world: unsupported compression type %d", raw[0])
-	}
-	return zlibInflate(raw[1:])
+	return bytes.Clone(dst.Bytes()), nil
 }
 
 // readChunkInto reads and inflates the chunk's NBT payload directly into dst
@@ -230,15 +395,36 @@ func (r *RegionFile) readChunkInto(localX, localZ int, dst *bytes.Buffer) error 
 	}
 	record := acquireCodecBuf()
 	defer releaseCodecBuf(record)
-	payloadLen, err := r.readRecord(localX, localZ, record)
+	payloadLen, extData, err := r.readRecordWithExternal(localX, localZ, record)
 	if err != nil {
 		return err
 	}
 	raw := record.Bytes()[4 : 4+payloadLen]
-	if raw[0] != compressionZlib {
-		return fmt.Errorf("world: unsupported compression type %d", raw[0])
+	compByte := raw[0]
+	isExternal := (compByte & compressionExternalFlag) != 0
+	codec := compByte &^ compressionExternalFlag
+	if isExternal {
+		return decodeChunkPayloadInto(dst, codec, compByte, extData)
 	}
-	return zlibInflateInto(dst, raw[1:])
+	return decodeChunkPayloadInto(dst, codec, compByte, raw[1:])
+}
+
+func decodeChunkPayloadInto(dst *bytes.Buffer, codec, rawCompByte byte, src []byte) error {
+	switch codec {
+	case compressionGzip:
+		return gzipInflateInto(dst, src)
+	case compressionZlib:
+		return zlibInflateInto(dst, src)
+	case compressionNone:
+		if len(src) > maxChunkDecompressedBytes {
+			return ErrChunkPayloadTooLarge
+		}
+		dst.Grow(len(src))
+		_, err := dst.Write(src)
+		return err
+	default:
+		return fmt.Errorf("world: unsupported compression type %d", rawCompByte)
+	}
 }
 
 // zlibInflateInto decompresses a zlib stream directly into dst using the shared
@@ -288,70 +474,213 @@ func zlibInflateInto(dst *bytes.Buffer, src []byte) error {
 	return nil
 }
 
-// readRecord reads the on-disk record (4-byte length prefix + compression byte
-// + compressed payload) of a stored chunk into dst, which must be empty, in a
-// single ReadAt syscall. It returns the payload length (compression byte +
-// compressed data) or ErrChunkNotFound for an absent chunk.
-func (r *RegionFile) readRecord(localX, localZ int, dst *bytes.Buffer) (int, error) {
+// readRecordWithExternal reads the on-disk record (4-byte length prefix +
+// compression byte + inline payload) of a stored chunk into dst, which must be
+// empty. When the compression byte sets compressionExternalFlag (0x80), it also
+// reads the external c.<cx>.<cz>.mcc file while still holding r.mu.RLock so
+// concurrent writers cannot rename or unlink the file mid-read (critical on
+// Windows as well as POSIX).
+func (r *RegionFile) readRecordWithExternal(localX, localZ int, dst *bytes.Buffer) (int, []byte, error) {
 	r.mu.RLock()
+	if r.closed || r.f == nil {
+		r.mu.RUnlock()
+		return 0, nil, os.ErrClosed
+	}
 	loc := r.offsets[locationIndex(localX, localZ)]
 	if loc == 0 {
 		r.mu.RUnlock()
-		return 0, ErrChunkNotFound
+		return 0, nil, ErrChunkNotFound
 	}
 	sectorOffset := int(loc >> 8)
 	sectorCount := int(loc & 0xFF)
 	if sectorOffset < headerSectors || sectorCount == 0 {
 		r.mu.RUnlock()
-		return 0, fmt.Errorf("world: invalid sector offset %d", sectorOffset)
+		return 0, nil, fmt.Errorf("world: invalid sector offset %d", sectorOffset)
 	}
 
 	readSize := sectorCount * sectorSize
 	dst.Grow(readSize)
 	buf := dst.AvailableBuffer()[:readSize]
 	n, err := r.f.ReadAt(buf, int64(sectorOffset)*sectorSize)
-	r.mu.RUnlock()
-
 	if err != nil && !errors.Is(err, io.EOF) {
-		return 0, err
+		r.mu.RUnlock()
+		return 0, nil, err
 	}
 	if n < 4 {
+		r.mu.RUnlock()
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		return 0, io.ErrUnexpectedEOF
+		return 0, nil, io.ErrUnexpectedEOF
 	}
 	length := int(binary.BigEndian.Uint32(buf[:4]))
 	// length covers compression-type byte + compressed payload, and must fit
 	// within the allocated sectors (minus the 4 length bytes).
 	maxLen := readSize - 4
 	if length <= 0 || length > maxLen {
-		return 0, fmt.Errorf("world: chunk length %d out of range (max %d)", length, maxLen)
+		r.mu.RUnlock()
+		return 0, nil, fmt.Errorf("world: chunk length %d out of range (max %d)", length, maxLen)
 	}
 	if n < 4+length {
+		r.mu.RUnlock()
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		return 0, io.ErrUnexpectedEOF
+		return 0, nil, io.ErrUnexpectedEOF
 	}
 	dst.Write(buf[:4+length])
-	return length, nil
+	compByte := buf[4]
+
+	var extData []byte
+	if (compByte & compressionExternalFlag) != 0 {
+		codec := compByte &^ compressionExternalFlag
+		if codec != compressionGzip && codec != compressionZlib && codec != compressionNone {
+			r.mu.RUnlock()
+			return 0, nil, fmt.Errorf("world: unsupported compression type %d", compByte)
+		}
+		extData, err = r.readExternalFileLocked(localX, localZ)
+		r.mu.RUnlock()
+		if err != nil {
+			return 0, nil, err
+		}
+		return length, extData, nil
+	}
+	r.mu.RUnlock()
+	return length, nil, nil
+}
+
+// readExternalFileLocked reads c.<cx>.<cz>.mcc under r.mu.RLock, enforcing
+// path validation, regular-file checks, and maxExternalCompressedBytes.
+func (r *RegionFile) readExternalFileLocked(localX, localZ int) ([]byte, error) {
+	mccPath, err := r.externalChunkPath(localX, localZ)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(mccPath)
+	if err != nil {
+		return nil, fmt.Errorf("world: open external chunk %s: %w", filepath.Base(mccPath), err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("world: external chunk path %s is a directory", filepath.Base(mccPath))
+	}
+	if info.Size() > maxExternalCompressedBytes {
+		return nil, ErrChunkPayloadTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxExternalCompressedBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxExternalCompressedBytes {
+		return nil, ErrChunkPayloadTooLarge
+	}
+	return data, nil
+}
+
+// readRecord reads the on-disk record (4-byte length prefix + compression byte
+// + compressed payload) of a stored chunk into dst, which must be empty.
+func (r *RegionFile) readRecord(localX, localZ int, dst *bytes.Buffer) (int, error) {
+	length, _, err := r.readRecordWithExternal(localX, localZ, dst)
+	return length, err
 }
 
 // WriteChunk stores the NBT payload for the chunk, allocating (or reusing)
-// sectors and updating the offset + timestamp tables.
+// sectors and updating the offset + timestamp tables. Payloads whose compressed
+// record exceeds 255 sectors (1 MiB - 4 KiB) are written atomically to an
+// external c.<cx>.<cz>.mcc file with a 1-sector external marker (comp = 2|0x80)
+// stored in the .mca container.
 func (r *RegionFile) WriteChunk(localX, localZ int, nbt []byte) error {
 	var single [1]RegionChunkWrite
 	single[0] = RegionChunkWrite{LocalX: localX, LocalZ: localZ, NBT: nbt}
 	return r.WriteChunksBatch(single[:])
 }
 
+// DeleteChunk removes chunk (localX, localZ) from the .mca header, releases
+// its sectors after fsync (or defers release/unlink until Sync/Close when
+// syncWrites is false), and deletes any stale external c.<cx>.<cz>.mcc file.
+func (r *RegionFile) DeleteChunk(localX, localZ int) error {
+	if localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
+		return fmt.Errorf("world: local coordinates out of bounds")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.f == nil {
+		return os.ErrClosed
+	}
+
+	idx := locationIndex(localX, localZ)
+	oldLoc := r.offsets[idx]
+	maybeHadMCC := r.external[idx] || (oldLoc != 0 && (oldLoc&0xFF) == 1)
+	if oldLoc == 0 && !maybeHadMCC {
+		return nil
+	}
+
+	var zero4 [4]byte
+	if _, err := r.f.WriteAt(zero4[:], int64(idx*4)); err != nil {
+		return err
+	}
+	if _, err := r.f.WriteAt(zero4[:], int64(sectorSize+idx*4)); err != nil {
+		return err
+	}
+
+	var mccPath string
+	if maybeHadMCC {
+		mccPath, _ = r.externalChunkPath(localX, localZ)
+	}
+
+	if r.syncWrites {
+		if err := r.syncFileLocked(); err != nil {
+			return err
+		}
+		r.offsets[idx] = 0
+		r.timestamps[idx] = 0
+		r.external[idx] = false
+		r.releaseLocationLocked(oldLoc)
+		if mccPath != "" {
+			delete(r.pendingSyncMCC, mccPath)
+			delete(r.pendingDeleteMCC, mccPath)
+			if err := os.Remove(mccPath); err == nil {
+				if err := r.syncDirLocked(); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	}
+
+	r.offsets[idx] = 0
+	r.timestamps[idx] = 0
+	r.external[idx] = false
+	if oldLoc != 0 {
+		r.pendingRelease = append(r.pendingRelease, oldLoc)
+	}
+	if mccPath != "" {
+		delete(r.pendingSyncMCC, mccPath)
+		if r.pendingDeleteMCC == nil {
+			r.pendingDeleteMCC = make(map[string]struct{})
+		}
+		r.pendingDeleteMCC[mccPath] = struct{}{}
+	}
+	r.dirty = true
+	return nil
+}
+
 // WriteChunksBatch atomically stores multiple chunk payloads into this region
-// using copy-on-write sector allocation. When syncWrites is true, it performs
-// at most 2 fsync calls for the entire batch (one after all payloads are
+// using copy-on-write sector allocation. Oversized chunks (>255 sectors) are
+// atomically written to external c.<cx>.<cz>.mcc files with a 1-sector marker
+// (comp = 2|0x80) inside .mca. When syncWrites is true, it performs at most 2
+// fsync calls on the .mca file for the entire batch (one after all records are
 // written, one after the offset+timestamp header is written) before releasing
-// previous sectors. When syncWrites is false, old sectors stay pinned in
-// sectorRefs until the next durable Sync or Close.
+// previous sectors and cleaning up stale .mcc files. When syncWrites is false,
+// old sectors and stale .mcc removals stay deferred until the next durable
+// Sync or Close.
 func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 	if len(items) == 0 {
 		return nil
@@ -360,9 +689,14 @@ func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 	// Deduplicate repeated chunk slots within a single batch (last write wins)
 	// while validating coordinates and compressing outside r.mu.
 	type preparedWrite struct {
+		localX        int
+		localZ        int
 		idx           int
-		rec           *bytes.Buffer
+		rec           *bytes.Buffer // inline padded record, or 1-sector external marker
+		extBuf        *bytes.Buffer // non-nil when oversized; payload is extBuf.Bytes()[5:extTotalLen]
+		extTotalLen   int
 		sectorsNeeded int
+		isExternal    bool
 	}
 
 	dedup := items
@@ -399,6 +733,7 @@ func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 	defer func() {
 		for _, p := range prepared {
 			releaseCodecBuf(p.rec)
+			releaseCodecBuf(p.extBuf)
 		}
 	}()
 
@@ -413,13 +748,34 @@ func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 		}
 		totalLen := rec.Len()
 		sectorsNeeded := (totalLen + sectorSize - 1) / sectorSize
-		if sectorsNeeded > 255 {
-			releaseCodecBuf(rec)
-			return fmt.Errorf("world: chunk too large: %d bytes (%d sectors)", totalLen, sectorsNeeded)
+		if sectorsNeeded > maxInlineSectors {
+			if totalLen-5 > maxExternalCompressedBytes {
+				releaseCodecBuf(rec)
+				return ErrChunkPayloadTooLarge
+			}
+			marker := acquireCodecBuf()
+			var mHdr [5]byte
+			binary.BigEndian.PutUint32(mHdr[:4], 1)
+			mHdr[4] = compressionZlib | compressionExternalFlag
+			marker.Write(mHdr[:])
+			marker.Write(zeroSector[:sectorSize-5])
+			prepared = append(prepared, preparedWrite{
+				localX:        it.LocalX,
+				localZ:        it.LocalZ,
+				idx:           locationIndex(it.LocalX, it.LocalZ),
+				rec:           marker,
+				extBuf:        rec,
+				extTotalLen:   totalLen,
+				sectorsNeeded: 1,
+				isExternal:    true,
+			})
+			continue
 		}
 		binary.BigEndian.PutUint32(rec.Bytes(), uint32(totalLen-4))
 		rec.Write(zeroSector[:sectorsNeeded*sectorSize-totalLen])
 		prepared = append(prepared, preparedWrite{
+			localX:        it.LocalX,
+			localZ:        it.LocalZ,
 			idx:           locationIndex(it.LocalX, it.LocalZ),
 			rec:           rec,
 			sectorsNeeded: sectorsNeeded,
@@ -436,10 +792,36 @@ func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 		r.initSectorRefsLocked(r.endSectorLocked())
 	}
 
+	// Step 1: Atomically write any external c.<cx>.<cz>.mcc payloads BEFORE
+	// modifying .mca records or headers so a failure leaves .mca untouched.
+	for _, p := range prepared {
+		if !p.isExternal {
+			continue
+		}
+		mccPath, err := r.externalChunkPath(p.localX, p.localZ)
+		if err != nil {
+			return err
+		}
+		if err := r.writeExternalFileLocked(mccPath, p.extBuf.Bytes()[5:p.extTotalLen], r.syncWrites); err != nil {
+			return err
+		}
+		delete(r.pendingDeleteMCC, mccPath)
+		if !r.syncWrites {
+			if r.pendingSyncMCC == nil {
+				r.pendingSyncMCC = make(map[string]struct{})
+			}
+			r.pendingSyncMCC[mccPath] = struct{}{}
+			r.dirDirty = true
+		}
+	}
+
 	type plannedSlot struct {
-		idx    int
-		oldLoc uint32
-		newLoc uint32
+		localX     int
+		localZ     int
+		idx        int
+		oldLoc     uint32
+		newLoc     uint32
+		isExternal bool
 	}
 	var stackPlanned [1]plannedSlot
 	var planned []plannedSlot
@@ -472,14 +854,32 @@ func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 		// Mark used immediately so subsequent items in this batch never overlap.
 		r.markSectorsUsedLocked(offset, p.sectorsNeeded)
 		planned = append(planned, plannedSlot{
-			idx:    p.idx,
-			oldLoc: r.offsets[p.idx],
-			newLoc: newLoc,
+			localX:     p.localX,
+			localZ:     p.localZ,
+			idx:        p.idx,
+			oldLoc:     r.offsets[p.idx],
+			newLoc:     newLoc,
+			isExternal: p.isExternal,
 		})
 	}
 
 	// Publish new header locations only after all complete records are durable.
 	if r.syncWrites {
+		// Also ensure any earlier deferred .mcc files are durable before syncing .mca.
+		if len(r.pendingSyncMCC) > 0 {
+			for mccPath := range r.pendingSyncMCC {
+				if err := syncExistingFile(mccPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rollbackAllocated()
+					return err
+				}
+			}
+			if err := r.syncDirLocked(); err != nil {
+				rollbackAllocated()
+				return err
+			}
+			clear(r.pendingSyncMCC)
+			r.dirDirty = false
+		}
 		if err := r.syncFileLocked(); err != nil {
 			rollbackAllocated()
 			return err
@@ -521,29 +921,74 @@ func (r *RegionFile) WriteChunksBatch(items []RegionChunkWrite) error {
 	if r.syncWrites {
 		if err := r.syncFileLocked(); err != nil {
 			// Header write landed on OS cache but Sync failed; keep both old
-			// and new sectors referenced so neither can be overwritten.
+			// and new sectors (and any old .mcc) intact so neither is lost.
 			return err
 		}
+		var staleMCC []string
 		for _, pl := range planned {
+			maybeHadMCC := !pl.isExternal && pl.oldLoc != 0 && (r.external[pl.idx] || (pl.oldLoc&0xFF) == 1)
 			r.offsets[pl.idx] = pl.newLoc
 			r.timestamps[pl.idx] = ts
+			r.external[pl.idx] = pl.isExternal
 			r.releaseLocationLocked(pl.oldLoc)
+			if maybeHadMCC {
+				if mccPath, err := r.externalChunkPath(pl.localX, pl.localZ); err == nil {
+					staleMCC = append(staleMCC, mccPath)
+				}
+			}
 		}
 		for _, oldLoc := range r.pendingRelease {
 			r.releaseLocationLocked(oldLoc)
 		}
 		r.pendingRelease = r.pendingRelease[:0]
 		r.dirty = false
+
+		removedAny := false
+		for _, mccPath := range staleMCC {
+			delete(r.pendingDeleteMCC, mccPath)
+			delete(r.pendingSyncMCC, mccPath)
+			if err := os.Remove(mccPath); err == nil {
+				removedAny = true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		for mccPath := range r.pendingDeleteMCC {
+			if err := os.Remove(mccPath); err == nil {
+				removedAny = true
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			delete(r.pendingDeleteMCC, mccPath)
+		}
+		if removedAny || r.dirDirty {
+			if err := r.syncDirLocked(); err != nil {
+				return err
+			}
+			r.dirDirty = false
+		}
 		return nil
 	}
 
 	// Deferred sync mode (SyncChunkWrites=false): commit in-memory header view,
-	// but keep oldLoc sectors pinned in pendingRelease until Sync or Close.
+	// keep oldLoc sectors pinned in pendingRelease and defer stale .mcc removal
+	// until Sync or Close durably flushes .mca.
 	for _, pl := range planned {
+		maybeHadMCC := !pl.isExternal && pl.oldLoc != 0 && (r.external[pl.idx] || (pl.oldLoc&0xFF) == 1)
 		r.offsets[pl.idx] = pl.newLoc
 		r.timestamps[pl.idx] = ts
+		r.external[pl.idx] = pl.isExternal
 		if pl.oldLoc != 0 {
 			r.pendingRelease = append(r.pendingRelease, pl.oldLoc)
+		}
+		if maybeHadMCC {
+			if mccPath, err := r.externalChunkPath(pl.localX, pl.localZ); err == nil {
+				delete(r.pendingSyncMCC, mccPath)
+				if r.pendingDeleteMCC == nil {
+					r.pendingDeleteMCC = make(map[string]struct{})
+				}
+				r.pendingDeleteMCC[mccPath] = struct{}{}
+			}
 		}
 	}
 	r.dirty = true
@@ -705,15 +1150,9 @@ func (r *RegionFile) Close() error {
 		return nil
 	}
 	var firstErr error
-	if r.f != nil && (r.dirty || len(r.pendingRelease) > 0) {
-		if err := r.syncFileLocked(); err != nil {
+	if r.f != nil {
+		if err := r.syncPendingLocked(); err != nil {
 			firstErr = err
-		} else {
-			for _, oldLoc := range r.pendingRelease {
-				r.releaseLocationLocked(oldLoc)
-			}
-			r.pendingRelease = r.pendingRelease[:0]
-			r.dirty = false
 		}
 	}
 	r.closed = true
