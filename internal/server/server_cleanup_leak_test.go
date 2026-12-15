@@ -745,10 +745,6 @@ func TestPlayerCleanupDoesNotLazilyAllocateManagers(t *testing.T) {
 		name string
 		m    *sync.Map
 	}{
-		{"aquaticManagers", &aquaticManagers},
-		{"axolotlManagers", &axolotlManagers},
-		{"goatManagers", &goatManagers},
-		{"serverShulkerManagers", &serverShulkerManagers},
 		{"serverRangedManagers", &serverRangedManagers},
 		{"tadpoleManagers", &tadpoleManagers},
 		{"serverWardens", &serverWardens},
@@ -756,6 +752,21 @@ func TestPlayerCleanupDoesNotLazilyAllocateManagers(t *testing.T) {
 		if _, ok := tc.m.Load(srv); ok {
 			t.Errorf("UnregisterPlayer lazily allocated unused subsystem %s", tc.name)
 		}
+	}
+	if srv.mobManagers.aquatic.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem mobManagers.aquatic")
+	}
+	if srv.mobManagers.axolotls.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem mobManagers.axolotls")
+	}
+	if srv.mobManagers.fishing.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem mobManagers.fishing")
+	}
+	if srv.mobManagers.goats.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem mobManagers.goats")
+	}
+	if srv.mobManagers.shulkers.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem mobManagers.shulkers")
 	}
 	if srv.core.bossBars.Load() != nil {
 		t.Errorf("UnregisterPlayer lazily allocated unused subsystem core.bossBars")
@@ -921,8 +932,8 @@ func TestAllGlobalMapsHaveCleanupHooks(t *testing.T) {
 	if parsedFiles < 50 {
 		t.Fatalf("parsed only %d files; expected full internal/server package", parsedFiles)
 	}
-	if syncMapCount < 75 {
-		t.Fatalf("found only %d package-level sync.Maps; expected >= 75", syncMapCount)
+	if syncMapCount < 55 {
+		t.Fatalf("found only %d package-level sync.Maps; expected >= 55", syncMapCount)
 	}
 	if goMapCount < 6 {
 		t.Fatalf("found only %d scoped package-level Go maps; expected >= 6", goMapCount)

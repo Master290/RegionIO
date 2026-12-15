@@ -29,11 +29,13 @@ var cauldronEntitiesPool = sync.Pool{
 }
 
 func (s *Server) hasManagedAquaticState(entityID int32) bool {
-	v, ok := aquaticManagers.Load(s)
-	if !ok {
+	if s == nil {
 		return false
 	}
-	mgr := v.(*serverAquaticManager)
+	mgr := s.mobManagers.aquatic.Load()
+	if mgr == nil {
+		return false
+	}
 	mgr.mu.RLock()
 	_, isFish := mgr.fish[entityID]
 	_, isSquid := mgr.squids[entityID]

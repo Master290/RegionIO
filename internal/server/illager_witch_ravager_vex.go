@@ -242,10 +242,8 @@ type serverIllagerManager struct {
 	ravagerBreakHook    RavagerBlockBreakHook
 }
 
-var illagerManagers sync.Map // map[*Server]*serverIllagerManager
-
 func (s *Server) illagerManager() *serverIllagerManager {
-	if s == nil {
+	initFn := func() *serverIllagerManager {
 		return &serverIllagerManager{
 			patrols:         make(map[int32]*IllagerPatrolGroup),
 			illagers:        make(map[int32]*IllagerBehaviorState),
@@ -257,21 +255,10 @@ func (s *Server) illagerManager() *serverIllagerManager {
 			sheepWoolColors: make(map[int32]byte),
 		}
 	}
-	if v, ok := illagerManagers.Load(s); ok {
-		return v.(*serverIllagerManager)
+	if s == nil {
+		return initFn()
 	}
-	mgr := &serverIllagerManager{
-		patrols:         make(map[int32]*IllagerPatrolGroup),
-		illagers:        make(map[int32]*IllagerBehaviorState),
-		fangs:           make(map[int32]*EvokerFangsState),
-		vexes:           make(map[int32]*VexBehaviorState),
-		witches:         make(map[int32]*WitchBehaviorState),
-		splashPotions:   make(map[int32]*WitchThrownSplashPotionState2612),
-		ravagers:        make(map[int32]*RavagerBehaviorState),
-		sheepWoolColors: make(map[int32]byte),
-	}
-	actual, _ := illagerManagers.LoadOrStore(s, mgr)
-	return actual.(*serverIllagerManager)
+	return loadOrInitCore(&s.mobManagers.illagers, initFn)
 }
 
 // IsIllagerMob reports whether typeName is an Illager (`pillager`, `vindicator`,

@@ -1039,11 +1039,10 @@ func (s *Server) MobNoActionTicks(entityID int32) int {
 	if s == nil || entityID <= 0 {
 		return 0
 	}
-	raw, ok := mobSystemsManagers.Load(s)
-	if !ok {
+	mgr := s.mobManagers.mobSystems.Load()
+	if mgr == nil {
 		return 0
 	}
-	mgr := raw.(*serverMobSystemsManager)
 	mgr.mu.RLock()
 	st := mgr.meta[entityID]
 	var ticks int
@@ -1074,11 +1073,10 @@ func (s *Server) resetMobNoActionTicksFast(entityID int32) {
 	if s == nil || entityID <= 0 {
 		return
 	}
-	raw, ok := mobSystemsManagers.Load(s)
-	if !ok {
+	mgr := s.mobManagers.mobSystems.Load()
+	if mgr == nil {
 		return
 	}
-	mgr := raw.(*serverMobSystemsManager)
 	mgr.mu.RLock()
 	st := mgr.meta[entityID]
 	needsReset := st != nil && st.NoActionTicks != 0
@@ -1097,11 +1095,10 @@ func (s *Server) deleteMobNoActionState(entityID int32) {
 	if s == nil || entityID <= 0 {
 		return
 	}
-	raw, ok := mobSystemsManagers.Load(s)
-	if !ok {
+	mgr := s.mobManagers.mobSystems.Load()
+	if mgr == nil {
 		return
 	}
-	mgr := raw.(*serverMobSystemsManager)
 	mgr.mu.Lock()
 	delete(mgr.meta, entityID)
 	mgr.mu.Unlock()
@@ -1111,8 +1108,7 @@ func (s *Server) mobDespawnPersistenceFlags(entityID int32, norm string) (persis
 	if s == nil || entityID <= 0 {
 		return false, false
 	}
-	if raw, ok := mobSystemsManagers.Load(s); ok {
-		mgr := raw.(*serverMobSystemsManager)
+	if mgr := s.mobManagers.mobSystems.Load(); mgr != nil {
 		mgr.mu.RLock()
 		if st := mgr.meta[entityID]; st != nil {
 			persistent = st.PersistenceRequired
@@ -1125,19 +1121,19 @@ func (s *Server) mobDespawnPersistenceFlags(entityID int32, norm string) (persis
 	}
 	switch norm {
 	case MobTypeGuardian, MobTypeElderGuardian:
-		if _, ok := aquaticManagers.Load(s); ok {
+		if s.mobManagers.aquatic.Load() != nil {
 			if st, found := s.GetGuardianState(entityID); found && st.PersistenceRequired {
 				persistent = true
 			}
 		}
 	case MobTypeEndermite:
-		if _, ok := serverEndermanManagers.Load(s); ok {
+		if s.mobManagers.endermen.Load() != nil {
 			if st, found := s.GetEndermiteState(entityID); found && st.PersistenceRequired {
 				persistent = true
 			}
 		}
 	case MobTypeCamelHusk:
-		if _, ok := happyGhastParchedManagers.Load(s); ok {
+		if s.mobManagers.happyGhastParched.Load() != nil {
 			if st, found := s.GetCamelHuskState(entityID); found && st.PersistenceRequired {
 				persistent = true
 			}
@@ -1164,8 +1160,7 @@ func (s *Server) mobDespawnPersistenceFlags(entityID int32, norm string) (persis
 		}
 	case MobTypeVindicator:
 		if !hasCustomName {
-			if raw, ok := illagerManagers.Load(s); ok {
-				mgr := raw.(*serverIllagerManager)
+			if mgr := s.mobManagers.illagers.Load(); mgr != nil {
 				mgr.mu.RLock()
 				if st := mgr.illagers[entityID]; st != nil && st.CustomName != "" {
 					hasCustomName = true
@@ -1191,7 +1186,7 @@ func (s *Server) isEntityLeashedFast(entityID int32) bool {
 	if s == nil || entityID <= 0 {
 		return false
 	}
-	if _, ok := leashManagers.Load(s); !ok {
+	if s.mobManagers.leashes.Load() == nil {
 		return false
 	}
 	return s.IsEntityLeashed(entityID)
@@ -1218,8 +1213,7 @@ func (s *Server) isMobRidingOrRiddenFast(entityID int32, norm string) bool {
 			return true
 		}
 	}
-	if raw, ok := equineManagers.Load(s); ok {
-		em := raw.(*serverEquineManager)
+	if em := s.mobManagers.equines.Load(); em != nil {
 		em.mu.RLock()
 		mounted := false
 		if est := em.equines[entityID]; est != nil && est.RiderEntityID > 0 {
@@ -1237,8 +1231,7 @@ func (s *Server) isMobRidingOrRiddenFast(entityID int32, norm string) bool {
 			return true
 		}
 	}
-	if raw, ok := camelManagers.Load(s); ok {
-		cm := raw.(*serverCamelManager)
+	if cm := s.mobManagers.camels.Load(); cm != nil {
 		cm.mu.RLock()
 		mounted := false
 		if cst := cm.camels[entityID]; cst != nil && len(cst.Passengers) > 0 {
@@ -1264,8 +1257,7 @@ func (s *Server) isMobRidingOrRiddenFast(entityID int32, norm string) bool {
 			return true
 		}
 	}
-	if raw, ok := illagerManagers.Load(s); ok {
-		im := raw.(*serverIllagerManager)
+	if im := s.mobManagers.illagers.Load(); im != nil {
 		im.mu.RLock()
 		mounted := false
 		if rst := im.ravagers[entityID]; rst != nil && rst.RiderEntityID > 0 {

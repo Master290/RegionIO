@@ -134,23 +134,24 @@ var phantomTickScratchPool = sync.Pool{
 	},
 }
 
-var serverPhantomManagers sync.Map // map[*Server]*phantomManager
-
 func (s *Server) peekPhantomManager() *phantomManager {
-	if v, ok := serverPhantomManagers.Load(s); ok {
-		return v.(*phantomManager)
+	if s == nil {
+		return nil
 	}
-	return nil
+	return s.mobManagers.phantoms.Load()
 }
 
 func (s *Server) phantomManager() *phantomManager {
-	if v, ok := serverPhantomManagers.Load(s); ok {
-		return v.(*phantomManager)
+	if s == nil {
+		return &phantomManager{
+			phantoms: make(map[int32]*PhantomState),
+		}
 	}
-	actual, _ := serverPhantomManagers.LoadOrStore(s, &phantomManager{
-		phantoms: make(map[int32]*PhantomState),
+	return loadOrInitCore(&s.mobManagers.phantoms, func() *phantomManager {
+		return &phantomManager{
+			phantoms: make(map[int32]*PhantomState),
+		}
 	})
-	return actual.(*phantomManager)
 }
 
 func (s *Server) phantomSpawnerRulesEnabled() bool {

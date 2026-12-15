@@ -382,8 +382,7 @@ func (s *Server) tickMobEnvironmentAndBehaviorFast(present uint32) {
 		return
 	}
 	// 1. O(1) active-map ticks for Pig boosts and Goat ram preparation.
-	if raw, ok := serverFarmPolishManagers.Load(s); ok {
-		fm := raw.(*farmMobPolishManager)
+	if fm := s.mobManagers.farmPolish.Load(); fm != nil {
 		var pigBuf [8]int32
 		var goatBuf [8]int32
 		pigs := pigBuf[:0]
@@ -421,10 +420,7 @@ func (s *Server) tickMobEnvironmentAndBehaviorFast(present uint32) {
 		return
 	}
 
-	var fm *farmMobPolishManager
-	if raw, ok := serverFarmPolishManagers.Load(s); ok {
-		fm = raw.(*farmMobPolishManager)
-	}
+	fm := s.mobManagers.farmPolish.Load()
 
 	for i := range allEnts {
 		mob := &allEnts[i]

@@ -135,16 +135,17 @@ type serverBreezeManager struct {
 	breezes map[int32]*BreezeBehaviorState
 }
 
-var breezeManagers sync.Map // map[*Server]*serverBreezeManager
-
 func (s *Server) breezeManager() *serverBreezeManager {
-	if v, ok := breezeManagers.Load(s); ok {
-		return v.(*serverBreezeManager)
+	if s == nil {
+		return &serverBreezeManager{
+			breezes: make(map[int32]*BreezeBehaviorState),
+		}
 	}
-	actual, _ := breezeManagers.LoadOrStore(s, &serverBreezeManager{
-		breezes: make(map[int32]*BreezeBehaviorState),
+	return loadOrInitCore(&s.mobManagers.breezes, func() *serverBreezeManager {
+		return &serverBreezeManager{
+			breezes: make(map[int32]*BreezeBehaviorState),
+		}
 	})
-	return actual.(*serverBreezeManager)
 }
 
 // EncodeBreezePoseDataPacket encodes a ClientboundSetEntityDataPacket (0x63)

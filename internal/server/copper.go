@@ -31,8 +31,6 @@ type CopperGolemStatueReviveHook func(dim string, x, y, z int, facing string) (e
 var (
 	copperServerRngMu sync.Mutex
 	copperServerRng   = rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	copperGolemReviveHooks sync.Map // map[*Server]CopperGolemStatueReviveHook
 )
 
 func nextCopperRandFloat64() float64 {
@@ -60,20 +58,19 @@ func (s *Server) SetCopperGolemStatueReviveHook(hook CopperGolemStatueReviveHook
 		return
 	}
 	if hook == nil {
-		copperGolemReviveHooks.Delete(s)
+		s.mobManagers.copperGolemReviveHook.Store(nil)
 		return
 	}
-	copperGolemReviveHooks.Store(s, hook)
+	h := hook
+	s.mobManagers.copperGolemReviveHook.Store(&h)
 }
 
 func (s *Server) copperGolemReviveHook() CopperGolemStatueReviveHook {
 	if s == nil {
 		return nil
 	}
-	if v, ok := copperGolemReviveHooks.Load(s); ok && v != nil {
-		if fn, ok := v.(CopperGolemStatueReviveHook); ok {
-			return fn
-		}
+	if p := s.mobManagers.copperGolemReviveHook.Load(); p != nil {
+		return *p
 	}
 	return nil
 }
