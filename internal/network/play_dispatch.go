@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	"regionio/internal/nbt"
@@ -23,22 +22,30 @@ const (
 	MovePlayerFlagHorizontalCollision byte = 0x02
 )
 
-var playerHorizontalCollisionState sync.Map // map[*server.PlayerSession]bool (only true entries stored)
-
 // DecodeMovePlayerFlags decodes the protocol 775 movement packet flags byte
 // into onGround (bit 0) and horizontalCollision (bit 1).
 func DecodeMovePlayerFlags(flags byte) (onGround, horizontalCollision bool) {
 	return flags&MovePlayerFlagOnGround != 0, flags&MovePlayerFlagHorizontalCollision != 0
 }
 
-func setPlayerHorizontalCollision(session *server.PlayerSession, collided bool) {
-	if session == nil {
+func (h *handler) setHorizontalCollision(collided bool) {
+	if h == nil {
 		return
 	}
-	if collided {
-		playerHorizontalCollisionState.Store(session, true)
-	} else {
-		playerHorizontalCollisionState.Delete(session)
+	h.horizCollision.Store(collided)
+	if h.session == nil {
+		return
+	}
+	srv := h.srv
+	if srv == nil && h.listener != nil {
+		srv = h.listener.srv
+	}
+	if srv != nil {
+		if collided {
+			getServerNetState(srv).setHorizCollision(h.session, h, true)
+		} else if st := peekServerNetState(srv); st != nil {
+			st.setHorizCollision(h.session, h, false)
+		}
 	}
 }
 
@@ -48,18 +55,21 @@ func PlayerHorizontalCollision(session *server.PlayerSession) bool {
 	if session == nil {
 		return false
 	}
-	v, ok := playerHorizontalCollisionState.Load(session)
-	if !ok {
-		return false
+	for _, st := range snapshotAllServerNetStates() {
+		if st.hasHorizCollision(session) {
+			return true
+		}
 	}
-	b, _ := v.(bool)
-	return b
+	return false
 }
 
 // ClearPlayerHorizontalCollision clears any stored horizontalCollision state for session.
 func ClearPlayerHorizontalCollision(session *server.PlayerSession) {
-	if session != nil {
-		playerHorizontalCollisionState.Delete(session)
+	if session == nil {
+		return
+	}
+	for _, st := range snapshotAllServerNetStates() {
+		st.clearHorizCollision(session)
 	}
 }
 
@@ -67,7 +77,7 @@ func (h *handler) horizontalCollision() bool {
 	if h == nil {
 		return false
 	}
-	return PlayerHorizontalCollision(h.session)
+	return h.horizCollision.Load()
 }
 
 // blockStepSoundName maps a stepped-on block name to its Vanilla 26.1.2
@@ -217,7 +227,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 			return err
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
-		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		h.setHorizontalCollision(horizontalCollision)
 		if err := h.onPlayerMove(x, y, z, yaw, pitch, onGround); err != nil {
 			return err
 		}
@@ -239,7 +249,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 			return err
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
-		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		h.setHorizontalCollision(horizontalCollision)
 		snapshot := h.session.Snapshot()
 		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, yaw, pitch, onGround)
 
@@ -249,7 +259,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 			return err
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
-		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		h.setHorizontalCollision(horizontalCollision)
 		snapshot := h.session.Snapshot()
 		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, snapshot.Yaw, snapshot.Pitch, onGround)
 

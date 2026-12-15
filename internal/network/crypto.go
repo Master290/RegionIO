@@ -56,22 +56,24 @@ type hasJoinedResponse struct {
 	Properties []sessionProperty `json:"properties"`
 }
 
-// serverKeyPair returns the process-wide 1024-bit RSA private key and its
-// X.509 SubjectPublicKeyInfo (DER) encoding.
+func generateRSAKeyPair() (*rsa.PrivateKey, []byte, error) {
+	priv, err := rsa.GenerateKey(rand.Reader, rsaKeyBits)
+	if err != nil {
+		return nil, nil, err
+	}
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return priv, der, nil
+}
+
+// serverKeyPair returns the fallback 1024-bit RSA private key and its X.509
+// SubjectPublicKeyInfo (DER) encoding for standalone handlers not bound to a
+// Listener. Live Listeners generate their own per-instance keypair.
 func serverKeyPair() (*rsa.PrivateKey, []byte, error) {
 	serverKeyOnce.Do(func() {
-		priv, err := rsa.GenerateKey(rand.Reader, rsaKeyBits)
-		if err != nil {
-			serverKeyErr = err
-			return
-		}
-		der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-		if err != nil {
-			serverKeyErr = err
-			return
-		}
-		serverPrivKey = priv
-		serverPubDER = der
+		serverPrivKey, serverPubDER, serverKeyErr = generateRSAKeyPair()
 	})
 	return serverPrivKey, serverPubDER, serverKeyErr
 }

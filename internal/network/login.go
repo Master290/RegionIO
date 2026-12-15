@@ -117,7 +117,7 @@ func (h *handler) handleLoginStart(pkt protocol.Packet) error {
 	}
 
 	if h.srv.Config().OnlineMode {
-		_, pubDER, err := serverKeyPair()
+		_, pubDER, err := h.serverKeyPair()
 		if err != nil {
 			return fmt.Errorf("server keypair: %w", err)
 		}
@@ -169,7 +169,7 @@ func (h *handler) handleEncryptionResponse(pkt protocol.Packet) error {
 	expectedToken := h.conn.verifyToken
 	h.conn.verifyToken = nil
 
-	privKey, pubDER, err := serverKeyPair()
+	privKey, pubDER, err := h.serverKeyPair()
 	if err != nil {
 		return err
 	}
