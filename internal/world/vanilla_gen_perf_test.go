@@ -212,7 +212,7 @@ func TestVanillaGenColumnBiomeIndexBitExact(t *testing.T) {
 			Erosion:         rng.Float64()*3.0 - 1.5,
 			Weirdness:       rng.Float64()*3.0 - 1.5,
 		}
-		sol := colIdx.solve(s2D)
+		sol := colIdx.Solve(s2D)
 		for _, depth := range depths {
 			pt := worldgen.NewTargetPoint(
 				s2D.Temperature, s2D.Humidity, s2D.Continentalness,
@@ -220,7 +220,7 @@ func TestVanillaGenColumnBiomeIndexBitExact(t *testing.T) {
 			)
 			wantName := refTable.FindBiome(pt)
 			wantID := biomeID(wantName)
-			gotName, gotID := sol.atQuantizedDepth(pt.Depth)
+			gotName, gotID := sol.AtQuantizedDepth(pt.Depth)
 			if gotName != wantName || gotID != wantID {
 				t.Fatalf("col %d depth %.4f (%+v): got (%q, %d), want (%q, %d)",
 					i, depth, pt, gotName, gotID, wantName, wantID)

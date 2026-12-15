@@ -1,4 +1,4 @@
-package world
+package biome
 
 import "testing"
 

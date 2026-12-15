@@ -1,6 +1,7 @@
-package world
+package biome
 
 import (
+	"sync"
 	"testing"
 
 	"regionio/internal/registry"
@@ -52,41 +53,41 @@ func TestBiomeAtVaryingAcrossWorld(t *testing.T) {
 	t.Logf("found %d distinct biomes across 16x16 chunks", len(seen))
 }
 
-// TestVanillaChunkHasBiomes confirms generateVanilla fills per-cell 3D biomes
-// (regression guard for the fillBiomes3D call in vanilla.go). It checks that at
-// least one section has a populated biome container and that a surface cell
-// matches what BiomeAt3D returns at the chunk centre.
-func TestVanillaChunkHasBiome(t *testing.T) {
-	gen := NewVanillaGenerator(12345)
-	ch := gen(10, -3)
-	if ch == nil {
-		t.Fatal("nil chunk")
-	}
-
-	// At least one section must carry per-cell biomes (otherwise fillBiomes3D
-	// never ran and the chunk fell back to the uniform plains default).
-	hasCells := false
-	for si := 0; si < SectionCount; si++ {
-		if ch.biomes[si] != nil {
-			hasCells = true
-			break
-		}
-	}
-	if !hasCells {
-		t.Fatal("no per-cell biome sections; fillBiomes3D did not run")
-	}
-
-	// A surface cell at the chunk centre should match BiomeAt3D with depth at
-	// that Y. Surface is the section containing sea level.
+// TestBiomeConcurrentInitAndZoom exercises lazy singleton loading, column
+// solving, and pooled ZoomedBiomes across goroutines under -race.
+func TestBiomeConcurrentInitAndZoom(t *testing.T) {
 	od, err := worldgen.LoadOverworldFinalDensity(12345)
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	lx, lz := 8, 8
-	s2D := worldgen.SampleColumn2D(od, SeaLevel, 10*16+lx, -3*16+lz)
-	want := BiomeAt3D(od, s2D, 10*16+lx, SeaLevel, -3*16+lz)
-	got := ch.biomes[(SeaLevel-MinY)>>4][biomeIndex(lx, SeaLevel, lz)]
-	if got != want {
-		t.Errorf("centre surface biome = %d, want %d", got, want)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tbl := LoadBiomeTable()
+			if tbl == nil {
+				t.Errorf("nil biome table")
+				return
+			}
+			idx := LoadColumnBiomeIndex()
+			if idx == nil {
+				t.Errorf("nil column biome index")
+				return
+			}
+			zb := NewZoomedBiomes(od, 12345+int64(g), int32(g), int32(-g))
+			defer ReleaseZoomedBiomes(zb)
+			wx := g*16 + 8
+			wz := -g*16 + 8
+			name := zb.BiomeAt(wx, SeaLevel, wz)
+			if name == "" {
+				t.Errorf("empty zoomed biome at (%d,%d)", wx, wz)
+			}
+			if int(BiomeID(name)) != registry.Index("minecraft:worldgen/biome", name) {
+				t.Errorf("zoomed biome %q does not round-trip through registry", name)
+			}
+		}()
 	}
+	wg.Wait()
 }

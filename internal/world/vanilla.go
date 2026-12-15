@@ -553,8 +553,8 @@ func generateBaseTerrainWithScratch(od *worldgen.OverworldDensity, fluidPicker w
 				wx := baseX + lx
 				for lz := 0; lz < 16; lz++ {
 					s2D := worldgen.SampleColumn2D(od, SeaLevel, wx, baseZ+lz)
-					sol := colIdx.solve(s2D)
-					biomeNames[lx][lz], _ = sol.atQuantizedDepth(0)
+					sol := colIdx.Solve(s2D)
+					biomeNames[lx][lz], _ = sol.AtQuantizedDepth(0)
 				}
 			}
 		} else {
@@ -568,8 +568,8 @@ func generateBaseTerrainWithScratch(od *worldgen.OverworldDensity, fluidPicker w
 					wx := baseX + lx
 					for lz := 0; lz < 16; lz++ {
 						s2D := worldgen.SampleColumn2D(od, SeaLevel, wx, baseZ+lz)
-						sol := colIdx.solve(s2D)
-						biomeNames[lx][lz], _ = sol.atQuantizedDepth(0)
+						sol := colIdx.Solve(s2D)
+						biomeNames[lx][lz], _ = sol.AtQuantizedDepth(0)
 					}
 				}
 			}
@@ -605,11 +605,11 @@ func generateBaseTerrainWithScratch(od *worldgen.OverworldDensity, fluidPicker w
 // atomic revision overhead.
 func fillBiomes3DFromZoomed(c *Chunk, od *worldgen.OverworldDensity, zoomed *zoomedBiomes, baseX, baseZ int) {
 	var sols [biomeCellsXZ][biomeCellsXZ]*columnBiomeSolution
-	qBaseX := zoomed.qx0 + 1 // cx*4
-	qBaseZ := zoomed.qz0 + 1 // cz*4
+	qBaseX := zoomed.QX0() + 1 // cx*4
+	qBaseZ := zoomed.QZ0() + 1 // cz*4
 	for bx := 0; bx < biomeCellsXZ; bx++ {
 		for bz := 0; bz < biomeCellsXZ; bz++ {
-			sols[bx][bz] = zoomed.columnSolution(bx+1, bz+1, qBaseX+bx, qBaseZ+bz)
+			sols[bx][bz] = zoomed.ColumnSolution(bx+1, bz+1, qBaseX+bx, qBaseZ+bz)
 		}
 	}
 
@@ -625,7 +625,7 @@ func fillBiomes3DFromZoomed(c *Chunk, od *worldgen.OverworldDensity, zoomed *zoo
 				wz := baseZ + bz*biomeCellSize
 				yzOff := yOff | (bz << biomeCellsXZBits)
 				for bx := 0; bx < biomeCellsXZ; bx++ {
-					b := sols[bx][bz].biomeIDAtDepth(od, baseX+bx*biomeCellSize, wy, wz)
+					b := sols[bx][bz].BiomeIDAtDepth(od, baseX+bx*biomeCellSize, wy, wz)
 					cells[yzOff|bx] = b
 					if b != defaultBiome {
 						allDefault = false
