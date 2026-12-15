@@ -554,11 +554,25 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	}
 
 	// Stepping outside the Nether portal allows portalCooldown (300) to decrement.
-	_ = explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
-		Float64(netherPosX+4.0).Float64(netherPosY).Float64(netherPosZ).Byte(1))
-	waitForCondition(t, 5*time.Second, "Explorer cooldown decrements outside Nether portal", func() bool {
-		return srv1.PlayerPortalCooldown(explorerSession) < server.DefaultPortalCooldownTicks
-	})
+	// Pump keep-alives while waiting because Nether ticks under -race can exceed 5s.
+	if err := explorerConn.SendWriter(protocol.PlayMovePos, protocol.NewWriter(32).
+		Float64(netherPosX+4.0).Float64(netherPosY).Float64(netherPosZ).Byte(1)); err != nil {
+		t.Fatalf("send PlayMovePos outside Nether portal: %v", err)
+	}
+	cooldownDeadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(cooldownDeadline) {
+		if srv1.PlayerPortalCooldown(explorerSession) < server.DefaultPortalCooldownTicks {
+			break
+		}
+		pumpPeerKeepAlive(explorerConn, nil)
+		pumpPeerKeepAlive(observerConn, nil)
+		time.Sleep(15 * time.Millisecond)
+	}
+	if cd := srv1.PlayerPortalCooldown(explorerSession); cd >= server.DefaultPortalCooldownTicks {
+		snap := explorerSession.Snapshot()
+		t.Fatalf("timed out waiting for Explorer cooldown to decrement outside Nether portal (cd=%d pos=(%.2f,%.2f,%.2f) dead=%v)",
+			cd, snap.X, snap.Y, snap.Z, explorerSession.IsDead())
+	}
 
 	// =========================================================================
 	// 3. 8:1 scaling, Creative 1-tick return, Observer metadata+equipment, WorldBorder clamp
@@ -568,7 +582,7 @@ func TestIssue52E2EDimensionTransitionsParity(t *testing.T) {
 	}
 	owPOIsBefore := len(owCache.PortalPOIs())
 	_ = explorerConn.SendWriter(protocol.PlayChatCommand, protocol.NewWriter(32).String("gamemode creative"))
-	waitForCondition(t, 2*time.Second, "Explorer switches to Creative", func() bool {
+	waitForCondition(t, 5*time.Second, "Explorer switches to Creative", func() bool {
 		return explorerSession.Snapshot().GameMode == server.GameModeCreative
 	})
 	srv1.SetPlayerPortalCooldown(explorerSession, 0)

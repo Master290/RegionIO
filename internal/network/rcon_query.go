@@ -33,20 +33,28 @@ const (
 	RCONMaxFrameLength         int32 = 1460 // Vanilla RconClient max incoming frame size
 	RCONMaxResponseChunk       int   = 4096 // Vanilla max payload per response packet
 	RCONMaxResponseFrameLength int32 = int32(RCONMaxResponseChunk) + RCONMinFrameLength
+	RCONMaxResponseBytes       int   = 256 * 1024 // Total cap per command response to prevent amplification/stalls
 
 	rconReadTimeout          = 30 * time.Second
 	rconWriteTimeout         = 30 * time.Second
 	rconAuthTimeout          = 10 * time.Second
 	defaultRCONMaxConns      = 16
 	defaultRCONMaxConnsPerIP = 4
+	defaultRCONMaxPktsPerSec = 32
+	defaultRCONAuthFailMax   = 5
+	rconAuthFailWindow       = 60 * time.Second
+	rconMaxAuthFailIPs       = 4096
 )
 
 var (
-	ErrRCONEmptyPassword  = errors.New("rcon: password must not be empty")
-	ErrRCONAuthFailed     = errors.New("rcon: authentication failed")
-	ErrRCONFrameTooShort  = errors.New("rcon: frame shorter than minimum 10 bytes")
-	ErrRCONFrameTooLarge  = errors.New("rcon: frame exceeds maximum allowed length")
-	ErrRCONMissingPadding = errors.New("rcon: missing trailing NUL terminators")
+	ErrRCONEmptyPassword     = errors.New("rcon: password must not be empty")
+	ErrRCONAuthFailed        = errors.New("rcon: authentication failed")
+	ErrRCONAuthLockedOut     = errors.New("rcon: too many failed authentication attempts")
+	ErrRCONFrameTooShort     = errors.New("rcon: frame shorter than minimum 10 bytes")
+	ErrRCONFrameTooLarge     = errors.New("rcon: frame exceeds maximum allowed length")
+	ErrRCONMissingPadding    = errors.New("rcon: missing trailing NUL terminators")
+	ErrRCONRateLimitExceeded = errors.New("rcon: packet rate limit exceeded")
+	ErrRCONResponseTooLarge  = errors.New("rcon: response exceeds maximum allowed size")
 )
 
 // RCONPacket represents a single Source RCON wire frame.
@@ -106,21 +114,129 @@ func decodeRCONPacket(r io.Reader, maxLen int32) (RCONPacket, error) {
 	}, nil
 }
 
+type rconAuthFailEntry struct {
+	count       int
+	windowStart time.Time
+}
+
 // RCONServer implements the Minecraft TCP RCON server (Source RCON protocol).
 type RCONServer struct {
-	srv           *server.Server
-	password      string
-	log           *slog.Logger
-	readTimeout   time.Duration
-	writeTimeout  time.Duration
-	authTimeout   time.Duration
-	maxConns      int // 0 => defaultRCONMaxConns (16)
-	maxConnsPerIP int // 0 => defaultRCONMaxConnsPerIP (4)
+	srv              *server.Server
+	password         string
+	log              *slog.Logger
+	readTimeout      time.Duration
+	writeTimeout     time.Duration
+	authTimeout      time.Duration
+	maxConns         int           // 0 => defaultRCONMaxConns (16)
+	maxConnsPerIP    int           // 0 => defaultRCONMaxConnsPerIP (4)
+	maxPacketsPerSec int           // 0 => defaultRCONMaxPktsPerSec (32); <0 disables
+	maxAuthFails     int           // 0 => defaultRCONAuthFailMax (5); <0 disables
+	authFailWindow   time.Duration // 0 => rconAuthFailWindow (60s)
+	now              func() time.Time
 
-	mu      sync.Mutex
-	conns   map[net.Conn]struct{}
-	ipConns map[string]int
-	wg      sync.WaitGroup
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+	ipConns   map[string]int
+	authFails map[string]rconAuthFailEntry
+	wg        sync.WaitGroup
+}
+
+func (rs *RCONServer) nowTime() time.Time {
+	if rs != nil && rs.now != nil {
+		return rs.now()
+	}
+	return time.Now()
+}
+
+func (rs *RCONServer) effectiveMaxPacketsPerSec() int {
+	if rs == nil {
+		return defaultRCONMaxPktsPerSec
+	}
+	if rs.maxPacketsPerSec < 0 {
+		return 0
+	}
+	if rs.maxPacketsPerSec > 0 {
+		return rs.maxPacketsPerSec
+	}
+	return defaultRCONMaxPktsPerSec
+}
+
+func (rs *RCONServer) effectiveMaxAuthFails() int {
+	if rs == nil {
+		return defaultRCONAuthFailMax
+	}
+	if rs.maxAuthFails < 0 {
+		return 0
+	}
+	if rs.maxAuthFails > 0 {
+		return rs.maxAuthFails
+	}
+	return defaultRCONAuthFailMax
+}
+
+func (rs *RCONServer) effectiveAuthFailWindow() time.Duration {
+	if rs != nil && rs.authFailWindow > 0 {
+		return rs.authFailWindow
+	}
+	return rconAuthFailWindow
+}
+
+func (rs *RCONServer) isAuthLockedOutLocked(ip string, now time.Time) bool {
+	maxFails := rs.effectiveMaxAuthFails()
+	if ip == "" || maxFails <= 0 || len(rs.authFails) == 0 {
+		return false
+	}
+	entry, ok := rs.authFails[ip]
+	if !ok {
+		return false
+	}
+	if now.Sub(entry.windowStart) >= rs.effectiveAuthFailWindow() {
+		delete(rs.authFails, ip)
+		return false
+	}
+	return entry.count >= maxFails
+}
+
+func (rs *RCONServer) recordAuthFailure(ip string, now time.Time) {
+	maxFails := rs.effectiveMaxAuthFails()
+	if ip == "" || maxFails <= 0 {
+		return
+	}
+	win := rs.effectiveAuthFailWindow()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.authFails == nil {
+		rs.authFails = make(map[string]rconAuthFailEntry)
+	}
+	if entry, ok := rs.authFails[ip]; ok {
+		if now.Sub(entry.windowStart) >= win {
+			rs.authFails[ip] = rconAuthFailEntry{count: 1, windowStart: now}
+		} else {
+			entry.count++
+			rs.authFails[ip] = entry
+		}
+		return
+	}
+	if len(rs.authFails) >= rconMaxAuthFailIPs {
+		for k, e := range rs.authFails {
+			if now.Sub(e.windowStart) >= win {
+				delete(rs.authFails, k)
+			}
+		}
+		if len(rs.authFails) >= rconMaxAuthFailIPs {
+			return
+		}
+	}
+	rs.authFails[ip] = rconAuthFailEntry{count: 1, windowStart: now}
+}
+
+func (rs *RCONServer) clearAuthFailure(ip string) {
+	if ip == "" {
+		return
+	}
+	rs.mu.Lock()
+	delete(rs.authFails, ip)
+	rs.mu.Unlock()
 }
 
 func (rs *RCONServer) getReadTimeout() time.Duration {
@@ -177,6 +293,9 @@ func (rs *RCONServer) tryAcquireConn(conn net.Conn) (string, bool) {
 	if ip != "" && rs.ipConns[ip] >= maxPerIP {
 		return ip, false
 	}
+	if rs.isAuthLockedOutLocked(ip, rs.nowTime()) {
+		return ip, false
+	}
 	rs.conns[conn] = struct{}{}
 	if ip != "" {
 		rs.ipConns[ip]++
@@ -200,11 +319,10 @@ func (rs *RCONServer) releaseConn(conn net.Conn, ip string) {
 	rs.wg.Done()
 }
 
-func (rs *RCONServer) writeRaw(conn net.Conn, data []byte) error {
-	if err := conn.SetWriteDeadline(time.Now().Add(rs.getWriteTimeout())); err != nil {
+func (rs *RCONServer) writeRawWithDeadline(conn net.Conn, data []byte, deadline time.Time) error {
+	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	defer conn.SetWriteDeadline(time.Time{})
 	for len(data) > 0 {
 		n, err := conn.Write(data)
 		if err != nil {
@@ -218,11 +336,19 @@ func (rs *RCONServer) writeRaw(conn net.Conn, data []byte) error {
 	return nil
 }
 
+func (rs *RCONServer) writeRaw(conn net.Conn, data []byte) error {
+	defer conn.SetWriteDeadline(time.Time{})
+	return rs.writeRawWithDeadline(conn, data, time.Now().Add(rs.getWriteTimeout()))
+}
+
 func (rs *RCONServer) writePacket(conn net.Conn, pkt RCONPacket) error {
 	return rs.writeRaw(conn, EncodeRCONPacket(pkt))
 }
 
 func (rs *RCONServer) writeCommandResponse(conn net.Conn, reqID int32, reply string) error {
+	if len(reply) > RCONMaxResponseBytes {
+		reply = reply[:RCONMaxResponseBytes]
+	}
 	if len(reply) <= RCONMaxResponseChunk {
 		return rs.writePacket(conn, RCONPacket{
 			RequestID: reqID,
@@ -230,16 +356,20 @@ func (rs *RCONServer) writeCommandResponse(conn net.Conn, reqID int32, reply str
 			Payload:   reply,
 		})
 	}
+	// Apply a single write deadline across all fragments so a slow-reading peer
+	// cannot stall an RCON goroutine across hundreds of chunks.
+	deadline := time.Now().Add(rs.getWriteTimeout())
+	defer conn.SetWriteDeadline(time.Time{})
 	for start := 0; start < len(reply); start += RCONMaxResponseChunk {
 		end := start + RCONMaxResponseChunk
 		if end > len(reply) {
 			end = len(reply)
 		}
-		if err := rs.writePacket(conn, RCONPacket{
+		if err := rs.writeRawWithDeadline(conn, EncodeRCONPacket(RCONPacket{
 			RequestID: reqID,
 			Type:      RCONTypeResponseValue,
 			Payload:   reply[start:end],
-		}); err != nil {
+		}), deadline); err != nil {
 			return err
 		}
 	}
@@ -338,6 +468,9 @@ func (rs *RCONServer) serveConn(conn net.Conn, ip string) {
 	defer rs.releaseConn(conn, ip)
 	authed := false
 	authDeadline := time.Now().Add(rs.getAuthTimeout())
+	maxPktsPerSec := rs.effectiveMaxPacketsPerSec()
+	var rateWindowStart time.Time
+	ratePktCount := 0
 	for {
 		now := time.Now()
 		readDeadline := now.Add(rs.getReadTimeout())
@@ -357,10 +490,25 @@ func (rs *RCONServer) serveConn(conn net.Conn, ip string) {
 		if err != nil {
 			return
 		}
+		if maxPktsPerSec > 0 {
+			pktNow := rs.nowTime()
+			if rateWindowStart.IsZero() || pktNow.Sub(rateWindowStart) >= time.Second {
+				rateWindowStart = pktNow
+				ratePktCount = 0
+			}
+			ratePktCount++
+			if ratePktCount > maxPktsPerSec {
+				if rs.log != nil {
+					rs.log.Debug("rcon connection closed: rate limit exceeded", "peer", ip)
+				}
+				return
+			}
+		}
 		switch pkt.Type {
 		case RCONTypeAuth:
 			if subtle.ConstantTimeCompare([]byte(pkt.Payload), []byte(rs.password)) == 1 {
 				authed = true
+				rs.clearAuthFailure(ip)
 				if err := rs.writePacket(conn, RCONPacket{
 					RequestID: pkt.RequestID,
 					Type:      RCONTypeAuthResponse,
@@ -370,6 +518,7 @@ func (rs *RCONServer) serveConn(conn net.Conn, ip string) {
 				}
 			} else {
 				authed = false
+				rs.recordAuthFailure(ip, rs.nowTime())
 				_ = rs.writePacket(conn, RCONPacket{
 					RequestID: RCONAuthFailedID,
 					Type:      RCONTypeAuthResponse,
@@ -379,6 +528,7 @@ func (rs *RCONServer) serveConn(conn net.Conn, ip string) {
 			}
 		case RCONTypeExecCommand:
 			if !authed {
+				rs.recordAuthFailure(ip, rs.nowTime())
 				_ = rs.writePacket(conn, RCONPacket{
 					RequestID: RCONAuthFailedID,
 					Type:      RCONTypeAuthResponse,
@@ -397,6 +547,7 @@ func (rs *RCONServer) serveConn(conn net.Conn, ip string) {
 			}
 		default:
 			if !authed {
+				rs.recordAuthFailure(ip, rs.nowTime())
 				_ = rs.writePacket(conn, RCONPacket{
 					RequestID: RCONAuthFailedID,
 					Type:      RCONTypeAuthResponse,
@@ -566,6 +717,9 @@ func (c *RCONClient) Execute(command string) (string, error) {
 			return "", ErrRCONAuthFailed
 		}
 		if next.RequestID == reqID {
+			if out.Len()+len(next.Payload) > RCONMaxResponseBytes {
+				return "", ErrRCONResponseTooLarge
+			}
 			out.WriteString(next.Payload)
 		}
 	}
@@ -588,15 +742,25 @@ const (
 
 	QueryChallengeTTL           = 30 * time.Second
 	QueryMaxChallenges          = 4096 // Maximum concurrent peer challenges to bound memory under UDP spoofing
+	QueryMaxChallengesPerIP     = 4    // Maximum concurrent peer challenges from a single source IP
+	QueryMaxPacketsPerIPPerSec  = 10   // Per-IP GS4 UDP query rate limit to mitigate amplification/floods
+	QueryMaxRateEntries         = 4096 // Bounded per-IP rate table to prevent OOM under spoofed IP floods
+	QueryMaxPacketLen           = 64   // Vanilla GS4 requests are 7, 11, or 15 bytes
+	QueryMaxResponseBytes       = 1400 // Fits within a single Ethernet MTU, bounding UDP amplification
 	queryChallengeSweepInterval = 30 * time.Second
+	queryMaxFullStatKVs         = 128
+	queryMaxFullStatPlayers     = 2048
 )
 
 var (
 	ErrQueryPacketTooShort     = errors.New("query: packet too short")
+	ErrQueryPacketTooLarge     = errors.New("query: packet too large")
 	ErrQueryInvalidMagic       = errors.New("query: invalid magic bytes (expected 0xFE 0xFD)")
 	ErrQueryInvalidToken       = errors.New("query: invalid or expired challenge token")
+	ErrQueryInvalidStatPacket  = errors.New("query: invalid stat packet length")
 	ErrQueryUnsupportedType    = errors.New("query: unsupported packet type")
 	ErrQueryChallengeTableFull = errors.New("query: challenge table full")
+	ErrQueryRateLimited        = errors.New("query: rate limit exceeded")
 )
 
 type queryChallengeEntry struct {
@@ -604,26 +768,51 @@ type queryChallengeEntry struct {
 	expiresAt time.Time
 }
 
+type queryRateEntry struct {
+	count       int
+	windowStart time.Time
+}
+
 // QueryServer implements the Minecraft GS4 UDP Query protocol (handshake, basic stat, full stat).
 type QueryServer struct {
-	srv           *server.Server
-	log           *slog.Logger
-	mu            sync.Mutex
-	challenges    map[string]queryChallengeEntry
-	lastSweep     time.Time
-	maxChallenges int
-	now           func() time.Time
+	srv                   *server.Server
+	log                   *slog.Logger
+	mu                    sync.Mutex
+	challenges            map[string]queryChallengeEntry
+	ipChallenges          map[string]int
+	rateLimits            map[string]queryRateEntry
+	lastSweep             time.Time
+	maxChallenges         int // 0 => QueryMaxChallenges (4096)
+	maxChallengesPerIP    int // 0 => QueryMaxChallengesPerIP (4)
+	maxPacketsPerIPPerSec int // 0 => QueryMaxPacketsPerIPPerSec (10); <0 disables
+	maxRateEntries        int // 0 => QueryMaxRateEntries (4096)
+	now                   func() time.Time
 }
 
 // NewQueryServer constructs a GS4 QueryServer bound to srv.
 func NewQueryServer(srv *server.Server, log *slog.Logger) *QueryServer {
 	return &QueryServer{
-		srv:           srv,
-		log:           log,
-		challenges:    make(map[string]queryChallengeEntry),
-		maxChallenges: QueryMaxChallenges,
-		now:           time.Now,
+		srv:                   srv,
+		log:                   log,
+		challenges:            make(map[string]queryChallengeEntry),
+		ipChallenges:          make(map[string]int),
+		rateLimits:            make(map[string]queryRateEntry),
+		maxChallenges:         QueryMaxChallenges,
+		maxChallengesPerIP:    QueryMaxChallengesPerIP,
+		maxPacketsPerIPPerSec: QueryMaxPacketsPerIPPerSec,
+		maxRateEntries:        QueryMaxRateEntries,
+		now:                   time.Now,
 	}
+}
+
+func peerHostIP(peerAddr string) string {
+	if peerAddr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(peerAddr); err == nil {
+		return host
+	}
+	return peerAddr
 }
 
 func (qs *QueryServer) nowTime() time.Time {
@@ -640,13 +829,95 @@ func (qs *QueryServer) challengeCap() int {
 	return QueryMaxChallenges
 }
 
+func (qs *QueryServer) challengeCapPerIP() int {
+	if qs != nil && qs.maxChallengesPerIP > 0 {
+		return qs.maxChallengesPerIP
+	}
+	return QueryMaxChallengesPerIP
+}
+
+func (qs *QueryServer) rateLimitPerIP() int {
+	if qs == nil {
+		return QueryMaxPacketsPerIPPerSec
+	}
+	if qs.maxPacketsPerIPPerSec < 0 {
+		return 0
+	}
+	if qs.maxPacketsPerIPPerSec > 0 {
+		return qs.maxPacketsPerIPPerSec
+	}
+	return QueryMaxPacketsPerIPPerSec
+}
+
+func (qs *QueryServer) rateEntryCap() int {
+	if qs != nil && qs.maxRateEntries > 0 {
+		return qs.maxRateEntries
+	}
+	return QueryMaxRateEntries
+}
+
+func (qs *QueryServer) deleteChallengeLocked(peer string) {
+	if _, existed := qs.challenges[peer]; !existed {
+		return
+	}
+	delete(qs.challenges, peer)
+	if ip := peerHostIP(peer); ip != "" && qs.ipChallenges != nil {
+		if n := qs.ipChallenges[ip] - 1; n <= 0 {
+			delete(qs.ipChallenges, ip)
+		} else {
+			qs.ipChallenges[ip] = n
+		}
+	}
+}
+
 func (qs *QueryServer) evictExpiredLocked(now time.Time) {
 	for peer, entry := range qs.challenges {
 		if now.After(entry.expiresAt) {
-			delete(qs.challenges, peer)
+			qs.deleteChallengeLocked(peer)
+		}
+	}
+	for ip, entry := range qs.rateLimits {
+		if now.Sub(entry.windowStart) >= time.Second {
+			delete(qs.rateLimits, ip)
 		}
 	}
 	qs.lastSweep = now
+}
+
+func (qs *QueryServer) allowPacketLocked(ip string, now time.Time) bool {
+	limit := qs.rateLimitPerIP()
+	if limit <= 0 || ip == "" {
+		return true
+	}
+	if qs.rateLimits == nil {
+		qs.rateLimits = make(map[string]queryRateEntry)
+	}
+	entry, ok := qs.rateLimits[ip]
+	if ok {
+		if now.Sub(entry.windowStart) >= time.Second {
+			qs.rateLimits[ip] = queryRateEntry{count: 1, windowStart: now}
+			return true
+		}
+		if entry.count >= limit {
+			return false
+		}
+		entry.count++
+		qs.rateLimits[ip] = entry
+		return true
+	}
+	capEntries := qs.rateEntryCap()
+	if len(qs.rateLimits) >= capEntries {
+		for k, e := range qs.rateLimits {
+			if now.Sub(e.windowStart) >= time.Second {
+				delete(qs.rateLimits, k)
+			}
+		}
+		if len(qs.rateLimits) >= capEntries {
+			return false
+		}
+	}
+	qs.rateLimits[ip] = queryRateEntry{count: 1, windowStart: now}
+	return true
 }
 
 func (qs *QueryServer) evictExpired(now time.Time) {
@@ -676,6 +947,9 @@ func (qs *QueryServer) HandleQueryPacket(peerAddr string, pkt []byte) ([]byte, e
 	if len(pkt) < 7 {
 		return nil, ErrQueryPacketTooShort
 	}
+	if len(pkt) > QueryMaxPacketLen {
+		return nil, ErrQueryPacketTooLarge
+	}
 	if pkt[0] != QueryMagicByte0 || pkt[1] != QueryMagicByte1 {
 		return nil, ErrQueryInvalidMagic
 	}
@@ -683,15 +957,35 @@ func (qs *QueryServer) HandleQueryPacket(peerAddr string, pkt []byte) ([]byte, e
 	sessionID := binary.BigEndian.Uint32(pkt[3:7])
 
 	now := qs.nowTime()
+	peerIP := peerHostIP(peerAddr)
+	qs.mu.Lock()
+	if qs.lastSweep.IsZero() || now.Sub(qs.lastSweep) >= queryChallengeSweepInterval {
+		qs.evictExpiredLocked(now)
+	}
+	if !qs.allowPacketLocked(peerIP, now) {
+		qs.mu.Unlock()
+		return nil, ErrQueryRateLimited
+	}
+	qs.mu.Unlock()
+
 	switch pktType {
 	case QueryTypeHandshake:
-		qs.mu.Lock()
-		if qs.lastSweep.IsZero() || now.Sub(qs.lastSweep) >= queryChallengeSweepInterval {
-			qs.evictExpiredLocked(now)
+		if len(pkt) != 7 && len(pkt) != 11 {
+			return nil, ErrQueryPacketTooLarge
 		}
-		if _, exists := qs.challenges[peerAddr]; !exists && len(qs.challenges) >= qs.challengeCap() {
-			qs.evictExpiredLocked(now)
-			if len(qs.challenges) >= qs.challengeCap() {
+		qs.mu.Lock()
+		if qs.challenges == nil {
+			qs.challenges = make(map[string]queryChallengeEntry)
+		}
+		if qs.ipChallenges == nil {
+			qs.ipChallenges = make(map[string]int)
+		}
+		_, exists := qs.challenges[peerAddr]
+		if !exists {
+			if len(qs.challenges) >= qs.challengeCap() || (peerIP != "" && qs.ipChallenges[peerIP] >= qs.challengeCapPerIP()) {
+				qs.evictExpiredLocked(now)
+			}
+			if len(qs.challenges) >= qs.challengeCap() || (peerIP != "" && qs.ipChallenges[peerIP] >= qs.challengeCapPerIP()) {
 				qs.mu.Unlock()
 				return nil, ErrQueryChallengeTableFull
 			}
@@ -704,6 +998,9 @@ func (qs *QueryServer) HandleQueryPacket(peerAddr string, pkt []byte) ([]byte, e
 		qs.challenges[peerAddr] = queryChallengeEntry{
 			token:     token,
 			expiresAt: now.Add(QueryChallengeTTL),
+		}
+		if !exists && peerIP != "" {
+			qs.ipChallenges[peerIP]++
 		}
 		qs.mu.Unlock()
 
@@ -720,11 +1017,14 @@ func (qs *QueryServer) HandleQueryPacket(peerAddr string, pkt []byte) ([]byte, e
 		if len(pkt) < 11 {
 			return nil, ErrQueryPacketTooShort
 		}
+		if len(pkt) != 11 && len(pkt) != 15 {
+			return nil, ErrQueryInvalidStatPacket
+		}
 		gotToken := int32(binary.BigEndian.Uint32(pkt[7:11]))
 		qs.mu.Lock()
 		entry, ok := qs.challenges[peerAddr]
 		if ok && now.After(entry.expiresAt) {
-			delete(qs.challenges, peerAddr)
+			qs.deleteChallengeLocked(peerAddr)
 			ok = false
 		}
 		qs.mu.Unlock()
@@ -777,6 +1077,8 @@ func (qs *QueryServer) encodeBasicStat(sessionID uint32) []byte {
 			hostIP = cfg.Host
 		}
 	}
+	motd = truncateQueryField(motd, 256)
+	mapName := truncateQueryField(qs.worldMapName(), 128)
 	var buf bytes.Buffer
 	buf.WriteByte(QueryTypeStat)
 	var sid [4]byte
@@ -784,7 +1086,7 @@ func (qs *QueryServer) encodeBasicStat(sessionID uint32) []byte {
 	buf.Write(sid[:])
 	writeCString(&buf, motd)
 	writeCString(&buf, "SMP")
-	writeCString(&buf, qs.worldMapName())
+	writeCString(&buf, mapName)
 	writeCString(&buf, strconv.Itoa(numPlayers))
 	writeCString(&buf, strconv.Itoa(maxPlayers))
 	var portLE [2]byte
@@ -828,13 +1130,15 @@ func (qs *QueryServer) encodeFullStat(sessionID uint32) []byte {
 	// Vanilla 11-byte padding header: "splitnum\x00\x80\x00"
 	buf.Write([]byte{'s', 'p', 'l', 'i', 't', 'n', 'u', 'm', 0x00, 0x80, 0x00})
 
+	motd = truncateQueryField(motd, 256)
+	mapName := truncateQueryField(qs.worldMapName(), 128)
 	kvPairs := [][2]string{
 		{"hostname", motd},
 		{"gametype", "SMP"},
 		{"game_id", "MINECRAFT"},
 		{"version", protocol.GameVersion},
 		{"plugins", ""},
-		{"map", qs.worldMapName()},
+		{"map", mapName},
 		{"numplayers", strconv.Itoa(numPlayers)},
 		{"maxplayers", strconv.Itoa(maxPlayers)},
 		{"hostport", strconv.Itoa(hostPort)},
@@ -848,7 +1152,12 @@ func (qs *QueryServer) encodeFullStat(sessionID uint32) []byte {
 
 	// Vanilla 10-byte player section header: "\x01player_\x00\x00"
 	buf.Write([]byte{0x01, 'p', 'l', 'a', 'y', 'e', 'r', '_', 0x00, 0x00})
+	// Bound total UDP payload to QueryMaxResponseBytes to prevent amplification
+	// and IP fragmentation on servers with large player counts.
 	for _, pName := range players {
+		if buf.Len()+len(pName)+2 > QueryMaxResponseBytes {
+			break
+		}
 		writeCString(&buf, pName)
 	}
 	buf.WriteByte(0x00) // End of player list
@@ -893,6 +1202,7 @@ func (qs *QueryServer) ServePacketConn(ctx context.Context, pc net.PacketConn) e
 		}
 		resp, err := qs.HandleQueryPacket(addr.String(), buf[:n])
 		if err == nil && len(resp) > 0 {
+			_ = pc.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			_, _ = pc.WriteTo(resp, addr)
 		}
 	}
@@ -1005,6 +1315,9 @@ func DecodeFullStatResponse(resp []byte) (FullStatResponse, error) {
 	// Skip 11-byte "splitnum\x00\x80\x00" header
 	r := resp[16:]
 	for len(r) > 0 && r[0] != 0x00 {
+		if len(out.Values) >= queryMaxFullStatKVs {
+			return out, errors.New("query: too many key/value entries in full stat")
+		}
 		k, nextR, ok := readCString(r)
 		if !ok {
 			return out, errors.New("query: truncated key in full stat")
@@ -1022,6 +1335,9 @@ func DecodeFullStatResponse(resp []byte) (FullStatResponse, error) {
 	// Skip 0x00 + 10-byte "\x01player_\x00\x00"
 	r = r[11:]
 	for len(r) > 0 && r[0] != 0x00 {
+		if len(out.Players) >= queryMaxFullStatPlayers {
+			return out, errors.New("query: too many players in full stat")
+		}
 		pName, nextR, ok := readCString(r)
 		if !ok {
 			break
@@ -1030,6 +1346,13 @@ func DecodeFullStatResponse(resp []byte) (FullStatResponse, error) {
 		r = nextR
 	}
 	return out, nil
+}
+
+func truncateQueryField(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes]
 }
 
 func writeCString(buf *bytes.Buffer, s string) {

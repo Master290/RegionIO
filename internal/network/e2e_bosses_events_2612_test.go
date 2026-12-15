@@ -1129,10 +1129,17 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 
 	// Defeat all wave mobs spawned by the Ominous Trial Spawner via real TCP PlayAttackSB!
 	cli.sendSetCarriedItem(1)
+	waitForBossCondition(t, 2*time.Second, "player selects sword slot 1", func() bool {
+		return sess.SelectedSlot() == 1
+	})
 	defeatedMobs := 0
-	mMobs := cli.mark()
+	// Record mReward before slaying so background 20 TPS ticks advancing straight
+	// to cooldown under -race cannot emit reward packets before the mark.
+	// Search PlayAddEntity(trial mob) from mOminous because the first mob may have
+	// already spawned while awaiting PlayBlockUpdate(ominous=true).
+	mReward := cli.mark()
 	for round := 0; round < 20; round++ {
-		// Tick until either a mob is active or the spawner transitions to waiting_for_reward_ejection.
+		// Tick until either a mob is active or the spawner transitions to reward/cooldown.
 		var spSnap *server.TrialSpawnerBlockEntity
 		for tick := 0; tick < server.TrialSpawnerDefaultSpawnInterval+5; tick++ {
 			h.srv.TickTrialSpawnersAndVaults()
@@ -1140,11 +1147,14 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 			if spSnap == nil {
 				t.Fatal("trial spawner disappeared")
 			}
-			if len(spSnap.CurrentMobs) > 0 || spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection {
+			if len(spSnap.CurrentMobs) > 0 ||
+				spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection ||
+				spSnap.State == server.TrialSpawnerStateCooldown {
 				break
 			}
 		}
-		if spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection {
+		if spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection ||
+			spSnap.State == server.TrialSpawnerStateCooldown {
 			break
 		}
 		if len(spSnap.CurrentMobs) == 0 {
@@ -1152,7 +1162,7 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 		}
 		for _, mobID := range spSnap.CurrentMobs {
 			if defeatedMobs == 0 {
-				cli.waitForPacket(mMobs, 3*time.Second, fmt.Sprintf("PlayAddEntity(trial mob %d)", mobID), func(p protocol.Packet) bool {
+				cli.waitForPacket(mOminous, 3*time.Second, fmt.Sprintf("PlayAddEntity(trial mob %d)", mobID), func(p protocol.Packet) bool {
 					ae, ok := decodeBossAddEntity(p)
 					return ok && ae.EntityID == mobID
 				})
@@ -1166,7 +1176,6 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 	}
 
 	// Advance reward delay (40 ticks) -> spawner ejects Ominous Trial Key!
-	mReward := cli.mark()
 	for i := 0; i < server.TrialSpawnerRewardDelayTicks+5; i++ {
 		h.srv.TickTrialSpawnersAndVaults()
 		st, _, _ := server.ParseTrialSpawnerBlockState(h.cache.GetBlock(spX, spY, spZ))
