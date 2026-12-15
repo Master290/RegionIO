@@ -192,6 +192,13 @@ type Server struct {
 	startupLoaded  atomic.Bool
 	closed         atomic.Bool
 
+	tickLoopMu       sync.Mutex
+	tickLoop         *serverTickLoopState
+	prevTickLoopDone chan struct{}
+	tickWakeCh       chan struct{}
+	tickWatchdogHook func(elapsed time.Duration, stack []byte)
+	tickStepHook     func()
+
 	entityLifecycleMu sync.Mutex
 
 	clock worldClock
@@ -650,10 +657,8 @@ func (s *Server) IsSpawningActive() bool {
 	return s != nil && s.spawningActive.Load() > 0
 }
 
-// StopSpawning signals the background entity/spawning tick loops to stop and
-// waits until any running StartSpawning entityTickLoop goroutine has exited.
-// Safe to call when StartSpawning was never started, multiple times, or concurrently.
-func (s *Server) StopSpawning() {
+// signalStop closes stopCh and invokes stopFunc once without saving to disk.
+func (s *Server) signalStop() {
 	if s == nil {
 		return
 	}
@@ -668,13 +673,20 @@ func (s *Server) StopSpawning() {
 			fn()
 		}
 	})
-	if s.spawningActive.Load() <= 0 {
+}
+
+// StopSpawning signals the background entity/spawning and unified tick loops to
+// stop and waits until they have exited. Safe to call when StartSpawning was
+// never started, multiple times, or concurrently.
+func (s *Server) StopSpawning() {
+	if s == nil {
 		return
 	}
+	s.signalStop()
 	deadline := time.Now().Add(5 * time.Second)
 	for i := 0; s.spawningActive.Load() > 0; i++ {
 		if time.Now().After(deadline) {
-			return
+			break
 		}
 		if i < 8 {
 			runtime.Gosched()
@@ -682,21 +694,14 @@ func (s *Server) StopSpawning() {
 			time.Sleep(time.Millisecond)
 		}
 	}
+	s.waitTickLoop(time.Until(deadline))
 }
 
 // RequestStop saves the world (dirty chunks + world clock) and signals the
 // server to shut down. Safe to call multiple times.
 func (s *Server) RequestStop() error {
 	err := s.SaveAll()
-	s.stopOnce.Do(func() {
-		close(s.stopCh)
-		s.stopMu.Lock()
-		fn := s.stopFunc
-		s.stopMu.Unlock()
-		if fn != nil {
-			fn()
-		}
-	})
+	s.signalStop()
 	return err
 }
 

@@ -690,6 +690,7 @@ func (s *Server) SetTickRate(rate float32) {
 	aux.mu.Lock()
 	aux.tickRate = rate
 	aux.mu.Unlock()
+	s.notifyTickControlChanged()
 }
 
 // SetTickFrozen sets whether the server tick loop is frozen.
@@ -704,6 +705,7 @@ func (s *Server) SetTickFrozen(frozen bool) {
 		aux.tickStepTicks = 0
 	}
 	aux.mu.Unlock()
+	s.notifyTickControlChanged()
 }
 
 // StepServerTicks schedules ticks to advance while frozen (or stops stepping when ticks == 0).
@@ -713,11 +715,13 @@ func (s *Server) StepServerTicks(ticks int) bool {
 	}
 	aux := s.cmdAux()
 	aux.mu.Lock()
-	defer aux.mu.Unlock()
 	if ticks > 0 && !aux.tickFrozen {
+		aux.mu.Unlock()
 		return false
 	}
 	aux.tickStepTicks = ticks
+	aux.mu.Unlock()
+	s.notifyTickControlChanged()
 	return true
 }
 
@@ -728,10 +732,63 @@ func (s *Server) SprintServerTicks(ticks int) (wasActive bool) {
 	}
 	aux := s.cmdAux()
 	aux.mu.Lock()
-	defer aux.mu.Unlock()
 	wasActive = aux.tickSprintTicks > 0
 	aux.tickSprintTicks = ticks
+	aux.mu.Unlock()
+	s.notifyTickControlChanged()
 	return wasActive
+}
+
+// peekTickControl inspects the current /tick state without decrementing any
+// pending step or sprint counter.
+func (s *Server) peekTickControl() (tickControlAction, float32) {
+	if s == nil {
+		return tickControlNormal, 20.0
+	}
+	aux := s.cmdAux()
+	aux.mu.RLock()
+	defer aux.mu.RUnlock()
+	rate := aux.tickRate
+	if rate <= 0 {
+		rate = 20.0
+	}
+	if aux.tickSprintTicks > 0 {
+		return tickControlSprint, rate
+	}
+	if aux.tickFrozen {
+		if aux.tickStepTicks > 0 {
+			return tickControlStep, rate
+		}
+		return tickControlFrozen, rate
+	}
+	return tickControlNormal, rate
+}
+
+// consumeTickControl atomically inspects and decrements any pending /tick step
+// or sprint counter for one iteration of the unified tick loop.
+func (s *Server) consumeTickControl() (tickControlAction, float32) {
+	if s == nil {
+		return tickControlNormal, 20.0
+	}
+	aux := s.cmdAux()
+	aux.mu.Lock()
+	defer aux.mu.Unlock()
+	rate := aux.tickRate
+	if rate <= 0 {
+		rate = 20.0
+	}
+	if aux.tickSprintTicks > 0 {
+		aux.tickSprintTicks--
+		return tickControlSprint, rate
+	}
+	if aux.tickFrozen {
+		if aux.tickStepTicks > 0 {
+			aux.tickStepTicks--
+			return tickControlStep, rate
+		}
+		return tickControlFrozen, rate
+	}
+	return tickControlNormal, rate
 }
 
 // KickPlayer disconnects session with aPlayDisconnect packet and unregisters them.

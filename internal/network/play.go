@@ -762,23 +762,13 @@ func (h *handler) keepAliveLoop() {
 	}
 }
 
-var (
-	activeServerTickLoops sync.Map // map[*server.Server]chan struct{}
-	serverTickMu          sync.Mutex
-	serverTickControllers = make(map[*server.Server]*serverTickController)
-)
-
 type serverTickController struct {
-	refs     int
-	stopCh   chan struct{} // closed when refs reaches 0 or server stops
-	loopDone chan struct{} // closed when runServerTickLoop exits
-	stopped  bool
+	lease *server.TickLease
 }
 
-// startServerTickLoop ensures a single 20 TPS server tick loop is running for
-// h.srv and stays alive as long as at least one play connection on h.srv is
-// active (and h.srv.StopCh() has not closed), independent of whether the first
-// joining player disconnects.
+// startServerTickLoop acquires a lease on h.srv's unified tick loop so ticks
+// stay alive as long as at least one play connection on h.srv is active (or
+// StartSpawning holds its own lease) and until h.srv.StopCh() closes.
 func (h *handler) startServerTickLoop() {
 	if h == nil || h.srv == nil {
 		return
@@ -786,191 +776,35 @@ func (h *handler) startServerTickLoop() {
 	if h.ctx != nil && h.ctx.Err() != nil {
 		return
 	}
-	srv := h.srv
-	select {
-	case <-srv.StopCh():
+	lease := h.srv.AcquireTickLease()
+	if lease == nil {
 		return
-	default:
 	}
-
-	ctrl := acquireServerTickController(srv)
+	ctrl := &serverTickController{lease: lease}
 	h.tickLoopCtrl = ctrl
 	if h.ctx != nil {
 		h.tickLoopStopAfter = context.AfterFunc(h.ctx, func() {
 			h.stopTickLoopOnce.Do(func() {
-				releaseServerTickController(srv, ctrl)
+				ctrl.lease.Release()
 			})
 		})
 	}
 }
 
 func (h *handler) releaseServerTickLoop() {
-	if h == nil || h.srv == nil {
+	if h == nil {
 		return
 	}
 	ctrl := h.tickLoopCtrl
-	if ctrl == nil {
+	if ctrl == nil || ctrl.lease == nil {
 		return
 	}
 	if h.tickLoopStopAfter != nil {
 		h.tickLoopStopAfter()
 	}
 	h.stopTickLoopOnce.Do(func() {
-		releaseServerTickController(h.srv, ctrl)
+		ctrl.lease.Release()
 	})
-}
-
-func acquireServerTickController(srv *server.Server) *serverTickController {
-	serverTickMu.Lock()
-	if ctrl := serverTickControllers[srv]; ctrl != nil {
-		ctrl.refs++
-		serverTickMu.Unlock()
-		return ctrl
-	}
-	var prevDone chan struct{}
-	if v, ok := activeServerTickLoops.Load(srv); ok {
-		if ch, ok := v.(chan struct{}); ok {
-			prevDone = ch
-		}
-	}
-	ctrl := &serverTickController{
-		refs:     1,
-		stopCh:   make(chan struct{}),
-		loopDone: make(chan struct{}),
-	}
-	serverTickControllers[srv] = ctrl
-	activeServerTickLoops.Store(srv, ctrl.loopDone)
-	serverTickMu.Unlock()
-
-	go runServerTickLoop(srv, ctrl, prevDone)
-	return ctrl
-}
-
-func releaseServerTickController(srv *server.Server, ctrl *serverTickController) {
-	serverTickMu.Lock()
-	if ctrl.refs > 0 {
-		ctrl.refs--
-	}
-	if ctrl.refs == 0 && !ctrl.stopped {
-		ctrl.stopped = true
-		close(ctrl.stopCh)
-		if serverTickControllers[srv] == ctrl {
-			delete(serverTickControllers, srv)
-		}
-	}
-	serverTickMu.Unlock()
-}
-
-// runServerTickLoop drives the 20 TPS world-block, container, world-border,
-// jukebox, random-block, and fallback entity/effect ticks for srv while at
-// least one play connection is active (and until srv.StopCh() closes).
-func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone chan struct{}) {
-	defer func() {
-		serverTickMu.Lock()
-		if !ctrl.stopped {
-			ctrl.stopped = true
-			close(ctrl.stopCh)
-		}
-		if serverTickControllers[srv] == ctrl {
-			delete(serverTickControllers, srv)
-		}
-		activeServerTickLoops.CompareAndDelete(srv, ctrl.loopDone)
-		serverTickMu.Unlock()
-		close(ctrl.loopDone)
-	}()
-
-	srvStopCh := srv.StopCh()
-	if prevDone != nil {
-		select {
-		case <-prevDone:
-		case <-ctrl.stopCh:
-			return
-		case <-srvStopCh:
-			return
-		}
-	}
-
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	var fallbackTick uint64
-	for {
-		select {
-		case <-ctrl.stopCh:
-			return
-		case <-srvStopCh:
-			return
-		case <-ticker.C:
-			select {
-			case <-ctrl.stopCh:
-				return
-			case <-srvStopCh:
-				return
-			default:
-			}
-			fallbackTick++
-			if srv.Difficulty() == server.DifficultyPeaceful {
-				srv.DespawnHostileMobs()
-			}
-			srv.TickHoppers()
-			srv.TickCrafters()
-			srv.TickCampfires()
-			srv.TickAllPlayersCampfireContactDamage()
-			srv.TickFire()
-			srv.TickWorldBorder()
-			srv.TickJukeboxes()
-			srv.TickBeacons()
-			srv.TickConduits()
-			srv.TickAllSculk()
-			srv.TickCauldrons(nil)
-			srv.TickVehicles()
-			srv.TickPortals()
-			srv.TickPrimedTNT()
-			srv.TickDispenserProjectiles()
-			srv.TickRangedWeaponsAndProjectiles()
-			srv.TickAllPlayerStats()
-			srv.TickAllPlayerDeaths()
-			srv.TickAllBlockUpdates()
-			// TickRandomBlocks ticks all active dimensions (Overworld, Nether, End)
-			// and broadcasts each dimension's block and light updates to its own
-			// players via ApplyBlockUpdateResult.
-			_ = srv.TickRandomBlocks()
-			if !srv.IsSpawningActive() {
-				// StartSpawning is not running its 20 TPS entityTickLoop;
-				// tick player hunger/eating/regen/effects/elytra, lingering clouds,
-				// brewing stands, maps, block breaking, raids, XP orbs,
-				// trial spawners/vaults, bells, brushables, lecterns, mob spawners,
-				// chunk tickets, dried ghasts, wandering trader, and boss/entity loops here.
-				srv.TickAllPlayersHunger()
-				srv.TickElytraPlayers()
-				srv.TickLingeringClouds()
-				srv.TickBrewingStands()
-				srv.TickMaps()
-				srv.TickAllPlayersBlockBreaking()
-				srv.TickVillagers()
-				srv.TickRaids()
-				srv.TickIllagersWitchesRavagersAndVexes(nil)
-				srv.TickWithers(nil)
-				srv.TickEnderDragons(nil)
-				srv.TickWardens(nil)
-				srv.TickFishingBobbers(nil)
-				srv.TickExperienceOrbs()
-				srv.TickTrialSpawnersAndVaults()
-				srv.TickFireworkRockets()
-				srv.TickBells("")
-				srv.TickBrushableBlocks()
-				srv.TickLecterns()
-				srv.TickAllMobSpawners(nil)
-				srv.TickChunkTickets()
-				srv.TickDriedGhasts()
-				srv.TickMobsInCauldrons()
-				srv.StepWanderingTraderSpawner2612(nil, 1)
-				if fallbackTick%20 == 0 {
-					srv.TickAllPlayerLodestoneCompasses()
-				}
-			}
-		}
-	}
 }
 
 func (h *handler) handleClientCommand(pkt protocol.Packet) error {

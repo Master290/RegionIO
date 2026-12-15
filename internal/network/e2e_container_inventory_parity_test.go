@@ -698,14 +698,13 @@ func TestIssue56E2EInventoryAndContainersParity(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("listener did not shut down within 5s")
 			}
+			loopDone := srv.TickLoopDone()
 			_ = srv.RequestStop()
-			if v, ok := activeServerTickLoops.Load(srv); ok {
-				if loopDone, ok := v.(chan struct{}); ok {
-					select {
-					case <-loopDone:
-					case <-time.After(30 * time.Second):
-						t.Fatalf("serverTickLoop did not stop within 30s")
-					}
+			if loopDone != nil {
+				select {
+				case <-loopDone:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("serverTickLoop did not stop within 30s")
 				}
 			}
 			_ = srv.SaveAll()
@@ -1170,8 +1169,8 @@ func TestIssue56E2EInventoryAndContainersParity(t *testing.T) {
 		t.Fatalf("expected non-zero drop velocity vector in PlayAddEntity, got (0,0,0)")
 	}
 	droppedEnt := srv1.Entities().Get(ae.EntityID)
-	if droppedEnt == nil || droppedEnt.PickupDelay != 40 || droppedEnt.Item.Count != 1 {
-		t.Fatalf("server dropped item = %+v, want PickupDelay=40 Count=1", droppedEnt)
+	if droppedEnt == nil || droppedEnt.PickupDelay <= 0 || droppedEnt.PickupDelay > 40 || droppedEnt.PickupDelay+droppedEnt.Age != 40 || droppedEnt.Item.Count != 1 {
+		t.Fatalf("server dropped item = %+v, want PickupDelay+Age=40 (1..40) Count=1", droppedEnt)
 	}
 	// Remaining 2 planks on cursor with mode=0 button=0 at -999:
 	clickExact(-999, 0, server.ContainerInputPickup, map[int]e2eWireItemStack{}, e2eWireItemStack{}, true)

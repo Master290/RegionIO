@@ -789,14 +789,13 @@ func TestIssue80E2EWorkstationsAndTradingParity(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("listener did not shut down within 5s")
 			}
+			loopDone := srv.TickLoopDone()
 			_ = srv.RequestStop()
-			if v, ok := activeServerTickLoops.Load(srv); ok {
-				if loopDone, ok := v.(chan struct{}); ok {
-					select {
-					case <-loopDone:
-					case <-time.After(30 * time.Second):
-						t.Fatalf("serverTickLoop did not stop within 30s")
-					}
+			if loopDone != nil {
+				select {
+				case <-loopDone:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("serverTickLoop did not stop within 30s")
 				}
 			}
 			if err := srv.SaveAll(); err != nil {
