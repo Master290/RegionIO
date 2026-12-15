@@ -101,7 +101,7 @@ func (s *Server) tickOnceWithOptions(rng *rand.Rand, opts tickOnceOptions) TickP
 	t3 := time.Now()
 	s.TickBrewingStands()
 	if _, ok := serverBrushables.Load(s); ok {
-		s.TickBrushableBlocks()
+		s.tickUntrackedBrushableBlocks()
 	}
 	if _, ok := lecternStores.Load(s); ok {
 		s.TickLecterns()
