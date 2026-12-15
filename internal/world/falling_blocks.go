@@ -306,6 +306,23 @@ func (c *Cache) RecordBrushableStrokeAt(x, y, z int, brushCount int) {
 	c.ScheduleBlockUpdate(x, y, z, UpdateFalling, FallingBlockTickDelay)
 }
 
+// HasBrushableRuntimeAt reports whether (x, y, z) currently has an active
+// scheduled brushable reset tracked by the block-update scheduler.
+func (c *Cache) HasBrushableRuntimeAt(x, y, z int) bool {
+	if c == nil || y < c.minY() || y >= c.maxY() {
+		return false
+	}
+	raw, ok := cacheSchedulers.Load(c)
+	if !ok {
+		return false
+	}
+	s := raw.(*BlockUpdateScheduler)
+	s.mu.Lock()
+	_, tracked := s.brushableResets[BlockPos{X: x, Y: y, Z: z}]
+	s.mu.Unlock()
+	return tracked
+}
+
 // ClearBrushableRuntimeAt clears any scheduled brushable reset state at (x, y, z)
 // and optionally notifies the server callback that the block entity was removed.
 func (c *Cache) ClearBrushableRuntimeAt(x, y, z int, notifyRemoved bool) {
