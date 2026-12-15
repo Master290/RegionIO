@@ -5,163 +5,40 @@
 package server
 
 import (
-	"strings"
 	"sync"
 
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
 const (
 	// DataComponentBundleContents is BuiltInRegistries.DATA_COMPONENT_TYPE index 50 ("minecraft:bundle_contents").
-	DataComponentBundleContents int32 = 50
+	DataComponentBundleContents = itemmeta.DataComponentBundleContents
 
 	// MaxBundleWeight is the maximum total weight a bundle can hold (64 weight units).
-	MaxBundleWeight int32 = 64
+	MaxBundleWeight = itemmeta.MaxBundleWeight
 
 	// BundleNestingBaseWeight is the base weight overhead of an empty nested bundle inside another bundle (4 units).
-	BundleNestingBaseWeight int32 = 4
+	BundleNestingBaseWeight = itemmeta.BundleNestingBaseWeight
 
 	// BundleItemID is the canonical item ID for the uncolored bundle.
-	BundleItemID = "minecraft:bundle"
+	BundleItemID = itemmeta.BundleItemID
 )
 
-// IsBundleItem reports whether itemID is `minecraft:bundle` or one of the 16 colored `minecraft:*_bundle` items.
-func IsBundleItem(itemID string) bool {
-	norm := canonicalResourceName(itemID)
-	switch norm {
-	case "minecraft:bundle",
-		"minecraft:white_bundle",
-		"minecraft:orange_bundle",
-		"minecraft:magenta_bundle",
-		"minecraft:light_blue_bundle",
-		"minecraft:yellow_bundle",
-		"minecraft:lime_bundle",
-		"minecraft:pink_bundle",
-		"minecraft:gray_bundle",
-		"minecraft:light_gray_bundle",
-		"minecraft:cyan_bundle",
-		"minecraft:purple_bundle",
-		"minecraft:blue_bundle",
-		"minecraft:brown_bundle",
-		"minecraft:green_bundle",
-		"minecraft:red_bundle",
-		"minecraft:black_bundle":
-		return true
-	default:
-		return false
-	}
-}
+func IsBundleItem(itemID string) bool { return itemmeta.IsBundleItem(itemID) }
 
-// CanInsertIntoBundle reports whether an item of type itemID can be placed inside a bundle.
-// In vanilla 26.1.2, shulker boxes cannot be placed inside bundles, whereas nested bundles are allowed.
-func CanInsertIntoBundle(itemID string) bool {
-	norm := canonicalResourceName(itemID)
-	if norm == "" || norm == "minecraft:air" {
-		return false
-	}
-	if norm == "minecraft:shulker_box" || strings.HasSuffix(norm, "_shulker_box") {
-		return false
-	}
-	return true
-}
+func CanInsertIntoBundle(itemID string) bool { return itemmeta.CanInsertIntoBundle(itemID) }
 
-// MaxStackSizeForBundleWeight returns the vanilla maximum stack size (1, 16, or 64)
-// of itemID for bundle weight calculation (`64 / maxStackSize`).
 func MaxStackSizeForBundleWeight(itemID string) int32 {
-	norm := canonicalResourceName(itemID)
-	if norm == "" {
-		return 64
-	}
-	if IsBundleItem(norm) || IsShulkerBoxItemOrBlock(norm) || MaxItemDurability(norm) > 0 {
-		return 1
-	}
-	switch norm {
-	case "minecraft:enchanted_book",
-		"minecraft:writable_book",
-		"minecraft:knowledge_book",
-		"minecraft:potion",
-		"minecraft:splash_potion",
-		"minecraft:lingering_potion",
-		"minecraft:milk_bucket",
-		"minecraft:water_bucket",
-		"minecraft:lava_bucket",
-		"minecraft:powder_snow_bucket",
-		"minecraft:axolotl_bucket",
-		"minecraft:cod_bucket",
-		"minecraft:salmon_bucket",
-		"minecraft:tropical_fish_bucket",
-		"minecraft:pufferfish_bucket",
-		"minecraft:tadpole_bucket",
-		"minecraft:totem_of_undying",
-		"minecraft:spyglass",
-		"minecraft:goat_horn",
-		"minecraft:brush",
-		"minecraft:saddle",
-		"minecraft:mushroom_stew",
-		"minecraft:rabbit_stew",
-		"minecraft:beetroot_soup",
-		"minecraft:suspicious_stew",
-		"minecraft:cake",
-		"minecraft:Minecart",
-		"minecraft:minecart",
-		"minecraft:chest_minecart",
-		"minecraft:furnace_minecart",
-		"minecraft:tnt_minecart",
-		"minecraft:hopper_minecart":
-		return 1
-	case "minecraft:ender_pearl",
-		"minecraft:egg",
-		"minecraft:snowball",
-		"minecraft:honey_bottle",
-		"minecraft:bucket",
-		"minecraft:armor_stand",
-		"minecraft:written_book":
-		return 16
-	}
-	if strings.HasPrefix(norm, "minecraft:music_disc_") ||
-		strings.HasSuffix(norm, "_boat") ||
-		strings.HasSuffix(norm, "_raft") ||
-		strings.HasSuffix(norm, "_bed") ||
-		strings.HasSuffix(norm, "_horse_armor") ||
-		strings.HasSuffix(norm, "_banner_pattern") {
-		return 1
-	}
-	if strings.HasSuffix(norm, "_banner") || strings.HasSuffix(norm, "_sign") {
-		return 16
-	}
-	return 64
+	return itemmeta.MaxStackSizeForBundleWeight(itemID)
 }
 
-// BundleSingleItemWeight returns the weight (1..64) of a single item of type itemID.
-// For a nested bundle, weight is `4 + BundleTotalWeight(nestedContents)`.
 func BundleSingleItemWeight(itemID string, nestedContents []world.ItemStack) int32 {
-	if IsBundleItem(itemID) {
-		w := BundleNestingBaseWeight + BundleTotalWeight(nestedContents)
-		if w > MaxBundleWeight {
-			w = MaxBundleWeight
-		}
-		return w
-	}
-	maxStack := MaxStackSizeForBundleWeight(itemID)
-	if maxStack <= 1 {
-		return MaxBundleWeight
-	}
-	return MaxBundleWeight / maxStack
+	return itemmeta.BundleSingleItemWeight(itemID, nestedContents)
 }
 
-// BundleTotalWeight computes the total weight of all stacks stored inside a bundle.
-func BundleTotalWeight(items []world.ItemStack) int32 {
-	var total int32
-	for _, st := range items {
-		if st.IsEmpty() || st.Count <= 0 {
-			continue
-		}
-		unit := BundleSingleItemWeight(st.ResolvedID(), nil)
-		total += unit * st.Count
-	}
-	return total
-}
+func BundleTotalWeight(items []world.ItemStack) int32 { return itemmeta.BundleTotalWeight(items) }
 
 type sessionBundleTracker struct {
 	mu          sync.Mutex
@@ -200,19 +77,7 @@ func (s *Server) droppedBundleStore() *serverDroppedBundleStore {
 }
 
 func cloneBundleItems(items []world.ItemStack) []world.ItemStack {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]world.ItemStack, 0, len(items))
-	for _, st := range items {
-		if !st.IsEmpty() && st.Count > 0 {
-			out = append(out, world.NewItemStack(st.ResolvedItemID(), st.Count))
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return itemmeta.CloneBundleItems(items)
 }
 
 // GetSlotBundleContents returns a copy of the items stored inside the bundle in slot (0..45).
@@ -340,83 +205,16 @@ func (s *Server) HandleBundleItemSelectedPacket(session *PlayerSession, r *proto
 	return nil
 }
 
-// EncodeBundleContentsComponent writes the payload of `DataComponentBundleContents` (50):
-// VarInt(len(items)), followed by each ItemStack.
 func EncodeBundleContentsComponent(w *protocol.Writer, items []world.ItemStack) {
-	w.VarInt(int32(len(items)))
-	for _, it := range items {
-		writeContainerItemStack(w, it)
-	}
+	itemmeta.EncodeBundleContentsComponent(w, items)
 }
 
-// EncodeSlotWithBundleContents writes a protocol 775 ItemStack carrying a
-// `minecraft:bundle_contents` (50) component.
 func EncodeSlotWithBundleContents(w *protocol.Writer, stack world.ItemStack, items []world.ItemStack) {
-	if stack.IsEmpty() {
-		w.VarInt(0)
-		return
-	}
-	itemID := stack.ResolvedItemID()
-	if itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	w.VarInt(1) // 1 added component
-	w.VarInt(0) // 0 removed components
-	w.VarInt(DataComponentBundleContents)
-	EncodeBundleContentsComponent(w, items)
+	itemmeta.EncodeSlotWithBundleContents(w, stack, items)
 }
 
 func insertStackIntoBundleList(bundleItems []world.ItemStack, incoming world.ItemStack, incomingNested []world.ItemStack) (updated []world.ItemStack, inserted int32) {
-	if incoming.IsEmpty() || incoming.Count <= 0 || !CanInsertIntoBundle(incoming.ResolvedID()) {
-		return bundleItems, 0
-	}
-	curWeight := BundleTotalWeight(bundleItems)
-	unitWeight := BundleSingleItemWeight(incoming.ResolvedID(), incomingNested)
-	if unitWeight <= 0 || curWeight+unitWeight > MaxBundleWeight {
-		return bundleItems, 0
-	}
-	maxInsert := (MaxBundleWeight - curWeight) / unitWeight
-	if maxInsert <= 0 {
-		return bundleItems, 0
-	}
-	toInsert := incoming.Count
-	if toInsert > maxInsert {
-		toInsert = maxInsert
-	}
-	itemID := incoming.ResolvedItemID()
-	maxStack := MaxStackSizeForBundleWeight(incoming.ResolvedID())
-
-	out := cloneBundleItems(bundleItems)
-	rem := toInsert
-	if maxStack > 1 {
-		for i := range out {
-			if out[i].ResolvedItemID() == itemID && out[i].Count < maxStack {
-				space := maxStack - out[i].Count
-				add := rem
-				if add > space {
-					add = space
-				}
-				out[i] = world.NewItemStack(itemID, out[i].Count+add)
-				rem -= add
-				if rem <= 0 {
-					break
-				}
-			}
-		}
-	}
-	for rem > 0 {
-		add := rem
-		if add > maxStack {
-			add = maxStack
-		}
-		// Prepend newly inserted stack at index 0 (most-recently-added item is extracted first in vanilla).
-		out = append([]world.ItemStack{world.NewItemStack(itemID, add)}, out...)
-		rem -= add
-	}
-	return out, toInsert
+	return itemmeta.InsertStackIntoBundleList(bundleItems, incoming, incomingNested)
 }
 
 func extractOneStackFromBundleList(bundleItems []world.ItemStack, selectedIdx int) (extracted world.ItemStack, remaining []world.ItemStack, ok bool) {

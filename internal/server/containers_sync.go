@@ -213,7 +213,7 @@ func (s *Server) WritePlayerInventorySlot(w *protocol.Writer, session *PlayerSes
 		w.VarInt(0)
 		return
 	}
-	getPlayerSlotData(session, slot).WriteProtocolSlot(w)
+	getPlayerSlotData(session, slot).WriteProtocolSlot(w, serverEnchantIndex)
 }
 
 func (s *Server) buildChestMenuSlots(session *PlayerSession, x, y, z int) []world.ItemStack {

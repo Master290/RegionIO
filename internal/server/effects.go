@@ -2,11 +2,11 @@ package server
 
 import (
 	"math"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
@@ -25,57 +25,57 @@ const (
 )
 
 // InfiniteEffectDuration represents an infinite status effect duration (-1 ticks).
-const InfiniteEffectDuration int32 = -1
+const InfiniteEffectDuration = itemmeta.InfiniteEffectDuration
 
 // MobEffectCategory classifies whether an effect is beneficial, harmful, or neutral.
 const (
-	EffectCategoryBeneficial = "beneficial"
-	EffectCategoryHarmful    = "harmful"
-	EffectCategoryNeutral    = "neutral"
+	EffectCategoryBeneficial = itemmeta.EffectCategoryBeneficial
+	EffectCategoryHarmful    = itemmeta.EffectCategoryHarmful
+	EffectCategoryNeutral    = itemmeta.EffectCategoryNeutral
 )
 
-// Canonical vanilla 26.1.2 mob effect identifiers.
+// Canonical vanilla 26.1.2 mob effect identifiers (re-exported from itemmeta).
 const (
-	EffectSpeed               = "minecraft:speed"
-	EffectSlowness            = "minecraft:slowness"
-	EffectHaste               = "minecraft:haste"
-	EffectMiningFatigue       = "minecraft:mining_fatigue"
-	EffectStrength            = "minecraft:strength"
-	EffectInstantHealth       = "minecraft:instant_health"
-	EffectInstantDamage       = "minecraft:instant_damage"
-	EffectJumpBoost           = "minecraft:jump_boost"
-	EffectNausea              = "minecraft:nausea"
-	EffectRegeneration        = "minecraft:regeneration"
-	EffectResistance          = "minecraft:resistance"
-	EffectFireResistance      = "minecraft:fire_resistance"
-	EffectWaterBreathing      = "minecraft:water_breathing"
-	EffectInvisibility        = "minecraft:invisibility"
-	EffectBlindness           = "minecraft:blindness"
-	EffectNightVision         = "minecraft:night_vision"
-	EffectHunger              = "minecraft:hunger"
-	EffectWeakness            = "minecraft:weakness"
-	EffectPoison              = "minecraft:poison"
-	EffectWither              = "minecraft:wither"
-	EffectHealthBoost         = "minecraft:health_boost"
-	EffectAbsorption          = "minecraft:absorption"
-	EffectSaturation          = "minecraft:saturation"
-	EffectGlowing             = "minecraft:glowing"
-	EffectLevitation          = "minecraft:levitation"
-	EffectLuck                = "minecraft:luck"
-	EffectUnluck              = "minecraft:unluck"
-	EffectSlowFalling         = "minecraft:slow_falling"
-	EffectConduitPower        = "minecraft:conduit_power"
-	EffectDolphinsGrace       = "minecraft:dolphins_grace"
-	EffectBadOmen             = "minecraft:bad_omen"
-	EffectHeroOfTheVillage    = "minecraft:hero_of_the_village"
-	EffectDarkness            = "minecraft:darkness"
-	EffectTrialOmen           = "minecraft:trial_omen"
-	EffectRaidOmen            = "minecraft:raid_omen"
-	EffectWindCharged         = "minecraft:wind_charged"
-	EffectWeaving             = "minecraft:weaving"
-	EffectOozing              = "minecraft:oozing"
-	EffectInfested            = "minecraft:infested"
-	EffectBreathOfTheNautilus = "minecraft:breath_of_the_nautilus"
+	EffectSpeed               = itemmeta.EffectSpeed
+	EffectSlowness            = itemmeta.EffectSlowness
+	EffectHaste               = itemmeta.EffectHaste
+	EffectMiningFatigue       = itemmeta.EffectMiningFatigue
+	EffectStrength            = itemmeta.EffectStrength
+	EffectInstantHealth       = itemmeta.EffectInstantHealth
+	EffectInstantDamage       = itemmeta.EffectInstantDamage
+	EffectJumpBoost           = itemmeta.EffectJumpBoost
+	EffectNausea              = itemmeta.EffectNausea
+	EffectRegeneration        = itemmeta.EffectRegeneration
+	EffectResistance          = itemmeta.EffectResistance
+	EffectFireResistance      = itemmeta.EffectFireResistance
+	EffectWaterBreathing      = itemmeta.EffectWaterBreathing
+	EffectInvisibility        = itemmeta.EffectInvisibility
+	EffectBlindness           = itemmeta.EffectBlindness
+	EffectNightVision         = itemmeta.EffectNightVision
+	EffectHunger              = itemmeta.EffectHunger
+	EffectWeakness            = itemmeta.EffectWeakness
+	EffectPoison              = itemmeta.EffectPoison
+	EffectWither              = itemmeta.EffectWither
+	EffectHealthBoost         = itemmeta.EffectHealthBoost
+	EffectAbsorption          = itemmeta.EffectAbsorption
+	EffectSaturation          = itemmeta.EffectSaturation
+	EffectGlowing             = itemmeta.EffectGlowing
+	EffectLevitation          = itemmeta.EffectLevitation
+	EffectLuck                = itemmeta.EffectLuck
+	EffectUnluck              = itemmeta.EffectUnluck
+	EffectSlowFalling         = itemmeta.EffectSlowFalling
+	EffectConduitPower        = itemmeta.EffectConduitPower
+	EffectDolphinsGrace       = itemmeta.EffectDolphinsGrace
+	EffectBadOmen             = itemmeta.EffectBadOmen
+	EffectHeroOfTheVillage    = itemmeta.EffectHeroOfTheVillage
+	EffectDarkness            = itemmeta.EffectDarkness
+	EffectTrialOmen           = itemmeta.EffectTrialOmen
+	EffectRaidOmen            = itemmeta.EffectRaidOmen
+	EffectWindCharged         = itemmeta.EffectWindCharged
+	EffectWeaving             = itemmeta.EffectWeaving
+	EffectOozing              = itemmeta.EffectOozing
+	EffectInfested            = itemmeta.EffectInfested
+	EffectBreathOfTheNautilus = itemmeta.EffectBreathOfTheNautilus
 
 	// Canonical enchantment identifiers used by combat/survival helpers.
 	EnchantProtection           = "minecraft:protection"
@@ -122,203 +122,32 @@ const (
 	EnchantVanishingCurse       = "minecraft:vanishing_curse"
 )
 
-// MobEffectDef describes one vanilla 26.1.2 status effect in BuiltInRegistries.MOB_EFFECT.
-type MobEffectDef struct {
-	ID            string
-	RegistryIndex int32
-	Category      string
-	Color         int32
-	Instantaneous bool
-}
-
-// StatusEffectInstance represents one active or pending status effect with its
-// amplifier (0 = level I), remaining duration in game ticks, and display flags.
-type StatusEffectInstance struct {
-	ID            string
-	Amplifier     int32
-	Duration      int32
-	Ambient       bool
-	ShowParticles bool
-	ShowIcon      bool
-}
-
-// NewStatusEffectInstance constructs a standard visible status effect instance
-// with particles and icon enabled.
-func NewStatusEffectInstance(effectID string, duration, amplifier int32) StatusEffectInstance {
-	if amplifier < 0 {
-		amplifier = 0
-	}
-	return StatusEffectInstance{
-		ID:            canonicalEffectID(effectID),
-		Amplifier:     amplifier,
-		Duration:      duration,
-		Ambient:       false,
-		ShowParticles: true,
-		ShowIcon:      true,
-	}
-}
-
-// Clone returns a copy of inst with a canonicalized ID.
-func (inst StatusEffectInstance) Clone() StatusEffectInstance {
-	inst.ID = canonicalEffectID(inst.ID)
-	return inst
-}
-
-// IsInfinite reports whether the effect has an infinite duration (-1).
-func (inst StatusEffectInstance) IsInfinite() bool {
-	return inst.Duration == InfiniteEffectDuration
-}
-
-// MobEffectRegistry holds the ordered vanilla 26.1.2 BuiltInRegistries.MOB_EFFECT table.
-type MobEffectRegistry struct {
-	defs    []*MobEffectDef
-	byID    map[string]*MobEffectDef
-	byIndex map[int32]*MobEffectDef
-}
-
-var (
-	defaultEffectRegOnce sync.Once
-	defaultEffectReg     *MobEffectRegistry
+// MobEffectDef, StatusEffectInstance, and MobEffectRegistry re-export the pure
+// vanilla 26.1.2 status effect definitions from internal/server/itemmeta.
+type (
+	MobEffectDef         = itemmeta.MobEffectDef
+	StatusEffectInstance = itemmeta.StatusEffectInstance
+	MobEffectRegistry    = itemmeta.MobEffectRegistry
 )
 
-// DefaultMobEffectRegistry returns the singleton 26.1.2 mob effect registry.
+func NewStatusEffectInstance(effectID string, duration, amplifier int32) StatusEffectInstance {
+	return itemmeta.NewStatusEffectInstance(effectID, duration, amplifier)
+}
+
 func DefaultMobEffectRegistry() *MobEffectRegistry {
-	defaultEffectRegOnce.Do(func() {
-		defaultEffectReg = buildVanillaMobEffectRegistry()
-	})
-	return defaultEffectReg
+	return itemmeta.DefaultMobEffectRegistry()
 }
 
-// All returns all registered mob effects in registry order.
-func (r *MobEffectRegistry) All() []*MobEffectDef {
-	if r == nil {
-		return nil
-	}
-	out := make([]*MobEffectDef, len(r.defs))
-	copy(out, r.defs)
-	return out
-}
-
-// ByID looks up a mob effect definition by canonical or short identifier.
-func (r *MobEffectRegistry) ByID(id string) (*MobEffectDef, bool) {
-	if r == nil {
-		return nil, false
-	}
-	def, ok := r.byID[canonicalEffectID(id)]
-	return def, ok
-}
-
-// ByIndex looks up a mob effect definition by its 0-based protocol registry ID.
-func (r *MobEffectRegistry) ByIndex(index int32) (*MobEffectDef, bool) {
-	if r == nil {
-		return nil, false
-	}
-	def, ok := r.byIndex[index]
-	return def, ok
-}
-
-// MobEffectByID looks up a mob effect in DefaultMobEffectRegistry by ID.
 func MobEffectByID(id string) (*MobEffectDef, bool) {
-	return DefaultMobEffectRegistry().ByID(id)
+	return itemmeta.MobEffectByID(id)
 }
 
-// MobEffectByIndex looks up a mob effect in DefaultMobEffectRegistry by registry index.
 func MobEffectByIndex(index int32) (*MobEffectDef, bool) {
-	return DefaultMobEffectRegistry().ByIndex(index)
+	return itemmeta.MobEffectByIndex(index)
 }
 
 func canonicalEffectID(id string) string {
-	if len(id) > 10 && id[:10] == "minecraft:" {
-		clean := true
-		for i := 10; i < len(id); i++ {
-			c := id[i]
-			if (c >= 'A' && c <= 'Z') || c <= ' ' || c >= 0x80 {
-				clean = false
-				break
-			}
-		}
-		if clean {
-			return id
-		}
-	}
-	id = strings.TrimSpace(strings.ToLower(id))
-	if id == "" {
-		return ""
-	}
-	if !strings.Contains(id, ":") {
-		return "minecraft:" + id
-	}
-	return id
-}
-
-func buildVanillaMobEffectRegistry() *MobEffectRegistry {
-	// Exact registration order from net.minecraft.world.effect.MobEffects (26.1.2).
-	entries := []struct {
-		id      string
-		cat     string
-		color   int32
-		instant bool
-	}{
-		{EffectSpeed, EffectCategoryBeneficial, 0x33EBFF, false},               // 0
-		{EffectSlowness, EffectCategoryHarmful, 0x8BAFE0, false},               // 1
-		{EffectHaste, EffectCategoryBeneficial, 0xD9C043, false},               // 2
-		{EffectMiningFatigue, EffectCategoryHarmful, 0x4A4217, false},          // 3
-		{EffectStrength, EffectCategoryBeneficial, 0xFFC700, false},            // 4
-		{EffectInstantHealth, EffectCategoryBeneficial, 0xF82423, true},        // 5
-		{EffectInstantDamage, EffectCategoryHarmful, 0xA9656A, true},           // 6
-		{EffectJumpBoost, EffectCategoryBeneficial, 0xFDFF84, false},           // 7
-		{EffectNausea, EffectCategoryHarmful, 0x551D4A, false},                 // 8
-		{EffectRegeneration, EffectCategoryBeneficial, 0xCD5CAB, false},        // 9
-		{EffectResistance, EffectCategoryBeneficial, 0x9146F0, false},          // 10
-		{EffectFireResistance, EffectCategoryBeneficial, 0xFF9900, false},      // 11
-		{EffectWaterBreathing, EffectCategoryBeneficial, 0x98DAC0, false},      // 12
-		{EffectInvisibility, EffectCategoryBeneficial, 0xF6F6F6, false},        // 13
-		{EffectBlindness, EffectCategoryHarmful, 0x1F1F23, false},              // 14
-		{EffectNightVision, EffectCategoryBeneficial, 0xC2FF66, false},         // 15
-		{EffectHunger, EffectCategoryHarmful, 0x587653, false},                 // 16
-		{EffectWeakness, EffectCategoryHarmful, 0x484D48, false},               // 17
-		{EffectPoison, EffectCategoryHarmful, 0x87A363, false},                 // 18
-		{EffectWither, EffectCategoryHarmful, 0x736156, false},                 // 19
-		{EffectHealthBoost, EffectCategoryBeneficial, 0xF87D23, false},         // 20
-		{EffectAbsorption, EffectCategoryBeneficial, 0x2552A5, false},          // 21
-		{EffectSaturation, EffectCategoryBeneficial, 0xF82423, true},           // 22
-		{EffectGlowing, EffectCategoryNeutral, 0x94A061, false},                // 23
-		{EffectLevitation, EffectCategoryHarmful, 0xCEFFFF, false},             // 24
-		{EffectLuck, EffectCategoryBeneficial, 0x59C106, false},                // 25
-		{EffectUnluck, EffectCategoryHarmful, 0xC0A44D, false},                 // 26
-		{EffectSlowFalling, EffectCategoryBeneficial, 0xF3CFB9, false},         // 27
-		{EffectConduitPower, EffectCategoryBeneficial, 0x1DC2D1, false},        // 28
-		{EffectDolphinsGrace, EffectCategoryBeneficial, 0x88A3BE, false},       // 29
-		{EffectBadOmen, EffectCategoryNeutral, 0x0B6138, false},                // 30
-		{EffectHeroOfTheVillage, EffectCategoryBeneficial, 0x44FF44, false},    // 31
-		{EffectDarkness, EffectCategoryHarmful, 0x292721, false},               // 32
-		{EffectTrialOmen, EffectCategoryNeutral, 0x16A6A6, false},              // 33
-		{EffectRaidOmen, EffectCategoryNeutral, 0xDE4058, false},               // 34
-		{EffectWindCharged, EffectCategoryHarmful, 0xBDC9FF, false},            // 35
-		{EffectWeaving, EffectCategoryHarmful, 0x78695A, false},                // 36
-		{EffectOozing, EffectCategoryHarmful, 0x99FFA3, false},                 // 37
-		{EffectInfested, EffectCategoryHarmful, 0x8C9B8C, false},               // 38
-		{EffectBreathOfTheNautilus, EffectCategoryBeneficial, 0x00FFFE, false}, // 39
-	}
-
-	reg := &MobEffectRegistry{
-		defs:    make([]*MobEffectDef, 0, len(entries)),
-		byID:    make(map[string]*MobEffectDef, len(entries)),
-		byIndex: make(map[int32]*MobEffectDef, len(entries)),
-	}
-	for i, e := range entries {
-		def := &MobEffectDef{
-			ID:            e.id,
-			RegistryIndex: int32(i),
-			Category:      e.cat,
-			Color:         e.color,
-			Instantaneous: e.instant,
-		}
-		reg.defs = append(reg.defs, def)
-		reg.byID[e.id] = def
-		reg.byIndex[int32(i)] = def
-	}
-	return reg
+	return itemmeta.CanonicalEffectID(id)
 }
 
 // --- Network Packet Encoders & Decoders ---

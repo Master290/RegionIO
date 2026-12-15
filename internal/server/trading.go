@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
@@ -773,29 +774,7 @@ func readMerchantItemCost(r *protocol.Reader) (world.ItemStack, error) {
 }
 
 func readContainerItemStack(r *protocol.Reader) (world.ItemStack, error) {
-	count, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, err
-	}
-	if count <= 0 {
-		return world.ItemStack{}, nil
-	}
-	itemID, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, err
-	}
-	added, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, err
-	}
-	removed, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, err
-	}
-	if added != 0 || removed != 0 {
-		return world.ItemStack{}, fmt.Errorf("unsupported item component patch (%d, %d)", added, removed)
-	}
-	return world.NewItemStack(itemID, count), nil
+	return itemmeta.ReadSimpleItemStack(r)
 }
 
 // EncodeSelectTradePacket encodes a ServerboundSelectTradePacket (0x33) body.

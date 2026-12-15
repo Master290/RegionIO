@@ -296,6 +296,9 @@ func DecodeAdventurePredicatePayload(r *protocol.Reader) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
+			if propCount < 0 || propCount > 1024 {
+				return nil, errors.New("itemmeta: adventure predicate property count out of range")
+			}
 			for j := int32(0); j < propCount; j++ {
 				if _, err := r.String(); err != nil {
 					return nil, err

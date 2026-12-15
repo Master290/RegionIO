@@ -1,7 +1,6 @@
 package server
 
 import (
-	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -10,6 +9,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/server/recipes"
 	"regionio/internal/world"
 )
@@ -26,11 +26,11 @@ const (
 	LingeringCloudReapplyDelayTicks int32   = 20  // 1.0 second per-entity cooldown
 
 	// DefaultPotionWaterColorRGB is the default water bottle RGB color (0x385DC6 = -13083194).
-	DefaultPotionWaterColorRGB int32 = 0x385DC6
+	DefaultPotionWaterColorRGB = itemmeta.DefaultPotionWaterColorRGB
 
 	// DataComponentPotionContents is the BuiltInRegistries.DATA_COMPONENT_TYPE index
 	// for "minecraft:potion_contents" in Minecraft 26.1.2 (protocol 775).
-	DataComponentPotionContents int32 = 51
+	DataComponentPotionContents = itemmeta.DataComponentPotionContents
 
 	// Vanilla LevelEvent IDs for splash/lingering potion impact particles + glass break sound.
 	LevelEventParticlesSpellPotionBreak   int32 = 2002
@@ -93,480 +93,58 @@ const (
 	PotionInfested           = recipes.PotionInfested
 )
 
-// PotionDef describes one registered potion in BuiltInRegistries.POTION.
-type PotionDef struct {
-	ID            string
-	BaseName      string
-	RegistryIndex int32
-	Effects       []StatusEffectInstance
-}
-
-// PotionRegistry holds all vanilla 26.1.2 potion types in registry order.
-type PotionRegistry struct {
-	defs    []*PotionDef
-	byID    map[string]*PotionDef
-	byIndex map[int32]*PotionDef
-}
-
-var (
-	defaultPotionRegOnce sync.Once
-	defaultPotionReg     *PotionRegistry
+// PotionDef, PotionRegistry, and PotionContentsComponent re-export the pure
+// vanilla 26.1.2 potion types from internal/server/itemmeta.
+type (
+	PotionDef               = itemmeta.PotionDef
+	PotionRegistry          = itemmeta.PotionRegistry
+	PotionContentsComponent = itemmeta.PotionContentsComponent
 )
 
-// DefaultPotionRegistry returns the singleton vanilla 26.1.2 potion registry.
-func DefaultPotionRegistry() *PotionRegistry {
-	defaultPotionRegOnce.Do(func() {
-		defaultPotionReg = buildVanillaPotionRegistry()
-	})
-	return defaultPotionReg
-}
+func DefaultPotionRegistry() *PotionRegistry { return itemmeta.DefaultPotionRegistry() }
 
-// All returns all registered potion definitions in registry order.
-func (r *PotionRegistry) All() []*PotionDef {
-	if r == nil {
-		return nil
-	}
-	out := make([]*PotionDef, len(r.defs))
-	copy(out, r.defs)
-	return out
-}
+func PotionByID(id string) (*PotionDef, bool) { return itemmeta.PotionByID(id) }
 
-// ByID looks up a potion definition by canonical or short name.
-func (r *PotionRegistry) ByID(id string) (*PotionDef, bool) {
-	if r == nil {
-		return nil, false
-	}
-	def, ok := r.byID[canonicalPotionID(id)]
-	return def, ok
-}
+func PotionByIndex(index int32) (*PotionDef, bool) { return itemmeta.PotionByIndex(index) }
 
-// ByIndex looks up a potion definition by 0-based registry index.
-func (r *PotionRegistry) ByIndex(index int32) (*PotionDef, bool) {
-	if r == nil {
-		return nil, false
-	}
-	def, ok := r.byIndex[index]
-	return def, ok
-}
+func PotionEffects(potionID string) []StatusEffectInstance { return itemmeta.PotionEffects(potionID) }
 
-// PotionByID looks up a potion in DefaultPotionRegistry by ID.
-func PotionByID(id string) (*PotionDef, bool) {
-	return DefaultPotionRegistry().ByID(id)
-}
+func PotionHasInstantEffect(potionID string) bool { return itemmeta.PotionHasInstantEffect(potionID) }
 
-// PotionByIndex looks up a potion in DefaultPotionRegistry by 0-based registry index.
-func PotionByIndex(index int32) (*PotionDef, bool) {
-	return DefaultPotionRegistry().ByIndex(index)
-}
+func PotionColor(potionID string) int32 { return itemmeta.PotionColor(potionID) }
 
-// PotionEffects returns a copy of the status effects granted by potionID.
-func PotionEffects(potionID string) []StatusEffectInstance {
-	def, ok := PotionByID(potionID)
-	if !ok || len(def.Effects) == 0 {
-		return nil
-	}
-	out := make([]StatusEffectInstance, len(def.Effects))
-	for i, e := range def.Effects {
-		out[i] = e.Clone()
-	}
-	return out
-}
-
-// PotionHasInstantEffect reports whether any status effect of potionID is
-// instantaneous (e.g. instant_health or instant_damage), which selects
-// LevelEvent 2007 instead of 2002 on splash/lingering impact.
-func PotionHasInstantEffect(potionID string) bool {
-	for _, eff := range PotionEffects(potionID) {
-		if def, ok := MobEffectByID(eff.ID); ok && def.Instantaneous {
-			return true
-		}
-	}
-	return false
-}
-
-// PotionColor computes the blended 24-bit RGB color of potionID's effects
-// (or DefaultPotionWaterColorRGB = 0x385DC6 when potionID has no effects),
-// matching vanilla PotionContents.getColor.
-func PotionColor(potionID string) int32 {
-	effects := PotionEffects(potionID)
-	if len(effects) == 0 {
-		return DefaultPotionWaterColorRGB
-	}
-	var sumR, sumG, sumB, totalWeight int32
-	for _, eff := range effects {
-		def, ok := MobEffectByID(eff.ID)
-		if !ok || !eff.ShowParticles {
-			continue
-		}
-		weight := eff.Amplifier + 1
-		if weight < 1 {
-			weight = 1
-		}
-		c := def.Color & 0xFFFFFF
-		sumR += ((c >> 16) & 0xFF) * weight
-		sumG += ((c >> 8) & 0xFF) * weight
-		sumB += (c & 0xFF) * weight
-		totalWeight += weight
-	}
-	if totalWeight <= 0 {
-		return DefaultPotionWaterColorRGB
-	}
-	r := (sumR / totalWeight) & 0xFF
-	g := (sumG / totalWeight) & 0xFF
-	b := (sumB / totalWeight) & 0xFF
-	return (r << 16) | (g << 8) | b
-}
-
-func canonicalPotionID(id string) string {
-	return recipes.CanonicalPotionID(id)
-}
-
-func buildVanillaPotionRegistry() *PotionRegistry {
-	eff := NewStatusEffectInstance
-	// Exact registration order from net.minecraft.world.item.alchemy.Potions (26.1.2).
-	entries := []struct {
-		id       string
-		baseName string
-		effects  []StatusEffectInstance
-	}{
-		{PotionWater, "water", nil},
-		{PotionMundane, "mundane", nil},
-		{PotionThick, "thick", nil},
-		{PotionAwkward, "awkward", nil},
-		{PotionNightVision, "night_vision", []StatusEffectInstance{eff(EffectNightVision, 3600, 0)}},
-		{PotionLongNightVision, "night_vision", []StatusEffectInstance{eff(EffectNightVision, 9600, 0)}},
-		{PotionInvisibility, "invisibility", []StatusEffectInstance{eff(EffectInvisibility, 3600, 0)}},
-		{PotionLongInvisibility, "invisibility", []StatusEffectInstance{eff(EffectInvisibility, 9600, 0)}},
-		{PotionLeaping, "leaping", []StatusEffectInstance{eff(EffectJumpBoost, 3600, 0)}},
-		{PotionLongLeaping, "leaping", []StatusEffectInstance{eff(EffectJumpBoost, 9600, 0)}},
-		{PotionStrongLeaping, "leaping", []StatusEffectInstance{eff(EffectJumpBoost, 1800, 1)}},
-		{PotionFireResistance, "fire_resistance", []StatusEffectInstance{eff(EffectFireResistance, 3600, 0)}},
-		{PotionLongFireResistance, "fire_resistance", []StatusEffectInstance{eff(EffectFireResistance, 9600, 0)}},
-		{PotionSwiftness, "swiftness", []StatusEffectInstance{eff(EffectSpeed, 3600, 0)}},
-		{PotionLongSwiftness, "swiftness", []StatusEffectInstance{eff(EffectSpeed, 9600, 0)}},
-		{PotionStrongSwiftness, "swiftness", []StatusEffectInstance{eff(EffectSpeed, 1800, 1)}},
-		{PotionSlowness, "slowness", []StatusEffectInstance{eff(EffectSlowness, 1800, 0)}},
-		{PotionLongSlowness, "slowness", []StatusEffectInstance{eff(EffectSlowness, 4800, 0)}},
-		{PotionStrongSlowness, "slowness", []StatusEffectInstance{eff(EffectSlowness, 400, 3)}},
-		{PotionTurtleMaster, "turtle_master", []StatusEffectInstance{
-			eff(EffectSlowness, 400, 3),
-			eff(EffectResistance, 400, 2),
-		}},
-		{PotionLongTurtleMaster, "turtle_master", []StatusEffectInstance{
-			eff(EffectSlowness, 800, 3),
-			eff(EffectResistance, 800, 2),
-		}},
-		{PotionStrongTurtleMaster, "turtle_master", []StatusEffectInstance{
-			eff(EffectSlowness, 400, 5),
-			eff(EffectResistance, 400, 3),
-		}},
-		{PotionWaterBreathing, "water_breathing", []StatusEffectInstance{eff(EffectWaterBreathing, 3600, 0)}},
-		{PotionLongWaterBreathing, "water_breathing", []StatusEffectInstance{eff(EffectWaterBreathing, 9600, 0)}},
-		{PotionHealing, "healing", []StatusEffectInstance{eff(EffectInstantHealth, 1, 0)}},
-		{PotionStrongHealing, "healing", []StatusEffectInstance{eff(EffectInstantHealth, 1, 1)}},
-		{PotionHarming, "harming", []StatusEffectInstance{eff(EffectInstantDamage, 1, 0)}},
-		{PotionStrongHarming, "harming", []StatusEffectInstance{eff(EffectInstantDamage, 1, 1)}},
-		{PotionPoison, "poison", []StatusEffectInstance{eff(EffectPoison, 900, 0)}},
-		{PotionLongPoison, "poison", []StatusEffectInstance{eff(EffectPoison, 1800, 0)}},
-		{PotionStrongPoison, "poison", []StatusEffectInstance{eff(EffectPoison, 432, 1)}},
-		{PotionRegeneration, "regeneration", []StatusEffectInstance{eff(EffectRegeneration, 900, 0)}},
-		{PotionLongRegeneration, "regeneration", []StatusEffectInstance{eff(EffectRegeneration, 1800, 0)}},
-		{PotionStrongRegeneration, "regeneration", []StatusEffectInstance{eff(EffectRegeneration, 450, 1)}},
-		{PotionStrength, "strength", []StatusEffectInstance{eff(EffectStrength, 3600, 0)}},
-		{PotionLongStrength, "strength", []StatusEffectInstance{eff(EffectStrength, 9600, 0)}},
-		{PotionStrongStrength, "strength", []StatusEffectInstance{eff(EffectStrength, 1800, 1)}},
-		{PotionWeakness, "weakness", []StatusEffectInstance{eff(EffectWeakness, 1800, 0)}},
-		{PotionLongWeakness, "weakness", []StatusEffectInstance{eff(EffectWeakness, 4800, 0)}},
-		{PotionLuck, "luck", []StatusEffectInstance{eff(EffectLuck, 6000, 0)}},
-		{PotionSlowFalling, "slow_falling", []StatusEffectInstance{eff(EffectSlowFalling, 1800, 0)}},
-		{PotionLongSlowFalling, "slow_falling", []StatusEffectInstance{eff(EffectSlowFalling, 4800, 0)}},
-		{PotionWindCharged, "wind_charged", []StatusEffectInstance{eff(EffectWindCharged, 3600, 0)}},
-		{PotionWeaving, "weaving", []StatusEffectInstance{eff(EffectWeaving, 3600, 0)}},
-		{PotionOozing, "oozing", []StatusEffectInstance{eff(EffectOozing, 3600, 0)}},
-		{PotionInfested, "infested", []StatusEffectInstance{eff(EffectInfested, 3600, 0)}},
-	}
-
-	reg := &PotionRegistry{
-		defs:    make([]*PotionDef, 0, len(entries)),
-		byID:    make(map[string]*PotionDef, len(entries)),
-		byIndex: make(map[int32]*PotionDef, len(entries)),
-	}
-	for i, e := range entries {
-		def := &PotionDef{
-			ID:            e.id,
-			BaseName:      e.baseName,
-			RegistryIndex: int32(i),
-			Effects:       e.effects,
-		}
-		reg.defs = append(reg.defs, def)
-		reg.byID[e.id] = def
-		reg.byIndex[int32(i)] = def
-	}
-	return reg
-}
+func canonicalPotionID(id string) string { return recipes.CanonicalPotionID(id) }
 
 // --- Potion Item Classification & Per-Slot Potion Metadata ---
 
-// IsPotionItem reports whether stack is a potion, splash_potion, or lingering_potion.
-func IsPotionItem(stack world.ItemStack) bool {
-	return recipes.IsPotionItem(stack)
-}
+func IsPotionItem(stack world.ItemStack) bool { return itemmeta.IsPotionItem(stack) }
 
-// IsDrinkablePotionItem reports whether stack is a drinkable minecraft:potion.
-func IsDrinkablePotionItem(stack world.ItemStack) bool {
-	return !stack.IsEmpty() && stack.ResolvedID() == "minecraft:potion"
-}
+func IsDrinkablePotionItem(stack world.ItemStack) bool { return itemmeta.IsDrinkablePotionItem(stack) }
 
-// IsSplashPotionItem reports whether stack is a minecraft:splash_potion.
-func IsSplashPotionItem(stack world.ItemStack) bool {
-	return !stack.IsEmpty() && stack.ResolvedID() == "minecraft:splash_potion"
-}
+func IsSplashPotionItem(stack world.ItemStack) bool { return itemmeta.IsSplashPotionItem(stack) }
 
-// IsLingeringPotionItem reports whether stack is a minecraft:lingering_potion.
-func IsLingeringPotionItem(stack world.ItemStack) bool {
-	return !stack.IsEmpty() && stack.ResolvedID() == "minecraft:lingering_potion"
-}
+func IsLingeringPotionItem(stack world.ItemStack) bool { return itemmeta.IsLingeringPotionItem(stack) }
 
-// IsMilkBucketItem reports whether stack is a minecraft:milk_bucket.
-func IsMilkBucketItem(stack world.ItemStack) bool {
-	return !stack.IsEmpty() && stack.ResolvedID() == "minecraft:milk_bucket"
-}
+func IsMilkBucketItem(stack world.ItemStack) bool { return itemmeta.IsMilkBucketItem(stack) }
 
-// IsPotionOrTippedArrowItem reports whether stack carries a `minecraft:potion_contents`
-// component (`minecraft:potion`, `minecraft:splash_potion`, `minecraft:lingering_potion`,
-// or `minecraft:tipped_arrow`).
 func IsPotionOrTippedArrowItem(stack world.ItemStack) bool {
-	if stack.IsEmpty() {
-		return false
-	}
-	switch stack.ResolvedID() {
-	case "minecraft:potion", "minecraft:splash_potion", "minecraft:lingering_potion", "minecraft:tipped_arrow":
-		return true
-	default:
-		return false
-	}
+	return itemmeta.IsPotionOrTippedArrowItem(stack)
 }
 
-// PotionContentsComponent represents the protocol 775 `minecraft:potion_contents`
-// (DataComponentPotionContents = 51) data component payload.
-type PotionContentsComponent struct {
-	PotionID      string
-	HasColor      bool
-	CustomColor   int32
-	CustomEffects []StatusEffectInstance
-	CustomName    string
-}
-
-// EncodePotionContentsComponent writes the protocol 775 `PotionContents.STREAM_CODEC`
-// payload for DataComponentPotionContents (51):
-//   - Bool(hasPotion) + [if true: VarInt(potionRegistryIndex)]
-//   - Bool(hasCustomColor) + [if true: Int32(customColor)]
-//   - VarInt(len(customEffects)) + MobEffectInstance[len]
-//   - Bool(hasCustomName) + [if true: String(customName)]
 func EncodePotionContentsComponent(w *protocol.Writer, pc PotionContentsComponent) {
-	potID := strings.TrimSpace(pc.PotionID)
-	if potID != "" {
-		if def, ok := PotionByID(potID); ok {
-			w.Bool(true)
-			w.VarInt(def.RegistryIndex)
-		} else {
-			w.Bool(true)
-			w.VarInt(0) // fallback to water (index 0)
-		}
-	} else {
-		w.Bool(false)
-	}
-	if pc.HasColor {
-		w.Bool(true)
-		w.Int32(pc.CustomColor)
-	} else {
-		w.Bool(false)
-	}
-	w.VarInt(int32(len(pc.CustomEffects)))
-	for _, eff := range pc.CustomEffects {
-		effIdx := int32(0)
-		if def, ok := MobEffectByID(eff.ID); ok {
-			effIdx = def.RegistryIndex
-		}
-		w.VarInt(effIdx)
-		w.VarInt(eff.Amplifier)
-		w.VarInt(eff.Duration)
-		w.Bool(eff.Ambient)
-		w.Bool(eff.ShowParticles)
-		w.Bool(eff.ShowIcon)
-		w.Bool(false) // no hiddenEffect
-	}
-	if pc.CustomName != "" {
-		w.Bool(true)
-		w.String(pc.CustomName)
-	} else {
-		w.Bool(false)
-	}
+	itemmeta.EncodePotionContentsComponent(w, pc)
 }
 
-// DecodePotionContentsComponent reads the protocol 775 `PotionContents.STREAM_CODEC`
-// payload for DataComponentPotionContents (51).
 func DecodePotionContentsComponent(r *protocol.Reader) (PotionContentsComponent, error) {
-	var pc PotionContentsComponent
-	hasPotion, err := r.Bool()
-	if err != nil {
-		return pc, err
-	}
-	if hasPotion {
-		regIdx, err := r.VarInt()
-		if err != nil {
-			return pc, err
-		}
-		if def, ok := PotionByIndex(regIdx); ok {
-			pc.PotionID = def.ID
-		} else {
-			pc.PotionID = PotionWater
-		}
-	}
-	hasColor, err := r.Bool()
-	if err != nil {
-		return pc, err
-	}
-	if hasColor {
-		col, err := r.Int32()
-		if err != nil {
-			return pc, err
-		}
-		pc.HasColor = true
-		pc.CustomColor = col
-	}
-	effCount, err := r.VarInt()
-	if err != nil {
-		return pc, err
-	}
-	if effCount < 0 || effCount > 64 {
-		return pc, fmt.Errorf("server: invalid potion custom effect count %d", effCount)
-	}
-	for i := int32(0); i < effCount; i++ {
-		effIdx, err := r.VarInt()
-		if err != nil {
-			return pc, err
-		}
-		amp, err := r.VarInt()
-		if err != nil {
-			return pc, err
-		}
-		dur, err := r.VarInt()
-		if err != nil {
-			return pc, err
-		}
-		ambient, err := r.Bool()
-		if err != nil {
-			return pc, err
-		}
-		showPart, err := r.Bool()
-		if err != nil {
-			return pc, err
-		}
-		showIcon, err := r.Bool()
-		if err != nil {
-			return pc, err
-		}
-		hasHidden, err := r.Bool()
-		if err != nil {
-			return pc, err
-		}
-		if hasHidden {
-			return pc, fmt.Errorf("server: nested hiddenEffect not supported in DecodePotionContentsComponent")
-		}
-		effID := EffectSpeed
-		if def, ok := MobEffectByIndex(effIdx); ok {
-			effID = def.ID
-		}
-		pc.CustomEffects = append(pc.CustomEffects, StatusEffectInstance{
-			ID:            effID,
-			Amplifier:     amp,
-			Duration:      dur,
-			Ambient:       ambient,
-			ShowParticles: showPart,
-			ShowIcon:      showIcon,
-		})
-	}
-	hasName, err := r.Bool()
-	if err != nil {
-		return pc, err
-	}
-	if hasName {
-		name, err := r.String()
-		if err != nil {
-			return pc, err
-		}
-		pc.CustomName = name
-	}
-	return pc, nil
+	return itemmeta.DecodePotionContentsComponent(r)
 }
 
-// EncodeSlotWithPotionContents writes a protocol 775 ItemStack carrying a
-// `minecraft:potion_contents` (DataComponentPotionContents = 51) component.
 func EncodeSlotWithPotionContents(w *protocol.Writer, stack world.ItemStack, potionID string) {
-	if stack.IsEmpty() {
-		w.VarInt(0)
-		return
-	}
-	itemID := stack.ResolvedItemID()
-	if itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	pot := canonicalPotionID(potionID)
-	if pot == "" {
-		pot = PotionWater
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	w.VarInt(1) // 1 added component
-	w.VarInt(0) // 0 removed components
-	w.VarInt(DataComponentPotionContents)
-	EncodePotionContentsComponent(w, PotionContentsComponent{PotionID: pot})
+	itemmeta.EncodeSlotWithPotionContents(w, stack, potionID)
 }
 
-// DecodeSlotWithPotionContents reads a protocol 775 ItemStack carrying a
-// `minecraft:potion_contents` (51) component.
 func DecodeSlotWithPotionContents(r *protocol.Reader) (world.ItemStack, PotionContentsComponent, error) {
-	count, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, PotionContentsComponent{}, err
-	}
-	if count <= 0 {
-		return world.ItemStack{}, PotionContentsComponent{}, nil
-	}
-	itemID, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, PotionContentsComponent{}, err
-	}
-	added, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, PotionContentsComponent{}, err
-	}
-	removed, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, PotionContentsComponent{}, err
-	}
-	var pc PotionContentsComponent
-	for i := int32(0); i < added; i++ {
-		compType, err := r.VarInt()
-		if err != nil {
-			return world.ItemStack{}, PotionContentsComponent{}, err
-		}
-		if compType != DataComponentPotionContents {
-			return world.ItemStack{}, PotionContentsComponent{}, fmt.Errorf("server: unexpected component %d in DecodeSlotWithPotionContents", compType)
-		}
-		pc, err = DecodePotionContentsComponent(r)
-		if err != nil {
-			return world.ItemStack{}, PotionContentsComponent{}, err
-		}
-	}
-	for i := int32(0); i < removed; i++ {
-		if _, err := r.VarInt(); err != nil {
-			return world.ItemStack{}, PotionContentsComponent{}, err
-		}
-	}
-	return world.NewItemStack(itemID, count), pc, nil
+	return itemmeta.DecodeSlotWithPotionContents(r)
 }
 
 func encodeContainerSetSlotWithPotion(containerID, stateID int32, slot int, stack world.ItemStack, potionID string) []byte {

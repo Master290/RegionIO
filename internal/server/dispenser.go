@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 	"regionio/internal/worldgen"
 )
@@ -384,11 +385,7 @@ func IsDispenserOrDropperBlock(state uint16) bool {
 // IsShulkerBoxItemOrBlock reports whether name is `minecraft:shulker_box` or any
 // of the 16 dyed `minecraft:<color>_shulker_box` variants.
 func IsShulkerBoxItemOrBlock(name string) bool {
-	norm := canonicalResourceName(name)
-	if norm == "minecraft:shulker_box" {
-		return true
-	}
-	return strings.HasPrefix(norm, "minecraft:") && strings.HasSuffix(norm, "_shulker_box")
+	return itemmeta.IsShulkerBoxItemOrBlock(name)
 }
 
 func (s *Server) getOrCreateDispenserLocked(ds *serverDispenserState, dim string, x, y, z int) *DispenserBlockEntity {

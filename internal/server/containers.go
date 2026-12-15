@@ -431,7 +431,7 @@ func (s *Server) SpawnPlayerDroppedItem(session *PlayerSession, d containerSlotD
 	dw.VarInt(id)
 	dw.Byte(8)   // ItemEntity.DATA_ITEM accessor ID
 	dw.VarInt(7) // EntityDataSerializers.ITEM_STACK
-	d.WithCount(normalized.Count).WriteProtocolSlot(dw)
+	d.WithCount(normalized.Count).WriteProtocolSlot(dw, serverEnchantIndex)
 	dw.Byte(0xFF)
 
 	pos := saved.ChunkPos()

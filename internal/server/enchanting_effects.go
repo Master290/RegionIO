@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
@@ -21,101 +22,11 @@ const (
 	EntityEventFeetBreak     byte = 52
 )
 
-// MaxItemDurability returns the maximum durability of a vanilla 26.1.2 tool,
-// weapon, or armor item, or 0 if the item does not have durability.
-func MaxItemDurability(itemName string) int32 {
-	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(itemName)), "minecraft:")
-	if name == "" {
-		return 0
-	}
+func MaxItemDurability(itemName string) int32 { return itemmeta.MaxItemDurability(itemName) }
 
-	// Tools & melee weapons by material tier.
-	toolTiers := map[string]int32{
-		"wooden_":    59,
-		"stone_":     131,
-		"copper_":    190,
-		"iron_":      250,
-		"golden_":    32,
-		"diamond_":   1561,
-		"netherite_": 2031,
-	}
-	for prefix, dur := range toolTiers {
-		if strings.HasPrefix(name, prefix) {
-			rest := strings.TrimPrefix(name, prefix)
-			switch rest {
-			case "sword", "pickaxe", "axe", "shovel", "hoe", "spear":
-				return dur
-			}
-		}
-	}
+func IsArmorItem(itemName string) bool { return itemmeta.IsArmorItem(itemName) }
 
-	// Armor pieces by material multiplier * base slot factor [11, 16, 15, 13].
-	armorMultipliers := map[string]int32{
-		"leather_":   5,
-		"golden_":    7,
-		"copper_":    11,
-		"chainmail_": 15,
-		"iron_":      15,
-		"diamond_":   33,
-		"netherite_": 37,
-	}
-	for prefix, mult := range armorMultipliers {
-		if strings.HasPrefix(name, prefix) {
-			switch strings.TrimPrefix(name, prefix) {
-			case "helmet":
-				return 11 * mult
-			case "chestplate":
-				return 16 * mult
-			case "leggings":
-				return 15 * mult
-			case "boots":
-				return 13 * mult
-			}
-		}
-	}
-
-	switch name {
-	case "turtle_helmet":
-		return 275
-	case "bow":
-		return 384
-	case "crossbow":
-		return 465
-	case "trident":
-		return 250
-	case "mace":
-		return 500
-	case "shield":
-		return 336
-	case "elytra":
-		return 432
-	case "shears":
-		return 238
-	case "flint_and_steel", "fishing_rod", "brush", "wolf_armor":
-		return 64
-	case "carrot_on_a_stick":
-		return 25
-	case "warped_fungus_on_a_stick":
-		return 100
-	default:
-		return 0
-	}
-}
-
-// IsArmorItem reports whether itemName is a wearable armor piece.
-func IsArmorItem(itemName string) bool {
-	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(itemName)), "minecraft:")
-	return name == "turtle_helmet" ||
-		strings.HasSuffix(name, "_helmet") ||
-		strings.HasSuffix(name, "_chestplate") ||
-		strings.HasSuffix(name, "_leggings") ||
-		strings.HasSuffix(name, "_boots")
-}
-
-// IsDamageableItem reports whether itemName has finite durability.
-func IsDamageableItem(itemName string) bool {
-	return MaxItemDurability(itemName) > 0
-}
+func IsDamageableItem(itemName string) bool { return itemmeta.IsDamageableItem(itemName) }
 
 // DamageItem applies amount points of durability wear to stack/meta, respecting
 // minecraft:unbreaking. When durability is exhausted, stack is cleared and

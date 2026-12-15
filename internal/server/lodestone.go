@@ -5,6 +5,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
@@ -14,7 +15,7 @@ const (
 
 	// DataComponentLodestoneTracker is BuiltInRegistries.DATA_COMPONENT_TYPE
 	// index 67 ("minecraft:lodestone_tracker") in vanilla 26.1.2.
-	DataComponentLodestoneTracker int32 = 67
+	DataComponentLodestoneTracker = itemmeta.DataComponentLodestoneTracker
 )
 
 // LodestoneTracker aliases world.LodestoneTracker (`minecraft:lodestone_tracker`).
@@ -33,7 +34,7 @@ func IsLodestoneBlock(state uint16) bool {
 
 // IsCompassItem reports whether stack is a `minecraft:compass` item.
 func IsCompassItem(stack world.ItemStack) bool {
-	return !stack.IsEmpty() && canonicalResourceName(stack.ResolvedID()) == CompassItemID
+	return itemmeta.IsCompassItem(stack)
 }
 
 // WriteLodestoneTrackerNBT serializes a LodestoneTracker into its vanilla 26.1.2
@@ -48,120 +49,20 @@ func ReadLodestoneTrackerNBT(c *nbt.Compound) (LodestoneTracker, bool) {
 	return world.LodestoneTrackerFromNBT(c)
 }
 
-// EncodeLodestoneTrackerComponent writes the wire payload of
-// `DataComponentLodestoneTracker` (67) matching `LodestoneTracker.STREAM_CODEC`:
-//   - Bool(HasTarget)
-//   - if HasTarget: ResourceKey/Identifier(Dimension) + BlockPos(X, Y, Z)
-//   - Bool(Tracked)
 func EncodeLodestoneTrackerComponent(w *protocol.Writer, lt LodestoneTracker) {
-	if w == nil {
-		return
-	}
-	w.Bool(lt.HasTarget)
-	if lt.HasTarget {
-		w.String(world.NormalizeDimension(lt.Dimension))
-		w.Position(int(lt.X), int(lt.Y), int(lt.Z))
-	}
-	w.Bool(lt.Tracked)
+	itemmeta.EncodeLodestoneTrackerComponent(w, lt)
 }
 
-// DecodeLodestoneTrackerComponent reads the wire payload of
-// `DataComponentLodestoneTracker` (67) matching `LodestoneTracker.STREAM_CODEC`.
 func DecodeLodestoneTrackerComponent(r *protocol.Reader) (LodestoneTracker, error) {
-	hasTarget, err := r.Bool()
-	if err != nil {
-		return LodestoneTracker{}, err
-	}
-	var lt LodestoneTracker
-	lt.HasTarget = hasTarget
-	if hasTarget {
-		dim, err := r.String()
-		if err != nil {
-			return LodestoneTracker{}, err
-		}
-		x, y, z, err := r.Position()
-		if err != nil {
-			return LodestoneTracker{}, err
-		}
-		lt.Dimension = world.NormalizeDimension(dim)
-		lt.X = int32(x)
-		lt.Y = int32(y)
-		lt.Z = int32(z)
-	}
-	tracked, err := r.Bool()
-	if err != nil {
-		return LodestoneTracker{}, err
-	}
-	lt.Tracked = tracked
-	return lt, nil
+	return itemmeta.DecodeLodestoneTrackerComponent(r)
 }
 
-// EncodeSlotWithLodestoneTracker writes a protocol 775 Slot carrying
-// `DataComponentLodestoneTracker` (67) when `lt != nil`.
 func EncodeSlotWithLodestoneTracker(w *protocol.Writer, stack world.ItemStack, lt *LodestoneTracker) {
-	if w == nil {
-		return
-	}
-	itemID := stack.ResolvedItemID()
-	if stack.IsEmpty() || itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	if lt == nil {
-		w.VarInt(0)
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(1) // 1 added component
-	w.VarInt(0) // 0 removed components
-	w.VarInt(DataComponentLodestoneTracker)
-	EncodeLodestoneTrackerComponent(w, *lt)
+	itemmeta.EncodeSlotWithLodestoneTracker(w, stack, lt)
 }
 
-// DecodeSlotWithLodestoneTracker decodes a protocol 775 Slot and extracts an
-// optional `DataComponentLodestoneTracker` (67) component if present.
 func DecodeSlotWithLodestoneTracker(r *protocol.Reader) (world.ItemStack, *LodestoneTracker, error) {
-	count, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, nil, err
-	}
-	if count <= 0 {
-		return world.ItemStack{}, nil, nil
-	}
-	itemID, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, nil, err
-	}
-	addedCount, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, nil, err
-	}
-	removedCount, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, nil, err
-	}
-	var tracker *LodestoneTracker
-	for i := int32(0); i < addedCount; i++ {
-		compType, err := r.VarInt()
-		if err != nil {
-			return world.ItemStack{}, nil, err
-		}
-		if compType == DataComponentLodestoneTracker {
-			lt, err := DecodeLodestoneTrackerComponent(r)
-			if err != nil {
-				return world.ItemStack{}, nil, err
-			}
-			tracker = &lt
-		}
-	}
-	for i := int32(0); i < removedCount; i++ {
-		if _, err := r.VarInt(); err != nil {
-			return world.ItemStack{}, nil, err
-		}
-	}
-	return world.NewItemStack(itemID, count), tracker, nil
+	return itemmeta.DecodeSlotWithLodestoneTracker(r)
 }
 
 type playerLodestoneSlotState struct {

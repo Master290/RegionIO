@@ -8,6 +8,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 	"regionio/internal/worldgen"
 )
@@ -73,106 +74,15 @@ func (be *StorageBlockEntity) HasAnyItems() bool {
 	return false
 }
 
-// ShulkerBoxItemData holds the vanilla 26.1.2 item data components carried by a
-// `shulker_box` (or `<color>_shulker_box`) item stack:
-//   - `minecraft:container` (non-empty slots with `slot` and `item`)
-//   - `minecraft:container_loot` (`loot_table` and optional non-zero `seed`)
-//   - `minecraft:custom_name`
-//   - `minecraft:lock`
-type ShulkerBoxItemData struct {
-	Slots          [ChestSlotCount]world.ItemStack
-	SlotMeta       [ChestSlotCount]ItemMeta
-	SlotPotions    [ChestSlotCount]string
-	SlotShulker    [ChestSlotCount]*[ChestSlotCount]world.ItemStack
-	SlotComponents [ChestSlotCount]*nbt.Compound
-	LootTable      string
-	LootTableSeed  int64
-	CustomName     string
-	CustomNameTag  nbt.Tag
-	Lock           string
-	LockTag        nbt.Tag
-}
+// ShulkerBoxItemData re-exports itemmeta.ShulkerBoxItemData.
+type ShulkerBoxItemData = itemmeta.ShulkerBoxItemData
 
-// Clone returns a deep copy of d.
-func (d *ShulkerBoxItemData) Clone() *ShulkerBoxItemData {
-	if d == nil {
-		return nil
-	}
-	cp := *d
-	cp.CustomNameTag = world.CloneNBTTag(d.CustomNameTag)
-	cp.LockTag = world.CloneNBTTag(d.LockTag)
-	for i := 0; i < ChestSlotCount; i++ {
-		cp.SlotMeta[i] = d.SlotMeta[i].Clone()
-		cp.SlotComponents[i] = world.CloneNBTCompound(d.SlotComponents[i])
-		if d.SlotShulker[i] != nil {
-			arr := *d.SlotShulker[i]
-			cp.SlotShulker[i] = &arr
-		}
-	}
-	return &cp
-}
-
-// HasAnyItems reports whether any of the 27 slots in d are non-empty.
-func (d *ShulkerBoxItemData) HasAnyItems() bool {
-	if d == nil {
-		return false
-	}
-	for i := 0; i < ChestSlotCount; i++ {
-		if !d.Slots[i].IsEmpty() && d.Slots[i].Count > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// IsEmpty reports whether d carries no items, loot table, custom name, or lock.
-func (d *ShulkerBoxItemData) IsEmpty() bool {
-	if d == nil {
-		return true
-	}
-	return !d.HasAnyItems() &&
-		d.LootTable == "" &&
-		d.CustomName == "" &&
-		d.CustomNameTag == nil &&
-		d.Lock == "" &&
-		d.LockTag == nil
-}
-
-// StorageBlockEntityIDForBlockName returns the canonical vanilla 26.1.2
-// BlockEntityType registry ID for a chest, trapped_chest, copper_chest, barrel,
-// or shulker_box (undyed or any of the 16 dyed variants).
-// Note: In vanilla 26.1.2, ALL 17 shulker box blocks share `"minecraft:shulker_box"`,
-// and all copper chest variants share `"minecraft:chest"`.
 func StorageBlockEntityIDForBlockName(blockName string) (string, bool) {
-	norm := canonicalResourceName(blockName)
-	switch norm {
-	case "minecraft:chest":
-		return "minecraft:chest", true
-	case "minecraft:trapped_chest":
-		return "minecraft:trapped_chest", true
-	case "minecraft:barrel":
-		return "minecraft:barrel", true
-	default:
-		if IsShulkerBoxItemOrBlock(norm) {
-			return "minecraft:shulker_box", true
-		}
-		if norm == "minecraft:copper_chest" || strings.HasSuffix(norm, "_copper_chest") {
-			return "minecraft:chest", true
-		}
-		return "", false
-	}
+	return itemmeta.StorageBlockEntityIDForBlockName(blockName)
 }
 
-// IsStorageBlockEntityID reports whether id is one of the four 27-slot vanilla
-// storage block entity IDs (`minecraft:chest`, `minecraft:trapped_chest`,
-// `minecraft:barrel`, `minecraft:shulker_box`).
 func IsStorageBlockEntityID(id string) bool {
-	switch canonicalResourceName(id) {
-	case "minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:shulker_box":
-		return true
-	default:
-		return false
-	}
+	return itemmeta.IsStorageBlockEntityID(id)
 }
 
 func normalizeStorageDim(dim string) string {
