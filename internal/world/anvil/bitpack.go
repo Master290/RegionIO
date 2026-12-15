@@ -2,7 +2,6 @@ package anvil
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -65,7 +64,7 @@ func BiomeStorageBits(paletteSize int) int { return BitsFor(paletteSize) }
 // with no value spanning a long boundary — vanilla's SimpleBitStorage layout.
 // A width of zero means the container carries no data array at all.
 func PackMapped(indices []uint16, bits int) nbt.LongArray {
-	if bits < 1 {
+	if bits < 1 || bits > 64 {
 		return nil
 	}
 	perLong := 64 / bits
@@ -166,6 +165,9 @@ func AppendHeightmapLongsBE(dst []byte, h *[256]uint16) []byte {
 // AppendPackedLongsBE appends a length-prefixed big-endian SimpleBitStorage
 // long array directly to dst.
 func AppendPackedLongsBE(dst []byte, indices []uint16, bits int) []byte {
+	if bits < 1 || bits > 64 {
+		return binary.BigEndian.AppendUint32(dst, 0)
+	}
 	perLong := 64 / bits
 	numLongs := (len(indices) + perLong - 1) / perLong
 	dst = slices.Grow(dst, 4+numLongs*8)
@@ -246,8 +248,11 @@ func AppendPackedLongsBE(dst []byte, indices []uint16, bits int) []byte {
 // ValidatePackedData checks that data has the exact SimpleBitStorage long count
 // required for entries values at width bits.
 func ValidatePackedData(entries, bits int, data nbt.LongArray) error {
-	if bits < 1 {
-		return errors.New("invalid zero-bit packed data")
+	if bits < 1 || bits > 64 {
+		return fmt.Errorf("invalid bit width %d for packed data", bits)
+	}
+	if entries < 0 {
+		return fmt.Errorf("invalid negative entry count %d", entries)
 	}
 	perLong := 64 / bits
 	want := (entries + perLong - 1) / perLong
@@ -271,8 +276,8 @@ func findInvalidPaletteIndex(w uint64, perLong, count int, uBits uint, mask uint
 // UnpackIndices reverses PackMapped: fills dst with palette IDs using the
 // packed long array.
 func UnpackIndices(dst []uint16, ids []uint16, data nbt.LongArray, bits int) error {
-	if bits < 1 {
-		return errors.New("invalid zero-bit packed data")
+	if bits < 1 || bits > 64 {
+		return fmt.Errorf("invalid bit width %d for packed data", bits)
 	}
 	perLong := 64 / bits
 	needLongs := (len(dst) + perLong - 1) / perLong
@@ -560,6 +565,9 @@ func UnpackIndices(dst []uint16, ids []uint16, data nbt.LongArray, bits int) err
 }
 
 func unpackIndicesGeneric(dst []uint16, ids []uint16, data nbt.LongArray, bits int) error {
+	if len(dst) == 0 {
+		return nil
+	}
 	perLong := 64 / bits
 	mask := uint64(1)<<uint(bits) - 1
 	uBits := uint(bits)
@@ -593,8 +601,11 @@ func unpackIndicesGeneric(dst []uint16, ids []uint16, data nbt.LongArray, bits i
 // 64-bit long bytes (e.g. from raw NBT LongArray bytes) without allocating a
 // temporary nbt.LongArray.
 func UnpackIndicesBytes(dst []uint16, ids []uint16, raw []byte, bits int) error {
-	if bits < 1 {
-		return errors.New("invalid zero-bit packed data")
+	if bits < 1 || bits > 64 {
+		return fmt.Errorf("invalid bit width %d for packed data", bits)
+	}
+	if len(raw)%8 != 0 {
+		return fmt.Errorf("packed byte length %d is not a multiple of 8", len(raw))
 	}
 	perLong := 64 / bits
 	wantLongs := (len(dst) + perLong - 1) / perLong
