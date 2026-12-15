@@ -914,8 +914,6 @@ type serverWorldBorderState struct {
 	damageTick sync.Map // map[*PlayerSession]int
 }
 
-var serverWorldBorders sync.Map // map[*Server]*serverWorldBorderState
-
 // MaxWorldSize returns the configured maximum world border radius in blocks,
 // clamped to [1..DefaultBorderAbsoluteMaxSize] (default 29999984).
 func (s *Server) MaxWorldSize() int32 {
@@ -932,16 +930,13 @@ func (s *Server) worldBorderState() *serverWorldBorderState {
 	if s == nil {
 		return &serverWorldBorderState{border: NewWorldBorder()}
 	}
-	if v, ok := serverWorldBorders.Load(s); ok {
-		return v.(*serverWorldBorderState)
-	}
-	wb := NewWorldBorder()
-	wb.SetAbsoluteMaxSize(s.MaxWorldSize())
-	created := &serverWorldBorderState{
-		border: wb,
-	}
-	actual, _ := serverWorldBorders.LoadOrStore(s, created)
-	return actual.(*serverWorldBorderState)
+	return loadOrInitCore(&s.core.worldBorders, func() *serverWorldBorderState {
+		wb := NewWorldBorder()
+		wb.SetAbsoluteMaxSize(s.MaxWorldSize())
+		return &serverWorldBorderState{
+			border: wb,
+		}
+	})
 }
 
 // WorldBorder returns the server's active WorldBorder instance.

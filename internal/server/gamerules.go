@@ -303,30 +303,25 @@ type serverWorldSettings struct {
 	intRules           map[string]int
 }
 
-var serverWorldSettingsMap sync.Map // map[*Server]*serverWorldSettings
-
 func (s *Server) worldSettings() *serverWorldSettings {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverWorldSettingsMap.Load(s); ok {
-		return v.(*serverWorldSettings)
-	}
-	boolMap := make(map[string]bool, len(vanillaGameRules))
-	intMap := make(map[string]int, 16)
-	for _, def := range vanillaGameRules {
-		if def.Type == GameRuleTypeBool {
-			boolMap[def.Name] = def.DefaultBool
-		} else {
-			intMap[def.Name] = def.DefaultInt
+	return loadOrInitCore(&s.core.worldSettings, func() *serverWorldSettings {
+		boolMap := make(map[string]bool, len(vanillaGameRules))
+		intMap := make(map[string]int, 16)
+		for _, def := range vanillaGameRules {
+			if def.Type == GameRuleTypeBool {
+				boolMap[def.Name] = def.DefaultBool
+			} else {
+				intMap[def.Name] = def.DefaultInt
+			}
 		}
-	}
-	created := &serverWorldSettings{
-		boolRules: boolMap,
-		intRules:  intMap,
-	}
-	actual, _ := serverWorldSettingsMap.LoadOrStore(s, created)
-	return actual.(*serverWorldSettings)
+		return &serverWorldSettings{
+			boolRules: boolMap,
+			intRules:  intMap,
+		}
+	})
 }
 
 // IsHardcore reports whether the server is running in Hardcore mode.

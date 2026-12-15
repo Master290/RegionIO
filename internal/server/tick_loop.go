@@ -517,7 +517,7 @@ func (s *Server) tickOnceWithOptions(rng *rand.Rand, opts tickOnceOptions) TickP
 
 	// Phase 2: chunk_tickets (ticket TTL expiry and thunderstorm lightning).
 	t1 := time.Now()
-	if _, ok := serverChunkTickets.Load(s); ok {
+	if s.core.chunkTickets.Load() != nil {
 		s.TickChunkTickets()
 	}
 	if s.IsRaining() && s.IsThundering() {

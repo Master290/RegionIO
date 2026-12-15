@@ -54,34 +54,29 @@ type serverCommandAuxState struct {
 	scheduledRunner   func(fnName string)
 }
 
-var serverAuxStates sync.Map // map[*Server]*serverCommandAuxState
-
 func (s *Server) cmdAux() *serverCommandAuxState {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverAuxStates.Load(s); ok {
-		return v.(*serverCommandAuxState)
-	}
-	initSt := &serverCommandAuxState{
-		playerTags:        make(map[[16]byte]map[string]bool),
-		entityTags:        make(map[int32]map[string]bool),
-		playerAttrs:       make(map[[16]byte]map[string]*attributeInstance),
-		entityAttrs:       make(map[int32]map[string]*attributeInstance),
-		entityMount:       make(map[int32]int32),
-		entityAttacker:    make(map[int32]int32),
-		entityTarget:      make(map[int32]int32),
-		entityOwner:       make(map[int32]int32),
-		entityOrigin:      make(map[int32]int32),
-		forceLoadedChunks: make(map[string]map[[2]int32]bool),
-		tickRate:          20.0,
-		bannedPlayers:     make(map[string]BanEntry),
-		bannedIPs:         make(map[string]BanEntry),
-		commandStorage:    make(map[string]*nbt.Compound),
-		functions:         make(map[string][]string),
-	}
-	actual, _ := serverAuxStates.LoadOrStore(s, initSt)
-	return actual.(*serverCommandAuxState)
+	return loadOrInitCore(&s.core.auxStates, func() *serverCommandAuxState {
+		return &serverCommandAuxState{
+			playerTags:        make(map[[16]byte]map[string]bool),
+			entityTags:        make(map[int32]map[string]bool),
+			playerAttrs:       make(map[[16]byte]map[string]*attributeInstance),
+			entityAttrs:       make(map[int32]map[string]*attributeInstance),
+			entityMount:       make(map[int32]int32),
+			entityAttacker:    make(map[int32]int32),
+			entityTarget:      make(map[int32]int32),
+			entityOwner:       make(map[int32]int32),
+			entityOrigin:      make(map[int32]int32),
+			forceLoadedChunks: make(map[string]map[[2]int32]bool),
+			tickRate:          20.0,
+			bannedPlayers:     make(map[string]BanEntry),
+			bannedIPs:         make(map[string]BanEntry),
+			commandStorage:    make(map[string]*nbt.Compound),
+			functions:         make(map[string][]string),
+		}
+	})
 }
 
 // MountEntityCommand mounts a rider (player or entity) onto vehicleEntityID for /ride.

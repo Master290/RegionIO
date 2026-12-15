@@ -35,29 +35,23 @@ type playerDimensionState struct {
 	prepareDimFn func()
 }
 
-var (
-	serverDimensions sync.Map // map[*Server]*serverDimensionState
-	playerDimensions sync.Map // map[*PlayerSession]*playerDimensionState
-)
+var playerDimensions sync.Map // map[*PlayerSession]*playerDimensionState
 
 func (s *Server) dimState() *serverDimensionState {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverDimensions.Load(s); ok {
-		return v.(*serverDimensionState)
-	}
-	initCaches := make(map[string]*world.Cache, 3)
-	if s.chunks != nil {
-		s.chunks.SetDimensionType(world.OverworldDimensionType)
-		initCaches[world.DimensionOverworld] = s.chunks
-	}
-	created := &serverDimensionState{
-		registry: world.DefaultDimensionRegistry(),
-		caches:   initCaches,
-	}
-	actual, _ := serverDimensions.LoadOrStore(s, created)
-	return actual.(*serverDimensionState)
+	return loadOrInitCore(&s.core.dimensions, func() *serverDimensionState {
+		initCaches := make(map[string]*world.Cache, 3)
+		if s.chunks != nil {
+			s.chunks.SetDimensionType(world.OverworldDimensionType)
+			initCaches[world.DimensionOverworld] = s.chunks
+		}
+		return &serverDimensionState{
+			registry: world.DefaultDimensionRegistry(),
+			caches:   initCaches,
+		}
+	})
 }
 
 func getPlayerDimState(session *PlayerSession) *playerDimensionState {

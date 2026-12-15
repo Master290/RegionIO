@@ -30,21 +30,20 @@ var raidTickScratchPool = sync.Pool{
 }
 
 func (s *Server) peekRaidManager() *serverRaidManager {
-	if v, ok := serverRaids.Load(s); ok {
-		return v.(*serverRaidManager)
+	if s == nil {
+		return nil
 	}
-	return nil
+	return s.core.raids.Load()
 }
 
 func (s *Server) raidsDisabledFast() bool {
 	if s == nil {
 		return false
 	}
-	v, ok := serverWorldSettingsMap.Load(s)
-	if !ok {
+	ws := s.core.worldSettings.Load()
+	if ws == nil {
 		return false // vanilla default for disableRaids is false
 	}
-	ws := v.(*serverWorldSettings)
 	ws.mu.RLock()
 	disabled, exists := ws.boolRules["disableRaids"]
 	ws.mu.RUnlock()
