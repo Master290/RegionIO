@@ -716,26 +716,17 @@ type serverCopperBlockEntityStore struct {
 	statues    map[blockPosDimKey]*CopperGolemStatueBlockEntity
 }
 
-var copperBlockEntityStores sync.Map // map[*Server]*serverCopperBlockEntityStore
-
 func (s *Server) copperBlockEntityStore() *serverCopperBlockEntityStore {
 	if s == nil {
 		return &serverCopperBlockEntityStore{
 			statues: make(map[blockPosDimKey]*CopperGolemStatueBlockEntity),
 		}
 	}
-	if v, ok := copperBlockEntityStores.Load(s); ok {
-		st := v.(*serverCopperBlockEntityStore)
-		st.mu.Lock()
-		s.ensureCopperBlockEntitiesLoadedLocked(st)
-		st.mu.Unlock()
-		return st
-	}
-	st := &serverCopperBlockEntityStore{
-		statues: make(map[blockPosDimKey]*CopperGolemStatueBlockEntity),
-	}
-	actual, _ := copperBlockEntityStores.LoadOrStore(s, st)
-	res := actual.(*serverCopperBlockEntityStore)
+	res := loadOrInitCore(&s.blockEntities.copperBlockEntities, func() *serverCopperBlockEntityStore {
+		return &serverCopperBlockEntityStore{
+			statues: make(map[blockPosDimKey]*CopperGolemStatueBlockEntity),
+		}
+	})
 	res.mu.Lock()
 	s.ensureCopperBlockEntitiesLoadedLocked(res)
 	res.mu.Unlock()

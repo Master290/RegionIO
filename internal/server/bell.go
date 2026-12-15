@@ -98,17 +98,17 @@ type serverBellStore struct {
 	bells map[blockPosDimKey]*BellBlockEntity
 }
 
-var serverBells sync.Map // map[*Server]*serverBellStore
-
 func (s *Server) bellStore() *serverBellStore {
-	if v, ok := serverBells.Load(s); ok {
-		return v.(*serverBellStore)
+	if s == nil {
+		return &serverBellStore{
+			bells: make(map[blockPosDimKey]*BellBlockEntity),
+		}
 	}
-	initSt := &serverBellStore{
-		bells: make(map[blockPosDimKey]*BellBlockEntity),
-	}
-	actual, _ := serverBells.LoadOrStore(s, initSt)
-	return actual.(*serverBellStore)
+	return loadOrInitCore(&s.blockEntities.bells, func() *serverBellStore {
+		return &serverBellStore{
+			bells: make(map[blockPosDimKey]*BellBlockEntity),
+		}
+	})
 }
 
 // EnsureBellBlockEntityAt ensures a BellBlockEntity exists at (dim, x, y, z)
@@ -246,8 +246,6 @@ func (s *Server) LoadChunkBellBlockEntitiesNBT(dim string, list []*nbt.Compound)
 // "west", "east") by player/projectile `ringerEntityID` (0 for redstone).
 type BellRungHook func(dim string, x, y, z int, direction string, ringerEntityID int32)
 
-var serverBellRungHooks sync.Map // map[*Server]BellRungHook
-
 // SetBellRungHook registers an optional callback invoked when a bell is rung
 // in any dimension on s.
 func (s *Server) SetBellRungHook(hook BellRungHook) {
@@ -255,20 +253,19 @@ func (s *Server) SetBellRungHook(hook BellRungHook) {
 		return
 	}
 	if hook == nil {
-		serverBellRungHooks.Delete(s)
+		s.blockEntities.bellRungHook.Store(nil)
 		return
 	}
-	serverBellRungHooks.Store(s, hook)
+	fn := hook
+	s.blockEntities.bellRungHook.Store(&fn)
 }
 
 func (s *Server) bellRungHook() BellRungHook {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverBellRungHooks.Load(s); ok && v != nil {
-		if fn, ok := v.(BellRungHook); ok {
-			return fn
-		}
+	if p := s.blockEntities.bellRungHook.Load(); p != nil {
+		return *p
 	}
 	return nil
 }

@@ -165,8 +165,6 @@ func TestServerClosePurgesGlobalMapsWithoutAffectingSibling(t *testing.T) {
 	}{
 		{"serverWardens", &serverWardens},
 		{"serverVehicleManagers", &serverVehicleManagers},
-		{"serverSculkStates", &serverSculkStates},
-		{"serverMapsRegistry", &serverMapsRegistry},
 	}
 	for _, tc := range serverSyncChecks {
 		if _, ok := tc.m.Load(s1); ok {
@@ -175,6 +173,12 @@ func TestServerClosePurgesGlobalMapsWithoutAffectingSibling(t *testing.T) {
 		if _, ok := tc.m.Load(s2); !ok {
 			t.Errorf("%s lost entry for live sibling s2", tc.name)
 		}
+	}
+	if s1.blockEntities.sculkStates.Load() != nil || s2.blockEntities.sculkStates.Load() == nil {
+		t.Errorf("blockEntities.sculkStates: s1=%v s2=%v", s1.blockEntities.sculkStates.Load() != nil, s2.blockEntities.sculkStates.Load() != nil)
+	}
+	if s1.blockEntities.mapsRegistry.Load() != nil || s2.blockEntities.mapsRegistry.Load() == nil {
+		t.Errorf("blockEntities.mapsRegistry: s1=%v s2=%v", s1.blockEntities.mapsRegistry.Load() != nil, s2.blockEntities.mapsRegistry.Load() != nil)
 	}
 
 	// Check per-Server core state slots reset for s1 and preserved for s2.
@@ -743,12 +747,8 @@ func TestPlayerCleanupDoesNotLazilyAllocateManagers(t *testing.T) {
 	}{
 		{"aquaticManagers", &aquaticManagers},
 		{"axolotlManagers", &axolotlManagers},
-		{"serverFireStates", &serverFireStates},
-		{"serverDecoratedPots", &serverDecoratedPots},
 		{"goatManagers", &goatManagers},
 		{"serverShulkerManagers", &serverShulkerManagers},
-		{"lecternStores", &lecternStores},
-		{"serverMapsRegistry", &serverMapsRegistry},
 		{"serverRangedManagers", &serverRangedManagers},
 		{"tadpoleManagers", &tadpoleManagers},
 		{"serverWardens", &serverWardens},
@@ -762,6 +762,18 @@ func TestPlayerCleanupDoesNotLazilyAllocateManagers(t *testing.T) {
 	}
 	if srv.core.worldBorders.Load() != nil {
 		t.Errorf("UnregisterPlayer lazily allocated unused subsystem core.worldBorders")
+	}
+	if srv.blockEntities.fireStates.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem blockEntities.fireStates")
+	}
+	if srv.blockEntities.decoratedPots.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem blockEntities.decoratedPots")
+	}
+	if srv.blockEntities.lecterns.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem blockEntities.lecterns")
+	}
+	if srv.blockEntities.mapsRegistry.Load() != nil {
+		t.Errorf("UnregisterPlayer lazily allocated unused subsystem blockEntities.mapsRegistry")
 	}
 }
 
@@ -909,8 +921,8 @@ func TestAllGlobalMapsHaveCleanupHooks(t *testing.T) {
 	if parsedFiles < 50 {
 		t.Fatalf("parsed only %d files; expected full internal/server package", parsedFiles)
 	}
-	if syncMapCount < 100 {
-		t.Fatalf("found only %d package-level sync.Maps; expected >= 100", syncMapCount)
+	if syncMapCount < 75 {
+		t.Fatalf("found only %d package-level sync.Maps; expected >= 75", syncMapCount)
 	}
 	if goMapCount < 6 {
 		t.Fatalf("found only %d scoped package-level Go maps; expected >= 6", goMapCount)

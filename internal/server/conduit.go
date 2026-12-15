@@ -465,16 +465,17 @@ type serverConduitState struct {
 	conduits map[conduitKey]*ConduitBlockEntity
 }
 
-var serverConduits sync.Map // map[*Server]*serverConduitState
-
 func (s *Server) conduitState() *serverConduitState {
-	if v, ok := serverConduits.Load(s); ok {
-		return v.(*serverConduitState)
+	if s == nil {
+		return &serverConduitState{
+			conduits: make(map[conduitKey]*ConduitBlockEntity),
+		}
 	}
-	actual, _ := serverConduits.LoadOrStore(s, &serverConduitState{
-		conduits: make(map[conduitKey]*ConduitBlockEntity),
+	return loadOrInitCore(&s.blockEntities.conduits, func() *serverConduitState {
+		return &serverConduitState{
+			conduits: make(map[conduitKey]*ConduitBlockEntity),
+		}
 	})
-	return actual.(*serverConduitState)
 }
 
 func (s *Server) conduitsFilePath() string {

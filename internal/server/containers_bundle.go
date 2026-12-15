@@ -176,8 +176,7 @@ type serverDroppedBundleStore struct {
 }
 
 var (
-	playerBundles        sync.Map // map[*PlayerSession]*sessionBundleTracker
-	serverDroppedBundles sync.Map // map[*Server]*serverDroppedBundleStore
+	playerBundles sync.Map // map[*PlayerSession]*sessionBundleTracker
 )
 
 func getBundleTracker(session *PlayerSession) *sessionBundleTracker {
@@ -199,13 +198,11 @@ func (s *Server) droppedBundleStore() *serverDroppedBundleStore {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverDroppedBundles.Load(s); ok {
-		return v.(*serverDroppedBundleStore)
-	}
-	actual, _ := serverDroppedBundles.LoadOrStore(s, &serverDroppedBundleStore{
-		items: make(map[int32][]world.ItemStack),
+	return loadOrInitCore(&s.blockEntities.droppedBundles, func() *serverDroppedBundleStore {
+		return &serverDroppedBundleStore{
+			items: make(map[int32][]world.ItemStack),
+		}
 	})
-	return actual.(*serverDroppedBundleStore)
 }
 
 func cloneBundleItems(items []world.ItemStack) []world.ItemStack {

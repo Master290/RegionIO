@@ -56,17 +56,17 @@ type serverBrushableStore struct {
 	blocks map[hopperBlockKey]*BrushableBlockEntity
 }
 
-var serverBrushables sync.Map // map[*Server]*serverBrushableStore
-
 func (s *Server) brushableStore() *serverBrushableStore {
-	if v, ok := serverBrushables.Load(s); ok {
-		return v.(*serverBrushableStore)
+	if s == nil {
+		return &serverBrushableStore{
+			blocks: make(map[hopperBlockKey]*BrushableBlockEntity),
+		}
 	}
-	st := &serverBrushableStore{
-		blocks: make(map[hopperBlockKey]*BrushableBlockEntity),
-	}
-	actual, _ := serverBrushables.LoadOrStore(s, st)
-	return actual.(*serverBrushableStore)
+	return loadOrInitCore(&s.blockEntities.brushables, func() *serverBrushableStore {
+		return &serverBrushableStore{
+			blocks: make(map[hopperBlockKey]*BrushableBlockEntity),
+		}
+	})
 }
 
 // BindBrushableCallbacks wires Vanilla 26.1.2 `BrushableBlockEntity.checkReset`

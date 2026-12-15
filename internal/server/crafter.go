@@ -32,22 +32,22 @@ const (
 	LevelEventCrafterShootParticles int32 = 2010
 )
 
-var crafterVisualTimers sync.Map // map[*Server]*crafterTimerMap
-
 type crafterTimerMap struct {
 	mu     sync.Mutex
 	timers map[hopperBlockKey]int
 }
 
 func (s *Server) crafterTimers() *crafterTimerMap {
-	if v, ok := crafterVisualTimers.Load(s); ok {
-		return v.(*crafterTimerMap)
+	if s == nil {
+		return &crafterTimerMap{
+			timers: make(map[hopperBlockKey]int),
+		}
 	}
-	m := &crafterTimerMap{
-		timers: make(map[hopperBlockKey]int),
-	}
-	actual, _ := crafterVisualTimers.LoadOrStore(s, m)
-	return actual.(*crafterTimerMap)
+	return loadOrInitCore(&s.blockEntities.crafterVisualTimers, func() *crafterTimerMap {
+		return &crafterTimerMap{
+			timers: make(map[hopperBlockKey]int),
+		}
+	})
 }
 
 // --- Crafter Block State & Orientation Helpers ---

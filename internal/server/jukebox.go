@@ -353,26 +353,17 @@ type serverJukeboxStore struct {
 	jukeboxes  map[blockPosDimKey]*JukeboxBlockEntity
 }
 
-var jukeboxStores sync.Map // map[*Server]*serverJukeboxStore
-
 func (s *Server) jukeboxStore() *serverJukeboxStore {
 	if s == nil {
 		return &serverJukeboxStore{
 			jukeboxes: make(map[blockPosDimKey]*JukeboxBlockEntity),
 		}
 	}
-	if v, ok := jukeboxStores.Load(s); ok {
-		st := v.(*serverJukeboxStore)
-		st.mu.Lock()
-		s.ensureJukeboxesLoadedLocked(st)
-		st.mu.Unlock()
-		return st
-	}
-	st := &serverJukeboxStore{
-		jukeboxes: make(map[blockPosDimKey]*JukeboxBlockEntity),
-	}
-	actual, _ := jukeboxStores.LoadOrStore(s, st)
-	res := actual.(*serverJukeboxStore)
+	res := loadOrInitCore(&s.blockEntities.jukeboxes, func() *serverJukeboxStore {
+		return &serverJukeboxStore{
+			jukeboxes: make(map[blockPosDimKey]*JukeboxBlockEntity),
+		}
+	})
 	res.mu.Lock()
 	s.ensureJukeboxesLoadedLocked(res)
 	res.mu.Unlock()

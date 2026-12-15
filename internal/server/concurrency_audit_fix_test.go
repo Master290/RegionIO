@@ -334,17 +334,17 @@ func TestConcurrencyAuditStartTickersShutdownOnRequestStopAndClose(t *testing.T)
 	// Calling Close() again after tickers have exited guarantees any in-flight tick cleanup is purged;
 	// and crucially the tickers' shutdown path did not re-insert entries via Save*().
 	for _, tc := range []struct {
-		name string
-		m    *sync.Map
+		name      string
+		allocated bool
 	}{
-		{"serverBeacons", &serverBeacons},
-		{"serverBrewingStands", &serverBrewingStands},
-		{"serverConduits", &serverConduits},
-		{"serverFurnaces", &serverFurnaces},
-		{"serverSculkStates", &serverSculkStates},
+		{"blockEntities.beacons", srvClose.blockEntities.beacons.Load() != nil},
+		{"blockEntities.brewingStands", srvClose.blockEntities.brewingStands.Load() != nil},
+		{"blockEntities.conduits", srvClose.blockEntities.conduits.Load() != nil},
+		{"blockEntities.furnaces", srvClose.blockEntities.furnaces.Load() != nil},
+		{"blockEntities.sculkStates", srvClose.blockEntities.sculkStates.Load() != nil},
 	} {
-		if _, ok := tc.m.Load(srvClose); ok {
-			t.Errorf("%s still contains closed server after Start*Ticker exited on Close()", tc.name)
+		if tc.allocated {
+			t.Errorf("%s still populated on closed server after Start*Ticker exited on Close()", tc.name)
 		}
 	}
 

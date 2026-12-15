@@ -504,16 +504,17 @@ func (bs *serverBeaconState) rebuildCachedEntriesLocked() {
 	bs.cachedGen = bs.entriesGen
 }
 
-var serverBeacons sync.Map // map[*Server]*serverBeaconState
-
 func (s *Server) beaconState() *serverBeaconState {
-	if v, ok := serverBeacons.Load(s); ok {
-		return v.(*serverBeaconState)
+	if s == nil {
+		return &serverBeaconState{
+			beacons: make(map[beaconKey]*BeaconBlockEntity),
+		}
 	}
-	actual, _ := serverBeacons.LoadOrStore(s, &serverBeaconState{
-		beacons: make(map[beaconKey]*BeaconBlockEntity),
+	return loadOrInitCore(&s.blockEntities.beacons, func() *serverBeaconState {
+		return &serverBeaconState{
+			beacons: make(map[beaconKey]*BeaconBlockEntity),
+		}
 	})
-	return actual.(*serverBeaconState)
 }
 
 func (s *Server) getOrCreateBeaconLocked(bs *serverBeaconState, dim string, x, y, z int) *BeaconBlockEntity {

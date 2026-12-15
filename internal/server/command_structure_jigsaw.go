@@ -17,23 +17,15 @@ type mobSpawnerRuntimeStore struct {
 	spawners map[hopperBlockKey]*world.MobSpawnerBlockEntityData
 }
 
-var (
-	serverMobSpawnerStores       sync.Map // map[*Server]*mobSpawnerRuntimeStore
-	serverCustomCmdBlockHandlers sync.Map // map[*Server]func(dim string, x, y, z int, cmd string) (int, string, bool)
-)
-
 func (s *Server) mobSpawnerStore() *mobSpawnerRuntimeStore {
 	if s == nil {
 		return &mobSpawnerRuntimeStore{spawners: make(map[hopperBlockKey]*world.MobSpawnerBlockEntityData)}
 	}
-	if v, ok := serverMobSpawnerStores.Load(s); ok {
-		return v.(*mobSpawnerRuntimeStore)
-	}
-	st := &mobSpawnerRuntimeStore{
-		spawners: make(map[hopperBlockKey]*world.MobSpawnerBlockEntityData),
-	}
-	actual, _ := serverMobSpawnerStores.LoadOrStore(s, st)
-	return actual.(*mobSpawnerRuntimeStore)
+	return loadOrInitCore(&s.blockEntities.mobSpawners, func() *mobSpawnerRuntimeStore {
+		return &mobSpawnerRuntimeStore{
+			spawners: make(map[hopperBlockKey]*world.MobSpawnerBlockEntityData),
+		}
+	})
 }
 
 // SetCustomCommandBlockDispatcher registers an optional fallback command
@@ -44,10 +36,11 @@ func (s *Server) SetCustomCommandBlockDispatcher(fn func(dim string, x, y, z int
 		return
 	}
 	if fn == nil {
-		serverCustomCmdBlockHandlers.Delete(s)
+		s.blockEntities.customCmdBlockHook.Store(nil)
 		return
 	}
-	serverCustomCmdBlockHandlers.Store(s, fn)
+	h := customCmdBlockHandler(fn)
+	s.blockEntities.customCmdBlockHook.Store(&h)
 }
 
 // BindCommandBlockCaches wires the server's command block executor, game time
@@ -120,11 +113,9 @@ func (s *Server) ExecuteCommandBlockCommand(dim string, x, y, z int, command, cu
 		customName = world.DefaultCommandBlockName
 	}
 
-	if v, ok := serverCustomCmdBlockHandlers.Load(s); ok && v != nil {
-		if fn, ok := v.(func(string, int, int, int, string) (int, string, bool)); ok && fn != nil {
-			if sc, out, handled := fn(normDim, x, y, z, raw); handled {
-				return sc, out
-			}
+	if p := s.blockEntities.customCmdBlockHook.Load(); p != nil && *p != nil {
+		if sc, out, handled := (*p)(normDim, x, y, z, raw); handled {
+			return sc, out
 		}
 	}
 

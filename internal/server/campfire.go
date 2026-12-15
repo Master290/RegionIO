@@ -309,8 +309,6 @@ func releaseCampfireTickContext(ctx *campfireTickContext) {
 	campfireTickCtxPool.Put(ctx)
 }
 
-var serverCampfires sync.Map // map[*Server]*serverCampfireState
-
 func normalizeCampfireDim(dim string) string {
 	switch dim {
 	case world.DimensionOverworld, world.DimensionNether, world.DimensionEnd:
@@ -329,14 +327,18 @@ func normalizeCampfireDim(dim string) string {
 }
 
 func (s *Server) campfireState() *serverCampfireState {
-	if v, ok := serverCampfires.Load(s); ok {
-		return v.(*serverCampfireState)
+	if s == nil {
+		return &serverCampfireState{
+			loadedChunk: make(map[campfireChunkKey]bool),
+			campfires:   make(map[campfireKey]*CampfireBlockEntity),
+		}
 	}
-	actual, _ := serverCampfires.LoadOrStore(s, &serverCampfireState{
-		loadedChunk: make(map[campfireChunkKey]bool),
-		campfires:   make(map[campfireKey]*CampfireBlockEntity),
+	return loadOrInitCore(&s.blockEntities.campfires, func() *serverCampfireState {
+		return &serverCampfireState{
+			loadedChunk: make(map[campfireChunkKey]bool),
+			campfires:   make(map[campfireKey]*CampfireBlockEntity),
+		}
 	})
-	return actual.(*serverCampfireState)
 }
 
 func (s *Server) ensureCampfiresLoadedLocked(cs *serverCampfireState) {

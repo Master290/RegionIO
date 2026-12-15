@@ -100,11 +100,10 @@ func (s *Server) TickAllMobSpawners(rng *rand.Rand) int {
 	if s == nil || s.PlayerCount() == 0 {
 		return 0
 	}
-	raw, ok := serverMobSpawnerStores.Load(s)
-	if !ok {
+	st := s.blockEntities.mobSpawners.Load()
+	if st == nil {
 		return 0
 	}
-	st := raw.(*mobSpawnerRuntimeStore)
 	st.mu.Lock()
 	if len(st.spawners) == 0 {
 		st.mu.Unlock()

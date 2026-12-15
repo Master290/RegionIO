@@ -593,11 +593,10 @@ func (s *Server) TickMaps() {
 	}
 	// O(1) idle fast skip: if no maps exist on this server, no player or item frame
 	// can resolve a MapItemSavedData.
-	stRaw, hasStore := serverMapsRegistry.Load(s)
-	if !hasStore {
+	st := s.blockEntities.mapsRegistry.Load()
+	if st == nil {
 		return
 	}
-	st := stRaw.(*serverMapStore)
 	st.mu.RLock()
 	hasMaps := len(st.maps) > 0
 	st.mu.RUnlock()

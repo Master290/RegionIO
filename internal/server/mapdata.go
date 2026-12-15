@@ -763,25 +763,20 @@ type serverMapStore struct {
 	odBySeed     map[int64]*worldgen.OverworldDensity
 }
 
-var serverMapsRegistry sync.Map // map[*Server]*serverMapStore
-
 func (s *Server) mapStore() *serverMapStore {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverMapsRegistry.Load(s); ok {
-		return v.(*serverMapStore)
-	}
-	st := &serverMapStore{
-		maps:        make(map[int32]*MapItemSavedData),
-		nextMapID:   0,
-		itemEntMaps: make(map[int32]int32),
-		chestMaps:   make(map[chestMapSlotKey]int32),
-		holding:     make(map[*PlayerSession]map[int32]*mapHoldingProgress),
-		odBySeed:    make(map[int64]*worldgen.OverworldDensity),
-	}
-	actual, _ := serverMapsRegistry.LoadOrStore(s, st)
-	return actual.(*serverMapStore)
+	return loadOrInitCore(&s.blockEntities.mapsRegistry, func() *serverMapStore {
+		return &serverMapStore{
+			maps:        make(map[int32]*MapItemSavedData),
+			nextMapID:   0,
+			itemEntMaps: make(map[int32]int32),
+			chestMaps:   make(map[chestMapSlotKey]int32),
+			holding:     make(map[*PlayerSession]map[int32]*mapHoldingProgress),
+			odBySeed:    make(map[int64]*worldgen.OverworldDensity),
+		}
+	})
 }
 
 // AllocateMapID reserves and returns the next free map ID (0, 1, 2, ...).

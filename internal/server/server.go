@@ -202,9 +202,10 @@ type Server struct {
 
 	entityLifecycleMu sync.Mutex
 
-	clock worldClock
-	pois  serverPOIState
-	core  serverCoreState
+	clock         worldClock
+	pois          serverPOIState
+	core          serverCoreState
+	blockEntities serverBlockEntityState
 }
 
 var (

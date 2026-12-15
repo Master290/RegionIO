@@ -786,8 +786,6 @@ type serverBannerStore struct {
 	dropped map[int32]droppedBannerItemData
 }
 
-var bannerStores sync.Map // map[*Server]*serverBannerStore
-
 func (s *Server) bannerStore() *serverBannerStore {
 	if s == nil {
 		return &serverBannerStore{
@@ -795,15 +793,12 @@ func (s *Server) bannerStore() *serverBannerStore {
 			dropped: make(map[int32]droppedBannerItemData),
 		}
 	}
-	if v, ok := bannerStores.Load(s); ok {
-		return v.(*serverBannerStore)
-	}
-	st := &serverBannerStore{
-		banners: make(map[blockPosDimKey]*BannerBlockEntity),
-		dropped: make(map[int32]droppedBannerItemData),
-	}
-	actual, _ := bannerStores.LoadOrStore(s, st)
-	return actual.(*serverBannerStore)
+	return loadOrInitCore(&s.blockEntities.banners, func() *serverBannerStore {
+		return &serverBannerStore{
+			banners: make(map[blockPosDimKey]*BannerBlockEntity),
+			dropped: make(map[int32]droppedBannerItemData),
+		}
+	})
 }
 
 // AssociateDroppedBannerEntity attaches banner_patterns and custom_name components
