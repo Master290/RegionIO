@@ -966,6 +966,15 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 						snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 					)
 				}
+			} else if (snapshot.TypeName == MobTypeVillager && (s.IsVillagerTrading(snapshot.ID) || s.IsVillagerSleeping(snapshot.ID))) ||
+				(snapshot.TypeName == MobTypeWanderingTrader && s.IsVillagerTrading(snapshot.ID)) {
+				// Vanilla TradeWithPlayerGoal / sleeping stops villager/trader wandering.
+				if mem.breedCooldown > 0 {
+					mem.breedCooldown--
+				}
+				if mem.inLoveTicks > 0 {
+					mem.inLoveTicks--
+				}
 			} else {
 				nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAIWithPeers(
 					dim, snapshot.ID, snapshot.TypeName, chunks, rng, mem, t.playerTargets, t.allEntitiesBuf, t.mobStates,

@@ -1113,6 +1113,7 @@ func (s *Server) applyDamageToMobWithOptions(
 	}
 	slimeSz := 0
 	raiderHandled := false
+	pendingRemoveTarget := false
 	isSlimeOrMagma := canonicalResourceName(target.TypeName) == MobTypeMagmaCube || canonicalResourceName(target.TypeName) == MobTypeSlime
 	if isSlimeOrMagma {
 		slimeSz = s.SlimeSize(target.ID)
@@ -1131,9 +1132,7 @@ func (s *Server) applyDamageToMobWithOptions(
 			raiderHandled = s.OnRaiderKilled(target.ID, attacker)
 		}
 		if !raiderHandled {
-			s.entities.Remove(target.ID)
-			s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
-				encodeRemoveEntitiesPacket(nil, []int32{target.ID}))
+			pendingRemoveTarget = true
 		}
 	}
 
@@ -1186,6 +1185,11 @@ func (s *Server) applyDamageToMobWithOptions(
 		for _, drop := range drops {
 			s.SpawnItemEntityInDimension(dim, deathX, deathY+0.25, deathZ, drop)
 		}
+	}
+	if pendingRemoveTarget {
+		s.entities.Remove(target.ID)
+		s.BroadcastDimensionChunk(dim, chunkPos.X, chunkPos.Z, protocol.PlayRemoveEntities,
+			encodeRemoveEntitiesPacket(nil, []int32{target.ID}))
 	}
 	if attacker != nil {
 		if !raiderHandled {
