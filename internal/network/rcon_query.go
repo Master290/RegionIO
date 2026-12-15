@@ -34,8 +34,11 @@ const (
 	RCONMaxResponseChunk       int   = 4096 // Vanilla max payload per response packet
 	RCONMaxResponseFrameLength int32 = int32(RCONMaxResponseChunk) + RCONMinFrameLength
 
-	rconReadTimeout  = 30 * time.Second
-	rconWriteTimeout = 30 * time.Second
+	rconReadTimeout          = 30 * time.Second
+	rconWriteTimeout         = 30 * time.Second
+	rconAuthTimeout          = 10 * time.Second
+	defaultRCONMaxConns      = 16
+	defaultRCONMaxConnsPerIP = 4
 )
 
 var (
@@ -105,15 +108,19 @@ func decodeRCONPacket(r io.Reader, maxLen int32) (RCONPacket, error) {
 
 // RCONServer implements the Minecraft TCP RCON server (Source RCON protocol).
 type RCONServer struct {
-	srv          *server.Server
-	password     string
-	log          *slog.Logger
-	readTimeout  time.Duration
-	writeTimeout time.Duration
+	srv           *server.Server
+	password      string
+	log           *slog.Logger
+	readTimeout   time.Duration
+	writeTimeout  time.Duration
+	authTimeout   time.Duration
+	maxConns      int // 0 => defaultRCONMaxConns (16)
+	maxConnsPerIP int // 0 => defaultRCONMaxConnsPerIP (4)
 
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	wg    sync.WaitGroup
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	ipConns map[string]int
+	wg      sync.WaitGroup
 }
 
 func (rs *RCONServer) getReadTimeout() time.Duration {
@@ -128,6 +135,69 @@ func (rs *RCONServer) getWriteTimeout() time.Duration {
 		return rs.writeTimeout
 	}
 	return rconWriteTimeout
+}
+
+func (rs *RCONServer) getAuthTimeout() time.Duration {
+	if rs != nil && rs.authTimeout > 0 {
+		return rs.authTimeout
+	}
+	return rconAuthTimeout
+}
+
+func (rs *RCONServer) effectiveMaxConns() int {
+	if rs != nil && rs.maxConns > 0 {
+		return rs.maxConns
+	}
+	return defaultRCONMaxConns
+}
+
+func (rs *RCONServer) effectiveMaxConnsPerIP() int {
+	if rs != nil && rs.maxConnsPerIP > 0 {
+		return rs.maxConnsPerIP
+	}
+	return defaultRCONMaxConnsPerIP
+}
+
+func (rs *RCONServer) tryAcquireConn(conn net.Conn) (string, bool) {
+	ip := connRemoteIP(conn)
+	maxGlobal := rs.effectiveMaxConns()
+	maxPerIP := rs.effectiveMaxConnsPerIP()
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.conns == nil {
+		rs.conns = make(map[net.Conn]struct{})
+	}
+	if rs.ipConns == nil {
+		rs.ipConns = make(map[string]int)
+	}
+	if len(rs.conns) >= maxGlobal {
+		return ip, false
+	}
+	if ip != "" && rs.ipConns[ip] >= maxPerIP {
+		return ip, false
+	}
+	rs.conns[conn] = struct{}{}
+	if ip != "" {
+		rs.ipConns[ip]++
+	}
+	rs.wg.Add(1)
+	return ip, true
+}
+
+func (rs *RCONServer) releaseConn(conn net.Conn, ip string) {
+	rs.mu.Lock()
+	delete(rs.conns, conn)
+	if ip != "" {
+		if n := rs.ipConns[ip] - 1; n <= 0 {
+			delete(rs.ipConns, ip)
+		} else {
+			rs.ipConns[ip] = n
+		}
+	}
+	rs.mu.Unlock()
+	_ = conn.Close()
+	rs.wg.Done()
 }
 
 func (rs *RCONServer) writeRaw(conn net.Conn, data []byte) error {
@@ -190,6 +260,7 @@ func NewRCONServer(srv *server.Server, password string, log *slog.Logger) (*RCON
 		password: password,
 		log:      log,
 		conns:    make(map[net.Conn]struct{}),
+		ipConns:  make(map[string]int),
 	}, nil
 }
 
@@ -239,11 +310,15 @@ func (rs *RCONServer) ServeListener(ctx context.Context, ln net.Listener) error 
 			}
 			continue
 		}
-		rs.mu.Lock()
-		rs.conns[conn] = struct{}{}
-		rs.wg.Add(1)
-		rs.mu.Unlock()
-		go rs.serveConn(conn)
+		ip, ok := rs.tryAcquireConn(conn)
+		if !ok {
+			if rs.log != nil {
+				rs.log.Debug("rcon connection rejected: limit reached", "peer", conn.RemoteAddr().String())
+			}
+			_ = conn.Close()
+			continue
+		}
+		go rs.serveConn(conn, ip)
 	}
 }
 
@@ -259,17 +334,22 @@ func (rs *RCONServer) closeAllConnections() {
 	}
 }
 
-func (rs *RCONServer) serveConn(conn net.Conn) {
-	defer func() {
-		rs.mu.Lock()
-		delete(rs.conns, conn)
-		rs.mu.Unlock()
-		_ = conn.Close()
-		rs.wg.Done()
-	}()
+func (rs *RCONServer) serveConn(conn net.Conn, ip string) {
+	defer rs.releaseConn(conn, ip)
 	authed := false
+	authDeadline := time.Now().Add(rs.getAuthTimeout())
 	for {
-		if err := conn.SetReadDeadline(time.Now().Add(rs.getReadTimeout())); err != nil {
+		now := time.Now()
+		readDeadline := now.Add(rs.getReadTimeout())
+		if !authed {
+			if !now.Before(authDeadline) {
+				return
+			}
+			if authDeadline.Before(readDeadline) {
+				readDeadline = authDeadline
+			}
+		}
+		if err := conn.SetReadDeadline(readDeadline); err != nil {
 			return
 		}
 		pkt, err := decodeRCONPacket(conn, RCONMaxFrameLength)
@@ -299,14 +379,12 @@ func (rs *RCONServer) serveConn(conn net.Conn) {
 			}
 		case RCONTypeExecCommand:
 			if !authed {
-				if err := rs.writePacket(conn, RCONPacket{
+				_ = rs.writePacket(conn, RCONPacket{
 					RequestID: RCONAuthFailedID,
 					Type:      RCONTypeAuthResponse,
 					Payload:   "",
-				}); err != nil {
-					return
-				}
-				continue
+				})
+				return
 			}
 			cmd := strings.TrimSpace(pkt.Payload)
 			var reply string
