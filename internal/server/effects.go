@@ -514,10 +514,7 @@ type entityEffectTracker struct {
 	liveSet     map[int32]struct{}
 }
 
-var (
-	playerEffects sync.Map // map[*PlayerSession]*playerEffectTracker
-	serverEffects sync.Map // map[*Server]*entityEffectTracker
-)
+var playerEffects sync.Map // map[*PlayerSession]*playerEffectTracker
 
 func peekPlayerEffectTracker(session *PlayerSession) *playerEffectTracker {
 	if session == nil {
@@ -552,20 +549,20 @@ func (s *Server) peekEntityEffectState() *entityEffectTracker {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverEffects.Load(s); ok {
-		return v.(*entityEffectTracker)
-	}
-	return nil
+	return s.core.entityEffects.Load()
 }
 
 func (s *Server) entityEffectState() *entityEffectTracker {
-	if v, ok := serverEffects.Load(s); ok {
-		return v.(*entityEffectTracker)
+	if s == nil {
+		return &entityEffectTracker{
+			effects: make(map[int32]map[string]StatusEffectInstance),
+		}
 	}
-	actual, _ := serverEffects.LoadOrStore(s, &entityEffectTracker{
-		effects: make(map[int32]map[string]StatusEffectInstance),
+	return loadOrInitCore(&s.core.entityEffects, func() *entityEffectTracker {
+		return &entityEffectTracker{
+			effects: make(map[int32]map[string]StatusEffectInstance),
+		}
 	})
-	return actual.(*entityEffectTracker)
 }
 
 // AbsorptionHealth returns the player's current absorption hearts (golden hearts).

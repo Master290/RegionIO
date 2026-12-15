@@ -204,6 +204,7 @@ type Server struct {
 
 	clock worldClock
 	pois  serverPOIState
+	core  serverCoreState
 }
 
 var (
@@ -1044,16 +1045,13 @@ func (s *Server) SetFaviconPNG(png []byte) {
 	s.aclMu.Unlock()
 }
 
-var serverLinksStore sync.Map // map[*Server][]ServerLinkEntry
-
 // ServerLinks returns the configured server links for ClientboundServerLinksPacket.
 func (s *Server) ServerLinks() []ServerLinkEntry {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverLinksStore.Load(s); ok {
-		links := v.([]ServerLinkEntry)
-		return append([]ServerLinkEntry(nil), links...)
+	if p := s.core.serverLinks.Load(); p != nil {
+		return append([]ServerLinkEntry(nil), (*p)...)
 	}
 	s.aclMu.RLock()
 	bugURL := s.cfg.BugReportLink
@@ -1107,7 +1105,7 @@ func (s *Server) SetServerLinks(links []ServerLinkEntry) {
 		return
 	}
 	cp := append([]ServerLinkEntry(nil), links...)
-	serverLinksStore.Store(s, cp)
+	s.core.serverLinks.Store(&cp)
 	s.Broadcast(protocol.PlayServerLinks, EncodeServerLinksPacket(cp))
 }
 

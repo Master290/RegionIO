@@ -636,20 +636,25 @@ type serverRaidManager struct {
 	rng                       *rand.Rand
 }
 
-var serverRaids sync.Map // map[*Server]*serverRaidManager
-
 func (s *Server) raidManager() *serverRaidManager {
-	if v, ok := serverRaids.Load(s); ok {
-		return v.(*serverRaidManager)
+	if s == nil {
+		return &serverRaidManager{
+			raids:                 make(map[int32]*Raid),
+			raiderIndex:           make(map[int32]*RaiderState),
+			omenCenters:           make(map[[16]byte]raidOmenPending),
+			droppedOminousBottles: make(map[int32]int32),
+			rng:                   rand.New(rand.NewSource(time.Now().UnixNano())),
+		}
 	}
-	actual, _ := serverRaids.LoadOrStore(s, &serverRaidManager{
-		raids:                 make(map[int32]*Raid),
-		raiderIndex:           make(map[int32]*RaiderState),
-		omenCenters:           make(map[[16]byte]raidOmenPending),
-		droppedOminousBottles: make(map[int32]int32),
-		rng:                   rand.New(rand.NewSource(time.Now().UnixNano())),
+	return loadOrInitCore(&s.core.raids, func() *serverRaidManager {
+		return &serverRaidManager{
+			raids:                 make(map[int32]*Raid),
+			raiderIndex:           make(map[int32]*RaiderState),
+			omenCenters:           make(map[[16]byte]raidOmenPending),
+			droppedOminousBottles: make(map[int32]int32),
+			rng:                   rand.New(rand.NewSource(time.Now().UnixNano())),
+		}
 	})
-	return actual.(*serverRaidManager)
 }
 
 // ActiveRaids returns snapshots of all currently tracked raids sorted by ID.

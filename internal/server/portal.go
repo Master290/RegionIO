@@ -92,8 +92,6 @@ type serverPortalManager struct {
 	dragonGateways []int // remaining unspawned dragon gateway indices (0..19)
 }
 
-var serverPortalManagers sync.Map // map[*Server]*serverPortalManager
-
 func defaultDragonGatewayOrder() []int {
 	order := make([]int, EndDragonGatewayCount)
 	for i := 0; i < EndDragonGatewayCount; i++ {
@@ -109,15 +107,12 @@ func (s *Server) portalManager() *serverPortalManager {
 			dragonGateways: defaultDragonGatewayOrder(),
 		}
 	}
-	if v, ok := serverPortalManagers.Load(s); ok {
-		return v.(*serverPortalManager)
-	}
-	initMgr := &serverPortalManager{
-		gateways:       make(map[dimBlockKey]*EndGatewayBlockEntity),
-		dragonGateways: defaultDragonGatewayOrder(),
-	}
-	actual, _ := serverPortalManagers.LoadOrStore(s, initMgr)
-	return actual.(*serverPortalManager)
+	return loadOrInitCore(&s.core.portalManagers, func() *serverPortalManager {
+		return &serverPortalManager{
+			gateways:       make(map[dimBlockKey]*EndGatewayBlockEntity),
+			dragonGateways: defaultDragonGatewayOrder(),
+		}
+	})
 }
 
 type playerPortalState struct {

@@ -33,12 +33,8 @@ func (s *Server) ensureExistingDimensionEvictionHook(dim string) {
 		}
 		return
 	}
-	v, ok := serverDimensions.Load(s)
-	if !ok {
-		return
-	}
-	ds, ok := v.(*serverDimensionState)
-	if !ok || ds == nil {
+	ds := s.core.dimensions.Load()
+	if ds == nil {
 		return
 	}
 	ds.mu.Lock()
@@ -58,18 +54,16 @@ func (s *Server) BindAllDimensionChunkEvictionHooks() {
 	if s.chunks != nil {
 		s.BindChunkEntityEvictionHook(world.DimensionOverworld, s.chunks)
 	}
-	if v, ok := serverDimensions.Load(s); ok {
-		if ds, ok := v.(*serverDimensionState); ok && ds != nil {
-			ds.mu.Lock()
-			caches := make(map[string]*world.Cache, len(ds.caches))
-			for dim, c := range ds.caches {
-				caches[dim] = c
-			}
-			ds.mu.Unlock()
-			for dim, c := range caches {
-				if c != nil {
-					s.BindChunkEntityEvictionHook(dim, c)
-				}
+	if ds := s.core.dimensions.Load(); ds != nil {
+		ds.mu.Lock()
+		caches := make(map[string]*world.Cache, len(ds.caches))
+		for dim, c := range ds.caches {
+			caches[dim] = c
+		}
+		ds.mu.Unlock()
+		for dim, c := range caches {
+			if c != nil {
+				s.BindChunkEntityEvictionHook(dim, c)
 			}
 		}
 	}
@@ -201,12 +195,10 @@ func (s *Server) evictLiveEntityState(e world.Entity) {
 	if s.entities != nil {
 		s.entities.Remove(id)
 	}
-	if v, ok := serverTrackers.Load(s); ok {
-		if tr, ok := v.(*EntityTracker); ok && tr != nil {
-			tr.mu.Lock()
-			delete(tr.mobStates, id)
-			tr.mu.Unlock()
-		}
+	if tr := s.core.entityTracker.Load(); tr != nil {
+		tr.mu.Lock()
+		delete(tr.mobStates, id)
+		tr.mu.Unlock()
 	}
 	if v, ok := mobSystemsManagers.Load(s); ok {
 		if mgr, ok := v.(*serverMobSystemsManager); ok && mgr != nil {

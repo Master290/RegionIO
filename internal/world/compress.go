@@ -2,6 +2,7 @@ package world
 
 import (
 	"bytes"
+	"compress/gzip"
 	"compress/zlib"
 	"errors"
 	"io"
@@ -32,8 +33,14 @@ const maxPooledCodecBufCap = 256 * 1024
 const maxChunkDecompressedBytes = 16 << 20 // 16 MiB
 
 // ErrChunkPayloadTooLarge is returned when a compressed Anvil chunk payload
-// expands beyond maxChunkDecompressedBytes.
+// expands beyond maxChunkDecompressedBytes (or an external .mcc exceeds its
+// compressed size limit).
 var ErrChunkPayloadTooLarge = errors.New("world: decompressed chunk payload exceeds maximum size")
+
+// maxExternalCompressedBytes bounds the raw size read from an external
+// c.<cx>.<cz>.mcc file before decompression to prevent memory exhaustion on
+// corrupted or malicious files.
+const maxExternalCompressedBytes = maxChunkDecompressedBytes + 64*1024
 
 var (
 	// codecBufPool holds scratch bytes.Buffers shared by the zlib and gzip
@@ -145,4 +152,32 @@ func zlibInflate(src []byte) ([]byte, error) {
 	p.br.Reset(nil)
 	zlibReaderPool.Put(p)
 	return bytes.Clone(buf.Bytes()), nil
+}
+
+// gzipInflateInto decompresses a gzip stream directly into dst while enforcing
+// maxChunkDecompressedBytes to defend against zip-bombs.
+func gzipInflateInto(dst *bytes.Buffer, src []byte) error {
+	gr, err := gzip.NewReader(bytes.NewReader(src))
+	if err != nil {
+		return err
+	}
+	wantCap := len(src) * 6
+	if wantCap < 64*1024 {
+		wantCap = 64 * 1024
+	}
+	if wantCap > maxPooledCodecBufCap {
+		wantCap = maxPooledCodecBufCap
+	}
+	dst.Grow(wantCap)
+	lr := io.LimitReader(gr, maxChunkDecompressedBytes+1)
+	n, err := dst.ReadFrom(lr)
+	if err != nil {
+		_ = gr.Close()
+		return err
+	}
+	if n > maxChunkDecompressedBytes {
+		_ = gr.Close()
+		return ErrChunkPayloadTooLarge
+	}
+	return gr.Close()
 }

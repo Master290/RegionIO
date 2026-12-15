@@ -993,21 +993,16 @@ type chunkTicketManager struct {
 	enderPearls map[int32]*inFlightEnderPearl
 }
 
-var serverChunkTickets sync.Map // map[*Server]*chunkTicketManager
-
 func (s *Server) ticketManager() *chunkTicketManager {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverChunkTickets.Load(s); ok {
-		return v.(*chunkTicketManager)
-	}
-	created := &chunkTicketManager{
-		tickets:     make(map[string]map[[2]int32][]ChunkTicket),
-		enderPearls: make(map[int32]*inFlightEnderPearl),
-	}
-	actual, _ := serverChunkTickets.LoadOrStore(s, created)
-	return actual.(*chunkTicketManager)
+	return loadOrInitCore(&s.core.chunkTickets, func() *chunkTicketManager {
+		return &chunkTicketManager{
+			tickets:     make(map[string]map[[2]int32][]ChunkTicket),
+			enderPearls: make(map[int32]*inFlightEnderPearl),
+		}
+	})
 }
 
 func defaultTicketLevelAndTTL(ticketType string) (level int, ttl int64) {
@@ -1849,11 +1844,10 @@ func (s *Server) TickDriedGhasts() int {
 	if s == nil {
 		return 0
 	}
-	raw, ok := serverResilienceMap.Load(s)
-	if !ok {
+	st := s.core.resilience.Load()
+	if st == nil {
 		return 0
 	}
-	st := raw.(*serverResilienceState)
 	st.driedGhastMu.Lock()
 	if len(st.driedGhasts) == 0 {
 		st.driedGhastMu.Unlock()
@@ -1949,17 +1943,13 @@ func (s *Server) SetStatusEnabled(enabled bool) {
 	s.aclMu.Unlock()
 }
 
-var serverResilienceMap sync.Map // map[*Server]*serverResilienceState
-
 func (s *Server) resilienceState() *serverResilienceState {
 	if s == nil {
 		return &serverResilienceState{}
 	}
-	if v, ok := serverResilienceMap.Load(s); ok {
-		return v.(*serverResilienceState)
-	}
-	actual, _ := serverResilienceMap.LoadOrStore(s, &serverResilienceState{})
-	return actual.(*serverResilienceState)
+	return loadOrInitCore(&s.core.resilience, func() *serverResilienceState {
+		return &serverResilienceState{}
+	})
 }
 
 func (s *Server) recordCorruptedChunkRecovery() {

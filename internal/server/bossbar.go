@@ -464,8 +464,6 @@ type serverBossBarStore struct {
 	nextRuntime uint64
 }
 
-var bossBarStores sync.Map // map[*Server]*serverBossBarStore
-
 func (s *Server) bossBars() *serverBossBarStore {
 	if s == nil {
 		return &serverBossBarStore{
@@ -474,16 +472,13 @@ func (s *Server) bossBars() *serverBossBarStore {
 			entityBars:  make(map[int32][16]byte),
 		}
 	}
-	if v, ok := bossBarStores.Load(s); ok {
-		return v.(*serverBossBarStore)
-	}
-	st := &serverBossBarStore{
-		customBars:  make(map[string]*CustomBossBar),
-		runtimeBars: make(map[[16]byte]*RuntimeBossBar),
-		entityBars:  make(map[int32][16]byte),
-	}
-	actual, _ := bossBarStores.LoadOrStore(s, st)
-	return actual.(*serverBossBarStore)
+	return loadOrInitCore(&s.core.bossBars, func() *serverBossBarStore {
+		return &serverBossBarStore{
+			customBars:  make(map[string]*CustomBossBar),
+			runtimeBars: make(map[[16]byte]*RuntimeBossBar),
+			entityBars:  make(map[int32][16]byte),
+		}
+	})
 }
 
 func (s *Server) onlineViewersForCustomBarLocked(bar *CustomBossBar) []*PlayerSession {

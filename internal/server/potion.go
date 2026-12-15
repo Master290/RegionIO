@@ -10,6 +10,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/recipes"
 	"regionio/internal/world"
 )
 
@@ -44,52 +45,52 @@ const (
 
 // Canonical vanilla 26.1.2 potion identifiers (BuiltInRegistries.POTION).
 const (
-	PotionWater              = "minecraft:water"
-	PotionMundane            = "minecraft:mundane"
-	PotionThick              = "minecraft:thick"
-	PotionAwkward            = "minecraft:awkward"
-	PotionNightVision        = "minecraft:night_vision"
-	PotionLongNightVision    = "minecraft:long_night_vision"
-	PotionInvisibility       = "minecraft:invisibility"
-	PotionLongInvisibility   = "minecraft:long_invisibility"
-	PotionLeaping            = "minecraft:leaping"
-	PotionLongLeaping        = "minecraft:long_leaping"
-	PotionStrongLeaping      = "minecraft:strong_leaping"
-	PotionFireResistance     = "minecraft:fire_resistance"
-	PotionLongFireResistance = "minecraft:long_fire_resistance"
-	PotionSwiftness          = "minecraft:swiftness"
-	PotionLongSwiftness      = "minecraft:long_swiftness"
-	PotionStrongSwiftness    = "minecraft:strong_swiftness"
-	PotionSlowness           = "minecraft:slowness"
-	PotionLongSlowness       = "minecraft:long_slowness"
-	PotionStrongSlowness     = "minecraft:strong_slowness"
-	PotionTurtleMaster       = "minecraft:turtle_master"
-	PotionLongTurtleMaster   = "minecraft:long_turtle_master"
-	PotionStrongTurtleMaster = "minecraft:strong_turtle_master"
-	PotionWaterBreathing     = "minecraft:water_breathing"
-	PotionLongWaterBreathing = "minecraft:long_water_breathing"
-	PotionHealing            = "minecraft:healing"
-	PotionStrongHealing      = "minecraft:strong_healing"
-	PotionHarming            = "minecraft:harming"
-	PotionStrongHarming      = "minecraft:strong_harming"
-	PotionPoison             = "minecraft:poison"
-	PotionLongPoison         = "minecraft:long_poison"
-	PotionStrongPoison       = "minecraft:strong_poison"
-	PotionRegeneration       = "minecraft:regeneration"
-	PotionLongRegeneration   = "minecraft:long_regeneration"
-	PotionStrongRegeneration = "minecraft:strong_regeneration"
-	PotionStrength           = "minecraft:strength"
-	PotionLongStrength       = "minecraft:long_strength"
-	PotionStrongStrength     = "minecraft:strong_strength"
-	PotionWeakness           = "minecraft:weakness"
-	PotionLongWeakness       = "minecraft:long_weakness"
-	PotionLuck               = "minecraft:luck"
-	PotionSlowFalling        = "minecraft:slow_falling"
-	PotionLongSlowFalling    = "minecraft:long_slow_falling"
-	PotionWindCharged        = "minecraft:wind_charged"
-	PotionWeaving            = "minecraft:weaving"
-	PotionOozing             = "minecraft:oozing"
-	PotionInfested           = "minecraft:infested"
+	PotionWater              = recipes.PotionWater
+	PotionMundane            = recipes.PotionMundane
+	PotionThick              = recipes.PotionThick
+	PotionAwkward            = recipes.PotionAwkward
+	PotionNightVision        = recipes.PotionNightVision
+	PotionLongNightVision    = recipes.PotionLongNightVision
+	PotionInvisibility       = recipes.PotionInvisibility
+	PotionLongInvisibility   = recipes.PotionLongInvisibility
+	PotionLeaping            = recipes.PotionLeaping
+	PotionLongLeaping        = recipes.PotionLongLeaping
+	PotionStrongLeaping      = recipes.PotionStrongLeaping
+	PotionFireResistance     = recipes.PotionFireResistance
+	PotionLongFireResistance = recipes.PotionLongFireResistance
+	PotionSwiftness          = recipes.PotionSwiftness
+	PotionLongSwiftness      = recipes.PotionLongSwiftness
+	PotionStrongSwiftness    = recipes.PotionStrongSwiftness
+	PotionSlowness           = recipes.PotionSlowness
+	PotionLongSlowness       = recipes.PotionLongSlowness
+	PotionStrongSlowness     = recipes.PotionStrongSlowness
+	PotionTurtleMaster       = recipes.PotionTurtleMaster
+	PotionLongTurtleMaster   = recipes.PotionLongTurtleMaster
+	PotionStrongTurtleMaster = recipes.PotionStrongTurtleMaster
+	PotionWaterBreathing     = recipes.PotionWaterBreathing
+	PotionLongWaterBreathing = recipes.PotionLongWaterBreathing
+	PotionHealing            = recipes.PotionHealing
+	PotionStrongHealing      = recipes.PotionStrongHealing
+	PotionHarming            = recipes.PotionHarming
+	PotionStrongHarming      = recipes.PotionStrongHarming
+	PotionPoison             = recipes.PotionPoison
+	PotionLongPoison         = recipes.PotionLongPoison
+	PotionStrongPoison       = recipes.PotionStrongPoison
+	PotionRegeneration       = recipes.PotionRegeneration
+	PotionLongRegeneration   = recipes.PotionLongRegeneration
+	PotionStrongRegeneration = recipes.PotionStrongRegeneration
+	PotionStrength           = recipes.PotionStrength
+	PotionLongStrength       = recipes.PotionLongStrength
+	PotionStrongStrength     = recipes.PotionStrongStrength
+	PotionWeakness           = recipes.PotionWeakness
+	PotionLongWeakness       = recipes.PotionLongWeakness
+	PotionLuck               = recipes.PotionLuck
+	PotionSlowFalling        = recipes.PotionSlowFalling
+	PotionLongSlowFalling    = recipes.PotionLongSlowFalling
+	PotionWindCharged        = recipes.PotionWindCharged
+	PotionWeaving            = recipes.PotionWeaving
+	PotionOozing             = recipes.PotionOozing
+	PotionInfested           = recipes.PotionInfested
 )
 
 // PotionDef describes one registered potion in BuiltInRegistries.POTION.
@@ -217,14 +218,7 @@ func PotionColor(potionID string) int32 {
 }
 
 func canonicalPotionID(id string) string {
-	id = strings.TrimSpace(strings.ToLower(id))
-	if id == "" {
-		return PotionWater
-	}
-	if !strings.Contains(id, ":") {
-		return "minecraft:" + id
-	}
-	return id
+	return recipes.CanonicalPotionID(id)
 }
 
 func buildVanillaPotionRegistry() *PotionRegistry {
@@ -315,15 +309,7 @@ func buildVanillaPotionRegistry() *PotionRegistry {
 
 // IsPotionItem reports whether stack is a potion, splash_potion, or lingering_potion.
 func IsPotionItem(stack world.ItemStack) bool {
-	if stack.IsEmpty() {
-		return false
-	}
-	switch stack.ResolvedID() {
-	case "minecraft:potion", "minecraft:splash_potion", "minecraft:lingering_potion":
-		return true
-	default:
-		return false
-	}
+	return recipes.IsPotionItem(stack)
 }
 
 // IsDrinkablePotionItem reports whether stack is a drinkable minecraft:potion.

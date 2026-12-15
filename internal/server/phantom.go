@@ -157,12 +157,11 @@ func (s *Server) phantomSpawnerRulesEnabled() bool {
 	if s == nil {
 		return false
 	}
-	v, ok := serverWorldSettingsMap.Load(s)
-	if !ok {
+	ws := s.core.worldSettings.Load()
+	if ws == nil {
 		// Vanilla defaults for doInsomnia, doMobSpawning, and spawnMonsters are all true.
 		return true
 	}
-	ws := v.(*serverWorldSettings)
 	ws.mu.RLock()
 	insomnia, ok1 := ws.boolRules["doInsomnia"]
 	mobSpawn, ok2 := ws.boolRules["doMobSpawning"]

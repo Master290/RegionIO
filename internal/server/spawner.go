@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
-	"sync"
 	"time"
 
 	"regionio/internal/protocol"
@@ -24,14 +23,11 @@ const (
 	PassiveMinLightLevel byte = 9
 )
 
-var serverTrackers sync.Map // map[*Server]*EntityTracker
-
 func (s *Server) entityTracker() *EntityTracker {
-	if tr, ok := serverTrackers.Load(s); ok {
-		return tr.(*EntityTracker)
+	if s == nil {
+		return NewEntityTracker()
 	}
-	actual, _ := serverTrackers.LoadOrStore(s, NewEntityTracker())
-	return actual.(*EntityTracker)
+	return loadOrInitCore(&s.core.entityTracker, NewEntityTracker)
 }
 
 // StartSpawning begins the unified server tick and natural mob spawn loops.
@@ -160,7 +156,7 @@ func (s *Server) tickThunderstormLightning(rng *rand.Rand) int {
 	}
 	seen := make(map[[2]int32]struct{}, 16)
 	var chunks [][2]int32
-	if _, ok := serverChunkTickets.Load(s); ok {
+	if s.core.chunkTickets.Load() != nil {
 		for _, c := range s.ActiveTicketedChunks(world.DimensionOverworld) {
 			if _, dup := seen[c]; !dup {
 				seen[c] = struct{}{}
