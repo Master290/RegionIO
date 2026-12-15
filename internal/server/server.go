@@ -213,23 +213,24 @@ func New(cfg Config) (*Server, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
-	if cfg.GenWorkers > 0 {
-		world.SetGeneratorWorkers(cfg.GenWorkers)
-	}
+	genOpts := world.GeneratorOptions{Workers: cfg.GenWorkers}
 	var (
-		gen      world.Generator
-		batchGen world.BatchGenerator
+		gen              world.Generator
+		filteredBatchGen world.FilteredBatchGenerator
 	)
 	if world.IsNormalOverworldPreset(cfg.LevelType) {
-		gen, batchGen = world.NewVanillaLiveGenerators(cfg.WorldSeed)
+		gen, filteredBatchGen = world.NewVanillaLiveGeneratorsWithOptions(cfg.WorldSeed, genOpts)
 	} else {
 		gen = world.NewOverworldGeneratorForPreset(cfg.WorldSeed, cfg.LevelType, cfg.GeneratorSettings)
 	}
 	em := world.NewEntityManager()
 	if cfg.WorldDir == "" {
 		chunks := world.NewCacheWithLimit(int32(cfg.CompressionThreshold), gen, nil, cfg.MaxCachedChunks)
-		if batchGen != nil {
-			chunks.SetBatchGenerator(batchGen)
+		if cfg.GenWorkers > 0 {
+			chunks.SetFrameWorkers(cfg.GenWorkers)
+		}
+		if filteredBatchGen != nil {
+			chunks.SetFilteredBatchGenerator(filteredBatchGen)
 		}
 		return newServerState(cfg, chunks, nil, em), nil
 	}
@@ -238,8 +239,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	chunks := world.NewCacheWithLimit(int32(cfg.CompressionThreshold), gen, store, cfg.MaxCachedChunks)
-	if batchGen != nil {
-		chunks.SetBatchGenerator(batchGen)
+	if cfg.GenWorkers > 0 {
+		chunks.SetFrameWorkers(cfg.GenWorkers)
+	}
+	if filteredBatchGen != nil {
+		chunks.SetFilteredBatchGenerator(filteredBatchGen)
 	}
 	chunks.SetPersistGenerated(true)
 	return newServerState(cfg, chunks, store, em), nil
