@@ -111,8 +111,11 @@ jobs:
           go test -run='^$' -fuzz='^FuzzDecodeServerboundPackets$' -fuzztime=5s ./internal/protocol
       - name: Fuzz NBT decoder and network quota (smoke)
         run: go test -run='^$' -fuzz='^FuzzUnmarshalNamedAndQuota$' -fuzztime=5s ./internal/nbt
-      - name: Fuzz network connection, RCON/Query, and command parser (smoke)
+      - name: Fuzz network connection, RCON/Query, command parser, and Play decoders (smoke)
         run: |
           go test -run='^$' -fuzz='^FuzzConnReadPacketFast$' -fuzztime=5s ./internal/network
           go test -run='^$' -fuzz='^FuzzRCONAndQueryDecode$' -fuzztime=5s ./internal/network
           go test -run='^$' -fuzz='^FuzzParseCommandLine$' -fuzztime=5s ./internal/network
+          go test -run='^$' -fuzz='^FuzzPlayCreativeAndContainerDecoders$' -fuzztime=3s ./internal/network
+          go test -run='^$' -fuzz='^FuzzPlayBookSignRenameTradeDecoders$' -fuzztime=3s ./internal/network
+          go test -run='^$' -fuzz='^FuzzPlayBlockEntityAndCommandDecoders$' -fuzztime=3s ./internal/network

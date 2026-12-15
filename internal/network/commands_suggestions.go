@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"regionio/internal/protocol"
@@ -416,6 +417,9 @@ func ComputeCommandSuggestions(srv *server.Server, sender *server.PlayerSession,
 }
 
 func (h *handler) handleCommandSuggestion(pkt protocol.Packet) error {
+	if err := h.checkHeavyOpRateLimit(heavyOpCommandSuggestion, time.Now()); err != nil {
+		return err
+	}
 	id, cmd, err := DecodeCommandSuggestionSBPacket(pkt.Body())
 	if err != nil {
 		return err

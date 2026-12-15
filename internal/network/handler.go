@@ -65,6 +65,7 @@ type handler struct {
 	ratePacketCount    int
 	rateState          protocol.State
 	rateStateSet       bool
+	heavyOps           [heavyOpCount]heavyOpBucket
 	chatRateLimit      bool
 	chatSpamPoints     int
 	lastChatAt         time.Time

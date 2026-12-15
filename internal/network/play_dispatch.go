@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
@@ -393,9 +394,13 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlaySetCarriedItem:
-		slot, err := pkt.Body().Uint16()
+		r := pkt.Body()
+		slot, err := r.Uint16()
 		if err != nil {
 			return err
+		}
+		if r.Remaining() != 0 {
+			return errors.New("set_carried_item: trailing bytes")
 		}
 		if slot < world.HotbarSlotCount {
 			h.heldSlot = int32(slot)
@@ -451,6 +456,12 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlayEditBook:
+		if err := h.checkHeavyOpRateLimit(heavyOpEditBook, time.Now()); err != nil {
+			return err
+		}
+		if err := validateEditBookPayload(pkt.Data); err != nil {
+			return err
+		}
 		if h.srv != nil && h.session != nil {
 			if err := h.srv.HandleEditBookPacket(h.session, pkt.Body()); err != nil {
 				return err
@@ -460,13 +471,19 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlaySignUpdate:
+		if err := h.checkHeavyOpRateLimit(heavyOpSignUpdate, time.Now()); err != nil {
+			return err
+		}
+		if err := validateSignUpdatePayload(pkt.Data); err != nil {
+			return err
+		}
 		if h.srv != nil && h.session != nil {
 			return h.srv.HandleSignUpdatePacket(h.session, pkt.Body())
 		}
 		return nil
 
 	case protocol.PlayRenameItem:
-		name, err := server.DecodeRenameItemPacket(pkt.Body())
+		name, err := validateRenameItemPayload(pkt.Data)
 		if err != nil {
 			return err
 		}
@@ -479,6 +496,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlaySelectTrade:
+		if err := validateSelectTradePayload(pkt.Data); err != nil {
+			return err
+		}
 		if h.srv != nil && h.session != nil {
 			if err := h.srv.HandleSelectTradePacket(h.session, pkt.Body()); err != nil {
 				return err
@@ -511,7 +531,10 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlayPlaceRecipe:
-		cid, displayID, useMax, err := server.DecodePlaceRecipePacket(pkt.Body())
+		if err := h.checkHeavyOpRateLimit(heavyOpPlaceRecipe, time.Now()); err != nil {
+			return err
+		}
+		cid, displayID, useMax, err := validatePlaceRecipePayload(pkt.Data)
 		if err != nil {
 			return err
 		}
@@ -580,6 +603,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlayPickItemFromBlockSB:
+		if err := validatePickItemFromBlockPayload(pkt.Data); err != nil {
+			return err
+		}
 		if h.srv != nil && h.session != nil {
 			if err := h.srv.HandlePickItemFromBlockPacket(h.session, pkt.Body()); err != nil {
 				return err
@@ -590,6 +616,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlayPickItemFromEntitySB:
+		if err := validatePickItemFromEntityPayload(pkt.Data); err != nil {
+			return err
+		}
 		if h.srv != nil && h.session != nil {
 			if err := h.srv.HandlePickItemFromEntityPacket(h.session, pkt.Body()); err != nil {
 				return err
@@ -729,9 +758,16 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		return nil
 
 	case protocol.PlayChunkBatchReceivedSB:
-		desired, err := pkt.Body().Float32()
+		if err := h.checkHeavyOpRateLimit(heavyOpChunkBatch, time.Now()); err != nil {
+			return err
+		}
+		r := pkt.Body()
+		desired, err := r.Float32()
 		if err != nil {
 			return err
+		}
+		if r.Remaining() != 0 {
+			return errors.New("chunk_batch_received: trailing bytes")
 		}
 		if math.IsNaN(float64(desired)) || math.IsInf(float64(desired), 0) {
 			return errors.New("chunk_batch_received: non-finite desired chunks per tick")
@@ -783,6 +819,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 }
 
 func (h *handler) handleContainerClick(pkt protocol.Packet) error {
+	if err := validateContainerClickPayload(pkt.Data); err != nil {
+		return err
+	}
 	click, err := server.DecodeContainerClickPacket(pkt.Body())
 	if err != nil {
 		return err
@@ -797,9 +836,16 @@ func (h *handler) handleContainerClick(pkt protocol.Packet) error {
 }
 
 func (h *handler) handleContainerClose(pkt protocol.Packet) error {
-	cid, err := pkt.Body().VarInt()
+	r := pkt.Body()
+	cid, err := r.VarInt()
 	if err != nil {
 		return err
+	}
+	if cid < 0 {
+		return fmt.Errorf("container_close: negative container id %d", cid)
+	}
+	if r.Remaining() != 0 {
+		return fmt.Errorf("container_close: %d trailing bytes", r.Remaining())
 	}
 	if h.srv != nil && h.session != nil {
 		h.srv.CloseLecternIfOpen(h.session)
@@ -930,6 +976,13 @@ const hotbarInvStart = world.HotbarContainerOffset
 // Matches vanilla 26.1.2 ServerGamePacketListenerImpl.handleSetCreativeModeSlot.
 func (h *handler) handleCreativeSlot(pkt protocol.Packet) error {
 	if h.srv != nil && h.session != nil {
+		// Reject non-creative/dead players before decoding any creative item components.
+		if h.session.Snapshot().GameMode != server.GameModeCreative || h.session.IsDead() {
+			return nil
+		}
+		if err := validateCreativeSlotPayload(pkt.Data); err != nil {
+			return err
+		}
 		slot, stack, accepted, err := h.srv.ApplyCreativeModeSlot(h.session, pkt.Body())
 		if err != nil {
 			return err
@@ -951,6 +1004,9 @@ func (h *handler) handleCreativeSlot(pkt protocol.Packet) error {
 		return nil
 	}
 
+	if err := validateCreativeSlotPayload(pkt.Data); err != nil {
+		return err
+	}
 	r := pkt.Body()
 	slotRaw, err := r.Uint16()
 	if err != nil {
@@ -1034,9 +1090,15 @@ func DecodeSetCommandBlockPacket(r *protocol.Reader) (SetCommandBlockPacket, err
 	if err != nil {
 		return SetCommandBlockPacket{}, err
 	}
+	if err := validateBlockPosBounds(x, y, z); err != nil {
+		return SetCommandBlockPacket{}, err
+	}
 	cmd, err := r.String()
 	if err != nil {
 		return SetCommandBlockPacket{}, err
+	}
+	if utf8.RuneCountInString(cmd) > maxCommandBlockCommandRunes {
+		return SetCommandBlockPacket{}, fmt.Errorf("set_command_block: command exceeds %d runes", maxCommandBlockCommandRunes)
 	}
 	modeOrdinal, err := r.VarInt()
 	if err != nil {
@@ -1056,6 +1118,9 @@ func DecodeSetCommandBlockPacket(r *protocol.Reader) (SetCommandBlockPacket, err
 	flags, err := r.ReadByte()
 	if err != nil {
 		return SetCommandBlockPacket{}, err
+	}
+	if r.Remaining() != 0 {
+		return SetCommandBlockPacket{}, fmt.Errorf("set_command_block: %d trailing bytes", r.Remaining())
 	}
 	return SetCommandBlockPacket{
 		X:           x,
@@ -1083,13 +1148,22 @@ func DecodeSetCommandMinecartPacket(r *protocol.Reader) (SetCommandMinecartPacke
 	if err != nil {
 		return SetCommandMinecartPacket{}, err
 	}
+	if entityID <= 0 {
+		return SetCommandMinecartPacket{}, fmt.Errorf("set_command_minecart: invalid entity id %d", entityID)
+	}
 	cmd, err := r.String()
 	if err != nil {
 		return SetCommandMinecartPacket{}, err
 	}
+	if utf8.RuneCountInString(cmd) > maxCommandBlockCommandRunes {
+		return SetCommandMinecartPacket{}, fmt.Errorf("set_command_minecart: command exceeds %d runes", maxCommandBlockCommandRunes)
+	}
 	trackOutput, err := r.Bool()
 	if err != nil {
 		return SetCommandMinecartPacket{}, err
+	}
+	if r.Remaining() != 0 {
+		return SetCommandMinecartPacket{}, fmt.Errorf("set_command_minecart: %d trailing bytes", r.Remaining())
 	}
 	return SetCommandMinecartPacket{
 		EntityID:    entityID,
@@ -1121,6 +1195,9 @@ func clampIntRange(v, minV, maxV int) int {
 func DecodeSetStructureBlockPacket(r *protocol.Reader) (SetStructureBlockPacket, error) {
 	x, y, z, err := r.Position()
 	if err != nil {
+		return SetStructureBlockPacket{}, err
+	}
+	if err := validateBlockPosBounds(x, y, z); err != nil {
 		return SetStructureBlockPacket{}, err
 	}
 	updateTypeOrd, err := r.VarInt()
@@ -1160,6 +1237,9 @@ func DecodeSetStructureBlockPacket(r *protocol.Reader) (SetStructureBlockPacket,
 	name, err := r.String()
 	if err != nil {
 		return SetStructureBlockPacket{}, err
+	}
+	if utf8.RuneCountInString(name) > maxStructureBlockFieldRunes {
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: name exceeds %d runes", maxStructureBlockFieldRunes)
 	}
 	ox, err := r.ReadByte()
 	if err != nil {
@@ -1221,6 +1301,9 @@ func DecodeSetStructureBlockPacket(r *protocol.Reader) (SetStructureBlockPacket,
 	if err != nil {
 		return SetStructureBlockPacket{}, err
 	}
+	if utf8.RuneCountInString(metadata) > maxStructureBlockFieldRunes {
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: metadata exceeds %d runes", maxStructureBlockFieldRunes)
+	}
 	integrity, err := r.Float32()
 	if err != nil {
 		return SetStructureBlockPacket{}, err
@@ -1240,6 +1323,9 @@ func DecodeSetStructureBlockPacket(r *protocol.Reader) (SetStructureBlockPacket,
 	flags, err := r.ReadByte()
 	if err != nil {
 		return SetStructureBlockPacket{}, err
+	}
+	if r.Remaining() != 0 {
+		return SetStructureBlockPacket{}, fmt.Errorf("set_structure_block: %d trailing bytes", r.Remaining())
 	}
 	return SetStructureBlockPacket{
 		X:      x,
@@ -1279,25 +1365,43 @@ func DecodeSetJigsawBlockPacket(r *protocol.Reader) (world.JigsawBlockEntityData
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
 	}
+	if err := validateBlockPosBounds(x, y, z); err != nil {
+		return world.JigsawBlockEntityData{}, err
+	}
 	name, err := r.String()
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
+	}
+	if utf8.RuneCountInString(name) > maxJigsawIdentifierRunes {
+		return world.JigsawBlockEntityData{}, fmt.Errorf("set_jigsaw_block: name exceeds %d runes", maxJigsawIdentifierRunes)
 	}
 	target, err := r.String()
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
 	}
+	if utf8.RuneCountInString(target) > maxJigsawIdentifierRunes {
+		return world.JigsawBlockEntityData{}, fmt.Errorf("set_jigsaw_block: target exceeds %d runes", maxJigsawIdentifierRunes)
+	}
 	pool, err := r.String()
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
+	}
+	if utf8.RuneCountInString(pool) > maxJigsawIdentifierRunes {
+		return world.JigsawBlockEntityData{}, fmt.Errorf("set_jigsaw_block: pool exceeds %d runes", maxJigsawIdentifierRunes)
 	}
 	finalState, err := r.String()
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
 	}
+	if utf8.RuneCountInString(finalState) > maxJigsawFinalStateRunes {
+		return world.JigsawBlockEntityData{}, fmt.Errorf("set_jigsaw_block: final_state exceeds %d runes", maxJigsawFinalStateRunes)
+	}
 	joint, err := r.String()
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
+	}
+	if utf8.RuneCountInString(joint) > maxJigsawIdentifierRunes {
+		return world.JigsawBlockEntityData{}, fmt.Errorf("set_jigsaw_block: joint exceeds %d runes", maxJigsawIdentifierRunes)
 	}
 	selectionPriority, err := r.VarInt()
 	if err != nil {
@@ -1306,6 +1410,9 @@ func DecodeSetJigsawBlockPacket(r *protocol.Reader) (world.JigsawBlockEntityData
 	placementPriority, err := r.VarInt()
 	if err != nil {
 		return world.JigsawBlockEntityData{}, err
+	}
+	if r.Remaining() != 0 {
+		return world.JigsawBlockEntityData{}, fmt.Errorf("set_jigsaw_block: %d trailing bytes", r.Remaining())
 	}
 	return world.JigsawBlockEntityData{
 		X:                 x,
@@ -1335,6 +1442,9 @@ func DecodeJigsawGeneratePacket(r *protocol.Reader) (JigsawGeneratePacket, error
 	if err != nil {
 		return JigsawGeneratePacket{}, err
 	}
+	if err := validateBlockPosBounds(x, y, z); err != nil {
+		return JigsawGeneratePacket{}, err
+	}
 	levels, err := r.VarInt()
 	if err != nil {
 		return JigsawGeneratePacket{}, err
@@ -1347,6 +1457,9 @@ func DecodeJigsawGeneratePacket(r *protocol.Reader) (JigsawGeneratePacket, error
 	keepJigsaws, err := r.Bool()
 	if err != nil {
 		return JigsawGeneratePacket{}, err
+	}
+	if r.Remaining() != 0 {
+		return JigsawGeneratePacket{}, fmt.Errorf("jigsaw_generate: %d trailing bytes", r.Remaining())
 	}
 	return JigsawGeneratePacket{
 		X:           x,
@@ -1365,12 +1478,15 @@ func (h *handler) canEditGameMasterBlock() bool {
 }
 
 func (h *handler) handleSetCommandBlock(pkt protocol.Packet) error {
-	req, err := DecodeSetCommandBlockPacket(pkt.Body())
-	if err != nil {
-		return err
+	if len(pkt.Data) > maxBlockEntityPacketBytes {
+		return fmt.Errorf("%w: set_command_block %d > %d", ErrPlayPayloadTooLarge, len(pkt.Data), maxBlockEntityPacketBytes)
 	}
 	if !h.canEditGameMasterBlock() {
 		return nil
+	}
+	req, err := DecodeSetCommandBlockPacket(pkt.Body())
+	if err != nil {
+		return err
 	}
 	RegisterCommandBlockDispatcher(h.srv)
 	dim := world.NormalizeDimension(h.session.Dimension())
@@ -1382,12 +1498,15 @@ func (h *handler) handleSetCommandBlock(pkt protocol.Packet) error {
 }
 
 func (h *handler) handleSetCommandMinecart(pkt protocol.Packet) error {
-	req, err := DecodeSetCommandMinecartPacket(pkt.Body())
-	if err != nil {
-		return err
+	if len(pkt.Data) > maxBlockEntityPacketBytes {
+		return fmt.Errorf("%w: set_command_minecart %d > %d", ErrPlayPayloadTooLarge, len(pkt.Data), maxBlockEntityPacketBytes)
 	}
 	if !h.canEditGameMasterBlock() {
 		return nil
+	}
+	req, err := DecodeSetCommandMinecartPacket(pkt.Body())
+	if err != nil {
+		return err
 	}
 	RegisterCommandBlockDispatcher(h.srv)
 	if entities := h.srv.Entities(); entities != nil {
@@ -1403,12 +1522,15 @@ func (h *handler) handleSetCommandMinecart(pkt protocol.Packet) error {
 }
 
 func (h *handler) handleSetStructureBlock(pkt protocol.Packet) error {
-	req, err := DecodeSetStructureBlockPacket(pkt.Body())
-	if err != nil {
-		return err
+	if len(pkt.Data) > maxBlockEntityPacketBytes {
+		return fmt.Errorf("%w: set_structure_block %d > %d", ErrPlayPayloadTooLarge, len(pkt.Data), maxBlockEntityPacketBytes)
 	}
 	if !h.canEditGameMasterBlock() {
 		return nil
+	}
+	req, err := DecodeSetStructureBlockPacket(pkt.Body())
+	if err != nil {
+		return err
 	}
 	dim := world.NormalizeDimension(h.session.Dimension())
 	req.Data.Author = h.session.Profile.Name
@@ -1417,12 +1539,15 @@ func (h *handler) handleSetStructureBlock(pkt protocol.Packet) error {
 }
 
 func (h *handler) handleSetJigsawBlock(pkt protocol.Packet) error {
-	data, err := DecodeSetJigsawBlockPacket(pkt.Body())
-	if err != nil {
-		return err
+	if len(pkt.Data) > maxBlockEntityPacketBytes {
+		return fmt.Errorf("%w: set_jigsaw_block %d > %d", ErrPlayPayloadTooLarge, len(pkt.Data), maxBlockEntityPacketBytes)
 	}
 	if !h.canEditGameMasterBlock() {
 		return nil
+	}
+	data, err := DecodeSetJigsawBlockPacket(pkt.Body())
+	if err != nil {
+		return err
 	}
 	dim := world.NormalizeDimension(h.session.Dimension())
 	_, _ = h.srv.UpdateJigsawBlock(h.session, dim, data.X, data.Y, data.Z, data)
@@ -1430,12 +1555,15 @@ func (h *handler) handleSetJigsawBlock(pkt protocol.Packet) error {
 }
 
 func (h *handler) handleJigsawGenerate(pkt protocol.Packet) error {
-	req, err := DecodeJigsawGeneratePacket(pkt.Body())
-	if err != nil {
-		return err
+	if len(pkt.Data) > 32 {
+		return fmt.Errorf("%w: jigsaw_generate %d > 32", ErrPlayPayloadTooLarge, len(pkt.Data))
 	}
 	if !h.canEditGameMasterBlock() {
 		return nil
+	}
+	req, err := DecodeJigsawGeneratePacket(pkt.Body())
+	if err != nil {
+		return err
 	}
 	dim := world.NormalizeDimension(h.session.Dimension())
 	if cache := h.srv.DimensionChunks(dim); cache != nil && world.IsJigsawBlock(cache.GetBlock(req.X, req.Y, req.Z)) {
