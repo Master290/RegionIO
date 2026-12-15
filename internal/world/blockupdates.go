@@ -220,29 +220,26 @@ var dueSlicePool = sync.Pool{
 	},
 }
 
-var cacheSchedulers sync.Map // map[*Cache]*BlockUpdateScheduler
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheSchedulers.Delete(c)
-	})
-}
-
 // BlockUpdates returns the BlockUpdateScheduler bound to c, creating it on
 // first use.
 func (c *Cache) BlockUpdates() *BlockUpdateScheduler {
-	if s, ok := cacheSchedulers.Load(c); ok {
-		return s.(*BlockUpdateScheduler)
+	if s := c.sub.scheduler.Load(); s != nil {
+		return s
 	}
 	c.ensureCopperComparatorProvider()
-	created := &BlockUpdateScheduler{
-		c:                         c,
-		pending:                   make(map[scheduledUpdateKey]scheduledUpdate),
-		fallDist:                  make(map[BlockPos]int),
-		maxChainedNeighborUpdates: DefaultMaxChainedNeighborUpdates,
+	c.sub.mu.Lock()
+	s := c.sub.scheduler.Load()
+	if s == nil {
+		s = &BlockUpdateScheduler{
+			c:                         c,
+			pending:                   make(map[scheduledUpdateKey]scheduledUpdate),
+			fallDist:                  make(map[BlockPos]int),
+			maxChainedNeighborUpdates: DefaultMaxChainedNeighborUpdates,
+		}
+		c.sub.scheduler.Store(s)
 	}
-	actual, _ := cacheSchedulers.LoadOrStore(c, created)
-	return actual.(*BlockUpdateScheduler)
+	c.sub.mu.Unlock()
+	return s
 }
 
 // SetFallingAnvilLandingHook registers an optional hook called when a falling

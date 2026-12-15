@@ -123,18 +123,20 @@ type playerContainerTracker struct {
 }
 
 var (
-	serverChests     sync.Map // map[*Server]*serverChestState
 	playerContainers sync.Map // map[*PlayerSession]*playerContainerTracker
 )
 
 func (s *Server) chestState() *serverChestState {
-	if v, ok := serverChests.Load(s); ok {
-		return v.(*serverChestState)
+	if s == nil {
+		return &serverChestState{
+			chests: make(map[chestKey]*[ChestSlotCount]world.ItemStack),
+		}
 	}
-	actual, _ := serverChests.LoadOrStore(s, &serverChestState{
-		chests: make(map[chestKey]*[ChestSlotCount]world.ItemStack),
+	return loadOrInitCore(&s.blockEntities.chests, func() *serverChestState {
+		return &serverChestState{
+			chests: make(map[chestKey]*[ChestSlotCount]world.ItemStack),
+		}
 	})
-	return actual.(*serverChestState)
 }
 
 func getContainerTracker(session *PlayerSession) *playerContainerTracker {

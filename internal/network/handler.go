@@ -2,11 +2,13 @@ package network
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regionio/internal/protocol"
@@ -17,9 +19,10 @@ import (
 // It is owned by a single goroutine (the read loop); play-phase chunk streaming
 // is delegated to a background streamer goroutine.
 type handler struct {
-	conn *Conn
-	srv  *server.Server
-	log  *slog.Logger
+	listener *Listener
+	conn     *Conn
+	srv      *server.Server
+	log      *slog.Logger
 
 	// ctx is the connection lifetime context, set in serve(). It cancels when
 	// the read loop ends, stopping the streamer and any derived work.
@@ -79,6 +82,17 @@ type handler struct {
 	// Creative inventory state for block placement.
 	heldSlot int32    // selected hotbar index (0-8)
 	hotbar   [9]int32 // item network IDs per hotbar slot (-1 = empty)
+
+	reconfig       handlerReconfigState
+	horizCollision atomic.Bool
+	stopCleanup    func() bool
+}
+
+func (h *handler) serverKeyPair() (*rsa.PrivateKey, []byte, error) {
+	if h != nil && h.listener != nil {
+		return h.listener.serverKeyPair()
+	}
+	return serverKeyPair()
 }
 
 const (
@@ -313,6 +327,13 @@ func (h *handler) serve() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel() // stops the streamer when the read loop ends
+	defer func() {
+		if h.stopCleanup != nil {
+			h.stopCleanup()
+			h.stopCleanup = nil
+		}
+		h.cleanupReconfigAndRegistry()
+	}()
 	defer h.releaseServerTickLoop()
 	h.ctx = ctx
 

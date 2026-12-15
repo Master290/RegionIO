@@ -736,7 +736,6 @@ type serverSculkState struct {
 }
 
 var (
-	serverSculkStates    sync.Map // map[*Server]*serverSculkState
 	playerWardenTrackers sync.Map // map[*PlayerSession]*PlayerWardenTracker
 
 	sculkBrewingKeySlicePool = sync.Pool{
@@ -766,16 +765,22 @@ func putSculkKeySlice(p *[]brewingKey) {
 }
 
 func (s *Server) sculkState() *serverSculkState {
-	if v, ok := serverSculkStates.Load(s); ok {
-		return v.(*serverSculkState)
+	if s == nil {
+		return &serverSculkState{
+			sensors:    make(map[brewingKey]*SculkSensorBlockEntity),
+			shriekers:  make(map[brewingKey]*SculkShriekerBlockEntity),
+			catalysts:  make(map[brewingKey]*SculkCatalystBlockEntity),
+			chunkIndex: make(map[sculkChunkKey]*sculkChunkSections),
+		}
 	}
-	actual, _ := serverSculkStates.LoadOrStore(s, &serverSculkState{
-		sensors:    make(map[brewingKey]*SculkSensorBlockEntity),
-		shriekers:  make(map[brewingKey]*SculkShriekerBlockEntity),
-		catalysts:  make(map[brewingKey]*SculkCatalystBlockEntity),
-		chunkIndex: make(map[sculkChunkKey]*sculkChunkSections),
+	return loadOrInitCore(&s.blockEntities.sculkStates, func() *serverSculkState {
+		return &serverSculkState{
+			sensors:    make(map[brewingKey]*SculkSensorBlockEntity),
+			shriekers:  make(map[brewingKey]*SculkShriekerBlockEntity),
+			catalysts:  make(map[brewingKey]*SculkCatalystBlockEntity),
+			chunkIndex: make(map[sculkChunkKey]*sculkChunkSections),
+		}
 	})
-	return actual.(*serverSculkState)
 }
 
 func normalizeSculkDim(dim string) string {

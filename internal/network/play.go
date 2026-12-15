@@ -17,7 +17,7 @@ import (
 )
 
 // handlerReconfigState tracks server-initiated Play -> Configuration -> Play
-// reconfiguration state and per-handler step distance without modifying handler.go.
+// reconfiguration state and per-handler step distance directly on handler.
 type handlerReconfigState struct {
 	mu            sync.Mutex
 	pending       atomic.Bool // PlayStartConfiguration sent, awaiting PlayConfigurationAcknowledged
@@ -25,79 +25,66 @@ type handlerReconfigState struct {
 	stepDist      float64
 }
 
-var (
-	handlerReconfigStates sync.Map // map[*handler]*handlerReconfigState
-	activePlayHandlersMu  sync.RWMutex
-	activePlayHandlers    = make(map[*server.Server]map[*handler]struct{})
-)
-
 func (h *handler) peekReconfigState() *handlerReconfigState {
 	if h == nil {
 		return nil
 	}
-	if v, ok := handlerReconfigStates.Load(h); ok {
-		return v.(*handlerReconfigState)
-	}
-	return nil
+	return &h.reconfig
 }
 
 func (h *handler) getReconfigState() *handlerReconfigState {
 	if h == nil {
 		return nil
 	}
-	if v, ok := handlerReconfigStates.Load(h); ok {
-		return v.(*handlerReconfigState)
-	}
-	actual, _ := handlerReconfigStates.LoadOrStore(h, &handlerReconfigState{})
-	return actual.(*handlerReconfigState)
+	return &h.reconfig
 }
 
 func (h *handler) isReconfiguring() bool {
-	st := h.peekReconfigState()
-	return st != nil && st.reconfiguring.Load()
+	return h != nil && h.reconfig.reconfiguring.Load()
 }
 
 // IsReconfigurationPending reports whether PlayStartConfiguration (0x76) has
 // been sent to this connection and PlayConfigurationAcknowledged (0x10) has not
 // yet been received.
 func (h *handler) IsReconfigurationPending() bool {
-	st := h.peekReconfigState()
-	return st != nil && st.pending.Load()
+	return h != nil && h.reconfig.pending.Load()
 }
 
 func (h *handler) registerActivePlayHandler() {
-	if h == nil || h.srv == nil {
+	if h == nil {
 		return
 	}
-	activePlayHandlersMu.Lock()
-	m := activePlayHandlers[h.srv]
-	if m == nil {
-		m = make(map[*handler]struct{})
-		activePlayHandlers[h.srv] = m
+	if h.listener != nil {
+		h.listener.registerPlayHandler(h)
+		return
 	}
-	m[h] = struct{}{}
-	activePlayHandlersMu.Unlock()
+	if h.srv != nil {
+		getServerNetState(h.srv).registerStandaloneHandler(h)
+	}
 }
 
 func (h *handler) cleanupReconfigAndRegistry() {
 	if h == nil {
 		return
 	}
-	handlerReconfigStates.Delete(h)
+	h.reconfig.pending.Store(false)
+	h.reconfig.reconfiguring.Store(false)
+	h.horizCollision.Store(false)
 	if h.session != nil {
-		ClearPlayerHorizontalCollision(h.session)
-	}
-	if h.srv == nil {
-		return
-	}
-	activePlayHandlersMu.Lock()
-	if m := activePlayHandlers[h.srv]; m != nil {
-		delete(m, h)
-		if len(m) == 0 {
-			delete(activePlayHandlers, h.srv)
+		if st := peekServerNetState(h.srv); st != nil {
+			st.clearHorizCollision(h.session)
+		} else {
+			ClearPlayerHorizontalCollision(h.session)
 		}
 	}
-	activePlayHandlersMu.Unlock()
+	if h.listener != nil {
+		h.listener.unregisterPlayHandler(h)
+	}
+	if h.srv != nil {
+		if st := peekServerNetState(h.srv); st != nil {
+			st.unregisterStandaloneHandler(h.srv, h)
+		}
+	}
 }
 
 // BeginReconfiguration initiates a Vanilla MC 26.1.2 Play -> Configuration
@@ -178,19 +165,16 @@ func (h *handler) handleConfigurationAcknowledged() error {
 // every active Play-phase connection on srv and returns the number of
 // connections transitioned.
 func ReconfigureServerPlayers(srv *server.Server) int {
-	if srv == nil {
+	st := peekServerNetState(srv)
+	if st == nil {
 		return 0
 	}
-	activePlayHandlersMu.RLock()
-	m := activePlayHandlers[srv]
-	handlers := make([]*handler, 0, len(m))
-	for h := range m {
-		handlers = append(handlers, h)
-	}
-	activePlayHandlersMu.RUnlock()
-
+	listeners, standalone := st.snapshotPlayTargets()
 	triggered := 0
-	for _, h := range handlers {
+	for _, l := range listeners {
+		triggered += l.ReconfigurePlayers()
+	}
+	for _, h := range standalone {
 		if h != nil && h.conn != nil && h.conn.State() == protocol.StatePlay && !h.isReconfiguring() {
 			if err := h.BeginReconfiguration(); err == nil {
 				triggered++
@@ -412,7 +396,7 @@ func (h *handler) beginPlay() error {
 
 	h.registerActivePlayHandler()
 	if h.ctx != nil {
-		context.AfterFunc(h.ctx, h.cleanupReconfigAndRegistry)
+		h.stopCleanup = context.AfterFunc(h.ctx, h.cleanupReconfigAndRegistry)
 	}
 
 	// Launch the background chunk streamer. It owns generation + sending so the

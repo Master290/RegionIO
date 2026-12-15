@@ -472,7 +472,7 @@ func (c *Cache) UnloadChunk(cx, cz int32) error {
 
 	if ch != nil && c.store != nil && (isDirty || isUnsaved) {
 		snapshot, _ := ch.snapshot()
-		if _, hasSched := cacheSchedulers.Load(c); hasSched {
+		if c.peekScheduler() != nil {
 			snapshot.persistedTicks = c.ExportChunkScheduledBlockTicks(cx, cz)
 			snapshot.persistedFallingBlocks = c.ExportChunkFallingBlocks(cx, cz)
 		}
@@ -540,7 +540,7 @@ func (c *Cache) SaveChunkBlockEntities(cx, cz int32, matchID func(string) bool, 
 		return nil
 	}
 	snapshot, savedRevision := ch.snapshot()
-	if _, hasSched := cacheSchedulers.Load(c); hasSched {
+	if c.peekScheduler() != nil {
 		snapshot.persistedTicks = c.ExportChunkScheduledBlockTicks(cx, cz)
 		snapshot.persistedFallingBlocks = c.ExportChunkFallingBlocks(cx, cz)
 	}

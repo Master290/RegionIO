@@ -474,24 +474,6 @@ func DeoxidizeCopperBlockStateFully(state uint16) (uint16, bool) {
 
 // --- Random-Tick Oxidation & Neighborhood Formula ---
 
-type copperChestOpenKey struct {
-	c       *Cache
-	x, y, z int
-}
-
-var copperChestOpenCounts sync.Map // map[copperChestOpenKey]int
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		copperChestOpenCounts.Range(func(k, _ any) bool {
-			if key, ok := k.(copperChestOpenKey); ok && key.c == c {
-				copperChestOpenCounts.Delete(k)
-			}
-			return true
-		})
-	})
-}
-
 // SetCopperChestOpenCount sets the active viewer count on a copper_chest at
 // (x, y, z) (and its paired double-chest partner, if any), matching vanilla
 // WeatheringCopperChestBlock.randomTick's `getEntitiesWithContainerOpen().isEmpty()` check.
@@ -503,12 +485,17 @@ func (c *Cache) SetCopperChestOpenCount(x, y, z, count int) {
 		count = 0
 	}
 	setOne := func(tx, ty, tz int) {
-		key := copperChestOpenKey{c: c, x: tx, y: ty, z: tz}
+		key := [3]int{tx, ty, tz}
+		c.sub.mu.Lock()
 		if count == 0 {
-			copperChestOpenCounts.Delete(key)
+			delete(c.sub.copperChestOpenCounts, key)
 		} else {
-			copperChestOpenCounts.Store(key, count)
+			if c.sub.copperChestOpenCounts == nil {
+				c.sub.copperChestOpenCounts = make(map[[3]int]int)
+			}
+			c.sub.copperChestOpenCounts[key] = count
 		}
+		c.sub.mu.Unlock()
 	}
 	setOne(x, y, z)
 	if px, py, pz, _, hasPartner := c.DoubleChestPartnerAt(x, y, z); hasPartner {
@@ -522,11 +509,17 @@ func (c *Cache) IsCopperChestOpenAt(x, y, z int) bool {
 	if c == nil {
 		return false
 	}
-	if v, ok := copperChestOpenCounts.Load(copperChestOpenKey{c: c, x: x, y: y, z: z}); ok && v.(int) > 0 {
+	c.sub.mu.RLock()
+	open := c.sub.copperChestOpenCounts[[3]int{x, y, z}] > 0
+	c.sub.mu.RUnlock()
+	if open {
 		return true
 	}
 	if px, py, pz, _, hasPartner := c.DoubleChestPartnerAt(x, y, z); hasPartner {
-		if v, ok := copperChestOpenCounts.Load(copperChestOpenKey{c: c, x: px, y: py, z: pz}); ok && v.(int) > 0 {
+		c.sub.mu.RLock()
+		partnerOpen := c.sub.copperChestOpenCounts[[3]int{px, py, pz}] > 0
+		c.sub.mu.RUnlock()
+		if partnerOpen {
 			return true
 		}
 	}
@@ -1417,11 +1410,19 @@ func (c *Cache) ensureCopperComparatorProvider() {
 	if c == nil {
 		return
 	}
-	if _, loaded := comparatorSignalProviders.Load(c); !loaded {
-		comparatorSignalProviders.LoadOrStore(c, func(x, y, z int) int {
-			return c.CopperBlockComparatorSignalAt(x, y, z)
-		})
+	c.sub.mu.RLock()
+	has := c.sub.comparatorSignalProvider != nil
+	c.sub.mu.RUnlock()
+	if has {
+		return
 	}
+	c.sub.mu.Lock()
+	if c.sub.comparatorSignalProvider == nil {
+		c.sub.comparatorSignalProvider = func(x, y, z int) int {
+			return c.CopperBlockComparatorSignalAt(x, y, z)
+		}
+	}
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) syncCopperDoorPartner(x, y, z int, newState uint16, res *BlockUpdateResult) {

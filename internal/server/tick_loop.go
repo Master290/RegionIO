@@ -552,10 +552,10 @@ func (s *Server) tickOnceWithOptions(rng *rand.Rand, opts tickOnceOptions) TickP
 	// Phase 4: block_entities (workstations and containers; furnaces already ticked in Phase 1).
 	t3 := time.Now()
 	s.TickBrewingStands()
-	if _, ok := serverBrushables.Load(s); ok {
+	if s.blockEntities.brushables.Load() != nil {
 		s.tickUntrackedBrushableBlocks()
 	}
-	if _, ok := lecternStores.Load(s); ok {
+	if s.blockEntities.lecterns.Load() != nil {
 		s.TickLecterns()
 	}
 	s.TickHoppers()
@@ -591,7 +591,7 @@ func (s *Server) tickOnceWithOptions(rng *rand.Rand, opts tickOnceOptions) TickP
 	s.TickPortals()
 	s.TickRaids()
 	s.TickMaps()
-	if _, ok := serverBells.Load(s); ok {
+	if s.blockEntities.bells.Load() != nil {
 		s.TickBells("")
 	}
 	if s.PlayerCount() > 0 {

@@ -1383,11 +1383,10 @@ func (s *Server) TickDispenserProjectiles() int {
 	if s == nil {
 		return 0
 	}
-	v, ok := serverDispensers.Load(s)
-	if !ok {
+	ds := s.blockEntities.dispensers.Load()
+	if ds == nil {
 		return 0
 	}
-	ds := v.(*serverDispenserState)
 	ds.mu.Lock()
 	if len(ds.projectiles) == 0 {
 		ds.mu.Unlock()

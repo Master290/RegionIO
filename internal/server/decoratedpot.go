@@ -237,19 +237,21 @@ type serverDecoratedPotStore struct {
 	slotSherds        map[*PlayerSession]map[int][4]string
 }
 
-var serverDecoratedPots sync.Map // map[*Server]*serverDecoratedPotStore
-
 func (s *Server) decoratedPotStore() *serverDecoratedPotStore {
-	if v, ok := serverDecoratedPots.Load(s); ok {
-		return v.(*serverDecoratedPotStore)
+	if s == nil {
+		return &serverDecoratedPotStore{
+			pots:              make(map[hopperBlockKey]*DecoratedPotBlockEntity),
+			lastCraftedSherds: DefaultDecoratedPotSherds(),
+			slotSherds:        make(map[*PlayerSession]map[int][4]string),
+		}
 	}
-	st := &serverDecoratedPotStore{
-		pots:              make(map[hopperBlockKey]*DecoratedPotBlockEntity),
-		lastCraftedSherds: DefaultDecoratedPotSherds(),
-		slotSherds:        make(map[*PlayerSession]map[int][4]string),
-	}
-	actual, _ := serverDecoratedPots.LoadOrStore(s, st)
-	return actual.(*serverDecoratedPotStore)
+	return loadOrInitCore(&s.blockEntities.decoratedPots, func() *serverDecoratedPotStore {
+		return &serverDecoratedPotStore{
+			pots:              make(map[hopperBlockKey]*DecoratedPotBlockEntity),
+			lastCraftedSherds: DefaultDecoratedPotSherds(),
+			slotSherds:        make(map[*PlayerSession]map[int][4]string),
+		}
+	})
 }
 
 func (s *Server) getOrCreateDecoratedPotLocked(st *serverDecoratedPotStore, dim string, x, y, z int) *DecoratedPotBlockEntity {

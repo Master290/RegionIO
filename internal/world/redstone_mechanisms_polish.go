@@ -232,24 +232,21 @@ type redstoneTorchTracker struct {
 	burnoutEnd map[BlockPos]uint64
 }
 
-var cacheTorchTrackers sync.Map // map[*Cache]*redstoneTorchTracker
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheTorchTrackers.Delete(c)
-	})
-}
-
 func (c *Cache) torchTracker() *redstoneTorchTracker {
-	if t, ok := cacheTorchTrackers.Load(c); ok {
-		return t.(*redstoneTorchTracker)
+	if t := c.sub.torch.Load(); t != nil {
+		return t
 	}
-	created := &redstoneTorchTracker{
-		toggles:    make(map[BlockPos][]uint64),
-		burnoutEnd: make(map[BlockPos]uint64),
+	c.sub.mu.Lock()
+	t := c.sub.torch.Load()
+	if t == nil {
+		t = &redstoneTorchTracker{
+			toggles:    make(map[BlockPos][]uint64),
+			burnoutEnd: make(map[BlockPos]uint64),
+		}
+		c.sub.torch.Store(t)
 	}
-	actual, _ := cacheTorchTrackers.LoadOrStore(c, created)
-	return actual.(*redstoneTorchTracker)
+	c.sub.mu.Unlock()
+	return t
 }
 
 func pruneTorchTogglesLocked(list []uint64, now uint64) []uint64 {

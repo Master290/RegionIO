@@ -208,17 +208,8 @@ type serverHopperState struct {
 	hookBound          atomic.Bool
 }
 
-var serverHoppers sync.Map // map[*Server]*serverHopperState
-
-func (s *Server) hopperState() *serverHopperState {
-	if v, ok := serverHoppers.Load(s); ok {
-		hs := v.(*serverHopperState)
-		if !hs.hookBound.Load() {
-			s.ensureHopperMinecartHookBound(hs)
-		}
-		return hs
-	}
-	hs := &serverHopperState{
+func newServerHopperState() *serverHopperState {
+	return &serverHopperState{
 		loadedChunk:        make(map[hopperChunkKey]bool),
 		loadedCrafterChunk: make(map[hopperChunkKey]bool),
 		hoppers:            make(map[hopperBlockKey]*HopperBlockEntity),
@@ -229,8 +220,13 @@ func (s *Server) hopperState() *serverHopperState {
 		minecartEnabled:    make(map[int32]bool),
 		boundCaches:        make(map[string]*world.Cache),
 	}
-	actual, _ := serverHoppers.LoadOrStore(s, hs)
-	res := actual.(*serverHopperState)
+}
+
+func (s *Server) hopperState() *serverHopperState {
+	if s == nil {
+		return newServerHopperState()
+	}
+	res := loadOrInitCore(&s.blockEntities.hoppers, newServerHopperState)
 	if !res.hookBound.Load() {
 		s.ensureHopperMinecartHookBound(res)
 	}

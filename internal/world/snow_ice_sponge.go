@@ -62,23 +62,20 @@ type cacheSnowRules struct {
 	snowAccumulationHeight int
 }
 
-var cacheSnowRuleMap sync.Map // map[*Cache]*cacheSnowRules
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheSnowRuleMap.Delete(c)
-	})
-}
-
 func (c *Cache) snowRules() *cacheSnowRules {
-	if v, ok := cacheSnowRuleMap.Load(c); ok {
-		return v.(*cacheSnowRules)
+	if r := c.sub.snowRules.Load(); r != nil {
+		return r
 	}
-	created := &cacheSnowRules{
-		snowAccumulationHeight: DefaultSnowAccumulationHeight,
+	c.sub.mu.Lock()
+	r := c.sub.snowRules.Load()
+	if r == nil {
+		r = &cacheSnowRules{
+			snowAccumulationHeight: DefaultSnowAccumulationHeight,
+		}
+		c.sub.snowRules.Store(r)
 	}
-	actual, _ := cacheSnowRuleMap.LoadOrStore(c, created)
-	return actual.(*cacheSnowRules)
+	c.sub.mu.Unlock()
+	return r
 }
 
 // SnowAccumulationHeight returns the `snowAccumulationHeight` gamerule on c

@@ -35,23 +35,20 @@ type cacheTNTState struct {
 	primeHook   TNTPrimeHook
 }
 
-var cacheTNTStates sync.Map // map[*Cache]*cacheTNTState
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheTNTStates.Delete(c)
-	})
-}
-
 func (c *Cache) tntState() *cacheTNTState {
-	if s, ok := cacheTNTStates.Load(c); ok {
-		return s.(*cacheTNTState)
+	if s := c.sub.tnt.Load(); s != nil {
+		return s
 	}
-	created := &cacheTNTState{
-		tntExplodes: true,
+	c.sub.mu.Lock()
+	s := c.sub.tnt.Load()
+	if s == nil {
+		s = &cacheTNTState{
+			tntExplodes: true,
+		}
+		c.sub.tnt.Store(s)
 	}
-	actual, _ := cacheTNTStates.LoadOrStore(c, created)
-	return actual.(*cacheTNTState)
+	c.sub.mu.Unlock()
+	return s
 }
 
 // TNTExplodes returns whether gamerule tntExplodes is enabled on c (default true).

@@ -341,8 +341,6 @@ type serverLecternStore struct {
 	openBy   map[*PlayerSession]openLecternSessionState
 }
 
-var lecternStores sync.Map // map[*Server]*serverLecternStore
-
 func (s *Server) lecternStore() *serverLecternStore {
 	if s == nil {
 		return &serverLecternStore{
@@ -350,15 +348,12 @@ func (s *Server) lecternStore() *serverLecternStore {
 			openBy:   make(map[*PlayerSession]openLecternSessionState),
 		}
 	}
-	if v, ok := lecternStores.Load(s); ok {
-		return v.(*serverLecternStore)
-	}
-	st := &serverLecternStore{
-		lecterns: make(map[blockPosDimKey]*LecternBlockEntity),
-		openBy:   make(map[*PlayerSession]openLecternSessionState),
-	}
-	actual, _ := lecternStores.LoadOrStore(s, st)
-	return actual.(*serverLecternStore)
+	return loadOrInitCore(&s.blockEntities.lecterns, func() *serverLecternStore {
+		return &serverLecternStore{
+			lecterns: make(map[blockPosDimKey]*LecternBlockEntity),
+			openBy:   make(map[*PlayerSession]openLecternSessionState),
+		}
+	})
 }
 
 // GetLecternAt returns a copy of the LecternBlockEntity at (dimension, x, y, z), if present.
@@ -769,11 +764,10 @@ func (s *Server) CloseLecternIfOpen(session *PlayerSession) {
 	if s == nil || session == nil {
 		return
 	}
-	v, ok := lecternStores.Load(s)
-	if !ok {
+	st := s.blockEntities.lecterns.Load()
+	if st == nil {
 		return
 	}
-	st := v.(*serverLecternStore)
 	st.mu.Lock()
 	delete(st.openBy, session)
 	st.mu.Unlock()

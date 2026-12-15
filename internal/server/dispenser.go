@@ -170,13 +170,8 @@ type serverDispenserState struct {
 	rng              *rand.Rand
 }
 
-var serverDispensers sync.Map // map[*Server]*serverDispenserState
-
-func (s *Server) dispenserState() *serverDispenserState {
-	if v, ok := serverDispensers.Load(s); ok {
-		return v.(*serverDispenserState)
-	}
-	actual, _ := serverDispensers.LoadOrStore(s, &serverDispenserState{
+func newServerDispenserState() *serverDispenserState {
+	return &serverDispenserState{
 		loadedChunk:   make(map[storageChunkKey]bool),
 		blocks:        make(map[dispenserBlockKey]*DispenserBlockEntity),
 		shulkerBoxes:  make(map[dispenserBlockKey]*[ChestSlotCount]world.ItemStack),
@@ -188,8 +183,14 @@ func (s *Server) dispenserState() *serverDispenserState {
 		projectiles:   make(map[int32]*DispenserProjectile),
 		primedTNTs:    make(map[int32]*PrimedTNTState),
 		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
-	})
-	return actual.(*serverDispenserState)
+	}
+}
+
+func (s *Server) dispenserState() *serverDispenserState {
+	if s == nil {
+		return newServerDispenserState()
+	}
+	return loadOrInitCore(&s.blockEntities.dispensers, newServerDispenserState)
 }
 
 // IsDispenserOrDropperBlockEntityID reports whether id is `minecraft:dispenser`

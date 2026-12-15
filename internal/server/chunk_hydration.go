@@ -1081,8 +1081,7 @@ func (s *Server) EntitySpawnEquipmentPackets(e *world.Entity) [][]byte {
 	hasAny := false
 
 	// 1. Generic mob equipment (dispenser armor/weapons, natural spawn equipment, pillagers, etc.).
-	if v, ok := serverDispensers.Load(s); ok {
-		ds := v.(*serverDispenserState)
+	if ds := s.blockEntities.dispensers.Load(); ds != nil {
 		ds.mu.Lock()
 		if stored, exists := ds.mobEquipment[id]; exists {
 			for i := 0; i < EquipmentSlotCount; i++ {

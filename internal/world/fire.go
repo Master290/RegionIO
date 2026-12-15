@@ -23,24 +23,21 @@ type cacheFireState struct {
 	humidColumns map[[2]int]bool // optional per-column #increased_fire_burnout override
 }
 
-var cacheFireStates sync.Map // map[*Cache]*cacheFireState
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheFireStates.Delete(c)
-	})
-}
-
 func (c *Cache) fireState() *cacheFireState {
-	if s, ok := cacheFireStates.Load(c); ok {
-		return s.(*cacheFireState)
+	if s := c.sub.fire.Load(); s != nil {
+		return s
 	}
-	created := &cacheFireState{
-		doFireTick: true,
-		dimension:  DimensionOverworld,
+	c.sub.mu.Lock()
+	s := c.sub.fire.Load()
+	if s == nil {
+		s = &cacheFireState{
+			doFireTick: true,
+			dimension:  DimensionOverworld,
+		}
+		c.sub.fire.Store(s)
 	}
-	actual, _ := cacheFireStates.LoadOrStore(c, created)
-	return actual.(*cacheFireState)
+	c.sub.mu.Unlock()
+	return s
 }
 
 // DoFireTick returns whether gamerule doFireTick is enabled on c (default true).

@@ -995,17 +995,19 @@ type serverFireState struct {
 	entityTicks map[int32]int
 }
 
-var serverFireStates sync.Map // map[*Server]*serverFireState
-
 func (s *Server) fireState() *serverFireState {
-	if v, ok := serverFireStates.Load(s); ok {
-		return v.(*serverFireState)
+	if s == nil {
+		return &serverFireState{
+			playerTicks: make(map[*PlayerSession]int),
+			entityTicks: make(map[int32]int),
+		}
 	}
-	actual, _ := serverFireStates.LoadOrStore(s, &serverFireState{
-		playerTicks: make(map[*PlayerSession]int),
-		entityTicks: make(map[int32]int),
+	return loadOrInitCore(&s.blockEntities.fireStates, func() *serverFireState {
+		return &serverFireState{
+			playerTicks: make(map[*PlayerSession]int),
+			entityTicks: make(map[int32]int),
+		}
 	})
-	return actual.(*serverFireState)
 }
 
 // SetPlayerFireTicks sets the remaining burning ticks on session (0 extinguishes).

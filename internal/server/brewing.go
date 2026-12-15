@@ -340,17 +340,19 @@ type serverBrewingState struct {
 	stands      map[brewingKey]*BrewingStandBlockEntity
 }
 
-var serverBrewingStands sync.Map // map[*Server]*serverBrewingState
-
 func (s *Server) brewingState() *serverBrewingState {
-	if v, ok := serverBrewingStands.Load(s); ok {
-		return v.(*serverBrewingState)
+	if s == nil {
+		return &serverBrewingState{
+			loadedChunk: make(map[brewingChunkKey]bool),
+			stands:      make(map[brewingKey]*BrewingStandBlockEntity),
+		}
 	}
-	actual, _ := serverBrewingStands.LoadOrStore(s, &serverBrewingState{
-		loadedChunk: make(map[brewingChunkKey]bool),
-		stands:      make(map[brewingKey]*BrewingStandBlockEntity),
+	return loadOrInitCore(&s.blockEntities.brewingStands, func() *serverBrewingState {
+		return &serverBrewingState{
+			loadedChunk: make(map[brewingChunkKey]bool),
+			stands:      make(map[brewingKey]*BrewingStandBlockEntity),
+		}
 	})
-	return actual.(*serverBrewingState)
 }
 
 func isBrewingStandBlockEntityID(id string) bool {

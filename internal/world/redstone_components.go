@@ -7,7 +7,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // SetComparatorSignalProvider registers an optional callback that returns the
@@ -15,18 +14,23 @@ import (
 // item frame returning 0..8 via ItemFrameComparatorSignalAt, a lectern, or a
 // container) at (x, y, z).
 func (c *Cache) SetComparatorSignalProvider(fn func(x, y, z int) int) {
-	if fn == nil {
-		comparatorSignalProviders.Delete(c)
+	if c == nil {
 		return
 	}
-	comparatorSignalProviders.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.comparatorSignalProvider = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) customComparatorSignalAt(x, y, z int) int {
-	if v, ok := comparatorSignalProviders.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int) int); ok && fn != nil {
-			return clampPower(fn(x, y, z))
-		}
+	if c == nil {
+		return 0
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.comparatorSignalProvider
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		return clampPower(fn(x, y, z))
 	}
 	return 0
 }
@@ -35,16 +39,20 @@ func (c *Cache) customComparatorSignalAt(x, y, z int) int {
 // active redstone power (15 while a song is playing, 0 when finished or empty)
 // emitted by a minecraft:jukebox at (x, y, z).
 func (c *Cache) SetJukeboxPowerProvider(fn func(x, y, z int) int) {
-	if fn == nil {
-		jukeboxPowerProviders.Delete(c)
+	if c == nil {
 		return
 	}
-	jukeboxPowerProviders.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.jukeboxPowerProvider = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) jukeboxRedstoneSignalAt(x, y, z int, props map[string]string) int {
-	if v, ok := jukeboxPowerProviders.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int) int); ok && fn != nil {
+	if c != nil {
+		c.sub.mu.RLock()
+		fn := c.sub.jukeboxPowerProvider
+		c.sub.mu.RUnlock()
+		if fn != nil {
 			return clampPower(fn(x, y, z))
 		}
 	}
@@ -764,24 +772,15 @@ func (c *Cache) FindNearestLightningRod(centerX, centerY, centerZ, radius int) (
 // flags for daylight detector evaluation.
 type DaylightContextProvider func() (timeOfDay int64, isRaining, isThundering bool)
 
-var (
-	daylightProviderMu sync.RWMutex
-	daylightProvider   DaylightContextProvider
-)
-
 // SetDaylightContextProvider registers an optional callback for reading world
 // time and weather when evaluating daylight detectors.
 func (c *Cache) SetDaylightContextProvider(fn DaylightContextProvider) {
-	if c != nil {
-		if fn == nil {
-			daylightContextProviders.Delete(c)
-		} else {
-			daylightContextProviders.Store(c, fn)
-		}
+	if c == nil {
+		return
 	}
-	daylightProviderMu.Lock()
-	daylightProvider = fn
-	daylightProviderMu.Unlock()
+	c.sub.mu.Lock()
+	c.sub.daylightContextProvider = fn
+	c.sub.mu.Unlock()
 }
 
 // ComputeDaylightDetectorSignal calculates the output power (0..15) of a
@@ -870,17 +869,12 @@ func (c *Cache) skyLightAt(x, y, z int) int {
 
 func (c *Cache) currentDaylightContext() (int64, bool, bool) {
 	if c != nil {
-		if v, ok := daylightContextProviders.Load(c); ok && v != nil {
-			if fn, ok := v.(DaylightContextProvider); ok && fn != nil {
-				return fn()
-			}
+		c.sub.mu.RLock()
+		fn := c.sub.daylightContextProvider
+		c.sub.mu.RUnlock()
+		if fn != nil {
+			return fn()
 		}
-	}
-	daylightProviderMu.RLock()
-	fn := daylightProvider
-	daylightProviderMu.RUnlock()
-	if fn != nil {
-		return fn()
 	}
 	return 6000, false, false
 }

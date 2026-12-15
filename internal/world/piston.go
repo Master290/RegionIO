@@ -64,43 +64,23 @@ func (c *Cache) setInShortPulseEnd(v bool) {
 	tr.mu.Unlock()
 }
 
-var (
-	pistonTrackers             sync.Map // map[*Cache]*pistonRuntimeTracker
-	pistonBlockEventHandlers   sync.Map // map[*Cache]func(pistonPos BlockPos, isSticky bool, actionID byte, facing string)
-	pistonMoveEntitiesHandlers sync.Map // map[*Cache]func(pistonPos BlockPos, dir string, extending bool, movedBlocks []BlockPos, movedStates []uint16)
-	pistonDestroyBlockHandlers sync.Map // map[*Cache]func(pos BlockPos, oldState uint16)
-	globalActiveMovingPistons  atomic.Int64
-)
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		if v, loaded := pistonTrackers.LoadAndDelete(c); loaded && v != nil {
-			tr := v.(*pistonRuntimeTracker)
-			tr.mu.Lock()
-			if tr.trackedMovingCount != 0 {
-				globalActiveMovingPistons.Add(-tr.trackedMovingCount)
-				tr.trackedMovingCount = 0
-				tr.movingHint.Store(0)
-			}
-			tr.closed = true
-			tr.mu.Unlock()
-		}
-		pistonBlockEventHandlers.Delete(c)
-		pistonMoveEntitiesHandlers.Delete(c)
-		pistonDestroyBlockHandlers.Delete(c)
-	})
-}
+var globalActiveMovingPistons atomic.Int64
 
 func (c *Cache) pistonTracker() *pistonRuntimeTracker {
-	if v, ok := pistonTrackers.Load(c); ok {
-		return v.(*pistonRuntimeTracker)
+	if tr := c.sub.piston.Load(); tr != nil {
+		return tr
 	}
-	created := &pistonRuntimeTracker{
-		entries:      make(map[BlockPos]*pistonStateEntry),
-		movingBlocks: make(map[BlockPos]PistonMovingBlockEntity),
+	c.sub.mu.Lock()
+	tr := c.sub.piston.Load()
+	if tr == nil {
+		tr = &pistonRuntimeTracker{
+			entries:      make(map[BlockPos]*pistonStateEntry),
+			movingBlocks: make(map[BlockPos]PistonMovingBlockEntity),
+		}
+		c.sub.piston.Store(tr)
 	}
-	actual, _ := pistonTrackers.LoadOrStore(c, created)
-	return actual.(*pistonRuntimeTracker)
+	c.sub.mu.Unlock()
+	return tr
 }
 
 func (t *pistonRuntimeTracker) getOrCreate(pos BlockPos) *pistonStateEntry {
@@ -114,11 +94,7 @@ func (t *pistonRuntimeTracker) getOrCreate(pos BlockPos) *pistonStateEntry {
 
 // ClearPistonRuntimeAt removes any runtime state tracker entry for a piston at (x, y, z).
 func (c *Cache) ClearPistonRuntimeAt(x, y, z int) {
-	if c == nil {
-		return
-	}
-	if v, ok := pistonTrackers.Load(c); ok && v != nil {
-		tr := v.(*pistonRuntimeTracker)
+	if tr := c.peekPistonTracker(); tr != nil {
 		tr.mu.Lock()
 		delete(tr.entries, BlockPos{X: x, Y: y, Z: z})
 		tr.mu.Unlock()
@@ -130,18 +106,23 @@ func (c *Cache) ClearPistonRuntimeAt(x, y, z int) {
 // so the server can broadcast `ClientboundBlockEventPacket`, piston sounds, and
 // game events at `pistonPos`.
 func (c *Cache) SetPistonBlockEventListener(fn func(pistonPos BlockPos, isSticky bool, actionID byte, facing string)) {
-	if fn == nil {
-		pistonBlockEventHandlers.Delete(c)
+	if c == nil {
 		return
 	}
-	pistonBlockEventHandlers.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.pistonBlockEventHandler = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) notifyPistonBlockEvent(pistonPos BlockPos, isSticky bool, actionID byte, facing string) {
-	if v, ok := pistonBlockEventHandlers.Load(c); ok && v != nil {
-		if fn, ok := v.(func(BlockPos, bool, byte, string)); ok && fn != nil {
-			fn(pistonPos, isSticky, actionID, facing)
-		}
+	if c == nil {
+		return
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.pistonBlockEventHandler
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		fn(pistonPos, isSticky, actionID, facing)
 	}
 }
 
@@ -149,20 +130,22 @@ func (c *Cache) notifyPistonBlockEvent(pistonPos BlockPos, isSticky bool, action
 // `moving_piston` (`PistonMovingBlockEntity`) translates so colliding entities
 // (and entities stuck to horizontal honey blocks) are pushed and bounced on slime.
 func (c *Cache) SetPistonMoveEntitiesListener(fn func(pistonPos BlockPos, dir string, extending bool, movedBlocks []BlockPos, movedStates []uint16)) {
-	if fn == nil {
-		pistonMoveEntitiesHandlers.Delete(c)
+	if c == nil {
 		return
 	}
-	pistonMoveEntitiesHandlers.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.pistonMoveEntitiesHandler = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) getPistonMoveEntitiesListener() func(BlockPos, string, bool, []BlockPos, []uint16) {
-	if v, ok := pistonMoveEntitiesHandlers.Load(c); ok && v != nil {
-		if fn, ok := v.(func(BlockPos, string, bool, []BlockPos, []uint16)); ok {
-			return fn
-		}
+	if c == nil {
+		return nil
 	}
-	return nil
+	c.sub.mu.RLock()
+	fn := c.sub.pistonMoveEntitiesHandler
+	c.sub.mu.RUnlock()
+	return fn
 }
 
 func (c *Cache) notifyPistonMoveEntities(pistonPos BlockPos, dir string, extending bool, movedBlocks []BlockPos, movedStates []uint16) {
@@ -175,16 +158,20 @@ func (c *Cache) notifyPistonMoveEntities(pistonPos BlockPos, dir string, extendi
 // fragile block (`PushReaction.DESTROY`, such as plants, torches, redstone
 // components, shulker boxes, or `minecraft:decorated_pot`) is broken by a pushing piston.
 func (c *Cache) SetPistonDestroyBlockListener(fn func(pos BlockPos, oldState uint16)) {
-	if fn == nil {
-		pistonDestroyBlockHandlers.Delete(c)
+	if c == nil {
 		return
 	}
-	pistonDestroyBlockHandlers.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.pistonDestroyBlockHandler = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) notifyOrRecordPistonDestroyDrops(pos BlockPos, oldState uint16, res *BlockUpdateResult) {
-	if v, ok := pistonDestroyBlockHandlers.Load(c); ok && v != nil {
-		if fn, ok := v.(func(BlockPos, uint16)); ok && fn != nil {
+	if c != nil {
+		c.sub.mu.RLock()
+		fn := c.sub.pistonDestroyBlockHandler
+		c.sub.mu.RUnlock()
+		if fn != nil {
 			fn(pos, oldState)
 			return
 		}

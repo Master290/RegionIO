@@ -125,3 +125,109 @@ func TestServerCoreStateIsolationAndCloseCleanup(t *testing.T) {
 	checkReset("raids", s1.core.raids.Load() == nil, s2.core.raids.Load() != nil)
 	checkReset("xpOrbs", s1.core.xpOrbs.Load() == nil, s2.core.xpOrbs.Load() != nil)
 }
+
+func TestServerBlockEntityStateIsolationAndCloseCleanup(t *testing.T) {
+	newSrv := func() *Server {
+		cfg := DefaultConfig()
+		cfg.WorldDir = ""
+		cfg.CompressionThreshold = -1
+		s, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
+		if err != nil {
+			t.Fatalf("NewWithCache: %v", err)
+		}
+		return s
+	}
+
+	s1 := newSrv()
+	s2 := newSrv()
+	defer s2.Close()
+
+	// Exercise all 25 migrated per-Server block-entity state slots on both servers.
+	for _, s := range []*Server{s1, s2} {
+		_ = s.brushableStore()
+		_ = s.bannerStore()
+		_ = s.beaconState()
+		_ = s.bellStore()
+		_ = s.brewingState()
+		_ = s.campfireState()
+		_ = s.fireState()
+		_ = s.mobSpawnerStore()
+		_ = s.conduitState()
+		_ = s.chestState()
+		_ = s.droppedBundleStore()
+		_ = s.copperBlockEntityStore()
+		_ = s.crafterTimers()
+		_ = s.decoratedPotStore()
+		_ = s.dispenserState()
+		_ = s.furnaceState()
+		_ = s.hopperState()
+		_ = s.jukeboxStore()
+		_ = s.lecternStore()
+		_ = s.mapStore()
+		_ = s.skullSoundStore()
+		_ = s.sculkState()
+		_ = s.signStore()
+	}
+
+	var s1BellCalls, s2BellCalls int
+	s1.SetBellRungHook(func(dim string, x, y, z int, direction string, ringerEntityID int32) { s1BellCalls++ })
+	s2.SetBellRungHook(func(dim string, x, y, z int, direction string, ringerEntityID int32) { s2BellCalls++ })
+
+	s1.SetCustomCommandBlockDispatcher(func(dim string, x, y, z int, cmd string) (int, string, bool) { return 1, "s1", true })
+	s2.SetCustomCommandBlockDispatcher(func(dim string, x, y, z int, cmd string) (int, string, bool) { return 2, "s2", true })
+
+	// Verify strict pointer & behavior isolation between s1 and s2.
+	if s1.furnaceState() == s2.furnaceState() || s1.hopperState() == s2.hopperState() || s1.mapStore() == s2.mapStore() {
+		t.Fatal("s1 and s2 unexpectedly share blockEntities store pointers")
+	}
+	if fn := s1.bellRungHook(); fn != nil {
+		fn(world.DimensionOverworld, 0, 64, 0, "north", 0)
+	}
+	if s1BellCalls != 1 || s2BellCalls != 0 {
+		t.Fatalf("bellRungHook isolation failed: s1=%d s2=%d", s1BellCalls, s2BellCalls)
+	}
+	if sc, out := s1.ExecuteCommandBlockCommand(world.DimensionOverworld, 0, 64, 0, "custom", ""); sc != 1 || out != "s1" {
+		t.Fatalf("s1 custom cmd block = (%d,%q), want (1,s1)", sc, out)
+	}
+	if sc, out := s2.ExecuteCommandBlockCommand(world.DimensionOverworld, 0, 64, 0, "custom", ""); sc != 2 || out != "s2" {
+		t.Fatalf("s2 custom cmd block = (%d,%q), want (2,s2)", sc, out)
+	}
+
+	// Close s1: every single blockEntities slot on s1 must clear while s2 stays intact.
+	s1.Close()
+
+	checkReset := func(name string, cleared bool, siblingLive bool) {
+		t.Helper()
+		if !cleared {
+			t.Errorf("s1.Close() failed to clear blockEntities.%s", name)
+		}
+		if !siblingLive {
+			t.Errorf("s1.Close() unexpectedly cleared sibling s2.blockEntities.%s", name)
+		}
+	}
+	checkReset("brushables", s1.blockEntities.brushables.Load() == nil, s2.blockEntities.brushables.Load() != nil)
+	checkReset("banners", s1.blockEntities.banners.Load() == nil, s2.blockEntities.banners.Load() != nil)
+	checkReset("beacons", s1.blockEntities.beacons.Load() == nil, s2.blockEntities.beacons.Load() != nil)
+	checkReset("bells", s1.blockEntities.bells.Load() == nil, s2.blockEntities.bells.Load() != nil)
+	checkReset("bellRungHook", s1.blockEntities.bellRungHook.Load() == nil, s2.blockEntities.bellRungHook.Load() != nil)
+	checkReset("brewingStands", s1.blockEntities.brewingStands.Load() == nil, s2.blockEntities.brewingStands.Load() != nil)
+	checkReset("campfires", s1.blockEntities.campfires.Load() == nil, s2.blockEntities.campfires.Load() != nil)
+	checkReset("fireStates", s1.blockEntities.fireStates.Load() == nil, s2.blockEntities.fireStates.Load() != nil)
+	checkReset("mobSpawners", s1.blockEntities.mobSpawners.Load() == nil, s2.blockEntities.mobSpawners.Load() != nil)
+	checkReset("customCmdBlockHook", s1.blockEntities.customCmdBlockHook.Load() == nil, s2.blockEntities.customCmdBlockHook.Load() != nil)
+	checkReset("conduits", s1.blockEntities.conduits.Load() == nil, s2.blockEntities.conduits.Load() != nil)
+	checkReset("chests", s1.blockEntities.chests.Load() == nil, s2.blockEntities.chests.Load() != nil)
+	checkReset("droppedBundles", s1.blockEntities.droppedBundles.Load() == nil, s2.blockEntities.droppedBundles.Load() != nil)
+	checkReset("copperBlockEntities", s1.blockEntities.copperBlockEntities.Load() == nil, s2.blockEntities.copperBlockEntities.Load() != nil)
+	checkReset("crafterVisualTimers", s1.blockEntities.crafterVisualTimers.Load() == nil, s2.blockEntities.crafterVisualTimers.Load() != nil)
+	checkReset("decoratedPots", s1.blockEntities.decoratedPots.Load() == nil, s2.blockEntities.decoratedPots.Load() != nil)
+	checkReset("dispensers", s1.blockEntities.dispensers.Load() == nil, s2.blockEntities.dispensers.Load() != nil)
+	checkReset("furnaces", s1.blockEntities.furnaces.Load() == nil, s2.blockEntities.furnaces.Load() != nil)
+	checkReset("hoppers", s1.blockEntities.hoppers.Load() == nil, s2.blockEntities.hoppers.Load() != nil)
+	checkReset("jukeboxes", s1.blockEntities.jukeboxes.Load() == nil, s2.blockEntities.jukeboxes.Load() != nil)
+	checkReset("lecterns", s1.blockEntities.lecterns.Load() == nil, s2.blockEntities.lecterns.Load() != nil)
+	checkReset("mapsRegistry", s1.blockEntities.mapsRegistry.Load() == nil, s2.blockEntities.mapsRegistry.Load() != nil)
+	checkReset("skullSounds", s1.blockEntities.skullSounds.Load() == nil, s2.blockEntities.skullSounds.Load() != nil)
+	checkReset("sculkStates", s1.blockEntities.sculkStates.Load() == nil, s2.blockEntities.sculkStates.Load() != nil)
+	checkReset("signs", s1.blockEntities.signs.Load() == nil, s2.blockEntities.signs.Load() != nil)
+}
