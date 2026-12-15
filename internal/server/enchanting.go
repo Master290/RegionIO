@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"regionio/internal/registry"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
@@ -81,10 +82,7 @@ func (d *EnchantmentDef) MaxCost(level int) int {
 }
 
 // EnchantmentInstance pairs a canonical enchantment ID with its 1-based level.
-type EnchantmentInstance struct {
-	ID    string
-	Level int
-}
+type EnchantmentInstance = itemmeta.EnchantmentInstance
 
 // EnchantmentOffer represents one of the three rows in an Enchanting Table UI.
 type EnchantmentOffer struct {
@@ -156,14 +154,7 @@ func EnchantmentByIndex(idx int) (*EnchantmentDef, bool) {
 }
 
 func canonicalEnchantmentID(id string) string {
-	id = strings.TrimSpace(strings.ToLower(id))
-	if id == "" {
-		return ""
-	}
-	if !strings.Contains(id, ":") {
-		return "minecraft:" + id
-	}
-	return id
+	return itemmeta.CanonicalEnchantmentID(id)
 }
 
 func buildVanillaEnchantmentRegistry() *EnchantmentRegistry {
