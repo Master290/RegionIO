@@ -41,6 +41,9 @@ func (h *handler) handleLogin(pkt protocol.Packet) error {
 		if h.conn.loginStep != loginStepReady {
 			return errors.New("unexpected login acknowledged packet")
 		}
+		if pkt.Body().Remaining() != 0 {
+			return errors.New("network: trailing bytes in login acknowledged")
+		}
 		// Client acknowledges Login Success; both sides enter Configuration.
 		h.conn.SetState(protocol.StateConfiguration)
 		h.log.Info("player logged in",
@@ -52,9 +55,20 @@ func (h *handler) handleLogin(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
-		h.setCookie(key, payload)
+		h.handleRequestedCookieResponse(key, payload)
 		return nil
 	case protocol.LoginPluginResponse:
+		msgID, err := pkt.Body().VarInt()
+		if err != nil {
+			return err
+		}
+		if _, ok := h.pendingLoginPlugins[msgID]; !ok {
+			if h.log != nil {
+				h.log.Debug("dropping unsolicited login plugin response", "message_id", msgID)
+			}
+			return nil
+		}
+		delete(h.pendingLoginPlugins, msgID)
 		return nil
 	default:
 		return errors.New("unexpected packet in login state")
@@ -98,9 +112,12 @@ func (h *handler) handleLoginStart(pkt protocol.Packet) error {
 	if _, err := r.UUID(); err != nil {
 		return err
 	}
+	if r.Remaining() != 0 {
+		return errors.New("network: trailing bytes in login start")
+	}
 
 	if h.srv.Config().OnlineMode {
-		_, pubDER, err := serverKeyPair()
+		_, pubDER, err := h.serverKeyPair()
 		if err != nil {
 			return fmt.Errorf("server keypair: %w", err)
 		}
@@ -152,7 +169,7 @@ func (h *handler) handleEncryptionResponse(pkt protocol.Packet) error {
 	expectedToken := h.conn.verifyToken
 	h.conn.verifyToken = nil
 
-	privKey, pubDER, err := serverKeyPair()
+	privKey, pubDER, err := h.serverKeyPair()
 	if err != nil {
 		return err
 	}
@@ -174,7 +191,11 @@ func (h *handler) handleEncryptionResponse(pkt protocol.Packet) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	profile, props, err := verifyMojangSession(ctx, h.conn.loginName, serverHash)
+	var clientIP string
+	if h.srv != nil && h.srv.Config().PreventProxyConnections {
+		clientIP = h.remoteIP()
+	}
+	profile, props, err := verifyMojangSession(ctx, h.conn.loginName, serverHash, clientIP)
 	if err != nil {
 		return fmt.Errorf("session verification failed: %w", err)
 	}

@@ -189,19 +189,23 @@ type batNautilusGolemTracker struct {
 	copperExtra map[int32]*CopperGolemExtraState
 }
 
-var serverBatNautilusTrackers sync.Map // map[*Server]*batNautilusGolemTracker
-
 func (s *Server) batNautilusTracker() *batNautilusGolemTracker {
-	if v, ok := serverBatNautilusTrackers.Load(s); ok {
-		return v.(*batNautilusGolemTracker)
+	if s == nil {
+		return &batNautilusGolemTracker{
+			bats:        make(map[int32]*BatState),
+			nautiluses:  make(map[int32]*NautilusState),
+			snowGolems:  make(map[int32]*SnowGolemRuntimeState),
+			copperExtra: make(map[int32]*CopperGolemExtraState),
+		}
 	}
-	actual, _ := serverBatNautilusTrackers.LoadOrStore(s, &batNautilusGolemTracker{
-		bats:        make(map[int32]*BatState),
-		nautiluses:  make(map[int32]*NautilusState),
-		snowGolems:  make(map[int32]*SnowGolemRuntimeState),
-		copperExtra: make(map[int32]*CopperGolemExtraState),
+	return loadOrInitCore(&s.mobManagers.batNautilus, func() *batNautilusGolemTracker {
+		return &batNautilusGolemTracker{
+			bats:        make(map[int32]*BatState),
+			nautiluses:  make(map[int32]*NautilusState),
+			snowGolems:  make(map[int32]*SnowGolemRuntimeState),
+			copperExtra: make(map[int32]*CopperGolemExtraState),
+		}
 	})
-	return actual.(*batNautilusGolemTracker)
 }
 
 // --- 2. Bat (`minecraft:bat`) Implementation ---

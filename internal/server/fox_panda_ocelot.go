@@ -250,18 +250,18 @@ type wildPetManager struct {
 	ocelots map[int32]*OcelotState
 }
 
-var serverWildPetManagers sync.Map // map[*Server]*wildPetManager
-
 func (s *Server) wildPetMgr() *wildPetManager {
-	if v, ok := serverWildPetManagers.Load(s); ok {
-		return v.(*wildPetManager)
+	initFn := func() *wildPetManager {
+		return &wildPetManager{
+			foxes:   make(map[int32]*FoxState),
+			pandas:  make(map[int32]*PandaState),
+			ocelots: make(map[int32]*OcelotState),
+		}
 	}
-	actual, _ := serverWildPetManagers.LoadOrStore(s, &wildPetManager{
-		foxes:   make(map[int32]*FoxState),
-		pandas:  make(map[int32]*PandaState),
-		ocelots: make(map[int32]*OcelotState),
-	})
-	return actual.(*wildPetManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.mobManagers.wildPets, initFn)
 }
 
 // --- Foxes (minecraft:fox) ---

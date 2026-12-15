@@ -91,8 +91,11 @@ func (c *Cache) propagateMultiBlockPartnerBreak(x, y, z int, brokenState uint16,
 		return
 	}
 	if IsPairableChestBlock(brokenState) {
-		trappedChestOpenCounts.Delete(trappedChestOpenKey{c: c, x: x, y: y, z: z})
-		copperChestOpenCounts.Delete(copperChestOpenKey{c: c, x: x, y: y, z: z})
+		key := [3]int{x, y, z}
+		c.sub.mu.Lock()
+		delete(c.sub.trappedChestOpenCounts, key)
+		delete(c.sub.copperChestOpenCounts, key)
+		c.sub.mu.Unlock()
 		if info.Name == "minecraft:trapped_chest" && y-1 >= c.minY() {
 			belowSt := c.GetBlock(x, y-1, z)
 			c.propagateRedstoneAround(x, y-1, z, belowSt, belowSt, res)

@@ -467,18 +467,13 @@ type serverSignStore struct {
 	signs map[blockPosDimKey]*SignBlockEntity
 }
 
-var signStores sync.Map // map[*Server]*serverSignStore
-
 func (s *Server) signStore() *serverSignStore {
 	if s == nil {
 		return &serverSignStore{signs: make(map[blockPosDimKey]*SignBlockEntity)}
 	}
-	if v, ok := signStores.Load(s); ok {
-		return v.(*serverSignStore)
-	}
-	st := &serverSignStore{signs: make(map[blockPosDimKey]*SignBlockEntity)}
-	actual, _ := signStores.LoadOrStore(s, st)
-	return actual.(*serverSignStore)
+	return loadOrInitCore(&s.blockEntities.signs, func() *serverSignStore {
+		return &serverSignStore{signs: make(map[blockPosDimKey]*SignBlockEntity)}
+	})
 }
 
 // GetSignAt returns a copy of the SignBlockEntity at (dimension, x, y, z), if present.

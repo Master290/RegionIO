@@ -6,7 +6,6 @@ package world
 import (
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // SetPressurePlateEntityCounter registers an optional callback used when a
@@ -14,18 +13,23 @@ import (
 // occupy (x, y, z). When unset (or when the callback returns 0), the pressure
 // plate releases to its unpowered state once its timer expires.
 func (c *Cache) SetPressurePlateEntityCounter(fn func(x, y, z int) int) {
-	if fn == nil {
-		pressurePlateCounters.Delete(c)
+	if c == nil {
 		return
 	}
-	pressurePlateCounters.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.pressurePlateCounter = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) countEntitiesOnPlate(x, y, z int) int {
-	if v, ok := pressurePlateCounters.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int) int); ok && fn != nil {
-			return fn(x, y, z)
-		}
+	if c == nil {
+		return 0
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.pressurePlateCounter
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		return fn(x, y, z)
 	}
 	return 0
 }
@@ -35,18 +39,23 @@ func (c *Cache) countEntitiesOnPlate(x, y, z int) int {
 // arrow or trident still intersects the button at (x, y, z). While true, the
 // button stays powered and re-schedules its release check.
 func (c *Cache) SetButtonProjectileCheck(fn func(x, y, z int) bool) {
-	if fn == nil {
-		buttonProjectileChecks.Delete(c)
+	if c == nil {
 		return
 	}
-	buttonProjectileChecks.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.buttonProjectileCheck = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) hasProjectileInButton(x, y, z int) bool {
-	if v, ok := buttonProjectileChecks.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int) bool); ok && fn != nil {
-			return fn(x, y, z)
-		}
+	if c == nil {
+		return false
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.buttonProjectileCheck
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		return fn(x, y, z)
 	}
 	return false
 }
@@ -212,37 +221,24 @@ func (c *Cache) StepOnPressurePlate(x, y, z, entityCount int) (bool, BlockUpdate
 // capable of triggering tripwire currently intersects the tripwire block at (x, y, z).
 type TripwireEntityCheckFunc func(x, y, z int) bool
 
-var (
-	tripwireEntityMu    sync.RWMutex
-	tripwireEntityCheck TripwireEntityCheckFunc
-)
-
 // SetTripwireEntityCheck registers an optional callback used when a tripwire's
 // scheduled tick re-evaluates whether entities are still standing on it.
 func (c *Cache) SetTripwireEntityCheck(fn TripwireEntityCheckFunc) {
-	if c != nil {
-		if fn == nil {
-			tripwireEntityChecks.Delete(c)
-		} else {
-			tripwireEntityChecks.Store(c, fn)
-		}
+	if c == nil {
+		return
 	}
-	tripwireEntityMu.Lock()
-	tripwireEntityCheck = fn
-	tripwireEntityMu.Unlock()
+	c.sub.mu.Lock()
+	c.sub.tripwireEntityCheck = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) hasEntityOnTripwire(x, y, z int) bool {
-	if c != nil {
-		if v, ok := tripwireEntityChecks.Load(c); ok && v != nil {
-			if fn, ok := v.(TripwireEntityCheckFunc); ok && fn != nil {
-				return fn(x, y, z)
-			}
-		}
+	if c == nil {
+		return false
 	}
-	tripwireEntityMu.RLock()
-	fn := tripwireEntityCheck
-	tripwireEntityMu.RUnlock()
+	c.sub.mu.RLock()
+	fn := c.sub.tripwireEntityCheck
+	c.sub.mu.RUnlock()
 	if fn != nil {
 		return fn(x, y, z)
 	}
@@ -559,13 +555,6 @@ func (c *Cache) stepTripwireHookUpdate(x, y, z int, state uint16, info stateName
 	c.recalculateTripwireLineFromHook(x, y, z, false, res)
 }
 
-type trappedChestOpenKey struct {
-	c       *Cache
-	x, y, z int
-}
-
-var trappedChestOpenCounts sync.Map // map[trappedChestOpenKey]int
-
 // IsTrappedChestBlock reports whether state is a minecraft:trapped_chest.
 func IsTrappedChestBlock(state uint16) bool {
 	ensureBlockUpdateTables()
@@ -752,10 +741,11 @@ func (c *Cache) TrappedChestOpenCountAt(x, y, z int) int {
 	if !IsTrappedChestBlock(c.GetBlock(x, y, z)) {
 		return 0
 	}
-	if v, ok := trappedChestOpenCounts.Load(trappedChestOpenKey{c: c, x: x, y: y, z: z}); ok {
-		if n, ok := v.(int); ok && n > 0 {
-			return n
-		}
+	c.sub.mu.RLock()
+	n := c.sub.trappedChestOpenCounts[[3]int{x, y, z}]
+	c.sub.mu.RUnlock()
+	if n > 0 {
+		return n
 	}
 	return 0
 }
@@ -773,12 +763,17 @@ func (c *Cache) SetTrappedChestOpenCount(x, y, z, count int) BlockUpdateResult {
 		count = 0
 	}
 	updateOne := func(tx, ty, tz int) {
-		key := trappedChestOpenKey{c: c, x: tx, y: ty, z: tz}
+		key := [3]int{tx, ty, tz}
+		c.sub.mu.Lock()
 		if count == 0 {
-			trappedChestOpenCounts.Delete(key)
+			delete(c.sub.trappedChestOpenCounts, key)
 		} else {
-			trappedChestOpenCounts.Store(key, count)
+			if c.sub.trappedChestOpenCounts == nil {
+				c.sub.trappedChestOpenCounts = make(map[[3]int]int)
+			}
+			c.sub.trappedChestOpenCounts[key] = count
 		}
+		c.sub.mu.Unlock()
 		st := c.GetBlock(tx, ty, tz)
 		c.propagateRedstoneAround(tx, ty, tz, st, st, &res)
 		if ty-1 >= c.minY() {

@@ -294,21 +294,20 @@ type decorationTracker struct {
 	loadedDisk  bool
 }
 
-var serverDecorationTrackers sync.Map // map[*Server]*decorationTracker
-
 func (s *Server) decorationTracker() *decorationTracker {
-	if tr, ok := serverDecorationTrackers.Load(s); ok {
-		return tr.(*decorationTracker)
+	initFn := func() *decorationTracker {
+		return &decorationTracker{
+			itemFrames:  make(map[int32]*ItemFrameState),
+			armorStands: make(map[int32]*ArmorStandState),
+			paintings:   make(map[int32]*PaintingState),
+			lastHitY:    make(map[interactAtKey]float64),
+			rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
+		}
 	}
-	initTr := &decorationTracker{
-		itemFrames:  make(map[int32]*ItemFrameState),
-		armorStands: make(map[int32]*ArmorStandState),
-		paintings:   make(map[int32]*PaintingState),
-		lastHitY:    make(map[interactAtKey]float64),
-		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
+	if s == nil {
+		return initFn()
 	}
-	actual, _ := serverDecorationTrackers.LoadOrStore(s, initTr)
-	return actual.(*decorationTracker)
+	return loadOrInitCore(&s.mobManagers.decorations, initFn)
 }
 
 func (s *Server) recordInteractAtY(session *PlayerSession, entityID int32, targetY float64) {

@@ -282,8 +282,17 @@ func readPlayPacketsUntil(t *testing.T, c *Conn, timeout time.Duration, done fun
 func drainPlayPackets(t *testing.T, c *Conn, idle time.Duration) []protocol.Packet {
 	t.Helper()
 	var out []protocol.Packet
+	deadline := time.Now().Add(idle * 2)
 	for {
-		pkt, err := readPlayPacketWithTimeout(c, idle)
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		wait := idle
+		if rem < wait {
+			wait = rem
+		}
+		pkt, err := readPlayPacketWithTimeout(c, wait)
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {

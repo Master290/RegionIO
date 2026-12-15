@@ -2,11 +2,13 @@ package network
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"regionio/internal/protocol"
@@ -17,9 +19,10 @@ import (
 // It is owned by a single goroutine (the read loop); play-phase chunk streaming
 // is delegated to a background streamer goroutine.
 type handler struct {
-	conn *Conn
-	srv  *server.Server
-	log  *slog.Logger
+	listener *Listener
+	conn     *Conn
+	srv      *server.Server
+	log      *slog.Logger
 
 	// ctx is the connection lifetime context, set in serve(). It cancels when
 	// the read loop ends, stopping the streamer and any derived work.
@@ -37,8 +40,12 @@ type handler struct {
 	spawnY          float64
 	protocolVersion int32
 	handshakeIntent int32
-	cookies         map[string][]byte
-	clientInfo      server.ClientInformationState
+	cookies               map[string][]byte
+	pendingCookies        map[string]struct{}
+	strictCookieResponses bool
+	pendingLoginPlugins   map[int32]struct{}
+	configStep            uint8
+	clientInfo            server.ClientInformationState
 	hasClientInfo   bool
 	lastPackID      [16]byte
 	lastPackAction  int32
@@ -56,9 +63,12 @@ type handler struct {
 	rateLimitMaxPerSec int
 	rateWindowStart    time.Time
 	ratePacketCount    int
+	rateState          protocol.State
+	rateStateSet       bool
 	chatRateLimit      bool
 	chatSpamPoints     int
 	lastChatAt         time.Time
+	chatValidator      *server.ChatSessionValidator
 
 	statusRequested bool
 	statusDone      bool
@@ -72,6 +82,17 @@ type handler struct {
 	// Creative inventory state for block placement.
 	heldSlot int32    // selected hotbar index (0-8)
 	hotbar   [9]int32 // item network IDs per hotbar slot (-1 = empty)
+
+	reconfig       handlerReconfigState
+	horizCollision atomic.Bool
+	stopCleanup    func() bool
+}
+
+func (h *handler) serverKeyPair() (*rsa.PrivateKey, []byte, error) {
+	if h != nil && h.listener != nil {
+		return h.listener.serverKeyPair()
+	}
+	return serverKeyPair()
 }
 
 const (
@@ -79,6 +100,22 @@ const (
 	handshakePhaseWindow = 10 * time.Second
 	loginPhaseWindow     = 30 * time.Second
 	configPhaseWindow    = 60 * time.Second
+
+	handshakeRateLimitPerSec = 1
+	statusRateLimitPerSec    = 2
+	loginRateLimitPerSec     = 8
+	configRateLimitPerSec    = 64
+	defaultPlayRateLimit     = 500
+
+	maxCookiesPerConn = 32
+	maxCookieBytes    = 5 * 1024
+)
+
+const (
+	configStepNone uint8 = iota
+	configStepWaitKnownPacks
+	configStepWaitFinish
+	configStepDone
 )
 
 const (
@@ -144,14 +181,72 @@ func (h *handler) stopPhaseTimer() {
 	h.phaseTimerGroup = phaseGroupNone
 }
 
+func (h *handler) rateLimitDisabled() bool {
+	if h == nil {
+		return true
+	}
+	if h.rateLimitMaxPerSec < 0 {
+		return true
+	}
+	if h.rateLimitMaxPerSec == 0 && h.srv != nil && h.srv.Config().RateLimit < 0 {
+		return true
+	}
+	return false
+}
+
+func (h *handler) effectivePlayRateLimit() int {
+	if h.rateLimitDisabled() {
+		return 0
+	}
+	if h.rateLimitMaxPerSec > 0 {
+		return h.rateLimitMaxPerSec
+	}
+	if h.srv != nil && h.srv.Config().RateLimit > 0 {
+		return h.srv.Config().RateLimit
+	}
+	return defaultPlayRateLimit
+}
+
+func (h *handler) packetRateLimitForState(state protocol.State) int {
+	if h.rateLimitDisabled() {
+		return 0
+	}
+	switch state {
+	case protocol.StateHandshaking:
+		return handshakeRateLimitPerSec
+	case protocol.StateStatus:
+		return statusRateLimitPerSec
+	case protocol.StateLogin:
+		return loginRateLimitPerSec
+	case protocol.StateConfiguration:
+		return configRateLimitPerSec
+	default:
+		return h.effectivePlayRateLimit()
+	}
+}
+
+func (h *handler) sendRateLimitDisconnect(state protocol.State) {
+	if h == nil || h.conn == nil {
+		return
+	}
+	comp := server.TranslatableComponent("disconnect.exceeded_packet_rate")
+	switch state {
+	case protocol.StateLogin:
+		h.sendLoginDisconnect(comp)
+	case protocol.StateConfiguration:
+		_ = h.conn.Send(protocol.ConfigDisconnect, server.EncodeDisconnectPacket(comp))
+	case protocol.StatePlay:
+		_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(comp))
+	}
+}
+
+// checkPacketRateLimit enforces the effective Play/configured per-second packet
+// rate limit (using defaultPlayRateLimit when configured as 0; <0 disables).
 func (h *handler) checkPacketRateLimit(now time.Time) error {
 	if h == nil {
 		return nil
 	}
-	limit := h.rateLimitMaxPerSec
-	if limit == 0 && h.srv != nil {
-		limit = h.srv.Config().RateLimit
-	}
+	limit := h.effectivePlayRateLimit()
 	if limit <= 0 {
 		return nil
 	}
@@ -161,9 +256,34 @@ func (h *handler) checkPacketRateLimit(now time.Time) error {
 	}
 	h.ratePacketCount++
 	if h.ratePacketCount > limit {
-		if h.conn != nil && h.conn.State() == protocol.StatePlay {
-			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("disconnect.exceeded_packet_rate")))
+		if h.conn != nil {
+			h.sendRateLimitDisconnect(h.conn.State())
 		}
+		return ErrPacketRateLimitExceeded
+	}
+	return nil
+}
+
+// checkPacketRateLimitForState enforces state-specific packet rate limits across
+// all protocol phases (Handshaking 1/s, Status 2/s, Login 8/s, Config 64/s,
+// Play configured or defaultPlayRateLimit; <0 disables).
+func (h *handler) checkPacketRateLimitForState(state protocol.State, now time.Time) error {
+	if h == nil {
+		return nil
+	}
+	limit := h.packetRateLimitForState(state)
+	if limit <= 0 {
+		return nil
+	}
+	if !h.rateStateSet || h.rateState != state || h.rateWindowStart.IsZero() || now.Sub(h.rateWindowStart) >= time.Second {
+		h.rateState = state
+		h.rateStateSet = true
+		h.rateWindowStart = now
+		h.ratePacketCount = 0
+	}
+	h.ratePacketCount++
+	if h.ratePacketCount > limit {
+		h.sendRateLimitDisconnect(state)
 		return ErrPacketRateLimitExceeded
 	}
 	return nil
@@ -207,6 +327,13 @@ func (h *handler) serve() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel() // stops the streamer when the read loop ends
+	defer func() {
+		if h.stopCleanup != nil {
+			h.stopCleanup()
+			h.stopCleanup = nil
+		}
+		h.cleanupReconfigAndRegistry()
+	}()
 	defer h.releaseServerTickLoop()
 	h.ctx = ctx
 
@@ -243,7 +370,11 @@ func (h *handler) serve() {
 // dispatch routes a packet to the handler for the current state. The Play
 // handler reads h.ctx (the connection lifetime context) to launch the streamer.
 func (h *handler) dispatch(pkt protocol.Packet) error {
-	switch h.conn.State() {
+	state := h.conn.State()
+	if err := h.checkPacketRateLimitForState(state, time.Now()); err != nil {
+		return err
+	}
+	switch state {
 	case protocol.StateHandshaking:
 		return h.handleHandshake(pkt)
 	case protocol.StateStatus:
@@ -365,8 +496,71 @@ func (h *handler) remoteIP() string {
 	return addrStr
 }
 
+func (h *handler) requestCookie(key string) error {
+	if h == nil || h.conn == nil || key == "" {
+		return errors.New("network: invalid cookie request")
+	}
+	if h.pendingCookies == nil {
+		h.pendingCookies = make(map[string]struct{})
+	}
+	if _, exists := h.pendingCookies[key]; !exists && len(h.pendingCookies) >= maxCookiesPerConn {
+		return errors.New("network: pending cookie request limit reached")
+	}
+	h.pendingCookies[key] = struct{}{}
+	body := server.EncodeCookieRequestPacket(key)
+	switch h.conn.State() {
+	case protocol.StateLogin:
+		return h.conn.Send(protocol.CookieRequestLogin, body)
+	case protocol.StateConfiguration:
+		return h.conn.Send(protocol.ConfigCookieRequest, body)
+	case protocol.StatePlay:
+		return h.conn.Send(protocol.PlayCookieRequest, body)
+	default:
+		delete(h.pendingCookies, key)
+		return errors.New("network: cookie request not valid in current state")
+	}
+}
+
+func (h *handler) consumePendingCookie(key string) bool {
+	if h == nil || len(h.pendingCookies) == 0 {
+		return false
+	}
+	if _, ok := h.pendingCookies[key]; !ok {
+		return false
+	}
+	delete(h.pendingCookies, key)
+	return true
+}
+
+func (h *handler) handleRequestedCookieResponse(key string, payload []byte) {
+	if !h.consumePendingCookie(key) {
+		if h != nil && h.log != nil {
+			h.log.Debug("dropping unsolicited cookie response", "key", key)
+		}
+		return
+	}
+	h.storeCookie(key, payload)
+}
+
 func (h *handler) setCookie(key string, payload []byte) {
 	if h == nil {
+		return
+	}
+	if h.strictCookieResponses {
+		h.handleRequestedCookieResponse(key, payload)
+		return
+	}
+	h.storeCookie(key, payload)
+}
+
+func (h *handler) storeCookie(key string, payload []byte) {
+	if h == nil || key == "" {
+		return
+	}
+	if len(payload) > maxCookieBytes {
+		if h.log != nil {
+			h.log.Debug("dropping oversized cookie payload", "key", key, "len", len(payload))
+		}
 		return
 	}
 	if h.cookies == nil {
@@ -375,6 +569,12 @@ func (h *handler) setCookie(key string, payload []byte) {
 	if payload == nil {
 		delete(h.cookies, key)
 	} else {
+		if _, exists := h.cookies[key]; !exists && len(h.cookies) >= maxCookiesPerConn {
+			if h.log != nil {
+				h.log.Debug("dropping cookie: per-connection cookie limit reached", "key", key)
+			}
+			return
+		}
 		h.cookies[key] = append([]byte(nil), payload...)
 	}
 	if h.srv != nil && h.session != nil {

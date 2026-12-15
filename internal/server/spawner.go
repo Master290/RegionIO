@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
-	"sync"
 	"time"
 
 	"regionio/internal/protocol"
@@ -24,19 +23,16 @@ const (
 	PassiveMinLightLevel byte = 9
 )
 
-var serverTrackers sync.Map // map[*Server]*EntityTracker
-
 func (s *Server) entityTracker() *EntityTracker {
-	if tr, ok := serverTrackers.Load(s); ok {
-		return tr.(*EntityTracker)
+	if s == nil {
+		return NewEntityTracker()
 	}
-	actual, _ := serverTrackers.LoadOrStore(s, NewEntityTracker())
-	return actual.(*EntityTracker)
+	return loadOrInitCore(&s.core.entityTracker, NewEntityTracker)
 }
 
-// StartSpawning begins the entity tick and spawn loops. log matches
-// Cache.StartAutosave's convention: these are background loops that have to be
-// able to report a failure nobody is waiting on.
+// StartSpawning begins the unified server tick and natural mob spawn loops.
+// log matches Cache.StartAutosave's convention: these are background loops that
+// have to be able to report a failure nobody is waiting on.
 func (s *Server) StartSpawning(ctx context.Context, log *slog.Logger) {
 	if !s.startupLoaded.Swap(true) {
 		_ = s.LoadAllMaps()
@@ -48,18 +44,6 @@ func (s *Server) StartSpawning(ctx context.Context, log *slog.Logger) {
 		_ = s.LoadRaids()
 		_ = s.LoadBrewingStands()
 	}
-	s.spawningActive.Add(1)
-	go s.entityTickLoop(ctx, log)
-	go s.mobSpawnLoop(ctx)
-}
-
-func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
-	defer s.spawningActive.Add(-1)
-	stopCh := s.StopCh()
-	var ctxDone <-chan struct{}
-	if ctx != nil {
-		ctxDone = ctx.Done()
-	}
 	saveAll := func(reason string) {
 		if s.closed.Load() {
 			return
@@ -68,41 +52,46 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			log.Warn(reason, "err", err)
 		}
 	}
-	saveOnStop := func() {
-		saveAll("saving world on stop")
+	s.spawningActive.Add(1)
+	stopCh := s.StopCh()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
 	}
 	select {
 	case <-ctxDone:
-		saveOnStop()
+		saveAll("saving world on stop")
+		s.spawningActive.Add(-1)
 		return
 	case <-stopCh:
-		saveOnStop()
+		saveAll("saving world on stop")
+		s.spawningActive.Add(-1)
 		return
 	default:
 	}
-	ticker := time.NewTicker(50 * time.Millisecond) // 20 TPS
-	defer ticker.Stop()
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	opts := tickOnceOptions{
-		tracker:            s.entityTracker(),
-		onPeriodicAutosave: saveAll,
-		includeWorldBlocks: false,
-	}
-	for {
+
+	lease := s.acquireTickLeaseInternal(log, saveAll)
+	go func() {
+		defer s.spawningActive.Add(-1)
 		select {
 		case <-ctxDone:
-			saveOnStop()
-			return
 		case <-stopCh:
-			saveOnStop()
-			return
-		case <-ticker.C:
-			if s.closed.Load() {
-				return
-			}
-			s.tickOnceWithOptions(rng, opts)
 		}
-	}
+		if lease != nil {
+			lease.Release()
+			if lease.state != nil {
+				select {
+				case <-lease.state.stopCh:
+					<-lease.Done()
+				case <-stopCh:
+					<-lease.Done()
+				default:
+				}
+			}
+		}
+		saveAll("saving world on stop")
+	}()
+	go s.mobSpawnLoop(ctx)
 }
 
 // TickAllMobSpawners advances all registered active `minecraft:spawner` block
@@ -111,11 +100,10 @@ func (s *Server) TickAllMobSpawners(rng *rand.Rand) int {
 	if s == nil || s.PlayerCount() == 0 {
 		return 0
 	}
-	raw, ok := serverMobSpawnerStores.Load(s)
-	if !ok {
+	st := s.blockEntities.mobSpawners.Load()
+	if st == nil {
 		return 0
 	}
-	st := raw.(*mobSpawnerRuntimeStore)
 	st.mu.Lock()
 	if len(st.spawners) == 0 {
 		st.mu.Unlock()
@@ -167,7 +155,7 @@ func (s *Server) tickThunderstormLightning(rng *rand.Rand) int {
 	}
 	seen := make(map[[2]int32]struct{}, 16)
 	var chunks [][2]int32
-	if _, ok := serverChunkTickets.Load(s); ok {
+	if s.core.chunkTickets.Load() != nil {
 		for _, c := range s.ActiveTicketedChunks(world.DimensionOverworld) {
 			if _, dup := seen[c]; !dup {
 				seen[c] = struct{}{}
@@ -394,8 +382,7 @@ func (s *Server) tickMobEnvironmentAndBehaviorFast(present uint32) {
 		return
 	}
 	// 1. O(1) active-map ticks for Pig boosts and Goat ram preparation.
-	if raw, ok := serverFarmPolishManagers.Load(s); ok {
-		fm := raw.(*farmMobPolishManager)
+	if fm := s.mobManagers.farmPolish.Load(); fm != nil {
 		var pigBuf [8]int32
 		var goatBuf [8]int32
 		pigs := pigBuf[:0]
@@ -433,10 +420,7 @@ func (s *Server) tickMobEnvironmentAndBehaviorFast(present uint32) {
 		return
 	}
 
-	var fm *farmMobPolishManager
-	if raw, ok := serverFarmPolishManagers.Load(s); ok {
-		fm = raw.(*farmMobPolishManager)
-	}
+	fm := s.mobManagers.farmPolish.Load()
 
 	for i := range allEnts {
 		mob := &allEnts[i]

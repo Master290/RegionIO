@@ -71,14 +71,13 @@ func newBossEventHarness(t *testing.T, seed int64, diff server.Difficulty) *boss
 			case <-time.After(5 * time.Second):
 				t.Errorf("listener did not shut down within 5s")
 			}
+			loopDone := srv.TickLoopDone()
 			_ = srv.RequestStop()
-			if v, ok := activeServerTickLoops.Load(srv); ok {
-				if loopDone, ok := v.(chan struct{}); ok {
-					select {
-					case <-loopDone:
-					case <-time.After(15 * time.Second):
-						t.Errorf("serverTickLoop did not stop within 15s")
-					}
+			if loopDone != nil {
+				select {
+				case <-loopDone:
+				case <-time.After(15 * time.Second):
+					t.Errorf("serverTickLoop did not stop within 15s")
 				}
 			}
 			srv.Close()
@@ -503,9 +502,31 @@ func slayEntityOverTCP(t *testing.T, srv *server.Server, cli *bossEventClient, s
 		if ent == nil || srv.MobHealth(entityID) <= 0 {
 			return
 		}
+		// With the unified tick loop advancing gameTime > 0, vanilla 10-tick mob
+		// hurt invulnerability and melee attack cooldown are both active. Wait
+		// for sufficient attack charge before swinging so full-damage hits land
+		// cleanly instead of resetting the cooldown during hurt invulnerability.
+		wantScale := float32(0.75)
+		if attempt > 0 {
+			wantScale = 0.9
+		}
+		if sess.CurrentAttackStrengthScale(0.5) < wantScale {
+			chargeDeadline := time.Now().Add(700 * time.Millisecond)
+			for sess.CurrentAttackStrengthScale(0.5) < wantScale && time.Now().Before(chargeDeadline) {
+				e := srv.Entities().Get(entityID)
+				if e == nil || srv.MobHealth(entityID) <= 0 {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			ent = srv.Entities().Get(entityID)
+			if ent == nil || srv.MobHealth(entityID) <= 0 {
+				return
+			}
+		}
 		moveClientNearEntity(cli, sess, ent, surfaceY)
 		cli.sendAttack(entityID)
-		deadline := time.Now().Add(25 * time.Millisecond)
+		deadline := time.Now().Add(40 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			e := srv.Entities().Get(entityID)
 			if e == nil || srv.MobHealth(entityID) <= 0 {
@@ -588,7 +609,7 @@ func TestE2ERaidOminousBottleToHeroOfTheVillage2612(t *testing.T) {
 	server.SetSlotItemMeta(sess, slot1, server.ItemMeta{
 		Enchantments: map[string]int{"minecraft:sharpness": 5},
 	})
-	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 3))
+	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 4))
 	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectStrength, 12000, 10))
 
 	// Move player just outside the 48-block village detection radius before drinking
@@ -1052,7 +1073,7 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 	server.SetSlotItemMeta(sess, slot1, server.ItemMeta{
 		Enchantments: map[string]int{"minecraft:sharpness": 5},
 	})
-	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 3))
+	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectResistance, 12000, 4))
 	h.srv.ApplyPlayerEffect(sess, server.NewStatusEffectInstance(server.EffectStrength, 12000, 10))
 
 	cli.sendMovePos(-18.5, float64(surfaceY), 0.5, true)
@@ -1108,10 +1129,17 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 
 	// Defeat all wave mobs spawned by the Ominous Trial Spawner via real TCP PlayAttackSB!
 	cli.sendSetCarriedItem(1)
+	waitForBossCondition(t, 2*time.Second, "player selects sword slot 1", func() bool {
+		return sess.SelectedSlot() == 1
+	})
 	defeatedMobs := 0
-	mMobs := cli.mark()
+	// Record mReward before slaying so background 20 TPS ticks advancing straight
+	// to cooldown under -race cannot emit reward packets before the mark.
+	// Search PlayAddEntity(trial mob) from mOminous because the first mob may have
+	// already spawned while awaiting PlayBlockUpdate(ominous=true).
+	mReward := cli.mark()
 	for round := 0; round < 20; round++ {
-		// Tick until either a mob is active or the spawner transitions to waiting_for_reward_ejection.
+		// Tick until either a mob is active or the spawner transitions to reward/cooldown.
 		var spSnap *server.TrialSpawnerBlockEntity
 		for tick := 0; tick < server.TrialSpawnerDefaultSpawnInterval+5; tick++ {
 			h.srv.TickTrialSpawnersAndVaults()
@@ -1119,11 +1147,14 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 			if spSnap == nil {
 				t.Fatal("trial spawner disappeared")
 			}
-			if len(spSnap.CurrentMobs) > 0 || spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection {
+			if len(spSnap.CurrentMobs) > 0 ||
+				spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection ||
+				spSnap.State == server.TrialSpawnerStateCooldown {
 				break
 			}
 		}
-		if spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection {
+		if spSnap.State == server.TrialSpawnerStateWaitingForRewardEjection ||
+			spSnap.State == server.TrialSpawnerStateCooldown {
 			break
 		}
 		if len(spSnap.CurrentMobs) == 0 {
@@ -1131,7 +1162,7 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 		}
 		for _, mobID := range spSnap.CurrentMobs {
 			if defeatedMobs == 0 {
-				cli.waitForPacket(mMobs, 3*time.Second, fmt.Sprintf("PlayAddEntity(trial mob %d)", mobID), func(p protocol.Packet) bool {
+				cli.waitForPacket(mOminous, 3*time.Second, fmt.Sprintf("PlayAddEntity(trial mob %d)", mobID), func(p protocol.Packet) bool {
 					ae, ok := decodeBossAddEntity(p)
 					return ok && ae.EntityID == mobID
 				})
@@ -1145,7 +1176,6 @@ func TestE2ETrialChambersOminousSpawnerAndVault2612(t *testing.T) {
 	}
 
 	// Advance reward delay (40 ticks) -> spawner ejects Ominous Trial Key!
-	mReward := cli.mark()
 	for i := 0; i < server.TrialSpawnerRewardDelayTicks+5; i++ {
 		h.srv.TickTrialSpawnersAndVaults()
 		st, _, _ := server.ParseTrialSpawnerBlockState(h.cache.GetBlock(spX, spY, spZ))

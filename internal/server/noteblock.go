@@ -290,17 +290,17 @@ type serverSkullSoundStore struct {
 	sounds map[blockPosDimKey]string
 }
 
-var skullSoundStores sync.Map // map[*Server]*serverSkullSoundStore
-
 func (s *Server) skullSoundStore() *serverSkullSoundStore {
-	if v, ok := skullSoundStores.Load(s); ok {
-		return v.(*serverSkullSoundStore)
+	if s == nil {
+		return &serverSkullSoundStore{
+			sounds: make(map[blockPosDimKey]string),
+		}
 	}
-	st := &serverSkullSoundStore{
-		sounds: make(map[blockPosDimKey]string),
-	}
-	actual, _ := skullSoundStores.LoadOrStore(s, st)
-	return actual.(*serverSkullSoundStore)
+	return loadOrInitCore(&s.blockEntities.skullSounds, func() *serverSkullSoundStore {
+		return &serverSkullSoundStore{
+			sounds: make(map[blockPosDimKey]string),
+		}
+	})
 }
 
 // SetSkullNoteBlockSound sets or clears the custom `note_block_sound` SoundEvent

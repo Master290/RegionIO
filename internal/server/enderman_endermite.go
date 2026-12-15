@@ -122,8 +122,6 @@ type endermanEndermiteManager struct {
 	endermites map[int32]*EndermiteState
 }
 
-var serverEndermanManagers sync.Map // map[*Server]*endermanEndermiteManager
-
 func (s *Server) endermanManager() *endermanEndermiteManager {
 	if s == nil {
 		return &endermanEndermiteManager{
@@ -131,15 +129,12 @@ func (s *Server) endermanManager() *endermanEndermiteManager {
 			endermites: make(map[int32]*EndermiteState),
 		}
 	}
-	if v, ok := serverEndermanManagers.Load(s); ok {
-		return v.(*endermanEndermiteManager)
-	}
-	mgr := &endermanEndermiteManager{
-		endermen:   make(map[int32]*EndermanState),
-		endermites: make(map[int32]*EndermiteState),
-	}
-	actual, _ := serverEndermanManagers.LoadOrStore(s, mgr)
-	return actual.(*endermanEndermiteManager)
+	return loadOrInitCore(&s.mobManagers.endermen, func() *endermanEndermiteManager {
+		return &endermanEndermiteManager{
+			endermen:   make(map[int32]*EndermanState),
+			endermites: make(map[int32]*EndermiteState),
+		}
+	})
 }
 
 // EndermanOrEndermiteXPReward returns the vanilla 26.1.2 XP reward for Enderman (5)

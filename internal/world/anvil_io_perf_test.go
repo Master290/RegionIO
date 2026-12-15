@@ -835,7 +835,7 @@ func TestStoreWritesLegacyRegionBytes(t *testing.T) {
 			}
 			rx, rz, lx, lz := regionIndex(c.X, c.Z)
 			rf := store.regions[[2]int{rx, rz}]
-			loc := rf.offsets[locationIndex(lx, lz)]
+			loc := rf.Location(lx, lz)
 			file, err := os.ReadFile(filepath.Join(dir, "region", fmt.Sprintf("r.%d.%d.mca", rx, rz)))
 			if err != nil {
 				t.Fatal(err)
@@ -875,10 +875,18 @@ func TestRegionFileCorruptRecordDoesNotPoisonReads(t *testing.T) {
 	if err := rf.WriteChunk(1, 0, bad); err != nil {
 		t.Fatal(err)
 	}
-	loc := rf.offsets[locationIndex(1, 0)]
+	loc := rf.Location(1, 0)
 	// Flip bytes in the middle of the zlib stream (past length + type + header).
 	corruptAt := int64(loc>>8)*sectorSize + 4 + 1 + 2 + 200
-	if _, err := rf.f.WriteAt([]byte{0xDE, 0xAD, 0xBE, 0xEF}, corruptAt); err != nil {
+	rawFile, err := os.OpenFile(rf.Path(), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawFile.WriteAt([]byte{0xDE, 0xAD, 0xBE, 0xEF}, corruptAt); err != nil {
+		rawFile.Close()
+		t.Fatal(err)
+	}
+	if err := rawFile.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
@@ -930,23 +938,40 @@ func TestRegionFileConcurrentReadWrite(t *testing.T) {
 	}
 }
 
-func TestRegionFileRejectsOversizedChunk(t *testing.T) {
-	rf, err := OpenRegion(t.TempDir(), 0, 0)
+func TestRegionFileSpillsOversizedChunkToMCC(t *testing.T) {
+	dir := t.TempDir()
+	rf, err := OpenRegion(dir, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rf.Close()
-	// ~1.2 MiB of incompressible data needs more than 255 sectors.
-	if err := rf.WriteChunk(0, 0, incompressiblePayload(99, 1200*1024)); err == nil {
-		t.Fatal("WriteChunk accepted a record needing more than 255 sectors")
+	// ~1.2 MiB of incompressible data needs more than 255 sectors and spills
+	// atomically into external c.0.0.mcc per the vanilla Anvil specification.
+	big := incompressiblePayload(99, 1200*1024)
+	if err := rf.WriteChunk(0, 0, big); err != nil {
+		t.Fatalf("WriteChunk oversized (>255 sectors): %v", err)
 	}
-	// The failed write must not have published anything, and the region must
-	// still accept a normal chunk afterwards.
-	if _, err := rf.ReadChunk(0, 0); !errors.Is(err, ErrChunkNotFound) {
-		t.Fatalf("ReadChunk after rejected write = %v, want ErrChunkNotFound", err)
+	mccPath := ExternalChunkPath(dir, 0, 0)
+	if _, err := os.Stat(mccPath); err != nil {
+		t.Fatalf("expected external chunk file %s: %v", mccPath, err)
 	}
+	got, err := rf.ReadChunk(0, 0)
+	if err != nil {
+		t.Fatalf("ReadChunk oversized: %v", err)
+	}
+	if !bytes.Equal(got, big) {
+		t.Fatalf("ReadChunk oversized payload mismatch: got %d bytes, want %d", len(got), len(big))
+	}
+	// Overwriting back to a small inline chunk must clean up the stale .mcc file.
 	if err := rf.WriteChunk(0, 0, []byte("ok")); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(mccPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale external chunk %s remained after inline overwrite: %v", mccPath, err)
+	}
+	gotSmall, err := rf.ReadChunk(0, 0)
+	if err != nil || !bytes.Equal(gotSmall, []byte("ok")) {
+		t.Fatalf("ReadChunk after shrink = %q, err=%v", gotSmall, err)
 	}
 }
 
@@ -1070,7 +1095,7 @@ func TestZlibLargePayloadsAreNotPinnedByPool(t *testing.T) {
 	// that nothing retained exceeds the cap.
 	var held []*bytes.Buffer
 	for i := 0; i < 16; i++ {
-		buf := codecBufPool.Get().(*bytes.Buffer)
+		buf := acquireCodecBuf()
 		if buf.Cap() > maxPooledCodecBufCap {
 			t.Fatalf("pooled buffer capacity %d exceeds cap %d", buf.Cap(), maxPooledCodecBufCap)
 		}
@@ -1082,7 +1107,7 @@ func TestZlibLargePayloadsAreNotPinnedByPool(t *testing.T) {
 	huge := bytes.NewBuffer(make([]byte, 0, 4*maxPooledCodecBufCap))
 	releaseCodecBuf(huge)
 	for i := 0; i < 16; i++ {
-		if buf := codecBufPool.Get().(*bytes.Buffer); buf == huge {
+		if buf := acquireCodecBuf(); buf == huge {
 			t.Fatal("an oversized buffer was returned to the pool")
 		}
 	}

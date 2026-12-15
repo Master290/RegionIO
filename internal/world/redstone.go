@@ -30,38 +30,6 @@ const (
 	MaxPistonPushBlocks            = 12  // Maximum number of blocks a piston can push in a line
 )
 
-var (
-	pressurePlateCounters     sync.Map // map[*Cache]func(x, y, z int) int
-	buttonProjectileChecks    sync.Map // map[*Cache]func(x, y, z int) bool
-	tripwireEntityChecks      sync.Map // map[*Cache]TripwireEntityCheckFunc
-	comparatorSignalProviders sync.Map // map[*Cache]func(x, y, z int) int
-	jukeboxPowerProviders     sync.Map // map[*Cache]func(x, y, z int) int
-	dispenserFireListeners    sync.Map // map[*Cache]func(x, y, z int, isDropper bool)
-	crafterFireListeners      sync.Map // map[*Cache]func(x, y, z int)
-	railPowerChangeListeners  sync.Map // map[*Cache]func(x, y, z int, railName string, powered bool)
-	daylightContextProviders  sync.Map // map[*Cache]DaylightContextProvider
-)
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		pressurePlateCounters.Delete(c)
-		buttonProjectileChecks.Delete(c)
-		tripwireEntityChecks.Delete(c)
-		comparatorSignalProviders.Delete(c)
-		jukeboxPowerProviders.Delete(c)
-		dispenserFireListeners.Delete(c)
-		crafterFireListeners.Delete(c)
-		railPowerChangeListeners.Delete(c)
-		daylightContextProviders.Delete(c)
-		trappedChestOpenCounts.Range(func(k, _ any) bool {
-			if key, ok := k.(trappedChestOpenKey); ok && key.c == c {
-				trappedChestOpenCounts.Delete(k)
-			}
-			return true
-		})
-	})
-}
-
 // cardinalDir describes one of the four horizontal directions.
 type cardinalDir struct {
 	name     string

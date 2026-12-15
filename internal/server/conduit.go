@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
@@ -20,11 +21,11 @@ const (
 
 	// ConduitMinActivationBlocks is the minimum number of prismarine/sea_lantern
 	// frame blocks required in the 3 orthogonal 5x5 rings to activate a conduit.
-	ConduitMinActivationBlocks = 16
+	ConduitMinActivationBlocks = persistence.ConduitMinActivationBlocks
 
 	// ConduitFullFrameBlocks is the total number of blocks in all 3 orthogonal
 	// 5x5 rings (16 + 12 + 14 = 42), required for full-power hostile mob hunting.
-	ConduitFullFrameBlocks = 42
+	ConduitFullFrameBlocks = persistence.ConduitFullFrameBlocks
 
 	// ConduitTickInterval is the number of server ticks (40 ticks = 2.0s) between
 	// conduit frame re-validation, Conduit Power application, and mob attacks.
@@ -51,51 +52,7 @@ const (
 )
 
 // ConduitBlockEntity represents the server-side state of a minecraft:conduit block entity.
-type ConduitBlockEntity struct {
-	ID             string // "minecraft:conduit"
-	Dimension      string // e.g. "minecraft:overworld"
-	X, Y, Z        int
-	Active         bool     // True when surrounded by 3x3x3 water and FrameCount >= 16
-	Hunting        bool     // True when Active and FrameCount >= 42
-	FrameCount     int      // Number of valid prismarine/sea_lantern blocks in the 3 rings (0..42)
-	TargetEntityID int32    // Runtime entity ID of the currently hunted hostile mob (0 if none)
-	TargetUUID     [16]byte // Persisted target UUID (matching vanilla "Target" tag)
-	HasTarget      bool
-	TickCounter    int
-}
-
-// Clone returns a copy of c.
-func (c ConduitBlockEntity) Clone() ConduitBlockEntity {
-	cp := c
-	if cp.Dimension == "" {
-		cp.Dimension = world.DimensionOverworld
-	}
-	if cp.ID == "" {
-		cp.ID = "minecraft:conduit"
-	}
-	return cp
-}
-
-// IsActive reports whether the conduit is active (water-surrounded and FrameCount >= 16).
-func (c ConduitBlockEntity) IsActive() bool {
-	return c.Active && c.FrameCount >= ConduitMinActivationBlocks
-}
-
-// IsHunting reports whether the conduit has a complete 42-block frame and can
-// attack nearby hostile mobs in water or rain.
-func (c ConduitBlockEntity) IsHunting() bool {
-	return c.IsActive() && (c.Hunting || c.FrameCount >= ConduitFullFrameBlocks)
-}
-
-// EffectRadius returns the Conduit Power application radius in blocks:
-// (FrameCount / 7) * 16 (32, 48, 64, 80, 96 blocks for 16..42 frame blocks),
-// or 0 when inactive.
-func (c ConduitBlockEntity) EffectRadius() float64 {
-	if !c.IsActive() {
-		return 0
-	}
-	return ConduitEffectRadius(c.FrameCount)
-}
+type ConduitBlockEntity = persistence.ConduitBlockEntity
 
 // --- Conduit Block, Water Surround & 3-Ring Frame Validation ---
 
@@ -228,14 +185,7 @@ func CheckConduitFrame(getBlock func(x, y, z int) uint16, bx, by, bz int) (frame
 // for frameCount: 0 when frameCount < 16, or float64((frameCount / 7) * 16)
 // (32, 48, 64, 80, 96 blocks) when frameCount >= 16.
 func ConduitEffectRadius(frameCount int) float64 {
-	if frameCount < ConduitMinActivationBlocks {
-		return 0
-	}
-	steps := frameCount / 7
-	if steps > 6 {
-		steps = 6
-	}
-	return float64(steps * 16)
+	return persistence.ConduitEffectRadius(frameCount)
 }
 
 // --- Water / Rain & Hostile Mob Target Helpers ---
@@ -332,124 +282,21 @@ func IsHostileConduitTargetType(typeName string) bool {
 
 // --- Conduit Block Entity NBT Serialization ---
 
-// ToUpdateTagNBT returns the vanilla 26.1.2 ConduitBlockEntity.getUpdateTag payload
-// (saveCustomOnly: Target IntArray[4] when present, empty otherwise).
-func (c ConduitBlockEntity) ToUpdateTagNBT() *nbt.Compound {
-	comp := nbt.NewCompound()
-	if c.HasTarget {
-		comp.Set("Target", uuidToNBTIntArray(c.TargetUUID))
-	}
-	return comp
-}
-
 // EncodeConduitBlockEntityNBT serializes c into an exact vanilla 26.1.2
 // block_entities NBT compound (`id: "minecraft:conduit"`, `x`, `y`, `z`,
 // `keepPacked`, plus optional `Target`).
 func EncodeConduitBlockEntityNBT(c ConduitBlockEntity) *nbt.Compound {
-	comp := nbt.NewCompound().
-		Set("id", nbt.String("minecraft:conduit")).
-		Set("x", nbt.Int(int32(c.X))).
-		Set("y", nbt.Int(int32(c.Y))).
-		Set("z", nbt.Int(int32(c.Z))).
-		Set("keepPacked", nbt.Byte(0))
-	if c.HasTarget {
-		comp.Set("Target", uuidToNBTIntArray(c.TargetUUID))
-	}
-	return comp
-}
-
-// ToNBT is a convenience method returning EncodeConduitBlockEntityNBT(c).
-func (c ConduitBlockEntity) ToNBT() *nbt.Compound {
-	return EncodeConduitBlockEntityNBT(c)
+	return persistence.EncodeConduitBlockEntityNBT(c)
 }
 
 // DecodeConduitBlockEntityNBT parses a ConduitBlockEntity from an NBT compound.
 func DecodeConduitBlockEntityNBT(comp *nbt.Compound) (ConduitBlockEntity, bool) {
-	if comp == nil {
-		return ConduitBlockEntity{}, false
-	}
-	c := ConduitBlockEntity{
-		ID:        "minecraft:conduit",
-		Dimension: world.DimensionOverworld,
-	}
-	if v, ok := comp.Get("id"); ok {
-		if s, ok := v.(nbt.String); ok && string(s) != "" {
-			if canonicalBeaconResource(string(s)) != "minecraft:conduit" {
-				return ConduitBlockEntity{}, false
-			}
-			c.ID = "minecraft:conduit"
-		}
-	}
-	if v, ok := comp.Get("Dimension"); ok {
-		if s, ok := v.(nbt.String); ok && string(s) != "" {
-			c.Dimension = world.NormalizeDimension(string(s))
-		}
-	}
-	if v, ok := comp.Get("x"); ok {
-		if iv, ok := v.(nbt.Int); ok {
-			c.X = int(iv)
-		}
-	}
-	if v, ok := comp.Get("y"); ok {
-		if iv, ok := v.(nbt.Int); ok {
-			c.Y = int(iv)
-		}
-	}
-	if v, ok := comp.Get("z"); ok {
-		if iv, ok := v.(nbt.Int); ok {
-			c.Z = int(iv)
-		}
-	}
-	if v, ok := comp.Get("Active"); ok {
-		if bv, ok := v.(nbt.Byte); ok {
-			c.Active = bv != 0
-		}
-	}
-	if v, ok := comp.Get("Hunting"); ok {
-		if bv, ok := v.(nbt.Byte); ok {
-			c.Hunting = bv != 0
-		}
-	}
-	if v, ok := comp.Get("FrameCount"); ok {
-		if iv, ok := v.(nbt.Int); ok {
-			fc := int(iv)
-			if fc < 0 {
-				fc = 0
-			} else if fc > ConduitFullFrameBlocks {
-				fc = ConduitFullFrameBlocks
-			}
-			c.FrameCount = fc
-		}
-	}
-	if v, ok := comp.Get("Target"); ok {
-		if arr, ok := v.(nbt.IntArray); ok {
-			if u, valid := uuidFromNBTIntArray(arr); valid {
-				c.TargetUUID = u
-				c.HasTarget = true
-			}
-		}
-	}
-	if v, ok := comp.Get("TargetEntityID"); ok {
-		if iv, ok := v.(nbt.Int); ok && iv > 0 {
-			c.TargetEntityID = int32(iv)
-			c.HasTarget = true
-		}
-	}
-	if v, ok := comp.Get("TickCounter"); ok {
-		if iv, ok := v.(nbt.Int); ok && iv >= 0 {
-			c.TickCounter = int(iv)
-		}
-	}
-	return c, true
+	return persistence.DecodeConduitBlockEntityNBT(comp)
 }
 
 // ConduitFromNBT parses a *ConduitBlockEntity from an NBT compound.
 func ConduitFromNBT(comp *nbt.Compound) (*ConduitBlockEntity, bool) {
-	c, ok := DecodeConduitBlockEntityNBT(comp)
-	if !ok {
-		return nil, false
-	}
-	return &c, true
+	return persistence.ConduitFromNBT(comp)
 }
 
 // --- Server-Side Conduit Registry, Persistence, Effect Application & Mob Hunting ---
@@ -465,16 +312,17 @@ type serverConduitState struct {
 	conduits map[conduitKey]*ConduitBlockEntity
 }
 
-var serverConduits sync.Map // map[*Server]*serverConduitState
-
 func (s *Server) conduitState() *serverConduitState {
-	if v, ok := serverConduits.Load(s); ok {
-		return v.(*serverConduitState)
+	if s == nil {
+		return &serverConduitState{
+			conduits: make(map[conduitKey]*ConduitBlockEntity),
+		}
 	}
-	actual, _ := serverConduits.LoadOrStore(s, &serverConduitState{
-		conduits: make(map[conduitKey]*ConduitBlockEntity),
+	return loadOrInitCore(&s.blockEntities.conduits, func() *serverConduitState {
+		return &serverConduitState{
+			conduits: make(map[conduitKey]*ConduitBlockEntity),
+		}
 	})
-	return actual.(*serverConduitState)
 }
 
 func (s *Server) conduitsFilePath() string {

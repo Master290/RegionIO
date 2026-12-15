@@ -9,6 +9,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
@@ -154,27 +155,10 @@ type BeeState struct {
 }
 
 // BeehiveOccupant represents a single bee stored inside a `minecraft:beehive` or `minecraft:bee_nest`.
-type BeehiveOccupant struct {
-	TypeName           string        `json:"id"`
-	TicksInHive        int           `json:"ticks_in_hive"`
-	MinOccupationTicks int           `json:"min_occupation_ticks"`
-	HasNectar          bool          `json:"has_nectar"`
-	Health             float32       `json:"health,omitempty"`
-	IsBaby             bool          `json:"is_baby,omitempty"`
-	AgeTicks           int           `json:"age_ticks,omitempty"`
-	CustomName         string        `json:"custom_name,omitempty"`
-	EntityData         *nbt.Compound `json:"-"`
-}
+type BeehiveOccupant = persistence.BeehiveOccupant
 
 // BeehiveBlockEntity stores the server-side block entity state for a `minecraft:beehive` or `minecraft:bee_nest`.
-type BeehiveBlockEntity struct {
-	Dimension     string
-	X, Y, Z       int
-	BlockName     string
-	Occupants     []BeehiveOccupant
-	FlowerPos     *[3]int
-	ComponentsTag *nbt.Compound
-}
+type BeehiveBlockEntity = persistence.BeehiveBlockEntity
 
 type beeChunkKey struct {
 	dim    string

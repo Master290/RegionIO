@@ -17,7 +17,7 @@ import (
 )
 
 // handlerReconfigState tracks server-initiated Play -> Configuration -> Play
-// reconfiguration state and per-handler step distance without modifying handler.go.
+// reconfiguration state and per-handler step distance directly on handler.
 type handlerReconfigState struct {
 	mu            sync.Mutex
 	pending       atomic.Bool // PlayStartConfiguration sent, awaiting PlayConfigurationAcknowledged
@@ -25,79 +25,66 @@ type handlerReconfigState struct {
 	stepDist      float64
 }
 
-var (
-	handlerReconfigStates sync.Map // map[*handler]*handlerReconfigState
-	activePlayHandlersMu  sync.RWMutex
-	activePlayHandlers    = make(map[*server.Server]map[*handler]struct{})
-)
-
 func (h *handler) peekReconfigState() *handlerReconfigState {
 	if h == nil {
 		return nil
 	}
-	if v, ok := handlerReconfigStates.Load(h); ok {
-		return v.(*handlerReconfigState)
-	}
-	return nil
+	return &h.reconfig
 }
 
 func (h *handler) getReconfigState() *handlerReconfigState {
 	if h == nil {
 		return nil
 	}
-	if v, ok := handlerReconfigStates.Load(h); ok {
-		return v.(*handlerReconfigState)
-	}
-	actual, _ := handlerReconfigStates.LoadOrStore(h, &handlerReconfigState{})
-	return actual.(*handlerReconfigState)
+	return &h.reconfig
 }
 
 func (h *handler) isReconfiguring() bool {
-	st := h.peekReconfigState()
-	return st != nil && st.reconfiguring.Load()
+	return h != nil && h.reconfig.reconfiguring.Load()
 }
 
 // IsReconfigurationPending reports whether PlayStartConfiguration (0x76) has
 // been sent to this connection and PlayConfigurationAcknowledged (0x10) has not
 // yet been received.
 func (h *handler) IsReconfigurationPending() bool {
-	st := h.peekReconfigState()
-	return st != nil && st.pending.Load()
+	return h != nil && h.reconfig.pending.Load()
 }
 
 func (h *handler) registerActivePlayHandler() {
-	if h == nil || h.srv == nil {
+	if h == nil {
 		return
 	}
-	activePlayHandlersMu.Lock()
-	m := activePlayHandlers[h.srv]
-	if m == nil {
-		m = make(map[*handler]struct{})
-		activePlayHandlers[h.srv] = m
+	if h.listener != nil {
+		h.listener.registerPlayHandler(h)
+		return
 	}
-	m[h] = struct{}{}
-	activePlayHandlersMu.Unlock()
+	if h.srv != nil {
+		getServerNetState(h.srv).registerStandaloneHandler(h)
+	}
 }
 
 func (h *handler) cleanupReconfigAndRegistry() {
 	if h == nil {
 		return
 	}
-	handlerReconfigStates.Delete(h)
+	h.reconfig.pending.Store(false)
+	h.reconfig.reconfiguring.Store(false)
+	h.horizCollision.Store(false)
 	if h.session != nil {
-		ClearPlayerHorizontalCollision(h.session)
-	}
-	if h.srv == nil {
-		return
-	}
-	activePlayHandlersMu.Lock()
-	if m := activePlayHandlers[h.srv]; m != nil {
-		delete(m, h)
-		if len(m) == 0 {
-			delete(activePlayHandlers, h.srv)
+		if st := peekServerNetState(h.srv); st != nil {
+			st.clearHorizCollision(h.session)
+		} else {
+			ClearPlayerHorizontalCollision(h.session)
 		}
 	}
-	activePlayHandlersMu.Unlock()
+	if h.listener != nil {
+		h.listener.unregisterPlayHandler(h)
+	}
+	if h.srv != nil {
+		if st := peekServerNetState(h.srv); st != nil {
+			st.unregisterStandaloneHandler(h.srv, h)
+		}
+	}
 }
 
 // BeginReconfiguration initiates a Vanilla MC 26.1.2 Play -> Configuration
@@ -166,6 +153,7 @@ func (h *handler) handleConfigurationAcknowledged() error {
 	if h.streamer != nil {
 		h.streamer.prepareDimensionSwitch()
 	}
+	h.configStep = configStepNone
 	h.conn.SetState(protocol.StateConfiguration)
 	if h.log != nil {
 		h.log.Info("re-entered configuration phase", "name", h.conn.Profile.Name)
@@ -177,19 +165,16 @@ func (h *handler) handleConfigurationAcknowledged() error {
 // every active Play-phase connection on srv and returns the number of
 // connections transitioned.
 func ReconfigureServerPlayers(srv *server.Server) int {
-	if srv == nil {
+	st := peekServerNetState(srv)
+	if st == nil {
 		return 0
 	}
-	activePlayHandlersMu.RLock()
-	m := activePlayHandlers[srv]
-	handlers := make([]*handler, 0, len(m))
-	for h := range m {
-		handlers = append(handlers, h)
-	}
-	activePlayHandlersMu.RUnlock()
-
+	listeners, standalone := st.snapshotPlayTargets()
 	triggered := 0
-	for _, h := range handlers {
+	for _, l := range listeners {
+		triggered += l.ReconfigurePlayers()
+	}
+	for _, h := range standalone {
 		if h != nil && h.conn != nil && h.conn.State() == protocol.StatePlay && !h.isReconfiguring() {
 			if err := h.BeginReconfiguration(); err == nil {
 				triggered++
@@ -411,7 +396,7 @@ func (h *handler) beginPlay() error {
 
 	h.registerActivePlayHandler()
 	if h.ctx != nil {
-		context.AfterFunc(h.ctx, h.cleanupReconfigAndRegistry)
+		h.stopCleanup = context.AfterFunc(h.ctx, h.cleanupReconfigAndRegistry)
 	}
 
 	// Launch the background chunk streamer. It owns generation + sending so the
@@ -737,6 +722,10 @@ func (h *handler) keepAliveLoop() {
 			if h.isReconfiguring() {
 				continue
 			}
+			if h.srv != nil && h.session != nil && h.srv.CheckAndKickIdlePlayer(h.session, time.Now()) {
+				_ = h.conn.Close()
+				return
+			}
 			h.keepAliveMu.Lock()
 			if h.keepAlivePending {
 				timedOut := time.Since(h.keepAliveSent) >= 30*time.Second
@@ -761,23 +750,13 @@ func (h *handler) keepAliveLoop() {
 	}
 }
 
-var (
-	activeServerTickLoops sync.Map // map[*server.Server]chan struct{}
-	serverTickMu          sync.Mutex
-	serverTickControllers = make(map[*server.Server]*serverTickController)
-)
-
 type serverTickController struct {
-	refs     int
-	stopCh   chan struct{} // closed when refs reaches 0 or server stops
-	loopDone chan struct{} // closed when runServerTickLoop exits
-	stopped  bool
+	lease *server.TickLease
 }
 
-// startServerTickLoop ensures a single 20 TPS server tick loop is running for
-// h.srv and stays alive as long as at least one play connection on h.srv is
-// active (and h.srv.StopCh() has not closed), independent of whether the first
-// joining player disconnects.
+// startServerTickLoop acquires a lease on h.srv's unified tick loop so ticks
+// stay alive as long as at least one play connection on h.srv is active (or
+// StartSpawning holds its own lease) and until h.srv.StopCh() closes.
 func (h *handler) startServerTickLoop() {
 	if h == nil || h.srv == nil {
 		return
@@ -785,191 +764,35 @@ func (h *handler) startServerTickLoop() {
 	if h.ctx != nil && h.ctx.Err() != nil {
 		return
 	}
-	srv := h.srv
-	select {
-	case <-srv.StopCh():
+	lease := h.srv.AcquireTickLease()
+	if lease == nil {
 		return
-	default:
 	}
-
-	ctrl := acquireServerTickController(srv)
+	ctrl := &serverTickController{lease: lease}
 	h.tickLoopCtrl = ctrl
 	if h.ctx != nil {
 		h.tickLoopStopAfter = context.AfterFunc(h.ctx, func() {
 			h.stopTickLoopOnce.Do(func() {
-				releaseServerTickController(srv, ctrl)
+				ctrl.lease.Release()
 			})
 		})
 	}
 }
 
 func (h *handler) releaseServerTickLoop() {
-	if h == nil || h.srv == nil {
+	if h == nil {
 		return
 	}
 	ctrl := h.tickLoopCtrl
-	if ctrl == nil {
+	if ctrl == nil || ctrl.lease == nil {
 		return
 	}
 	if h.tickLoopStopAfter != nil {
 		h.tickLoopStopAfter()
 	}
 	h.stopTickLoopOnce.Do(func() {
-		releaseServerTickController(h.srv, ctrl)
+		ctrl.lease.Release()
 	})
-}
-
-func acquireServerTickController(srv *server.Server) *serverTickController {
-	serverTickMu.Lock()
-	if ctrl := serverTickControllers[srv]; ctrl != nil {
-		ctrl.refs++
-		serverTickMu.Unlock()
-		return ctrl
-	}
-	var prevDone chan struct{}
-	if v, ok := activeServerTickLoops.Load(srv); ok {
-		if ch, ok := v.(chan struct{}); ok {
-			prevDone = ch
-		}
-	}
-	ctrl := &serverTickController{
-		refs:     1,
-		stopCh:   make(chan struct{}),
-		loopDone: make(chan struct{}),
-	}
-	serverTickControllers[srv] = ctrl
-	activeServerTickLoops.Store(srv, ctrl.loopDone)
-	serverTickMu.Unlock()
-
-	go runServerTickLoop(srv, ctrl, prevDone)
-	return ctrl
-}
-
-func releaseServerTickController(srv *server.Server, ctrl *serverTickController) {
-	serverTickMu.Lock()
-	if ctrl.refs > 0 {
-		ctrl.refs--
-	}
-	if ctrl.refs == 0 && !ctrl.stopped {
-		ctrl.stopped = true
-		close(ctrl.stopCh)
-		if serverTickControllers[srv] == ctrl {
-			delete(serverTickControllers, srv)
-		}
-	}
-	serverTickMu.Unlock()
-}
-
-// runServerTickLoop drives the 20 TPS world-block, container, world-border,
-// jukebox, random-block, and fallback entity/effect ticks for srv while at
-// least one play connection is active (and until srv.StopCh() closes).
-func runServerTickLoop(srv *server.Server, ctrl *serverTickController, prevDone chan struct{}) {
-	defer func() {
-		serverTickMu.Lock()
-		if !ctrl.stopped {
-			ctrl.stopped = true
-			close(ctrl.stopCh)
-		}
-		if serverTickControllers[srv] == ctrl {
-			delete(serverTickControllers, srv)
-		}
-		activeServerTickLoops.CompareAndDelete(srv, ctrl.loopDone)
-		serverTickMu.Unlock()
-		close(ctrl.loopDone)
-	}()
-
-	srvStopCh := srv.StopCh()
-	if prevDone != nil {
-		select {
-		case <-prevDone:
-		case <-ctrl.stopCh:
-			return
-		case <-srvStopCh:
-			return
-		}
-	}
-
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	var fallbackTick uint64
-	for {
-		select {
-		case <-ctrl.stopCh:
-			return
-		case <-srvStopCh:
-			return
-		case <-ticker.C:
-			select {
-			case <-ctrl.stopCh:
-				return
-			case <-srvStopCh:
-				return
-			default:
-			}
-			fallbackTick++
-			if srv.Difficulty() == server.DifficultyPeaceful {
-				srv.DespawnHostileMobs()
-			}
-			srv.TickHoppers()
-			srv.TickCrafters()
-			srv.TickCampfires()
-			srv.TickAllPlayersCampfireContactDamage()
-			srv.TickFire()
-			srv.TickWorldBorder()
-			srv.TickJukeboxes()
-			srv.TickBeacons()
-			srv.TickConduits()
-			srv.TickAllSculk()
-			srv.TickCauldrons(nil)
-			srv.TickVehicles()
-			srv.TickPortals()
-			srv.TickPrimedTNT()
-			srv.TickDispenserProjectiles()
-			srv.TickRangedWeaponsAndProjectiles()
-			srv.TickAllPlayerStats()
-			srv.TickAllPlayerDeaths()
-			srv.TickAllBlockUpdates()
-			// TickRandomBlocks ticks all active dimensions (Overworld, Nether, End)
-			// and broadcasts each dimension's block and light updates to its own
-			// players via ApplyBlockUpdateResult.
-			_ = srv.TickRandomBlocks()
-			if !srv.IsSpawningActive() {
-				// StartSpawning is not running its 20 TPS entityTickLoop;
-				// tick player hunger/eating/regen/effects/elytra, lingering clouds,
-				// brewing stands, maps, block breaking, raids, XP orbs,
-				// trial spawners/vaults, bells, brushables, lecterns, mob spawners,
-				// chunk tickets, dried ghasts, wandering trader, and boss/entity loops here.
-				srv.TickAllPlayersHunger()
-				srv.TickElytraPlayers()
-				srv.TickLingeringClouds()
-				srv.TickBrewingStands()
-				srv.TickMaps()
-				srv.TickAllPlayersBlockBreaking()
-				srv.TickVillagers()
-				srv.TickRaids()
-				srv.TickIllagersWitchesRavagersAndVexes(nil)
-				srv.TickWithers(nil)
-				srv.TickEnderDragons(nil)
-				srv.TickWardens(nil)
-				srv.TickFishingBobbers(nil)
-				srv.TickExperienceOrbs()
-				srv.TickTrialSpawnersAndVaults()
-				srv.TickFireworkRockets()
-				srv.TickBells("")
-				srv.TickBrushableBlocks()
-				srv.TickLecterns()
-				srv.TickAllMobSpawners(nil)
-				srv.TickChunkTickets()
-				srv.TickDriedGhasts()
-				srv.TickMobsInCauldrons()
-				srv.StepWanderingTraderSpawner2612(nil, 1)
-				if fallbackTick%20 == 0 {
-					srv.TickAllPlayerLodestoneCompasses()
-				}
-			}
-		}
-	}
 }
 
 func (h *handler) handleClientCommand(pkt protocol.Packet) error {
@@ -978,6 +801,7 @@ func (h *handler) handleClientCommand(pkt protocol.Packet) error {
 		return err
 	}
 	if h.srv != nil && h.session != nil {
+		h.session.MarkActive()
 		switch action {
 		case server.ClientCommandPerformRespawn:
 			if !h.session.IsDead() &&

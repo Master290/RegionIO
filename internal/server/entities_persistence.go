@@ -1,8 +1,6 @@
 package server
 
 import (
-	"encoding/hex"
-	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +8,7 @@ import (
 	"strings"
 
 	"regionio/internal/nbt"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
@@ -194,227 +193,56 @@ func (s *Server) GetMobCustomNameVisible2612(entityID int32) bool {
 }
 
 func worldEntityEncodeItemCompound(st world.ItemStack) *nbt.Compound {
-	if st.IsEmpty() || st.Count <= 0 {
-		return nil
-	}
-	id := st.ResolvedID()
-	if id == "" || id == "minecraft:air" {
-		return nil
-	}
-	return nbt.NewCompound().
-		Set("id", nbt.String(id)).
-		Set("count", nbt.Int(st.Count))
+	return persistence.EncodeItemCompound(st)
 }
 
 func worldEntityDecodeItemCompound(c *nbt.Compound) world.ItemStack {
-	if c == nil {
-		return world.ItemStack{}
-	}
-	id := canonicalResourceName(nbtStringField(c, "id"))
-	count := nbtIntField(c, "count")
-	if count <= 0 {
-		if b := nbtByteField(c, "Count"); b > 0 {
-			count = int32(b)
-		} else if i := nbtIntField(c, "Count"); i > 0 {
-			count = i
-		}
-	}
-	if id == "" || id == "minecraft:air" || count <= 0 {
-		return world.ItemStack{}
-	}
-	return world.NewNamedItemStack(id, count)
+	return persistence.DecodeItemCompound(c)
 }
 
 func nbtHasKey(c *nbt.Compound, key string) bool {
-	if c == nil {
-		return false
-	}
-	_, ok := c.Get(key)
-	return ok
+	return persistence.HasKey(c, key)
 }
 
 func nbtByteArray16(c *nbt.Compound, key string) ([16]byte, bool) {
-	var out [16]byte
-	if c == nil {
-		return out, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return out, false
-	}
-	ba, ok := t.(nbt.ByteArray)
-	if !ok || len(ba) != 16 {
-		return out, false
-	}
-	copy(out[:], ba)
-	return out, out != ([16]byte{})
+	return persistence.ByteArray16(c, key)
 }
 
 // nbtUUIDField parses a UUID stored in Vanilla IntArray[4], legacy ByteArray[16],
 // or hyphenated/hex String format.
 func nbtUUIDField(c *nbt.Compound, keys ...string) ([16]byte, bool) {
-	var zero [16]byte
-	if c == nil {
-		return zero, false
-	}
-	for _, key := range keys {
-		t, ok := c.Get(key)
-		if !ok {
-			continue
-		}
-		switch v := t.(type) {
-		case nbt.IntArray:
-			if u, uok := intArrayNBTToUUID(v); uok && u != zero {
-				return u, true
-			}
-		case nbt.ByteArray:
-			if len(v) == 16 {
-				var u [16]byte
-				copy(u[:], v)
-				if u != zero {
-					return u, true
-				}
-			}
-		case nbt.String:
-			if u, ok := parseUUIDString(string(v)); ok && u != zero {
-				return u, true
-			}
-		}
-	}
-	return zero, false
+	return persistence.UUIDField(c, keys...)
 }
 
 func parseUUIDString(s string) ([16]byte, bool) {
-	var out [16]byte
-	cleaned := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
-	if len(cleaned) != 32 {
-		return out, false
-	}
-	raw, err := hex.DecodeString(cleaned)
-	if err != nil || len(raw) != 16 {
-		return out, false
-	}
-	copy(out[:], raw)
-	return out, true
+	return persistence.ParseUUIDString(s)
 }
 
 func nbtNumberInt32(c *nbt.Compound, key string) (int32, bool) {
-	if c == nil {
-		return 0, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	switch v := t.(type) {
-	case nbt.Int:
-		return int32(v), true
-	case nbt.Byte:
-		return int32(v), true
-	case nbt.Short:
-		return int32(v), true
-	case nbt.Long:
-		return int32(v), true
-	default:
-		return 0, false
-	}
+	return persistence.Int32(c, key)
 }
 
 func nbtNumberInt64(c *nbt.Compound, key string) (int64, bool) {
-	if c == nil {
-		return 0, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	switch v := t.(type) {
-	case nbt.Long:
-		return int64(v), true
-	case nbt.Int:
-		return int64(v), true
-	case nbt.Short:
-		return int64(v), true
-	case nbt.Byte:
-		return int64(v), true
-	default:
-		return 0, false
-	}
+	return persistence.Int64(c, key)
 }
 
 func nbtTagFloat64(t nbt.Tag) (float64, bool) {
-	switch v := t.(type) {
-	case nbt.Double:
-		return float64(v), true
-	case nbt.Float:
-		return float64(v), true
-	case nbt.Int:
-		return float64(v), true
-	case nbt.Long:
-		return float64(v), true
-	default:
-		return 0, false
-	}
+	return persistence.TagFloat64(t)
 }
 
 func nbtTagFloat32(t nbt.Tag) (float32, bool) {
-	switch v := t.(type) {
-	case nbt.Float:
-		return float32(v), true
-	case nbt.Double:
-		return float32(v), true
-	case nbt.Int:
-		return float32(v), true
-	default:
-		return 0, false
-	}
+	return persistence.TagFloat32(t)
 }
 
 func worldEntityBoolByte(v bool) nbt.Byte {
-	if v {
-		return 1
-	}
-	return 0
+	return persistence.BoolByte(v)
 }
 
 // decodeVanillaCustomName parses Vanilla CustomName NBT in any of its formats:
 // plain string ("Rex"), JSON text component (`{"text":"Rex"}` or `"Rex"`), or
 // 26.1.2 NBT compound (`{text: "Rex"}`).
 func decodeVanillaCustomName(c *nbt.Compound) string {
-	if c == nil {
-		return ""
-	}
-	t, ok := c.Get("CustomName")
-	if !ok {
-		return ""
-	}
-	switch v := t.(type) {
-	case nbt.String:
-		raw := strings.TrimSpace(string(v))
-		if raw == "" {
-			return ""
-		}
-		if strings.HasPrefix(raw, "{") {
-			var obj struct {
-				Text string `json:"text"`
-			}
-			if err := json.Unmarshal([]byte(raw), &obj); err == nil && obj.Text != "" {
-				return obj.Text
-			}
-		}
-		if strings.HasPrefix(raw, "\"") && strings.HasSuffix(raw, "\"") {
-			var unquoted string
-			if err := json.Unmarshal([]byte(raw), &unquoted); err == nil {
-				return unquoted
-			}
-		}
-		return string(v)
-	case *nbt.Compound:
-		if v != nil {
-			return nbtStringField(v, "text")
-		}
-	}
-	return ""
+	return persistence.DecodeVanillaCustomName(c)
 }
 
 func parsePandaGeneString(name string) (PandaGene, bool) {
@@ -502,14 +330,7 @@ func isZombieBabyStyleMob(norm string) bool {
 }
 
 func clampVelToInt16(v float64) int16 {
-	scaled := math.Round(v * 8000.0)
-	if scaled > math.MaxInt16 {
-		return math.MaxInt16
-	}
-	if scaled < math.MinInt16 {
-		return math.MinInt16
-	}
-	return int16(scaled)
+	return persistence.ClampVelToInt16(v)
 }
 
 func equipmentSlotToVanillaName(slot int) string {
@@ -1240,55 +1061,19 @@ func (s *Server) LoadWorldEntitiesFromAnvil() (int, error) {
 }
 
 func extractVanillaPos(comp *nbt.Compound) (x, y, z float64, ok bool) {
-	if pt, has := comp.Get("Pos"); has {
-		if pl, isList := pt.(nbt.List); isList && len(pl.Elems) >= 3 {
-			x, ok0 := nbtTagFloat64(pl.Elems[0])
-			y, ok1 := nbtTagFloat64(pl.Elems[1])
-			z, ok2 := nbtTagFloat64(pl.Elems[2])
-			if ok0 && ok1 && ok2 {
-				return x, y, z, true
-			}
-		}
-	}
-	if nbtHasKey(comp, "X") || nbtHasKey(comp, "Y") || nbtHasKey(comp, "Z") {
-		return nbtDoubleField(comp, "X"), nbtDoubleField(comp, "Y"), nbtDoubleField(comp, "Z"), true
-	}
-	return 0, 0, 0, false
+	return persistence.ExtractVanillaPos(comp)
 }
 
 func extractVanillaMotion(comp *nbt.Compound) (vx, vy, vz int16) {
-	if mt, has := comp.Get("Motion"); has {
-		if ml, isList := mt.(nbt.List); isList && len(ml.Elems) >= 3 {
-			mx, _ := nbtTagFloat64(ml.Elems[0])
-			my, _ := nbtTagFloat64(ml.Elems[1])
-			mz, _ := nbtTagFloat64(ml.Elems[2])
-			return clampVelToInt16(mx), clampVelToInt16(my), clampVelToInt16(mz)
-		}
-	}
-	return 0, 0, 0
+	return persistence.ExtractVanillaMotion(comp)
 }
 
 func extractVanillaRotation(comp *nbt.Compound) (yaw, pitch float32) {
-	if rt, has := comp.Get("Rotation"); has {
-		if rl, isList := rt.(nbt.List); isList && len(rl.Elems) >= 2 {
-			y, _ := nbtTagFloat32(rl.Elems[0])
-			p, _ := nbtTagFloat32(rl.Elems[1])
-			return y, p
-		}
-	}
-	return nbtFloatField(comp, "Yaw"), nbtFloatField(comp, "Pitch")
+	return persistence.ExtractVanillaRotation(comp)
 }
 
 func extractVanillaBlockPos(comp *nbt.Compound) (bx, by, bz int, ok bool) {
-	if bp, has := comp.Get("block_pos"); has {
-		if arr, isArr := bp.(nbt.IntArray); isArr && len(arr) >= 3 {
-			return int(arr[0]), int(arr[1]), int(arr[2]), true
-		}
-	}
-	if nbtHasKey(comp, "TileX") && nbtHasKey(comp, "TileY") && nbtHasKey(comp, "TileZ") {
-		return int(nbtIntField(comp, "TileX")), int(nbtIntField(comp, "TileY")), int(nbtIntField(comp, "TileZ")), true
-	}
-	return 0, 0, 0, false
+	return persistence.ExtractVanillaBlockPos(comp)
 }
 
 // applyVanillaEquipmentToMob restores equipment from MC 26.1.2 `equipment`

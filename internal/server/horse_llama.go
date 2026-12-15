@@ -192,26 +192,18 @@ type serverEquineManager struct {
 	traders map[int32]*WanderingTraderState
 }
 
-var equineManagers sync.Map // map[*Server]*serverEquineManager
-
 func (s *Server) equineManager() *serverEquineManager {
-	if s == nil {
+	initFn := func() *serverEquineManager {
 		return &serverEquineManager{
 			equines: make(map[int32]*EquineAndLlamaState),
 			spits:   make(map[int32]*LlamaSpitState),
 			traders: make(map[int32]*WanderingTraderState),
 		}
 	}
-	if v, ok := equineManagers.Load(s); ok {
-		return v.(*serverEquineManager)
+	if s == nil {
+		return initFn()
 	}
-	mgr := &serverEquineManager{
-		equines: make(map[int32]*EquineAndLlamaState),
-		spits:   make(map[int32]*LlamaSpitState),
-		traders: make(map[int32]*WanderingTraderState),
-	}
-	actual, _ := equineManagers.LoadOrStore(s, mgr)
-	return actual.(*serverEquineManager)
+	return loadOrInitCore(&s.mobManagers.equines, initFn)
 }
 
 // --- Vehicle Hooks Integration (Agent B 943fdd5) ---

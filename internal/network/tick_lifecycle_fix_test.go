@@ -46,11 +46,10 @@ func TestServerTickLoopSurvivesFirstPlayerDisconnectAndStopsCleanly(t *testing.T
 		srv.UnregisterPlayer(h2.session)
 	}()
 
-	rawDone, ok := activeServerTickLoops.Load(srv)
-	if !ok {
-		t.Fatal("expected activeServerTickLoops entry after players joined")
+	loopDone := srv.TickLoopDone()
+	if loopDone == nil {
+		t.Fatal("expected active unified tick loop after players joined")
 	}
-	loopDone := rawDone.(chan struct{})
 
 	// Player 1 disconnects while Player 2 remains online.
 	cancel1()
@@ -91,11 +90,10 @@ func TestServerTickLoopSurvivesFirstPlayerDisconnectAndStopsCleanly(t *testing.T
 		cancel3()
 		srv.UnregisterPlayer(h3.session)
 	}()
-	rawDone3, ok := activeServerTickLoops.Load(srv)
-	if !ok {
-		t.Fatal("expected serverTickLoop to restart when Player 3 joined")
+	loopDone3 := srv.TickLoopDone()
+	if loopDone3 == nil {
+		t.Fatal("expected unified tick loop to restart when Player 3 joined")
 	}
-	loopDone3 := rawDone3.(chan struct{})
 
 	if err := srv.RequestStop(); err != nil {
 		t.Fatalf("RequestStop: %v", err)
@@ -183,17 +181,18 @@ func TestServerTickLoopAndStartSpawningSingleTickAllSubsystems(t *testing.T) {
 	// Let both StartSpawning and serverTickLoop run together for ~10 ticks.
 	time.Sleep(550 * time.Millisecond)
 
-	// Stop serverTickLoop BEFORE StartSpawning so serverTickLoop cannot observe
-	// IsSpawningActive() == false during shutdown and run extra fallback ticks.
+	// Both StartSpawning and beginPlay share the single unified tick loop;
+	// stop both leases so the unified loop exits cleanly before checking counts.
+	loopDone := srv.TickLoopDone()
 	cancelPlayer()
-	if rawDone, ok := activeServerTickLoops.Load(srv); ok {
+	cancelSpawn()
+	if loopDone != nil {
 		select {
-		case <-rawDone.(chan struct{}):
+		case <-loopDone:
 		case <-time.After(2 * time.Second):
-			t.Fatal("serverTickLoop did not stop in time")
+			t.Fatal("unified tick loop did not stop in time")
 		}
 	}
-	cancelSpawn()
 	stopDeadline := time.Now().Add(2 * time.Second)
 	for srv.IsSpawningActive() {
 		if time.Now().After(stopDeadline) {
@@ -290,12 +289,13 @@ func TestServerTickLoopStandaloneTicksTrialSpawnersAndSingleTicksLingeringClouds
 	cloudsStart := srv.ActiveLingeringClouds()
 
 	time.Sleep(350 * time.Millisecond)
+	loopDone := srv.TickLoopDone()
 	cancel()
-	if rawDone, ok := activeServerTickLoops.Load(srv); ok {
+	if loopDone != nil {
 		select {
-		case <-rawDone.(chan struct{}):
+		case <-loopDone:
 		case <-time.After(2 * time.Second):
-			t.Fatal("serverTickLoop did not stop")
+			t.Fatal("unified tick loop did not stop")
 		}
 	}
 

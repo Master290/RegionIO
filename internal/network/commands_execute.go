@@ -1151,6 +1151,9 @@ func runFunctionLines(srv *server.Server, ctx CommandContext, fnName string, mac
 			}
 			line = subLine
 		}
+		if !srv.CanFunctionExecuteCommand(line) {
+			continue
+		}
 		reply := ExecuteCommandWithContext(srv, ctx, line)
 		executed++
 		lowerCmd := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "/")))

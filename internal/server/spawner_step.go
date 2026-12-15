@@ -29,11 +29,13 @@ var cauldronEntitiesPool = sync.Pool{
 }
 
 func (s *Server) hasManagedAquaticState(entityID int32) bool {
-	v, ok := aquaticManagers.Load(s)
-	if !ok {
+	if s == nil {
 		return false
 	}
-	mgr := v.(*serverAquaticManager)
+	mgr := s.mobManagers.aquatic.Load()
+	if mgr == nil {
+		return false
+	}
 	mgr.mu.RLock()
 	_, isFish := mgr.fish[entityID]
 	_, isSquid := mgr.squids[entityID]
@@ -965,6 +967,15 @@ func (t *EntityTracker) stepEntitiesLocked(s *Server, rng *rand.Rand) ([]deferre
 						dim, snapshot.ID, snapshot.TypeName, chunks, rng, mem, t.playerTargets, t.allEntitiesBuf, t.mobStates,
 						snapshot.X, feetY, snapshot.Z, snapshot.Yaw,
 					)
+				}
+			} else if (snapshot.TypeName == MobTypeVillager && (s.IsVillagerTrading(snapshot.ID) || s.IsVillagerSleeping(snapshot.ID))) ||
+				(snapshot.TypeName == MobTypeWanderingTrader && s.IsVillagerTrading(snapshot.ID)) {
+				// Vanilla TradeWithPlayerGoal / sleeping stops villager/trader wandering.
+				if mem.breedCooldown > 0 {
+					mem.breedCooldown--
+				}
+				if mem.inLoveTicks > 0 {
+					mem.inLoveTicks--
 				}
 			} else {
 				nextX, nextY, nextZ, nextYaw = s.stepPassiveAnimalAIWithPeers(

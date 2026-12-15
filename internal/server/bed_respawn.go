@@ -41,20 +41,15 @@ type bedOccupancyEntry struct {
 	hasPartner bool
 }
 
-var (
-	serverWorldSpawns sync.Map // map[*Server]*worldSpawnConfig
-	playerActiveBeds  sync.Map // map[*PlayerSession]bedOccupancyEntry
-)
+var playerActiveBeds sync.Map // map[*PlayerSession]bedOccupancyEntry
 
 func getWorldSpawnConfig(s *Server) *worldSpawnConfig {
 	if s == nil {
 		return &worldSpawnConfig{x: 8, y: world.FlatSurfaceY + 1, z: 8}
 	}
-	if v, ok := serverWorldSpawns.Load(s); ok {
-		return v.(*worldSpawnConfig)
-	}
-	actual, _ := serverWorldSpawns.LoadOrStore(s, &worldSpawnConfig{})
-	return actual.(*worldSpawnConfig)
+	return loadOrInitCore(&s.core.worldSpawns, func() *worldSpawnConfig {
+		return &worldSpawnConfig{}
+	})
 }
 
 // WorldSpawn returns the server's default overworld spawn coordinates (x, y, z)

@@ -79,20 +79,15 @@ type serverTabListState struct {
 	hasHeaderFt bool
 }
 
-var serverTabStates sync.Map // map[*Server]*serverTabListState
-
 func (s *Server) tabListState() *serverTabListState {
 	if s == nil {
 		return &serverTabListState{players: make(map[[16]byte]*playerTabMeta)}
 	}
-	if v, ok := serverTabStates.Load(s); ok {
-		return v.(*serverTabListState)
-	}
-	st := &serverTabListState{
-		players: make(map[[16]byte]*playerTabMeta),
-	}
-	actual, _ := serverTabStates.LoadOrStore(s, st)
-	return actual.(*serverTabListState)
+	return loadOrInitCore(&s.core.tabStates, func() *serverTabListState {
+		return &serverTabListState{
+			players: make(map[[16]byte]*playerTabMeta),
+		}
+	})
 }
 
 func (st *serverTabListState) ensureLocked(uuid [16]byte) *playerTabMeta {

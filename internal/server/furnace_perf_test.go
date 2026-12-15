@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"regionio/internal/protocol"
+	"regionio/internal/server/recipes"
 	"regionio/internal/world"
 )
 
@@ -335,16 +336,16 @@ func TestFurnaceBlockStateTableParity(t *testing.T) {
 
 func TestSmeltingBookIndexParity(t *testing.T) {
 	book := DefaultSmeltingBook()
-	if !book.indexed {
+	if !book.IsIndexed() {
 		t.Fatal("expected DefaultSmeltingBook to build O(1) lookup indexes")
 	}
 
+	fuels := book.Fuels()
 	naiveMatch := func(rtype string, stack world.ItemStack) (*SmeltingRecipe, bool) {
 		if stack.IsEmpty() {
 			return nil, false
 		}
-		canon := canonicalResourceName(rtype)
-		for _, rec := range book.byType[canon] {
+		for _, rec := range book.ByType(rtype) {
 			if rec.Ingredient.Matches(stack) {
 				return rec, true
 			}
@@ -397,7 +398,7 @@ func TestSmeltingBookIndexParity(t *testing.T) {
 
 		wantFuel := int16(0)
 		if !st.IsEmpty() {
-			wantFuel = book.fuels[st.ResolvedID()]
+			wantFuel = fuels[st.ResolvedID()]
 		}
 		gotFuel := book.FuelBurnDuration(st)
 		if gotFuel != wantFuel {
@@ -421,7 +422,7 @@ func TestSmeltingBookIndexParity(t *testing.T) {
 	}
 
 	// Verify Recipe(name) parity for every recipe name, result name, and non-canonical casing.
-	for _, rec := range book.recipes {
+	for _, rec := range book.All() {
 		if got, ok := book.Recipe(rec.Name); !ok || got != rec {
 			t.Fatalf("Recipe(%q) = (%v, %v), want %v", rec.Name, got, ok, rec)
 		}
@@ -446,12 +447,11 @@ func TestSmeltingBookIndexParity(t *testing.T) {
 		Result:      ironIngot,
 		CookingTime: 200,
 	}
-	unindexed := &SmeltingBook{
-		recipes: []*SmeltingRecipe{customRec},
-		byName:  map[string]*SmeltingRecipe{customRec.Name: customRec},
-		byType:  map[string][]*SmeltingRecipe{"minecraft:smelting": {customRec}},
-		fuels:   map[string]int16{"minecraft:coal": 1600},
-	}
+	unindexed := recipes.NewSmeltingBook(
+		[]*SmeltingRecipe{customRec},
+		map[string]int16{"minecraft:coal": 1600},
+		false,
+	)
 	if got, ok := unindexed.Match("minecraft:smelting", rawIron); !ok || got != customRec {
 		t.Fatalf("unindexed Match = (%v, %v), want customRec", got, ok)
 	}

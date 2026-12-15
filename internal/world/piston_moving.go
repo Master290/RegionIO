@@ -218,11 +218,10 @@ func (c *Cache) ActiveMovingPistonCount() int {
 	if c == nil || globalActiveMovingPistons.Load() == 0 {
 		return 0
 	}
-	v, ok := pistonTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekPistonTracker()
+	if tr == nil {
 		return 0
 	}
-	tr := v.(*pistonRuntimeTracker)
 	if tr.movingHint.Load() == 0 {
 		return 0
 	}
@@ -237,11 +236,10 @@ func (c *Cache) activeMovingPistonChunks() [][2]int32 {
 	if c == nil || globalActiveMovingPistons.Load() == 0 {
 		return nil
 	}
-	v, ok := pistonTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekPistonTracker()
+	if tr == nil {
 		return nil
 	}
-	tr := v.(*pistonRuntimeTracker)
 	if tr.movingHint.Load() == 0 {
 		return nil
 	}
@@ -569,11 +567,10 @@ func (c *Cache) GetPistonMovingBlockEntityAt(x, y, z int) (PistonMovingBlockEnti
 	if y < minY || y >= maxY {
 		return PistonMovingBlockEntity{}, false
 	}
-	v, ok := pistonTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekPistonTracker()
+	if tr == nil {
 		return PistonMovingBlockEntity{}, false
 	}
-	tr := v.(*pistonRuntimeTracker)
 	if tr.movingHint.Load() == 0 {
 		return PistonMovingBlockEntity{}, false
 	}
@@ -589,8 +586,7 @@ func (c *Cache) RemovePistonMovingBlockEntityAt(x, y, z int) bool {
 		return false
 	}
 	var existed bool
-	if v, ok := pistonTrackers.Load(c); ok && v != nil {
-		tr := v.(*pistonRuntimeTracker)
+	if tr := c.peekPistonTracker(); tr != nil {
 		pos := BlockPos{X: x, Y: y, Z: z}
 		tr.mu.Lock()
 		_, existed = tr.movingBlocks[pos]
@@ -680,11 +676,10 @@ func (c *Cache) stepAllMovingPistons(now uint64, res *BlockUpdateResult) {
 	if c == nil || globalActiveMovingPistons.Load() == 0 {
 		return
 	}
-	v, ok := pistonTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekPistonTracker()
+	if tr == nil {
 		return
 	}
-	tr := v.(*pistonRuntimeTracker)
 	if tr.movingHint.Load() == 0 {
 		return
 	}
@@ -994,11 +989,10 @@ func (c *Cache) StepPistonMovingBlockEntityAt(x, y, z int) (finalized bool, res 
 	if y < minY || y >= maxY {
 		return false, res
 	}
-	v, ok := pistonTrackers.Load(c)
-	if !ok || v == nil {
+	tr := c.peekPistonTracker()
+	if tr == nil {
 		return false, res
 	}
-	tr := v.(*pistonRuntimeTracker)
 	if tr.movingHint.Load() == 0 {
 		return false, res
 	}

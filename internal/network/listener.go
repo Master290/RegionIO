@@ -2,11 +2,13 @@ package network
 
 import (
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"log/slog"
 	"net"
 	"sync"
 
+	"regionio/internal/protocol"
 	"regionio/internal/server"
 )
 
@@ -25,16 +27,112 @@ type Listener struct {
 	conns         map[net.Conn]struct{}
 	ipConns       map[string]int
 	wg            sync.WaitGroup
+
+	playMu          sync.RWMutex
+	playHandlers    map[*handler]struct{}
+	sessionHandlers map[*server.PlayerSession]*handler
+
+	rsaKeyOnce sync.Once
+	rsaPrivKey *rsa.PrivateKey
+	rsaPubDER  []byte
+	rsaKeyErr  error
 }
 
 // NewListener constructs a Listener bound to srv.
 func NewListener(srv *server.Server, log *slog.Logger) *Listener {
 	return &Listener{
-		srv:     srv,
-		log:     log,
-		conns:   make(map[net.Conn]struct{}),
-		ipConns: make(map[string]int),
+		srv:             srv,
+		log:             log,
+		conns:           make(map[net.Conn]struct{}),
+		ipConns:         make(map[string]int),
+		playHandlers:    make(map[*handler]struct{}),
+		sessionHandlers: make(map[*server.PlayerSession]*handler),
 	}
+}
+
+// serverKeyPair returns this Listener's own 1024-bit RSA keypair and X.509
+// SubjectPublicKeyInfo (DER) public key, isolating online-mode identity across
+// concurrent Listener instances in the same process.
+func (l *Listener) serverKeyPair() (*rsa.PrivateKey, []byte, error) {
+	l.rsaKeyOnce.Do(func() {
+		l.rsaPrivKey, l.rsaPubDER, l.rsaKeyErr = generateRSAKeyPair()
+	})
+	return l.rsaPrivKey, l.rsaPubDER, l.rsaKeyErr
+}
+
+func (l *Listener) registerPlayHandler(h *handler) {
+	if l == nil || h == nil {
+		return
+	}
+	l.playMu.Lock()
+	if l.playHandlers == nil {
+		l.playHandlers = make(map[*handler]struct{})
+	}
+	l.playHandlers[h] = struct{}{}
+	if h.session != nil {
+		if l.sessionHandlers == nil {
+			l.sessionHandlers = make(map[*server.PlayerSession]*handler)
+		}
+		l.sessionHandlers[h.session] = h
+	}
+	l.playMu.Unlock()
+}
+
+func (l *Listener) unregisterPlayHandler(h *handler) {
+	if l == nil || h == nil {
+		return
+	}
+	l.playMu.Lock()
+	delete(l.playHandlers, h)
+	if h.session != nil {
+		if cur, ok := l.sessionHandlers[h.session]; ok && cur == h {
+			delete(l.sessionHandlers, h.session)
+		}
+	}
+	l.playMu.Unlock()
+}
+
+func (l *Listener) snapshotPlayHandlers() []*handler {
+	if l == nil {
+		return nil
+	}
+	l.playMu.RLock()
+	out := make([]*handler, 0, len(l.playHandlers))
+	for h := range l.playHandlers {
+		out = append(out, h)
+	}
+	l.playMu.RUnlock()
+	return out
+}
+
+// ReconfigurePlayers triggers Play -> Configuration reconfiguration for every
+// active Play-phase connection served by this Listener.
+func (l *Listener) ReconfigurePlayers() int {
+	handlers := l.snapshotPlayHandlers()
+	triggered := 0
+	for _, h := range handlers {
+		if h != nil && h.conn != nil && h.conn.State() == protocol.StatePlay && !h.isReconfiguring() {
+			if err := h.BeginReconfiguration(); err == nil {
+				triggered++
+			}
+		}
+	}
+	return triggered
+}
+
+// PlayerHorizontalCollision reports the latest protocol 775 horizontalCollision
+// flag for session on this Listener.
+func (l *Listener) PlayerHorizontalCollision(session *server.PlayerSession) bool {
+	if l == nil || session == nil {
+		return false
+	}
+	l.playMu.RLock()
+	h := l.sessionHandlers[session]
+	l.playMu.RUnlock()
+	if h == nil {
+		return false
+	}
+	return h.horizontalCollision()
 }
 
 func (l *Listener) effectiveMaxConns() int {
@@ -127,10 +225,12 @@ func (l *Listener) ListenAndServe(ctx context.Context) error {
 // ServeListener accepts TCP connections on ln until ctx is cancelled or ln is
 // closed, enforcing global and per-IP connection limits before wrapping sockets.
 func (l *Listener) ServeListener(ctx context.Context, ln net.Listener) error {
+	bindListenerServerState(l.srv, l)
 	defer func() {
 		_ = ln.Close()
 		l.closeConnections()
 		l.wg.Wait()
+		unbindListenerServerState(l.srv, l)
 	}()
 
 	// Close the listener when the context is cancelled to unblock Accept.
@@ -177,9 +277,12 @@ func (l *Listener) serveConn(raw net.Conn, ip string) {
 	defer l.releaseConn(raw, ip)
 	conn := NewConn(raw)
 	h := &handler{
-		conn: conn,
-		srv:  l.srv,
-		log:  l.log.With("peer", raw.RemoteAddr().String()),
+		listener:              l,
+		conn:                  conn,
+		srv:                   l.srv,
+		log:                   l.log.With("peer", raw.RemoteAddr().String()),
+		chatRateLimit:         true,
+		strictCookieResponses: true,
 	}
 	h.serve()
 }

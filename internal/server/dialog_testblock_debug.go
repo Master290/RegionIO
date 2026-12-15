@@ -2304,8 +2304,7 @@ func (s *Server) BuildDebugSubscriptionSnapshot(session *PlayerSession) DebugSub
 
 	// 5. Mob pathfinding.
 	if subSet[DebugSubEntityPaths] || subSet[DebugSubBrains] {
-		if v, ok := serverTrackers.Load(s); ok {
-			tr := v.(*EntityTracker)
+		if tr := s.core.entityTracker.Load(); tr != nil {
 			tr.mu.Lock()
 			for entID, mem := range tr.mobStates {
 				if mem == nil {

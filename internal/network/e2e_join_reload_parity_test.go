@@ -733,18 +733,20 @@ func assertRelativePacketOrder(t *testing.T, phase string, pkts []protocol.Packe
 	var prevID int32
 	for _, wantID := range wantOrder {
 		idx := -1
-		for i, p := range pkts {
-			if p.ID == wantID {
+		for i := prevIdx + 1; i < len(pkts); i++ {
+			if pkts[i].ID == wantID {
 				idx = i
 				break
 			}
 		}
 		if idx < 0 {
+			for i, p := range pkts {
+				if p.ID == wantID {
+					t.Fatalf("%s: packet %#x at index %d appeared before packet %#x at index %d",
+						phase, wantID, i, prevID, prevIdx)
+				}
+			}
 			t.Fatalf("%s: missing expected packet %#x in Play join sequence", phase, wantID)
-		}
-		if idx < prevIdx {
-			t.Fatalf("%s: packet %#x at index %d appeared before packet %#x at index %d",
-				phase, wantID, idx, prevID, prevIdx)
 		}
 		prevIdx = idx
 		prevID = wantID

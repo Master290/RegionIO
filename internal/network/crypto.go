@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -55,22 +56,24 @@ type hasJoinedResponse struct {
 	Properties []sessionProperty `json:"properties"`
 }
 
-// serverKeyPair returns the process-wide 1024-bit RSA private key and its
-// X.509 SubjectPublicKeyInfo (DER) encoding.
+func generateRSAKeyPair() (*rsa.PrivateKey, []byte, error) {
+	priv, err := rsa.GenerateKey(rand.Reader, rsaKeyBits)
+	if err != nil {
+		return nil, nil, err
+	}
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return priv, der, nil
+}
+
+// serverKeyPair returns the fallback 1024-bit RSA private key and its X.509
+// SubjectPublicKeyInfo (DER) encoding for standalone handlers not bound to a
+// Listener. Live Listeners generate their own per-instance keypair.
 func serverKeyPair() (*rsa.PrivateKey, []byte, error) {
 	serverKeyOnce.Do(func() {
-		priv, err := rsa.GenerateKey(rand.Reader, rsaKeyBits)
-		if err != nil {
-			serverKeyErr = err
-			return
-		}
-		der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
-		if err != nil {
-			serverKeyErr = err
-			return
-		}
-		serverPrivKey = priv
-		serverPubDER = der
+		serverPrivKey, serverPubDER, serverKeyErr = generateRSAKeyPair()
 	})
 	return serverPrivKey, serverPubDER, serverKeyErr
 }
@@ -157,9 +160,25 @@ func minecraftHexDigest(sum [sha1.Size]byte) string {
 	return "-" + n.Text(16)
 }
 
+// formatHasJoinedIP normalizes rawIP for Mojang's hasJoined `ip` parameter
+// (prevent-proxy-connections), omitting invalid, loopback, or unspecified IPs.
+func formatHasJoinedIP(rawIP string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap().WithZone("")
+	if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+		return ""
+	}
+	return addr.String()
+}
+
 // verifyMojangSession queries Mojang's session server (hasJoined) to verify
-// that the client authenticated the shared secret with Mojang.
-func verifyMojangSession(ctx context.Context, username, serverHash string) (server.Profile, []sessionProperty, error) {
+// that the client authenticated the shared secret with Mojang. When clientIP
+// is non-empty and non-loopback (prevent-proxy-connections=true), it is passed
+// as the `ip` query parameter so Mojang rejects mismatched proxy IPs.
+func verifyMojangSession(ctx context.Context, username, serverHash, clientIP string) (server.Profile, []sessionProperty, error) {
 	u, err := url.Parse(sessionServerURL)
 	if err != nil {
 		return server.Profile{}, nil, err
@@ -167,6 +186,9 @@ func verifyMojangSession(ctx context.Context, username, serverHash string) (serv
 	q := u.Query()
 	q.Set("username", username)
 	q.Set("serverId", serverHash)
+	if ip := formatHasJoinedIP(clientIP); ip != "" {
+		q.Set("ip", ip)
+	}
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -564,10 +565,15 @@ func TestStorePerfCorruptedInputs(t *testing.T) {
 		if err := rf.WriteChunk(0, 0, []byte("hello")); err != nil {
 			t.Fatal(err)
 		}
-		loc := rf.offsets[locationIndex(0, 0)]
+		loc := rf.Location(0, 0)
 		off := int64(loc>>8) * sectorSize
+		rawFile, err := os.OpenFile(rf.Path(), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawFile.Close()
 		// Corrupt compression byte to 99.
-		if _, err := rf.f.WriteAt([]byte{99}, off+4); err != nil {
+		if _, err := rawFile.WriteAt([]byte{99}, off+4); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rf.ReadChunk(0, 0); err == nil {
@@ -576,7 +582,7 @@ func TestStorePerfCorruptedInputs(t *testing.T) {
 		// Corrupt length to exceed sector allocation.
 		var badLen [4]byte
 		binary.BigEndian.PutUint32(badLen[:], sectorSize*10)
-		if _, err := rf.f.WriteAt(badLen[:], off); err != nil {
+		if _, err := rawFile.WriteAt(badLen[:], off); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := rf.ReadChunk(0, 0); err == nil {

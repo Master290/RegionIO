@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"regionio/internal/nbt"
+	"regionio/internal/world/anvil"
 )
 
 // CurrentDataVersion is the Minecraft Java 26.1.2 world (NBT) DataVersion
@@ -98,6 +99,7 @@ func (s *Store) AnvilDimensionStore(dim string, create bool) (*Store, error) {
 	}
 	sub := &Store{
 		dir:           subDir,
+		pool:          s.ensurePool(),
 		regions:       make(map[[2]int]*RegionFile),
 		entityRegions: make(map[[2]int]*RegionFile),
 		poiRegions:    make(map[[2]int]*RegionFile),
@@ -141,6 +143,7 @@ func (s *Store) AlternateDimensionAnvilStore(dim string) (*Store, error) {
 	}
 	sub := &Store{
 		dir:           altDir,
+		pool:          s.ensurePool(),
 		regions:       make(map[[2]int]*RegionFile),
 		entityRegions: make(map[[2]int]*RegionFile),
 		poiRegions:    make(map[[2]int]*RegionFile),
@@ -179,18 +182,23 @@ func dirExists(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-// poiRegionFor returns the cached Anvil POI RegionFile (`poi/r.<rx>.<rz>.mca`)
+// acquirePOIRegion returns a refcounted Anvil POI RegionFile (`poi/r.<rx>.<rz>.mca`)
 // for chunk (cx, cz). When create is false and the region file does not exist on
-// disk, (nil, nil) is returned without creating an empty `poi/` directory.
-func (s *Store) poiRegionFor(cx, cz int32, create bool) (*RegionFile, error) {
+// disk, (nil, noop, nil) is returned without creating an empty `poi/` directory.
+func (s *Store) acquirePOIRegion(cx, cz int32, create bool) (*RegionFile, func(), error) {
 	rx, rz, _, _ := regionIndex(cx, cz)
+	p := s.ensurePool()
+	pk := anvil.RegionPoolKey{Owner: s, Kind: regionKindPOI, RX: rx, RZ: rz}
+	if rf, rel := p.GetPinned(pk); rf != nil {
+		return rf, rel, nil
+	}
 	key := [2]int{rx, rz}
-	s.mu.RLock()
-	rf, ok := s.poiRegions[key]
-	s.mu.RUnlock()
-	if ok {
-		if rf != nil || !create {
-			return rf, nil
+	if !create {
+		s.mu.RLock()
+		_, missing := s.missingPOIRegions[key]
+		s.mu.RUnlock()
+		if missing {
+			return nil, func() {}, nil
 		}
 	}
 	poiDir := filepath.Join(s.dir, "poi")
@@ -199,33 +207,31 @@ func (s *Store) poiRegionFor(cx, cz int32, create bool) (*RegionFile, error) {
 		if _, err := os.Stat(poiPath); err != nil {
 			if os.IsNotExist(err) {
 				s.mu.Lock()
-				if s.poiRegions == nil {
-					s.poiRegions = make(map[[2]int]*RegionFile)
+				if s.missingPOIRegions == nil || len(s.missingPOIRegions) >= maxMissingRegionCache {
+					s.missingPOIRegions = make(map[[2]int]struct{})
 				}
-				if _, exists := s.poiRegions[key]; !exists {
-					s.poiRegions[key] = nil
-				}
+				s.missingPOIRegions[key] = struct{}{}
 				s.mu.Unlock()
-				return nil, nil
+				return nil, func() {}, nil
 			}
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	rf, err := OpenRegion(poiDir, rx, rz)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	s.mu.Lock()
-	if s.poiRegions == nil {
-		s.poiRegions = make(map[[2]int]*RegionFile)
+	rf.SetSyncWrites(p.SyncWrites())
+	rf, rel := p.InsertOrGetPinned(pk, rf)
+	return rf, rel, nil
+}
+
+func (s *Store) poiRegionFor(cx, cz int32, create bool) (*RegionFile, error) {
+	rf, rel, err := s.acquirePOIRegion(cx, cz, create)
+	if err != nil || rf == nil {
+		return rf, err
 	}
-	if existing, dup := s.poiRegions[key]; dup && existing != nil {
-		rf.Close()
-		rf = existing
-	} else {
-		s.poiRegions[key] = rf
-	}
-	s.mu.Unlock()
+	rel()
 	return rf, nil
 }
 
@@ -240,10 +246,11 @@ func (s *Store) SaveChunkEntitiesNBT(cx, cz int32, entities []nbt.Compound) erro
 	if s == nil {
 		return nil
 	}
-	entRF, err := s.entityRegionFor(cx, cz, true)
+	entRF, releaseEnt, err := s.acquireEntityRegion(cx, cz, true)
 	if err != nil {
 		return err
 	}
+	defer releaseEnt()
 	_, _, lx, lz := regionIndex(cx, cz)
 
 	elems := make([]nbt.Tag, 0, len(entities))
@@ -275,7 +282,7 @@ func (s *Store) LoadChunkEntitiesNBT(cx, cz int32) ([]nbt.Compound, bool, error)
 		return nil, false, nil
 	}
 	rx, rz, lx, lz := regionIndex(cx, cz)
-	entRF, err := s.entityRegionFor(cx, cz, false)
+	entRF, releaseEnt, err := s.acquireEntityRegion(cx, cz, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -283,7 +290,8 @@ func (s *Store) LoadChunkEntitiesNBT(cx, cz int32) ([]nbt.Compound, bool, error)
 	defer releaseCodecBuf(rawBuf)
 
 	if entRF != nil {
-		err = entRF.readChunkInto(lx, lz, rawBuf)
+		err = entRF.ReadChunkInto(lx, lz, rawBuf)
+		releaseEnt()
 	} else {
 		err = ErrChunkNotFound
 	}
@@ -293,7 +301,7 @@ func (s *Store) LoadChunkEntitiesNBT(cx, cz int32) ([]nbt.Compound, bool, error)
 		if _, statErr := os.Stat(fbPath); statErr == nil {
 			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
 				rawBuf.Reset()
-				err = fbRF.readChunkInto(lx, lz, rawBuf)
+				err = fbRF.ReadChunkInto(lx, lz, rawBuf)
 				_ = fbRF.Close()
 			}
 		}
@@ -352,10 +360,11 @@ func (s *Store) SaveChunkPOIs(cx, cz int32, records []POIRecord) error {
 	if s == nil {
 		return nil
 	}
-	poiRF, err := s.poiRegionFor(cx, cz, true)
+	poiRF, releasePOI, err := s.acquirePOIRegion(cx, cz, true)
 	if err != nil {
 		return err
 	}
+	defer releasePOI()
 	_, _, lx, lz := regionIndex(cx, cz)
 
 	bySection := make(map[int32][]POIRecord)
@@ -425,7 +434,7 @@ func (s *Store) LoadChunkPOIs(cx, cz int32) ([]POIRecord, bool, error) {
 		return nil, false, nil
 	}
 	rx, rz, lx, lz := regionIndex(cx, cz)
-	poiRF, err := s.poiRegionFor(cx, cz, false)
+	poiRF, releasePOI, err := s.acquirePOIRegion(cx, cz, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -433,7 +442,8 @@ func (s *Store) LoadChunkPOIs(cx, cz int32) ([]POIRecord, bool, error) {
 	defer releaseCodecBuf(rawBuf)
 
 	if poiRF != nil {
-		err = poiRF.readChunkInto(lx, lz, rawBuf)
+		err = poiRF.ReadChunkInto(lx, lz, rawBuf)
+		releasePOI()
 	} else {
 		err = ErrChunkNotFound
 	}
@@ -443,7 +453,7 @@ func (s *Store) LoadChunkPOIs(cx, cz int32) ([]POIRecord, bool, error) {
 		if _, statErr := os.Stat(fbPath); statErr == nil {
 			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
 				rawBuf.Reset()
-				err = fbRF.readChunkInto(lx, lz, rawBuf)
+				err = fbRF.ReadChunkInto(lx, lz, rawBuf)
 				_ = fbRF.Close()
 			}
 		}
@@ -599,21 +609,13 @@ func (s *Store) listRegionChunks(subdir string, isPOI bool) ([][2]int32, error) 
 
 func (s *Store) readRegionOffsetTable(path string, rx, rz int, isPOI bool) ([chunksPerRegion]uint32, error) {
 	var offsets [chunksPerRegion]uint32
-	key := [2]int{rx, rz}
-
-	s.mu.RLock()
-	var rf *RegionFile
+	kind := regionKindEntity
 	if isPOI {
-		rf = s.poiRegions[key]
-	} else {
-		rf = s.entityRegions[key]
+		kind = regionKindPOI
 	}
-	s.mu.RUnlock()
-
-	if rf != nil {
-		rf.mu.RLock()
-		offsets = rf.offsets
-		rf.mu.RUnlock()
+	if rf, release := s.ensurePool().GetPinned(anvil.RegionPoolKey{Owner: s, Kind: kind, RX: rx, RZ: rz}); rf != nil {
+		offsets = rf.OffsetsSnapshot()
+		release()
 		return offsets, nil
 	}
 

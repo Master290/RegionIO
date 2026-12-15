@@ -134,35 +134,35 @@ var phantomTickScratchPool = sync.Pool{
 	},
 }
 
-var serverPhantomManagers sync.Map // map[*Server]*phantomManager
-
 func (s *Server) peekPhantomManager() *phantomManager {
-	if v, ok := serverPhantomManagers.Load(s); ok {
-		return v.(*phantomManager)
+	if s == nil {
+		return nil
 	}
-	return nil
+	return s.mobManagers.phantoms.Load()
 }
 
 func (s *Server) phantomManager() *phantomManager {
-	if v, ok := serverPhantomManagers.Load(s); ok {
-		return v.(*phantomManager)
+	if s == nil {
+		return &phantomManager{
+			phantoms: make(map[int32]*PhantomState),
+		}
 	}
-	actual, _ := serverPhantomManagers.LoadOrStore(s, &phantomManager{
-		phantoms: make(map[int32]*PhantomState),
+	return loadOrInitCore(&s.mobManagers.phantoms, func() *phantomManager {
+		return &phantomManager{
+			phantoms: make(map[int32]*PhantomState),
+		}
 	})
-	return actual.(*phantomManager)
 }
 
 func (s *Server) phantomSpawnerRulesEnabled() bool {
 	if s == nil {
 		return false
 	}
-	v, ok := serverWorldSettingsMap.Load(s)
-	if !ok {
+	ws := s.core.worldSettings.Load()
+	if ws == nil {
 		// Vanilla defaults for doInsomnia, doMobSpawning, and spawnMonsters are all true.
 		return true
 	}
-	ws := v.(*serverWorldSettings)
 	ws.mu.RLock()
 	insomnia, ok1 := ws.boolRules["doInsomnia"]
 	mobSpawn, ok2 := ws.boolRules["doMobSpawning"]

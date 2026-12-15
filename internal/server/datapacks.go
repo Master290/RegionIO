@@ -306,6 +306,58 @@ func (s *Server) ApplyDatapackPersistenceState(enabled, disabled []string) {
 	mgr.hasPersistedState = true
 }
 
+// FunctionPermissionLevel returns the configured permission level granted to
+// datapack functions (clamped to [1..4], default 2).
+func (s *Server) FunctionPermissionLevel() int {
+	if s == nil || s.cfg.FunctionPermissionLevel <= 0 {
+		return 2
+	}
+	if s.cfg.FunctionPermissionLevel > 4 {
+		return 4
+	}
+	return s.cfg.FunctionPermissionLevel
+}
+
+// CommandRequiredPermissionLevel returns the vanilla permission level (0..4)
+// required to execute a top-level command verb.
+func CommandRequiredPermissionLevel(verb string) int {
+	switch strings.ToLower(strings.TrimSpace(strings.TrimPrefix(verb, "/"))) {
+	case "", "help", "list", "me", "msg", "tell", "w", "teammsg", "tm", "trigger", "seed", "return":
+		return 0
+	case "op", "deop", "ban", "ban-ip", "banlist", "pardon", "pardon-ip", "kick", "whitelist", "setidletimeout", "debug", "transfer":
+		return 3
+	case "stop", "save-all", "save-on", "save-off", "perf", "jfr":
+		return 4
+	default:
+		return 2
+	}
+}
+
+// CanFunctionExecuteCommand reports whether datapack functions on s have enough
+// permission (FunctionPermissionLevel) to execute cmdLine.
+func (s *Server) CanFunctionExecuteCommand(cmdLine string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cmdLine), "/"))
+	if trimmed == "" {
+		return true
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return true
+	}
+	level := s.FunctionPermissionLevel()
+	if level < CommandRequiredPermissionLevel(fields[0]) {
+		return false
+	}
+	if strings.EqualFold(fields[0], "execute") {
+		for i := 1; i+1 < len(fields); i++ {
+			if strings.EqualFold(fields[i], "run") {
+				return level >= CommandRequiredPermissionLevel(fields[i+1])
+			}
+		}
+	}
+	return true
+}
+
 // SetDatapackFunctionExecutor registers the callback used to execute functions
 // from #minecraft:load and #minecraft:tick.
 func (s *Server) SetDatapackFunctionExecutor(fn func(fnID string)) {

@@ -789,14 +789,13 @@ func TestIssue80E2EWorkstationsAndTradingParity(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatalf("listener did not shut down within 5s")
 			}
+			loopDone := srv.TickLoopDone()
 			_ = srv.RequestStop()
-			if v, ok := activeServerTickLoops.Load(srv); ok {
-				if loopDone, ok := v.(chan struct{}); ok {
-					select {
-					case <-loopDone:
-					case <-time.After(30 * time.Second):
-						t.Fatalf("serverTickLoop did not stop within 30s")
-					}
+			if loopDone != nil {
+				select {
+				case <-loopDone:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("serverTickLoop did not stop within 30s")
 				}
 			}
 			if err := srv.SaveAll(); err != nil {
@@ -1652,6 +1651,10 @@ func TestIssue80E2EWorkstationsAndTradingParity(t *testing.T) {
 	}
 
 	// P2 can now open trading with the same villager and sees OutOfStock (and leveled-up offers).
+	// Walk P2 within interaction reach in case the villager wandered during the 40-tick level-up wait.
+	if ent := srv1.Entities().Get(villagerEID); ent != nil {
+		srv1.SetPlayerTransform(p2, ent.X, ent.Y, ent.Z+1.5, 0, 0, true)
+	}
 	prevP2Open = c2.openScreenCount
 	prevP2Offers = c2.merchantPktCnt
 	c2.sendInteractEntity(villagerEID)
@@ -1747,6 +1750,10 @@ func TestIssue80E2EWorkstationsAndTradingParity(t *testing.T) {
 		}
 		return false
 	})
+	// Walk P1 within interaction reach of the reloaded villager's persisted/current position.
+	if ent := srv2.Entities().Get(reloadedVillagerEID); ent != nil {
+		srv2.SetPlayerTransform(p1Reloaded, ent.X, ent.Y, ent.Z+1.5, 0, 0, true)
+	}
 	prevOpen = c3.openScreenCount
 	prevOfferPkts = c3.merchantPktCnt
 	c3.sendInteractEntity(reloadedVillagerEID)

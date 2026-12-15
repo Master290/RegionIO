@@ -56,8 +56,11 @@ func tagsFingerprint(tags map[string][]string) string {
 }
 
 func craftingBookFingerprint(b *RecipeBook) (int, string) {
-	lines := []string{"tags:" + tagsFingerprint(b.tags)}
-	for _, r := range b.recipes {
+	all := b.All()
+	lines := []string{"tags:" + tagsFingerprint(b.Tags())}
+	seen := make(map[string]bool, len(all))
+	names := make([]string, 0, len(all))
+	for _, r := range all {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "%s|%s|%s|%s|%dx%d|%s|", r.Name, r.Type, r.Category, r.Group, r.Width, r.Height, stackKey(r.Result))
 		for _, ing := range r.Pattern {
@@ -68,66 +71,63 @@ func craftingBookFingerprint(b *RecipeBook) (int, string) {
 			sb.WriteString(ingredientKey(ing))
 		}
 		lines = append(lines, sb.String())
-	}
-	names := make([]string, 0, len(b.byName))
-	for n, r := range b.byName {
-		names = append(names, n+"->"+r.Name)
+		if !seen[r.Name] {
+			seen[r.Name] = true
+			if byName, ok := b.Recipe(r.Name); ok {
+				names = append(names, r.Name+"->"+byName.Name)
+			}
+		}
 	}
 	sort.Strings(names)
 	lines = append(lines, names...)
-	return len(b.recipes), hashLines(lines)
+	return len(all), hashLines(lines)
 }
 
 func smeltingBookFingerprint(b *SmeltingBook) (int, string) {
+	all := b.All()
 	var lines []string
-	for _, r := range b.recipes {
+	for _, r := range all {
 		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s|%s|%s|%v|%d",
 			r.Name, r.Type, r.Category, r.Group, ingredientKey(r.Ingredient), stackKey(r.Result), r.Experience, r.CookingTime))
 	}
-	types := make([]string, 0, len(b.byType))
-	for t := range b.byType {
-		types = append(types, t)
-	}
-	sort.Strings(types)
-	for _, t := range types {
+	for _, t := range b.RecipeTypes() {
 		var names []string
-		for _, r := range b.byType[t] {
+		for _, r := range b.ByType(t) {
 			names = append(names, r.Name)
 		}
 		lines = append(lines, "type:"+t+"="+strings.Join(names, ","))
 	}
-	fuels := make([]string, 0, len(b.fuels))
-	for id, ticks := range b.fuels {
+	fuelMap := b.Fuels()
+	fuels := make([]string, 0, len(fuelMap))
+	for id, ticks := range fuelMap {
 		fuels = append(fuels, fmt.Sprintf("%s=%d", id, ticks))
 	}
 	sort.Strings(fuels)
 	lines = append(lines, fuels...)
-	return len(b.recipes), hashLines(lines)
+	return len(all), hashLines(lines)
 }
 
 func stonecutterBookFingerprint(b *StonecutterBook) (int, string) {
+	all := b.All()
 	var lines []string
-	for _, r := range b.recipes {
+	for _, r := range all {
 		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s", r.Name, r.Group, ingredientKey(r.Ingredient), stackKey(r.Result)))
 	}
-	return len(b.recipes), hashLines(lines)
+	return len(all), hashLines(lines)
 }
 
 func smithingBookFingerprint(b *SmithingBook) (int, string) {
+	transforms := b.TransformRecipes()
+	trims := b.TrimRecipes()
 	var lines []string
-	for _, r := range b.transforms {
+	for _, r := range transforms {
 		lines = append(lines, fmt.Sprintf("T|%s|%s|%s|%s|%s", r.Name, ingredientKey(r.Template), ingredientKey(r.Base), ingredientKey(r.Addition), stackKey(r.Result)))
 	}
-	for _, r := range b.trims {
+	for _, r := range trims {
 		lines = append(lines, fmt.Sprintf("R|%s|%s|%s|%s|%s", r.Name, ingredientKey(r.Template), ingredientKey(r.Base), ingredientKey(r.Addition), r.Pattern))
 	}
-	names := make([]string, 0, len(b.byName))
-	for n := range b.byName {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	lines = append(lines, names...)
-	return len(b.transforms) + len(b.trims), hashLines(lines)
+	lines = append(lines, b.RecipeNames()...)
+	return len(transforms) + len(trims), hashLines(lines)
 }
 
 func itemTableFingerprint() string {
@@ -284,16 +284,16 @@ func BenchmarkRecipePackLoadShared(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := pack.buildRecipeBook(); err != nil {
+		if _, err := pack.BuildRecipeBook(); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := pack.buildSmeltingBook(); err != nil {
+		if _, err := pack.BuildSmeltingBook(); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := pack.buildStonecutterBook(); err != nil {
+		if _, err := pack.BuildStonecutterBook(); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := pack.buildSmithingBook(); err != nil {
+		if _, err := pack.BuildSmithingBook(); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -372,11 +372,11 @@ func TestRecipePackStandaloneLoadersMatchSharedPack(t *testing.T) {
 	if err != nil || again != pack {
 		t.Fatalf("defaultRecipePack must return the same pack on every call (err=%v)", err)
 	}
-	book, err := pack.buildRecipeBook()
+	book, err := pack.BuildRecipeBook()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(book.tags, DefaultRecipeBook().tags) {
+	if !reflect.DeepEqual(book.Tags(), DefaultRecipeBook().Tags()) {
 		t.Error("shared pack tags differ from default crafting book tags")
 	}
 	for _, tag := range []string{"minecraft:planks", "#minecraft:logs", "minecraft:wool"} {
@@ -455,8 +455,8 @@ func TestRecipePackErrorPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pack.recipes) != 0 {
-		t.Errorf("unhandled recipe types must be dropped, kept %d", len(pack.recipes))
+	if pack.RecipeCount() != 0 {
+		t.Errorf("unhandled recipe types must be dropped, kept %d", pack.RecipeCount())
 	}
 	for name, load := range loaders {
 		if err := load(empty); err != nil {
@@ -491,7 +491,7 @@ func matchGridReference(b *RecipeBook, grid []world.ItemStack, width, height int
 	}
 	boxW := maxC - minC + 1
 	boxH := maxR - minR + 1
-	for _, rec := range b.recipes {
+	for _, rec := range b.All() {
 		if rec.Type == "minecraft:crafting_shaped" {
 			if rec.Width != boxW || rec.Height != boxH {
 				continue
@@ -553,7 +553,7 @@ func pickStack(rng *rand.Rand, ing Ingredient) world.ItemStack {
 
 func TestCraftMatchIndexMatchesLinearScan(t *testing.T) {
 	book := DefaultRecipeBook()
-	if book.matchIndex == nil {
+	if !book.HasMatchIndex() {
 		t.Fatal("default recipe book must carry a match index")
 	}
 	rng := rand.New(rand.NewSource(2612))
@@ -580,7 +580,7 @@ func TestCraftMatchIndexMatchesLinearScan(t *testing.T) {
 		}
 	}
 
-	for _, rec := range book.recipes {
+	for _, rec := range book.All() {
 		for _, sz := range sizes {
 			gw, gh := sz[0], sz[1]
 			for variant := 0; variant < 4; variant++ {

@@ -1070,8 +1070,7 @@ func (s *Server) LoadedChunkCount() int {
 	if s == nil {
 		return 0
 	}
-	if v, ok := serverDimensions.Load(s); ok {
-		ds := v.(*serverDimensionState)
+	if ds := s.core.dimensions.Load(); ds != nil {
 		ds.mu.Lock()
 		caches := make([]*world.Cache, 0, len(ds.caches))
 		for _, c := range ds.caches {

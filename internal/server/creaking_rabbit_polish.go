@@ -169,8 +169,6 @@ type creakingRabbitManager struct {
 	rabbits  map[int32]*RabbitState
 }
 
-var serverCreakingRabbitManagers sync.Map // map[*Server]*creakingRabbitManager
-
 func (s *Server) creakingRabbitMgr() *creakingRabbitManager {
 	if s == nil {
 		return &creakingRabbitManager{
@@ -179,15 +177,13 @@ func (s *Server) creakingRabbitMgr() *creakingRabbitManager {
 			rabbits:  make(map[int32]*RabbitState),
 		}
 	}
-	if v, ok := serverCreakingRabbitManagers.Load(s); ok {
-		return v.(*creakingRabbitManager)
-	}
-	actual, _ := serverCreakingRabbitManagers.LoadOrStore(s, &creakingRabbitManager{
-		creaking: make(map[int32]*CreakingState),
-		hearts:   make(map[creakingBlockKey]*CreakingHeartState),
-		rabbits:  make(map[int32]*RabbitState),
+	return loadOrInitCore(&s.mobManagers.creakingRabbits, func() *creakingRabbitManager {
+		return &creakingRabbitManager{
+			creaking: make(map[int32]*CreakingState),
+			hearts:   make(map[creakingBlockKey]*CreakingHeartState),
+			rabbits:  make(map[int32]*RabbitState),
+		}
 	})
-	return actual.(*creakingRabbitManager)
 }
 
 func packBlockPosInt64(x, y, z int) int64 {

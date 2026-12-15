@@ -189,13 +189,13 @@ func TestHeadlessClientFullLifecycle(t *testing.T) {
 		t.Fatalf("SendCommand(time set 6000): %v", err)
 	}
 	if err := client.WaitUntil(5*time.Second, func() bool {
-		return client.HasTime && client.DayTime == 6000 && hasChatContaining(client.SystemChats, "Set the time to 6000")
+		return client.HasTime && client.DayTime >= 6000 && client.DayTime < 6200 && hasChatContaining(client.SystemChats, "Set the time to 6000")
 	}); err != nil {
 		t.Fatalf("waiting for /time set 6000 effect: %v (chats=%v, dayTime=%d)",
 			err, client.SystemChats, client.DayTime)
 	}
-	if _, dt := harness.Server.WorldTime(); dt != 6000 {
-		t.Fatalf("server WorldTime dayTime = %d, want 6000", dt)
+	if _, dt := harness.Server.WorldTime(); dt < 6000 || dt >= 6200 {
+		t.Fatalf("server WorldTime dayTime = %d, want in [6000, 6200)", dt)
 	}
 
 	if err := client.SendCommand("gamemode survival"); err != nil {

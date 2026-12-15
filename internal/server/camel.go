@@ -90,16 +90,17 @@ type serverCamelManager struct {
 	camels map[int32]*CamelBehaviorState
 }
 
-var camelManagers sync.Map // map[*Server]*serverCamelManager
-
 func (s *Server) camelManager() *serverCamelManager {
-	if v, ok := camelManagers.Load(s); ok {
-		return v.(*serverCamelManager)
+	if s == nil {
+		return &serverCamelManager{
+			camels: make(map[int32]*CamelBehaviorState),
+		}
 	}
-	actual, _ := camelManagers.LoadOrStore(s, &serverCamelManager{
-		camels: make(map[int32]*CamelBehaviorState),
+	return loadOrInitCore(&s.mobManagers.camels, func() *serverCamelManager {
+		return &serverCamelManager{
+			camels: make(map[int32]*CamelBehaviorState),
+		}
 	})
-	return actual.(*serverCamelManager)
 }
 
 // EncodeCamelEntityDataPacket encodes a ClientboundSetEntityDataPacket (0x63)

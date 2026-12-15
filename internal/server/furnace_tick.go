@@ -465,11 +465,11 @@ func stepFurnaceTickLocked(f *world.FurnaceBlockEntity, book *SmeltingBook) (cha
 		typeIdx := furnaceRecipeTypeIndex(f.ID)
 		var rec *SmeltingRecipe
 		if hasInput {
-			rec, _ = book.matchByTypeIndex(typeIdx, input)
+			rec, _ = book.MatchByTypeIndex(typeIdx, input)
 		}
 		if rec != nil && canFurnaceBurnOutput(f.Items[world.FurnaceSlotOutput], rec.Result) {
 			if !isLit {
-				burnDur := book.furnaceFuelBurnDurationByType(typeIdx, fuel)
+				burnDur := book.FurnaceFuelBurnDurationByType(typeIdx, fuel)
 				f.LitTimeRemaining = burnDur
 				f.LitTotalTime = burnDur
 				if burnDur > 0 {
@@ -555,12 +555,12 @@ func consumeFurnaceFuel(items *[FurnaceSlotCount]world.ItemStack, book *Smelting
 	if fuel.IsEmpty() {
 		return
 	}
-	wasLavaBucket := book.isLavaBucket(fuel)
+	wasLavaBucket := book.IsLavaBucket(fuel)
 	rem := fuel.Count - 1
 	if rem <= 0 {
 		if wasLavaBucket {
-			if book != nil && !book.bucketStack.IsEmpty() {
-				items[world.FurnaceSlotFuel] = book.bucketStack
+			if book != nil && !book.BucketStack().IsEmpty() {
+				items[world.FurnaceSlotFuel] = book.BucketStack()
 			} else {
 				items[world.FurnaceSlotFuel] = world.NewNamedItemStack("minecraft:bucket", 1)
 			}
@@ -582,11 +582,11 @@ func completeFurnaceBurn(items *[FurnaceSlotCount]world.ItemStack, result world.
 	}
 
 	// Vanilla wet_sponge -> sponge special case: fills an empty bucket in the fuel slot with water.
-	if book.isWetSponge(input) &&
+	if book.IsWetSponge(input) &&
 		items[world.FurnaceSlotFuel].Count == 1 &&
-		book.isBucket(items[world.FurnaceSlotFuel]) {
-		if book != nil && !book.waterBucketStack.IsEmpty() {
-			items[world.FurnaceSlotFuel] = book.waterBucketStack
+		book.IsBucket(items[world.FurnaceSlotFuel]) {
+		if book != nil && !book.WaterBucketStack().IsEmpty() {
+			items[world.FurnaceSlotFuel] = book.WaterBucketStack()
 		} else {
 			items[world.FurnaceSlotFuel] = world.NewNamedItemStack("minecraft:water_bucket", 1)
 		}

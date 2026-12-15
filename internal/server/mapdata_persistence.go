@@ -1,18 +1,13 @@
 package server
 
 import (
-	"bytes"
-	"compress/gzip"
 	"errors"
-	"fmt"
-	"io"
 	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
+	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
 
@@ -196,22 +191,7 @@ func DecodeMapItemDataPacket(r *protocol.Reader) (mapID int32, scale byte, locke
 // EncodeSlotWithMapID writes a protocol 775 Slot carrying DataComponentMapID (46)
 // when stack is a filled_map and hasMapID is true.
 func EncodeSlotWithMapID(w *protocol.Writer, stack world.ItemStack, mapID int32, hasMapID bool) {
-	itemID := stack.ResolvedItemID()
-	if stack.IsEmpty() || itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	if hasMapID && stack.ResolvedID() == FilledMapItemID {
-		w.VarInt(1)                  // 1 added component
-		w.VarInt(0)                  // 0 removed components
-		w.VarInt(DataComponentMapID) // minecraft:map_id (46)
-		w.VarInt(mapID)              // MapId value
-	} else {
-		w.VarInt(0)
-		w.VarInt(0)
-	}
+	itemmeta.EncodeSlotWithMapID(w, stack, mapID, hasMapID)
 }
 
 func encodeContainerSetSlotWithMapID(containerID, stateID int32, slot int, stack world.ItemStack, mapID int32, hasMapID bool) []byte {
@@ -226,35 +206,7 @@ func encodeContainerSetSlotWithMapID(containerID, stateID int32, slot int, stack
 // EncodeSlotWithMapIDAndPostProcessing writes a protocol 775 Slot carrying DataComponentMapID (46)
 // and optional DataComponentMapPostProcessing (48: Lock=0, Scale=1) when stack is a filled_map.
 func EncodeSlotWithMapIDAndPostProcessing(w *protocol.Writer, stack world.ItemStack, mapID int32, hasMapID bool, postProc int32, hasPostProc bool) {
-	itemID := stack.ResolvedItemID()
-	if stack.IsEmpty() || itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	if stack.ResolvedID() != FilledMapItemID || (!hasMapID && !hasPostProc) {
-		w.VarInt(0)
-		w.VarInt(0)
-		return
-	}
-	added := int32(0)
-	if hasMapID {
-		added++
-	}
-	if hasPostProc {
-		added++
-	}
-	w.VarInt(added)
-	w.VarInt(0)
-	if hasMapID {
-		w.VarInt(DataComponentMapID)
-		w.VarInt(mapID)
-	}
-	if hasPostProc {
-		w.VarInt(DataComponentMapPostProcessing)
-		w.VarInt(postProc)
-	}
+	itemmeta.EncodeSlotWithMapIDAndPostProcessing(w, stack, mapID, hasMapID, postProc, hasPostProc)
 }
 
 func encodeContainerSetSlotWithMapIDAndPostProcessing(containerID, stateID int32, slot int, stack world.ItemStack, mapID int32, hasMapID bool, postProc int32, hasPostProc bool) []byte {
@@ -475,22 +427,7 @@ func (s *Server) SaveMapFile(mapID int32) error {
 	if !ok || data == nil {
 		return nil
 	}
-	dir := filepath.Join(s.cfg.WorldDir, "data")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, fmt.Sprintf("map_%d.dat", mapID))
-	raw := nbt.MarshalNamed("", data.ToNBT())
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	if _, err := gz.Write(raw); err != nil {
-		_ = gz.Close()
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
-	return writeFileAtomic(path, buf.Bytes(), 0o644)
+	return persistence.SaveMapNBTFile(s.cfg.WorldDir, mapID, data.ToNBT())
 }
 
 // SaveAllMaps writes all registered MapItemSavedData files (<WorldDir>/data/map_<id>.dat)
@@ -513,28 +450,7 @@ func (s *Server) SaveAllMaps() error {
 			return err
 		}
 	}
-
-	dir := filepath.Join(s.cfg.WorldDir, "data")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	idRoot := nbt.NewCompound()
-	idRoot.Set("DataVersion", nbt.Int(mapDataVersion26_1_2))
-	idData := nbt.NewCompound()
-	idData.Set("map", nbt.Int(lastMapID))
-	idRoot.Set("data", idData)
-
-	raw := nbt.MarshalNamed("", idRoot)
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	if _, err := gz.Write(raw); err != nil {
-		_ = gz.Close()
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
-	return writeFileAtomic(filepath.Join(dir, "idcounts.dat"), buf.Bytes(), 0o644)
+	return persistence.SaveIDCountsFile(s.cfg.WorldDir, lastMapID)
 }
 
 // LoadMapFile loads <WorldDir>/data/map_<mapID>.dat into the server's map store.
@@ -542,27 +458,9 @@ func (s *Server) LoadMapFile(mapID int32) (*MapItemSavedData, error) {
 	if s == nil || s.cfg.WorldDir == "" {
 		return nil, os.ErrNotExist
 	}
-	path := filepath.Join(s.cfg.WorldDir, "data", fmt.Sprintf("map_%d.dat", mapID))
-	raw, err := os.ReadFile(path)
+	root, err := persistence.LoadMapNBTFile(s.cfg.WorldDir, mapID)
 	if err != nil {
 		return nil, err
-	}
-	gz, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	defer gz.Close()
-	decomp, err := io.ReadAll(gz)
-	if err != nil {
-		return nil, err
-	}
-	_, tag, err := nbt.UnmarshalNamed(decomp)
-	if err != nil {
-		return nil, err
-	}
-	root, ok := tag.(*nbt.Compound)
-	if !ok || root == nil {
-		return nil, errors.New("server: map file root is not Compound")
 	}
 	data, err := MapSavedDataFromNBT(mapID, root)
 	if err != nil {
@@ -577,120 +475,40 @@ func (s *Server) LoadAllMaps() error {
 	if s == nil || s.cfg.WorldDir == "" {
 		return nil
 	}
-	dir := filepath.Join(s.cfg.WorldDir, "data")
-	entries, err := os.ReadDir(dir)
+	ids, err := persistence.ListMapFileIDs(s.cfg.WorldDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, "map_") && strings.HasSuffix(name, ".dat") {
-			numStr := strings.TrimSuffix(strings.TrimPrefix(name, "map_"), ".dat")
-			if id64, err := strconv.ParseInt(numStr, 10, 32); err == nil && id64 >= 0 {
-				_, _ = s.LoadMapFile(int32(id64))
-			}
-		}
+	for _, id := range ids {
+		_, _ = s.LoadMapFile(id)
 	}
 	return nil
 }
 
 func boolToNBTByte(v bool) nbt.Byte {
-	if v {
-		return 1
-	}
-	return 0
+	return persistence.BoolByte(v)
 }
 
 func nbtCompoundTag(c *nbt.Compound, key string) (*nbt.Compound, bool) {
-	if c == nil {
-		return nil, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return nil, false
-	}
-	sub, ok := t.(*nbt.Compound)
-	return sub, ok
+	return persistence.CompoundTag(c, key)
 }
 
 func nbtListTag(c *nbt.Compound, key string) (nbt.List, bool) {
-	if c == nil {
-		return nbt.List{}, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return nbt.List{}, false
-	}
-	l, ok := t.(nbt.List)
-	return l, ok
+	return persistence.ListTag(c, key)
 }
 
 func nbtIntTag(c *nbt.Compound, key string) (int32, bool) {
-	if c == nil {
-		return 0, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	switch v := t.(type) {
-	case nbt.Int:
-		return int32(v), true
-	case nbt.Short:
-		return int32(v), true
-	case nbt.Byte:
-		return int32(v), true
-	}
-	return 0, false
+	return persistence.IntTag(c, key)
 }
 
 func nbtByteTag(c *nbt.Compound, key string) (int8, bool) {
-	if c == nil {
-		return 0, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	if v, ok := t.(nbt.Byte); ok {
-		return int8(v), true
-	}
-	return 0, false
+	return persistence.ByteTag(c, key)
 }
 
 func nbtStringTag(c *nbt.Compound, key string) (string, bool) {
-	if c == nil {
-		return "", false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return "", false
-	}
-	if v, ok := t.(nbt.String); ok {
-		return string(v), true
-	}
-	return "", false
+	return persistence.StringTag(c, key)
 }
 
 func nbtDoubleTag(c *nbt.Compound, key string) (float64, bool) {
-	if c == nil {
-		return 0, false
-	}
-	t, ok := c.Get(key)
-	if !ok {
-		return 0, false
-	}
-	switch v := t.(type) {
-	case nbt.Double:
-		return float64(v), true
-	case nbt.Float:
-		return float64(v), true
-	}
-	return 0, false
+	return persistence.DoubleTag(c, key)
 }

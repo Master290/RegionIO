@@ -895,17 +895,9 @@ func (fs *cacheFarmingState) tickableSectionMask(ch *Chunk) uint32 {
 }
 
 var (
-	cacheFarmingStates sync.Map // map[*Cache]*cacheFarmingState
-
 	farmingFeatureSetOnce sync.Once
 	farmingFeatureSet     *worldgen.FeatureSet
 )
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		cacheFarmingStates.Delete(c)
-	})
-}
 
 func loadFarmingFeatureSet() *worldgen.FeatureSet {
 	farmingFeatureSetOnce.Do(func() {
@@ -915,15 +907,20 @@ func loadFarmingFeatureSet() *worldgen.FeatureSet {
 }
 
 func (c *Cache) farmingState() *cacheFarmingState {
-	if s, ok := cacheFarmingStates.Load(c); ok {
-		return s.(*cacheFarmingState)
+	if s := c.sub.farming.Load(); s != nil {
+		return s
 	}
-	created := &cacheFarmingState{
-		rng: rand.New(rand.NewSource(0x5DEECE66D)),
+	c.sub.mu.Lock()
+	s := c.sub.farming.Load()
+	if s == nil {
+		s = &cacheFarmingState{
+			rng: rand.New(rand.NewSource(0x5DEECE66D)),
+		}
+		s.randomTickSpeed.Store(DefaultRandomTickSpeed)
+		c.sub.farming.Store(s)
 	}
-	created.randomTickSpeed.Store(DefaultRandomTickSpeed)
-	actual, _ := cacheFarmingStates.LoadOrStore(c, created)
-	return actual.(*cacheFarmingState)
+	c.sub.mu.Unlock()
+	return s
 }
 
 // RandomTickSpeed returns the configured randomTickSpeed for this world cache

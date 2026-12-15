@@ -544,13 +544,11 @@ func DecodeSetSimulationDistancePacket(r *protocol.Reader) (int32, error) {
 	return r.VarInt()
 }
 
-var serverSimulationDistanceStore sync.Map // map[*Server]int
-
 // SimulationDistance returns the server's current simulation distance in chunks (clamped to [2, 32]).
 func (s *Server) SimulationDistance() int {
 	if s != nil {
-		if v, ok := serverSimulationDistanceStore.Load(s); ok {
-			return v.(int)
+		if d := int(s.core.simulationDistance.Load()); d > 0 {
+			return d
 		}
 		if s.cfg.MaxViewDistance >= 2 {
 			return s.cfg.MaxViewDistance
@@ -569,7 +567,7 @@ func (s *Server) SetSimulationDistance(distance int) int {
 		distance = 32
 	}
 	if s != nil {
-		serverSimulationDistanceStore.Store(s, distance)
+		s.core.simulationDistance.Store(int32(distance))
 		pkt := EncodeSetSimulationDistancePacket(int32(distance))
 		for _, p := range s.onlinePlayersSnapshot() {
 			if p != nil && p.send != nil {

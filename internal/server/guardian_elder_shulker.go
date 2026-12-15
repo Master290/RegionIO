@@ -140,8 +140,6 @@ type shulkerManager struct {
 	levitationStartY map[*PlayerSession]float64
 }
 
-var serverShulkerManagers sync.Map // map[*Server]*shulkerManager
-
 func (s *Server) shulkerMgr() *shulkerManager {
 	if s == nil {
 		return &shulkerManager{
@@ -150,15 +148,13 @@ func (s *Server) shulkerMgr() *shulkerManager {
 			levitationStartY: make(map[*PlayerSession]float64),
 		}
 	}
-	if v, ok := serverShulkerManagers.Load(s); ok {
-		return v.(*shulkerManager)
-	}
-	actual, _ := serverShulkerManagers.LoadOrStore(s, &shulkerManager{
-		shulkers:         make(map[int32]*ShulkerState),
-		bullets:          make(map[int32]*ShulkerBulletState),
-		levitationStartY: make(map[*PlayerSession]float64),
+	return loadOrInitCore(&s.mobManagers.shulkers, func() *shulkerManager {
+		return &shulkerManager{
+			shulkers:         make(map[int32]*ShulkerState),
+			bullets:          make(map[int32]*ShulkerBulletState),
+			levitationStartY: make(map[*PlayerSession]float64),
+		}
 	})
-	return actual.(*shulkerManager)
 }
 
 // GuardianElderShulkerXPReward returns the vanilla 26.1.2 XP drop for

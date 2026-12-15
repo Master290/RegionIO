@@ -196,17 +196,19 @@ type serverFurnaceState struct {
 	boundEnd       atomic.Pointer[world.Cache]
 }
 
-var serverFurnaces sync.Map // map[*Server]*serverFurnaceState
-
 func (s *Server) furnaceState() *serverFurnaceState {
-	if v, ok := serverFurnaces.Load(s); ok {
-		return v.(*serverFurnaceState)
+	if s == nil {
+		return &serverFurnaceState{
+			loadedChunk: make(map[furnaceChunkKey]bool),
+			furnaces:    make(map[furnaceKey]*world.FurnaceBlockEntity),
+		}
 	}
-	actual, _ := serverFurnaces.LoadOrStore(s, &serverFurnaceState{
-		loadedChunk: make(map[furnaceChunkKey]bool),
-		furnaces:    make(map[furnaceKey]*world.FurnaceBlockEntity),
+	return loadOrInitCore(&s.blockEntities.furnaces, func() *serverFurnaceState {
+		return &serverFurnaceState{
+			loadedChunk: make(map[furnaceChunkKey]bool),
+			furnaces:    make(map[furnaceKey]*world.FurnaceBlockEntity),
+		}
 	})
-	return actual.(*serverFurnaceState)
 }
 
 func (s *Server) furnaceDimCache(fs *serverFurnaceState, dim string) *world.Cache {

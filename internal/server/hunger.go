@@ -221,24 +221,20 @@ type serverHungerRules struct {
 	activeDiggers     atomic.Int32  // count of players on this server currently digging a block
 }
 
-var serverHungerRulesMap sync.Map // map[*Server]*serverHungerRules
-
 func (s *Server) peekHungerRules() *serverHungerRules {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverHungerRulesMap.Load(s); ok {
-		return v.(*serverHungerRules)
-	}
-	return nil
+	return s.core.hungerRules.Load()
 }
 
 func (s *Server) hungerRules() *serverHungerRules {
-	if v, ok := serverHungerRulesMap.Load(s); ok {
-		return v.(*serverHungerRules)
+	if s == nil {
+		return &serverHungerRules{}
 	}
-	actual, _ := serverHungerRulesMap.LoadOrStore(s, &serverHungerRules{})
-	return actual.(*serverHungerRules)
+	return loadOrInitCore(&s.core.hungerRules, func() *serverHungerRules {
+		return &serverHungerRules{}
+	})
 }
 
 // Difficulty returns the server's active difficulty (defaults to DifficultyNormal).

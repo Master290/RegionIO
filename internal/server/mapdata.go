@@ -8,29 +8,33 @@ import (
 	"sync"
 
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 	"regionio/internal/worldgen"
 )
+
+// MapID aliases itemmeta.MapID for backwards compatibility.
+type MapID = itemmeta.MapID
 
 // Clientbound map_item_data packet ID and data component IDs for protocol 775 (Minecraft 26.1.2).
 const (
 	PlayMapItemDataCB int32 = protocol.PlayMapItemData
 
 	// BuiltInRegistries.DATA_COMPONENT_TYPE indices for map items (26.1.2).
-	DataComponentMapColor          int32 = 45
-	DataComponentMapID             int32 = 46
-	DataComponentMapDecorations    int32 = 47
-	DataComponentMapPostProcessing int32 = 48
+	DataComponentMapColor          = itemmeta.DataComponentMapColor
+	DataComponentMapID             = itemmeta.DataComponentMapID
+	DataComponentMapDecorations    = itemmeta.DataComponentMapDecorations
+	DataComponentMapPostProcessing = itemmeta.DataComponentMapPostProcessing
 
 	// MapPostProcessing enum ordinal values.
-	MapPostProcessingLock  int32 = 0
-	MapPostProcessingScale int32 = 1
+	MapPostProcessingLock  = itemmeta.MapPostProcessingLock
+	MapPostProcessingScale = itemmeta.MapPostProcessingScale
 )
 
 // Canonical item IDs used by maps and cartography tables.
 const (
-	EmptyMapItemID         = "minecraft:map"
-	FilledMapItemID        = "minecraft:filled_map"
+	EmptyMapItemID         = itemmeta.EmptyMapItemID
+	FilledMapItemID        = itemmeta.FilledMapItemID
 	PaperItemID            = "minecraft:paper"
 	GlassPaneItemID        = "minecraft:glass_pane"
 	CompassItemID          = "minecraft:compass"
@@ -763,25 +767,20 @@ type serverMapStore struct {
 	odBySeed     map[int64]*worldgen.OverworldDensity
 }
 
-var serverMapsRegistry sync.Map // map[*Server]*serverMapStore
-
 func (s *Server) mapStore() *serverMapStore {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverMapsRegistry.Load(s); ok {
-		return v.(*serverMapStore)
-	}
-	st := &serverMapStore{
-		maps:        make(map[int32]*MapItemSavedData),
-		nextMapID:   0,
-		itemEntMaps: make(map[int32]int32),
-		chestMaps:   make(map[chestMapSlotKey]int32),
-		holding:     make(map[*PlayerSession]map[int32]*mapHoldingProgress),
-		odBySeed:    make(map[int64]*worldgen.OverworldDensity),
-	}
-	actual, _ := serverMapsRegistry.LoadOrStore(s, st)
-	return actual.(*serverMapStore)
+	return loadOrInitCore(&s.blockEntities.mapsRegistry, func() *serverMapStore {
+		return &serverMapStore{
+			maps:        make(map[int32]*MapItemSavedData),
+			nextMapID:   0,
+			itemEntMaps: make(map[int32]int32),
+			chestMaps:   make(map[chestMapSlotKey]int32),
+			holding:     make(map[*PlayerSession]map[int32]*mapHoldingProgress),
+			odBySeed:    make(map[int64]*worldgen.OverworldDensity),
+		}
+	})
 }
 
 // AllocateMapID reserves and returns the next free map ID (0, 1, 2, ...).

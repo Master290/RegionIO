@@ -1,11 +1,34 @@
 package world
 
 import (
+	"container/list"
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"regionio/internal/worldgen"
+)
+
+// Default memory bounds for liveWorldGenerator caches and frontier state.
+// Every structure/flag cache is strictly bounded so linear exploration across
+// thousands of chunks cannot grow heap usage monotonically.
+const (
+	defaultLiveMaxStructStarts    = 4096 // ~9 full ±10 structure-start windows
+	defaultLiveMaxOceanRuins      = 2048
+	defaultLiveMaxProtoChunks     = 512  // cold unfinalized frontier proto cap
+	defaultLiveMaxStageFlags      = 2048 // cap for structDone / decorated / portalsPlaced
+	defaultLiveMaxFinalizedRegion = 4096 // 4096 regions × 1024 chunks = 4.19M chunks (~512 KiB)
+
+	// liveHaloRadius covers the full read/write footprint of finalizing a target
+	// chunk (cx, cz):
+	//   - ensureDecorated runs on [cx-1..cx+1]
+	//   - ensureChunkStructures runs on [cx-2..cx+2], writing [cx-3..cx+3]
+	//   - portalsPlaced checks [cx-4..cx+4]
+	//   - ensureOceanRuinPrepared runs on [cx-3..cx+3], building 3x3 [cx-4..cx+4]
+	// Locking [minX-4..maxX+4] x [minZ-4..maxZ+4] ensures disjoint halos execute
+	// completely in parallel while overlapping halos serialize deterministically.
+	liveHaloRadius = 4
 )
 
 // NewVanillaLiveGenerators returns a vanilla-faithful single-pass Overworld
@@ -18,8 +41,10 @@ import (
 // persistent chunk-status pipeline:
 //   - Base terrain (CARVERS) and frozen WORLDGEN heightmaps are built once per
 //     chunk (in parallel across missing chunks).
+//   - Structure starts are computed lock-free in a concurrent singleflight LRU.
 //   - Each chunk's structure pieces and FEATURES pass execute AT MOST ONCE into
-//     persistent shared proto-chunks covering its 3x3 write halo.
+//     persistent shared proto-chunks covering its 3x3 write halo, guarded by a
+//     canonical (x,z) halo lock so distant areas decorate in parallel.
 //   - A chunk is promoted to FULL once all 9 source chunks in its 3x3
 //     neighborhood have completed FEATURES, post-processed, and returned as an
 //     isolated snapshot so live mutations never race with neighbor generation.
@@ -61,11 +86,323 @@ func NewVanillaLiveGenerator(seed int64) Generator {
 	return gen
 }
 
+// ============================================================================
+// Canonical (x, z) Halo Lock (deadlock-free coarse 4x4 cell locking)
+// ============================================================================
+
+type liveHaloCell struct {
+	mu   sync.Mutex
+	refs int // guarded by liveHaloLock.mu
+}
+
+type liveHaloLock struct {
+	mu    sync.Mutex
+	cells map[[2]int32]*liveHaloCell
+}
+
+func newLiveHaloLock() *liveHaloLock {
+	return &liveHaloLock{
+		cells: make(map[[2]int32]*liveHaloCell),
+	}
+}
+
+// lockBox acquires exclusive locks over all 4x4 chunk cells intersecting
+// [minX..maxX] x [minZ..maxZ] in strict lexicographical (cellX, cellZ) order.
+// Calling the returned unlock function releases all locks and cleans up unused
+// cell entries so the lock table never leaks memory.
+func (h *liveHaloLock) lockBox(minX, maxX, minZ, maxZ int32) func() {
+	cMinX, cMaxX := minX>>2, maxX>>2
+	cMinZ, cMaxZ := minZ>>2, maxZ>>2
+	nCells := int((cMaxX - cMinX + 1) * (cMaxZ - cMinZ + 1))
+	keys := make([][2]int32, 0, nCells)
+	cells := make([]*liveHaloCell, 0, nCells)
+
+	h.mu.Lock()
+	for cx := cMinX; cx <= cMaxX; cx++ {
+		for cz := cMinZ; cz <= cMaxZ; cz++ {
+			k := [2]int32{cx, cz}
+			c := h.cells[k]
+			if c == nil {
+				c = &liveHaloCell{}
+				h.cells[k] = c
+			}
+			c.refs++
+			keys = append(keys, k)
+			cells = append(cells, c)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, c := range cells {
+		c.mu.Lock()
+	}
+
+	return func() {
+		for i := len(cells) - 1; i >= 0; i-- {
+			cells[i].mu.Unlock()
+		}
+		h.mu.Lock()
+		for i, c := range cells {
+			c.refs--
+			if c.refs == 0 {
+				delete(h.cells, keys[i])
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
+// ============================================================================
+// Concurrent Singleflight + Bounded LRU Cache for Structure Starts
+// ============================================================================
+
+type structStartsLoad struct {
+	done chan struct{}
+	st   *liveChunkStructureStarts
+	err  error
+}
+
+type structStartsLRUEntry struct {
+	key [2]int32
+	st  *liveChunkStructureStarts
+}
+
+type liveStructStartsCache struct {
+	mu      sync.Mutex
+	max     int
+	entries map[[2]int32]*list.Element
+	order   *list.List // MRU front -> LRU back
+	loads   map[[2]int32]*structStartsLoad
+}
+
+func newLiveStructStartsCache(max int) *liveStructStartsCache {
+	if max <= 0 {
+		max = defaultLiveMaxStructStarts
+	}
+	return &liveStructStartsCache{
+		max:     max,
+		entries: make(map[[2]int32]*list.Element, min(max, 1024)),
+		order:   list.New(),
+		loads:   make(map[[2]int32]*structStartsLoad),
+	}
+}
+
+func (c *liveStructStartsCache) len() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *liveStructStartsCache) putLocked(key [2]int32, st *liveChunkStructureStarts) {
+	if el, ok := c.entries[key]; ok {
+		el.Value.(*structStartsLRUEntry).st = st
+		c.order.MoveToFront(el)
+		return
+	}
+	for len(c.entries) >= c.max {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		c.order.Remove(back)
+		delete(c.entries, back.Value.(*structStartsLRUEntry).key)
+	}
+	el := c.order.PushFront(&structStartsLRUEntry{key: key, st: st})
+	c.entries[key] = el
+}
+
+func (c *liveStructStartsCache) get(key [2]int32, build func(sx, sz int32) (*liveChunkStructureStarts, error)) (*liveChunkStructureStarts, error) {
+	c.mu.Lock()
+	if el, ok := c.entries[key]; ok {
+		c.order.MoveToFront(el)
+		st := el.Value.(*structStartsLRUEntry).st
+		c.mu.Unlock()
+		return st, nil
+	}
+	if load := c.loads[key]; load != nil {
+		c.mu.Unlock()
+		<-load.done
+		return load.st, load.err
+	}
+	load := &structStartsLoad{done: make(chan struct{})}
+	c.loads[key] = load
+	c.mu.Unlock()
+
+	st, err := build(key[0], key[1])
+
+	c.mu.Lock()
+	if err == nil {
+		c.putLocked(key, st)
+	}
+	load.st = st
+	load.err = err
+	delete(c.loads, key)
+	close(load.done)
+	c.mu.Unlock()
+	return st, err
+}
+
+func (c *liveStructStartsCache) tryClaim(key [2]int32) (*liveChunkStructureStarts, *structStartsLoad, bool) {
+	c.mu.Lock()
+	if el, ok := c.entries[key]; ok {
+		c.order.MoveToFront(el)
+		st := el.Value.(*structStartsLRUEntry).st
+		c.mu.Unlock()
+		return st, nil, false
+	}
+	if load := c.loads[key]; load != nil {
+		c.mu.Unlock()
+		return nil, load, false
+	}
+	load := &structStartsLoad{done: make(chan struct{})}
+	c.loads[key] = load
+	c.mu.Unlock()
+	return nil, load, true
+}
+
+func (c *liveStructStartsCache) finishClaim(key [2]int32, load *structStartsLoad, st *liveChunkStructureStarts, err error) {
+	c.mu.Lock()
+	if err == nil {
+		c.putLocked(key, st)
+	}
+	load.st = st
+	load.err = err
+	delete(c.loads, key)
+	close(load.done)
+	c.mu.Unlock()
+}
+
+func (c *liveStructStartsCache) prewarmParallel(keys [][2]int32, pool *genWorkerPool, build func(sx, sz int32) (*liveChunkStructureStarts, error)) {
+	if len(keys) == 0 {
+		return
+	}
+	var missing [][2]int32
+	c.mu.Lock()
+	for _, k := range keys {
+		if el, ok := c.entries[k]; ok {
+			c.order.MoveToFront(el)
+			continue
+		}
+		missing = append(missing, k)
+	}
+	c.mu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+
+	var nextIdx atomic.Int32
+	workLoop := func() {
+		for {
+			i := int(nextIdx.Add(1) - 1)
+			if i >= len(missing) {
+				return
+			}
+			k := missing[i]
+			_, load, claimed := c.tryClaim(k)
+			if claimed {
+				st, err := build(k[0], k[1])
+				c.finishClaim(k, load, st, err)
+			}
+		}
+	}
+
+	maxHelpers := pool.limit() - 1
+	if maxHelpers > len(missing)-1 {
+		maxHelpers = len(missing) - 1
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < maxHelpers; w++ {
+		if !pool.tryAcquire() {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer pool.release()
+			workLoop()
+		}()
+	}
+	workLoop()
+	wg.Wait()
+}
+
+// ============================================================================
+// Compact Region Bitset for Finalized Chunks (128 bytes per 32x32 region)
+// ============================================================================
+
+type regionBitsetEntry struct {
+	key  [2]int32
+	bits [16]uint64 // 1024 bits for (lx, lz) in 0..31
+}
+
+type finalizedRegionBitset struct {
+	maxRegions int
+	entries    map[[2]int32]*list.Element
+	order      *list.List // MRU front -> LRU back
+}
+
+func newFinalizedRegionBitset(maxRegions int) *finalizedRegionBitset {
+	if maxRegions <= 0 {
+		maxRegions = defaultLiveMaxFinalizedRegion
+	}
+	return &finalizedRegionBitset{
+		maxRegions: maxRegions,
+		entries:    make(map[[2]int32]*list.Element, 16),
+		order:      list.New(),
+	}
+}
+
+func (b *finalizedRegionBitset) has(cx, cz int32) bool {
+	rk := [2]int32{cx >> 5, cz >> 5}
+	el, ok := b.entries[rk]
+	if !ok {
+		return false
+	}
+	lx := int(cx & 31)
+	lz := int(cz & 31)
+	bit := (lz << 5) | lx
+	return (el.Value.(*regionBitsetEntry).bits[bit>>6] & (uint64(1) << (bit & 63))) != 0
+}
+
+func (b *finalizedRegionBitset) set(cx, cz int32) {
+	rk := [2]int32{cx >> 5, cz >> 5}
+	el, ok := b.entries[rk]
+	if !ok {
+		for len(b.entries) >= b.maxRegions {
+			back := b.order.Back()
+			if back == nil {
+				break
+			}
+			b.order.Remove(back)
+			delete(b.entries, back.Value.(*regionBitsetEntry).key)
+		}
+		el = b.order.PushFront(&regionBitsetEntry{key: rk})
+		b.entries[rk] = el
+	} else {
+		b.order.MoveToFront(el)
+	}
+	lx := int(cx & 31)
+	lz := int(cz & 31)
+	bit := (lz << 5) | lx
+	el.Value.(*regionBitsetEntry).bits[bit>>6] |= uint64(1) << (bit & 63)
+}
+
+func (b *finalizedRegionBitset) regionCount() int {
+	return len(b.entries)
+}
+
+// ============================================================================
+// Bounded LRU Helpers for Frontier Proto / Stage Flags / Ocean Ruins
+// ============================================================================
+
 type liveProtoChunk struct {
+	key          [2]int32
 	chunk        *Chunk
 	topY         *worldgenTopY
 	postProcess  [][3]int
 	postProcSeen map[[3]int]struct{}
+	elem         *list.Element // guarded by liveWorldGenerator.stateMu
 }
 
 func (p *liveProtoChunk) recordPostProcess(pos [3]int) {
@@ -78,6 +415,126 @@ func (p *liveProtoChunk) recordPostProcess(pos [3]int) {
 	p.postProcSeen[pos] = struct{}{}
 	p.postProcess = append(p.postProcess, pos)
 }
+
+type flagLRU struct {
+	max     int
+	entries map[[2]int32]*list.Element
+	order   *list.List // elements are [2]int32
+}
+
+func newFlagLRU(max int) *flagLRU {
+	if max <= 0 {
+		max = defaultLiveMaxStageFlags
+	}
+	return &flagLRU{
+		max:     max,
+		entries: make(map[[2]int32]*list.Element, min(max, 256)),
+		order:   list.New(),
+	}
+}
+
+func (f *flagLRU) has(k [2]int32) bool {
+	el, ok := f.entries[k]
+	if ok {
+		f.order.MoveToFront(el)
+	}
+	return ok
+}
+
+func (f *flagLRU) set(k [2]int32, isPinned func(cx, cz int32) bool) {
+	if el, ok := f.entries[k]; ok {
+		f.order.MoveToFront(el)
+		return
+	}
+	el := f.order.PushFront(k)
+	f.entries[k] = el
+	f.evictOverflow(isPinned)
+}
+
+func (f *flagLRU) delete(k [2]int32) {
+	if el, ok := f.entries[k]; ok {
+		f.order.Remove(el)
+		delete(f.entries, k)
+	}
+}
+
+func (f *flagLRU) evictOverflow(isPinned func(cx, cz int32) bool) {
+	for el := f.order.Back(); el != nil && len(f.entries) > f.max; {
+		prev := el.Prev()
+		k := el.Value.([2]int32)
+		if isPinned == nil || !isPinned(k[0], k[1]) {
+			f.order.Remove(el)
+			delete(f.entries, k)
+		}
+		el = prev
+	}
+}
+
+func (f *flagLRU) len() int {
+	return len(f.entries)
+}
+
+type oceanRuinLRUEntry struct {
+	key   [2]int32
+	batch *pendingOceanRuinBatch
+}
+
+type oceanRuinLRU struct {
+	max     int
+	entries map[[2]int32]*list.Element
+	order   *list.List
+}
+
+func newOceanRuinLRU(max int) *oceanRuinLRU {
+	if max <= 0 {
+		max = defaultLiveMaxOceanRuins
+	}
+	return &oceanRuinLRU{
+		max:     max,
+		entries: make(map[[2]int32]*list.Element, min(max, 256)),
+		order:   list.New(),
+	}
+}
+
+func (o *oceanRuinLRU) get(k [2]int32) (*pendingOceanRuinBatch, bool) {
+	el, ok := o.entries[k]
+	if !ok {
+		return nil, false
+	}
+	o.order.MoveToFront(el)
+	return el.Value.(*oceanRuinLRUEntry).batch, true
+}
+
+func (o *oceanRuinLRU) set(k [2]int32, batch *pendingOceanRuinBatch, isPinned func(cx, cz int32) bool) {
+	if el, ok := o.entries[k]; ok {
+		el.Value.(*oceanRuinLRUEntry).batch = batch
+		o.order.MoveToFront(el)
+		return
+	}
+	el := o.order.PushFront(&oceanRuinLRUEntry{key: k, batch: batch})
+	o.entries[k] = el
+	o.evictOverflow(isPinned)
+}
+
+func (o *oceanRuinLRU) evictOverflow(isPinned func(cx, cz int32) bool) {
+	for back := o.order.Back(); back != nil && len(o.entries) > o.max; {
+		prev := back.Prev()
+		ek := back.Value.(*oceanRuinLRUEntry).key
+		if isPinned == nil || !isPinned(ek[0], ek[1]) {
+			o.order.Remove(back)
+			delete(o.entries, ek)
+		}
+		back = prev
+	}
+}
+
+func (o *oceanRuinLRU) len() int {
+	return len(o.entries)
+}
+
+// ============================================================================
+// liveWorldGenerator
+// ============================================================================
 
 type liveChunkStructureStarts struct {
 	ancientCity   *JigsawStart
@@ -96,23 +553,37 @@ type liveChunkStructureStarts struct {
 	stronghold    *StrongholdStart
 }
 
-type liveWorldGenerator struct {
-	seed        int64
-	od          *worldgen.OverworldDensity
-	fluidPicker worldgen.FluidPicker
-	veins       *worldgen.OreVeinifier
-	carver      *worldgen.Carver
-	terrain     *vanillaTerrainCache
+type activeHaloBox struct {
+	id         uint64
+	minX, maxX int32
+	minZ, maxZ int32
+}
 
-	decMu         sync.Mutex
+type liveWorldGenerator struct {
+	seed         int64
+	od           *worldgen.OverworldDensity
+	fluidPicker  worldgen.FluidPicker
+	veins        *worldgen.OreVeinifier
+	carver       *worldgen.Carver
+	terrain      *vanillaTerrainCache
+	structStarts *liveStructStartsCache
+
+	halo *liveHaloLock
+
+	// stateMu protects only fast map/LRU metadata operations and activeBoxes;
+	// heavy structure/feature placement runs without holding stateMu under the
+	// canonical halo lock.
+	stateMu       sync.Mutex
+	nextBoxID     uint64
+	activeBoxes   []activeHaloBox
+	maxProto      int
 	proto         map[[2]int32]*liveProtoChunk
-	structDone    map[[2]int32]bool
-	structStarts  map[[2]int32]*liveChunkStructureStarts
-	decorated     map[[2]int32]bool
-	finalized     map[[2]int32]bool
-	portalsPlaced map[[2]int32]bool
-	oceanRuins    map[[2]int32]*pendingOceanRuinBatch
-	oceanRuinScan map[[2]int32]bool
+	protoOrder    *list.List // MRU front -> LRU back
+	structDone    *flagLRU
+	decorated     *flagLRU
+	portalsPlaced *flagLRU
+	oceanRuins    *oceanRuinLRU
+	finalized     *finalizedRegionBitset
 }
 
 func newLiveWorldGenerator(
@@ -130,22 +601,63 @@ func newLiveWorldGenerator(
 		veins:         veins,
 		carver:        carver,
 		terrain:       newVanillaTerrainCacheWithPool(1024, pool),
+		structStarts:  newLiveStructStartsCache(defaultLiveMaxStructStarts),
+		halo:          newLiveHaloLock(),
+		maxProto:      defaultLiveMaxProtoChunks,
 		proto:         make(map[[2]int32]*liveProtoChunk, 256),
-		structDone:    make(map[[2]int32]bool, 256),
-		structStarts:  make(map[[2]int32]*liveChunkStructureStarts, 1024),
-		decorated:     make(map[[2]int32]bool, 256),
-		finalized:     make(map[[2]int32]bool, 256),
-		portalsPlaced: make(map[[2]int32]bool, 32),
-		oceanRuins:    make(map[[2]int32]*pendingOceanRuinBatch, 32),
-		oceanRuinScan: make(map[[2]int32]bool, 256),
+		protoOrder:    list.New(),
+		structDone:    newFlagLRU(defaultLiveMaxStageFlags),
+		decorated:     newFlagLRU(defaultLiveMaxStageFlags),
+		portalsPlaced: newFlagLRU(defaultLiveMaxStageFlags),
+		oceanRuins:    newOceanRuinLRU(defaultLiveMaxOceanRuins),
+		finalized:     newFinalizedRegionBitset(defaultLiveMaxFinalizedRegion),
 	}
 }
 
-func (g *liveWorldGenerator) getStructureStartsLocked(sets *worldgen.StructureSets, sx, sz int32) (*liveChunkStructureStarts, error) {
-	key := [2]int32{sx, sz}
-	if st, ok := g.structStarts[key]; ok {
-		return st, nil
+func (g *liveWorldGenerator) registerActiveBox(minX, maxX, minZ, maxZ int32) func() {
+	g.stateMu.Lock()
+	g.nextBoxID++
+	id := g.nextBoxID
+	g.activeBoxes = append(g.activeBoxes, activeHaloBox{
+		id:   id,
+		minX: minX, maxX: maxX,
+		minZ: minZ, maxZ: maxZ,
+	})
+	g.stateMu.Unlock()
+
+	return func() {
+		g.stateMu.Lock()
+		for i := range g.activeBoxes {
+			if g.activeBoxes[i].id == id {
+				last := len(g.activeBoxes) - 1
+				g.activeBoxes[i] = g.activeBoxes[last]
+				g.activeBoxes = g.activeBoxes[:last]
+				break
+			}
+		}
+		g.evictColdFrontierLocked()
+		g.structDone.evictOverflow(g.isPinnedLocked)
+		g.decorated.evictOverflow(g.isPinnedLocked)
+		g.portalsPlaced.evictOverflow(g.isPinnedLocked)
+		g.oceanRuins.evictOverflow(g.isPinnedLocked)
+		g.stateMu.Unlock()
 	}
+}
+
+// isPinnedLocked reports whether chunk (cx, cz) lies inside any active halo
+// lock box and therefore must not be evicted by cold-frontier LRU sweeps.
+// Caller holds g.stateMu.
+func (g *liveWorldGenerator) isPinnedLocked(cx, cz int32) bool {
+	for i := range g.activeBoxes {
+		b := &g.activeBoxes[i]
+		if cx >= b.minX && cx <= b.maxX && cz >= b.minZ && cz <= b.maxZ {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *liveWorldGenerator) computeStructureStarts(sets *worldgen.StructureSets, sx, sz int32) (*liveChunkStructureStarts, error) {
 	var st liveChunkStructureStarts
 	var any bool
 	var err error
@@ -234,11 +746,33 @@ func (g *liveWorldGenerator) getStructureStartsLocked(sets *worldgen.StructureSe
 		any = true
 	}
 	if !any {
-		g.structStarts[key] = nil
 		return nil, nil
 	}
-	g.structStarts[key] = &st
 	return &st, nil
+}
+
+func (g *liveWorldGenerator) getStructureStarts(sets *worldgen.StructureSets, sx, sz int32) (*liveChunkStructureStarts, error) {
+	return g.structStarts.get([2]int32{sx, sz}, func(x, z int32) (*liveChunkStructureStarts, error) {
+		return g.computeStructureStarts(sets, x, z)
+	})
+}
+
+func (g *liveWorldGenerator) prewarmStructureStarts(minX, maxX, minZ, maxZ int32) {
+	sets, err := worldgen.LoadStructureSets()
+	if err != nil {
+		return
+	}
+	spanX := int(maxX - minX + 1)
+	spanZ := int(maxZ - minZ + 1)
+	keys := make([][2]int32, 0, spanX*spanZ)
+	for sx := minX; sx <= maxX; sx++ {
+		for sz := minZ; sz <= maxZ; sz++ {
+			keys = append(keys, [2]int32{sx, sz})
+		}
+	}
+	g.structStarts.prewarmParallel(keys, g.terrain.pool, func(x, z int32) (*liveChunkStructureStarts, error) {
+		return g.computeStructureStarts(sets, x, z)
+	})
 }
 
 func (g *liveWorldGenerator) warmTerrainKeys(keys [][2]int32) {
@@ -251,8 +785,9 @@ func (g *liveWorldGenerator) warmTerrainKeys(keys [][2]int32) {
 }
 
 func (g *liveWorldGenerator) generateOne(targetX, targetZ int32) (*Chunk, error) {
-	// Pre-build the 5x5 base terrain halo in parallel outside decMu so heavy
-	// density/noise/carver stages scale across all CPU cores.
+	// Pre-build the 5x5 base terrain halo and structure starts in parallel
+	// outside the halo lock so heavy density/noise/carver/jigsaw stages scale
+	// across CPU cores.
 	keys := make([][2]int32, 0, 25)
 	for cx := targetX - 2; cx <= targetX+2; cx++ {
 		for cz := targetZ - 2; cz <= targetZ+2; cz++ {
@@ -260,22 +795,42 @@ func (g *liveWorldGenerator) generateOne(targetX, targetZ int32) (*Chunk, error)
 		}
 	}
 	g.warmTerrainKeys(keys)
+	g.prewarmStructureStarts(targetX-12, targetX+12, targetZ-12, targetZ+12)
 
-	g.decMu.Lock()
-	defer g.decMu.Unlock()
-	return g.finalizeTargetLocked(targetX, targetZ)
+	minX, maxX := targetX-liveHaloRadius, targetX+liveHaloRadius
+	minZ, maxZ := targetZ-liveHaloRadius, targetZ+liveHaloRadius
+	unlockHalo := g.halo.lockBox(minX, maxX, minZ, maxZ)
+	defer unlockHalo()
+	unpinBox := g.registerActiveBox(minX, maxX, minZ, maxZ)
+	defer unpinBox()
+
+	return g.finalizeTarget(targetX, targetZ)
 }
 
 func (g *liveWorldGenerator) generateBatch(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error) {
 	targets := make([][2]int32, 0, 9)
 	seenBase := make(map[[2]int32]bool, 49)
 	baseKeys := make([][2]int32, 0, 49)
+	minTX, maxTX := targetX, targetX
+	minTZ, maxTZ := targetZ, targetZ
 	for cx := targetX - 1; cx <= targetX+1; cx++ {
 		for cz := targetZ - 1; cz <= targetZ+1; cz++ {
 			if (cx != targetX || cz != targetZ) && include != nil && !include(cx, cz) {
 				continue
 			}
 			targets = append(targets, [2]int32{cx, cz})
+			if cx < minTX {
+				minTX = cx
+			}
+			if cx > maxTX {
+				maxTX = cx
+			}
+			if cz < minTZ {
+				minTZ = cz
+			}
+			if cz > maxTZ {
+				maxTZ = cz
+			}
 			for bx := cx - 2; bx <= cx+2; bx++ {
 				for bz := cz - 2; bz <= cz+2; bz++ {
 					k := [2]int32{bx, bz}
@@ -288,12 +843,18 @@ func (g *liveWorldGenerator) generateBatch(targetX, targetZ int32, include func(
 		}
 	}
 	g.warmTerrainKeys(baseKeys)
+	g.prewarmStructureStarts(minTX-12, maxTX+12, minTZ-12, maxTZ+12)
 
-	g.decMu.Lock()
-	defer g.decMu.Unlock()
+	minX, maxX := minTX-liveHaloRadius, maxTX+liveHaloRadius
+	minZ, maxZ := minTZ-liveHaloRadius, maxTZ+liveHaloRadius
+	unlockHalo := g.halo.lockBox(minX, maxX, minZ, maxZ)
+	defer unlockHalo()
+	unpinBox := g.registerActiveBox(minX, maxX, minZ, maxZ)
+	defer unpinBox()
+
 	batch := make(map[[2]int32]*Chunk, len(targets))
 	for _, t := range targets {
-		ch, err := g.finalizeTargetLocked(t[0], t[1])
+		ch, err := g.finalizeTarget(t[0], t[1])
 		if err != nil {
 			return nil, err
 		}
@@ -302,30 +863,46 @@ func (g *liveWorldGenerator) generateBatch(targetX, targetZ int32, include func(
 	return batch, nil
 }
 
-func (g *liveWorldGenerator) ensureProtoLocked(cx, cz int32) *liveProtoChunk {
+func (g *liveWorldGenerator) ensureProto(cx, cz int32) *liveProtoChunk {
 	key := [2]int32{cx, cz}
+	g.stateMu.Lock()
 	if p := g.proto[key]; p != nil {
+		g.protoOrder.MoveToFront(p.elem)
+		g.stateMu.Unlock()
 		return p
 	}
+	g.stateMu.Unlock()
+
 	entry := g.terrain.getEntry(key, func() *Chunk {
 		return generateVanillaWithoutDecoration(g.od, g.fluidPicker, g.veins, g.carver, g.seed, cx, cz)
 	})
 	clone, _ := entry.chunk.snapshot()
 	p := &liveProtoChunk{
+		key:   key,
 		chunk: clone,
 		topY:  entry.topY,
 	}
+
+	g.stateMu.Lock()
+	if existing := g.proto[key]; existing != nil {
+		g.protoOrder.MoveToFront(existing.elem)
+		g.stateMu.Unlock()
+		return existing
+	}
+	p.elem = g.protoOrder.PushFront(p)
 	g.proto[key] = p
+	g.evictColdFrontierLocked()
+	g.stateMu.Unlock()
 	return p
 }
 
-func (g *liveWorldGenerator) buildRegionLocked(centerX, centerZ, radius int32) (*decorationRegion, error) {
+func (g *liveWorldGenerator) buildRegion(centerX, centerZ, radius int32) (*decorationRegion, error) {
 	span := int(2*radius + 1)
 	chunks := make([]*Chunk, 0, span*span)
 	topYs := make(map[[2]int32]*worldgenTopY, span*span)
 	for cx := centerX - radius; cx <= centerX+radius; cx++ {
 		for cz := centerZ - radius; cz <= centerZ+radius; cz++ {
-			p := g.ensureProtoLocked(cx, cz)
+			p := g.ensureProto(cx, cz)
 			chunks = append(chunks, p.chunk)
 			topYs[[2]int32{cx, cz}] = p.topY
 		}
@@ -338,7 +915,7 @@ func (g *liveWorldGenerator) buildRegionLocked(centerX, centerZ, radius int32) (
 	return r, nil
 }
 
-func (g *liveWorldGenerator) harvestPostProcessLocked(r *decorationRegion) {
+func (g *liveWorldGenerator) harvestPostProcess(r *decorationRegion) {
 	if r == nil || len(r.postProcessPositions) == 0 {
 		if r != nil && r.ppScratch != nil {
 			r.ppScratch.resetAndRelease()
@@ -346,12 +923,14 @@ func (g *liveWorldGenerator) harvestPostProcessLocked(r *decorationRegion) {
 		}
 		return
 	}
+	g.stateMu.Lock()
 	for _, pos := range r.postProcessPositions {
 		key := [2]int32{int32(pos[0] >> 4), int32(pos[2] >> 4)}
 		if p := g.proto[key]; p != nil {
 			p.recordPostProcess(pos)
 		}
 	}
+	g.stateMu.Unlock()
 	if r.ppScratch != nil {
 		r.ppScratch.positions = r.postProcessPositions[:0]
 		r.ppScratch.resetAndRelease()
@@ -361,26 +940,30 @@ func (g *liveWorldGenerator) harvestPostProcessLocked(r *decorationRegion) {
 	}
 }
 
-// ensureChunkStructuresLocked places every structure piece clipped to (cx, cz)
+// ensureChunkStructures places every structure piece clipped to (cx, cz)
 // exactly once before any FEATURES pass reads or writes (cx, cz).
-func (g *liveWorldGenerator) ensureChunkStructuresLocked(cx, cz int32) error {
+func (g *liveWorldGenerator) ensureChunkStructures(cx, cz int32) error {
 	key := [2]int32{cx, cz}
-	if g.structDone[key] {
+	g.stateMu.Lock()
+	done := g.structDone.has(key)
+	g.stateMu.Unlock()
+	if done {
 		return nil
 	}
+
 	sets, err := worldgen.LoadStructureSets()
 	if err != nil {
 		return err
 	}
-	r, err := g.buildRegionLocked(cx, cz, 1)
+	r, err := g.buildRegion(cx, cz, 1)
 	if err != nil {
 		return err
 	}
-	defer g.harvestPostProcessLocked(r)
+	defer g.harvestPostProcess(r)
 
 	// Step 3 (underground_structures): buried_treasure, mineshafts, trail_ruins,
 	// trial_chambers. Ancient cities are placed right after ores inside
-	// ensureDecoratedLocked (matching vanilla's deferred ancient city timing).
+	// ensureDecorated (matching vanilla's deferred ancient city timing).
 	if BuriedTreasureGenerationPoint(g.od, sets, g.seed, cx, cz) {
 		PlaceBuriedTreasureInChunk(r, g.seed, cx, cz)
 	}
@@ -413,7 +996,7 @@ func (g *liveWorldGenerator) ensureChunkStructuresLocked(cx, cz int32) error {
 			if dz > dist {
 				dist = dz
 			}
-			st, err := g.getStructureStartsLocked(sets, sx, sz)
+			st, err := g.getStructureStarts(sets, sx, sz)
 			if err != nil {
 				return err
 			}
@@ -503,7 +1086,10 @@ func (g *liveWorldGenerator) ensureChunkStructuresLocked(cx, cz int32) error {
 	for sx := cx - 2; sx <= cx+2; sx++ {
 		for sz := cz - 2; sz <= cz+2; sz++ {
 			sKey := [2]int32{sx, sz}
-			if g.portalsPlaced[sKey] {
+			g.stateMu.Lock()
+			placed := g.portalsPlaced.has(sKey)
+			g.stateMu.Unlock()
+			if placed {
 				continue
 			}
 			stub, err := RuinedPortalGenerationPoint(g.od, sets, g.seed, sx, sz)
@@ -533,7 +1119,9 @@ func (g *liveWorldGenerator) ensureChunkStructuresLocked(cx, cz int32) error {
 			if err := PlaceRuinedPortalPiece(r, stub, g.seed, cx, cz); err != nil {
 				return err
 			}
-			g.portalsPlaced[sKey] = true
+			g.stateMu.Lock()
+			g.portalsPlaced.set(sKey, g.isPinnedLocked)
+			g.stateMu.Unlock()
 		}
 	}
 
@@ -562,21 +1150,32 @@ func (g *liveWorldGenerator) ensureChunkStructuresLocked(cx, cz int32) error {
 		PlaceStrongholdsForChunk(r, strongholds, g.seed, cx, cz)
 	}
 
-	g.structDone[key] = true
+	g.stateMu.Lock()
+	g.structDone.set(key, g.isPinnedLocked)
+	g.stateMu.Unlock()
 	return nil
 }
 
-func (g *liveWorldGenerator) ensureOceanRuinPreparedLocked(sets *worldgen.StructureSets, rx, rz int32) (*pendingOceanRuinBatch, error) {
+func (g *liveWorldGenerator) ensureOceanRuinPrepared(sets *worldgen.StructureSets, rx, rz int32) (*pendingOceanRuinBatch, error) {
 	key := [2]int32{rx, rz}
-	if g.oceanRuinScan[key] {
-		return g.oceanRuins[key], nil
+	g.stateMu.Lock()
+	if batch, ok := g.oceanRuins.get(key); ok {
+		g.stateMu.Unlock()
+		return batch, nil
 	}
-	g.oceanRuinScan[key] = true
+	g.stateMu.Unlock()
+
 	stub, random, err := OceanRuinGenerationPoint(g.od, sets, g.seed, rx, rz)
-	if err != nil || stub == nil {
+	if err != nil {
 		return nil, err
 	}
-	r, err := g.buildRegionLocked(rx, rz, 1)
+	if stub == nil {
+		g.stateMu.Lock()
+		g.oceanRuins.set(key, nil, g.isPinnedLocked)
+		g.stateMu.Unlock()
+		return nil, nil
+	}
+	r, err := g.buildRegion(rx, rz, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -590,22 +1189,27 @@ func (g *liveWorldGenerator) ensureOceanRuinPreparedLocked(sets *worldgen.Struct
 	var batch *pendingOceanRuinBatch
 	if len(r.pendingOceanRuins) > 0 {
 		batch = r.pendingOceanRuins[0]
-		g.oceanRuins[key] = batch
 	}
-	g.harvestPostProcessLocked(r)
+	g.stateMu.Lock()
+	g.oceanRuins.set(key, batch, g.isPinnedLocked)
+	g.stateMu.Unlock()
+	g.harvestPostProcess(r)
 	return batch, nil
 }
 
-// ensureDecoratedLocked executes source chunk (sx, sz)'s FEATURES pass AT MOST
+// ensureDecorated executes source chunk (sx, sz)'s FEATURES pass AT MOST
 // ONCE directly into the live shared 3x3 proto-chunks around (sx, sz).
-func (g *liveWorldGenerator) ensureDecoratedLocked(sx, sz int32) error {
+func (g *liveWorldGenerator) ensureDecorated(sx, sz int32) error {
 	key := [2]int32{sx, sz}
-	if g.decorated[key] {
+	g.stateMu.Lock()
+	done := g.decorated.has(key)
+	g.stateMu.Unlock()
+	if done {
 		return nil
 	}
 	for cx := sx - 1; cx <= sx+1; cx++ {
 		for cz := sz - 1; cz <= sz+1; cz++ {
-			if err := g.ensureChunkStructuresLocked(cx, cz); err != nil {
+			if err := g.ensureChunkStructures(cx, cz); err != nil {
 				return err
 			}
 		}
@@ -615,11 +1219,11 @@ func (g *liveWorldGenerator) ensureDecoratedLocked(sx, sz int32) error {
 	if err != nil {
 		return err
 	}
-	r, err := g.buildRegionLocked(sx, sz, 1)
+	r, err := g.buildRegion(sx, sz, 1)
 	if err != nil {
 		return err
 	}
-	defer g.harvestPostProcessLocked(r)
+	defer g.harvestPostProcess(r)
 
 	r.deferOceanRuinPhysics = true
 	r.deferAncientCities = true
@@ -629,7 +1233,7 @@ func (g *liveWorldGenerator) ensureDecoratedLocked(sx, sz int32) error {
 	// placePendingOceanRuinsForChunk places pieces clipped to (sx, sz).
 	for rx := sx - 2; rx <= sx+2; rx++ {
 		for rz := sz - 2; rz <= sz+2; rz++ {
-			batch, err := g.ensureOceanRuinPreparedLocked(sets, rx, rz)
+			batch, err := g.ensureOceanRuinPrepared(sets, rx, rz)
 			if err != nil {
 				return err
 			}
@@ -641,7 +1245,7 @@ func (g *liveWorldGenerator) ensureDecoratedLocked(sx, sz int32) error {
 	// Attach ancient cities whose start is within radius 10 of (sx, sz).
 	for ax := sx - 10; ax <= sx+10; ax++ {
 		for az := sz - 10; az <= sz+10; az++ {
-			st, err := g.getStructureStartsLocked(sets, ax, az)
+			st, err := g.getStructureStarts(sets, ax, az)
 			if err != nil {
 				return err
 			}
@@ -688,16 +1292,18 @@ func (g *liveWorldGenerator) ensureDecoratedLocked(sx, sz int32) error {
 		r.deferredOceanRuinWritten = nil
 	}
 
-	g.decorated[key] = true
+	g.stateMu.Lock()
+	g.decorated.set(key, g.isPinnedLocked)
+	g.stateMu.Unlock()
 	return nil
 }
 
-func (g *liveWorldGenerator) finalizeTargetLocked(targetX, targetZ int32) (*Chunk, error) {
+func (g *liveWorldGenerator) finalizeTarget(targetX, targetZ int32) (*Chunk, error) {
 	// Ensure all 9 sources that can write into (targetX, targetZ) have executed
 	// their single FEATURES pass.
 	for sx := targetX - 1; sx <= targetX+1; sx++ {
 		for sz := targetZ - 1; sz <= targetZ+1; sz++ {
-			if err := g.ensureDecoratedLocked(sx, sz); err != nil {
+			if err := g.ensureDecorated(sx, sz); err != nil {
 				return nil, err
 			}
 		}
@@ -706,19 +1312,23 @@ func (g *liveWorldGenerator) finalizeTargetLocked(targetX, targetZ int32) (*Chun
 	// Run deferred post-processing positions belonging to (targetX, targetZ)
 	// against its fully-decorated 3x3 neighborhood.
 	targetKey := [2]int32{targetX, targetZ}
+	g.stateMu.Lock()
 	tp := g.proto[targetKey]
+	wasFinalized := g.finalized.has(targetX, targetZ)
+	g.stateMu.Unlock()
+
 	if tp == nil {
 		// Re-request of an already-finalized and evicted chunk (for example,
 		// after an in-memory LRU eviction without an on-disk store). Fall back
 		// cleanly to the stateless region generator for this coordinate.
-		if g.finalized[targetKey] {
+		if wasFinalized {
 			fb := vanillaRegionGeneratorFromInputs(g.seed, g.od, g.fluidPicker, g.veins, g.carver, g.terrain, decorationSources)
 			return fb(targetX, targetZ), nil
 		}
 		return nil, fmt.Errorf("world: live generator missing target proto chunk (%d,%d)", targetX, targetZ)
 	}
 	if len(tp.postProcess) > 0 {
-		r, err := g.buildRegionLocked(targetX, targetZ, 1)
+		r, err := g.buildRegion(targetX, targetZ, 1)
 		if err != nil {
 			return nil, err
 		}
@@ -737,34 +1347,91 @@ func (g *liveWorldGenerator) finalizeTargetLocked(targetX, targetZ int32) (*Chun
 		tp.postProcSeen = nil
 	}
 
-	g.finalized[targetKey] = true
 	// Return an isolated snapshot so Cache/gameplay edits never race with
 	// neighboring chunks that still read tp.chunk during their own FEATURES or
 	// post-processing stages.
 	out, _ := tp.chunk.snapshot()
 
-	// Evict any proto-chunks in the 3x3 around (targetX, targetZ) whose entire
-	// 3x3 neighborhood is now finalized and therefore can never be read or
-	// written again.
+	g.stateMu.Lock()
+	g.finalized.set(targetX, targetZ)
+	// Evict any proto-chunks and stage flags in the neighborhood whose
+	// surrounding chunks are now finalized and can never be read/written again.
 	for px := targetX - 1; px <= targetX+1; px++ {
 		for pz := targetZ - 1; pz <= targetZ+1; pz++ {
 			g.maybeEvictProtoLocked(px, pz)
 		}
 	}
+	for px := targetX - 2; px <= targetX+2; px++ {
+		for pz := targetZ - 2; pz <= targetZ+2; pz++ {
+			g.maybeEvictPortalLocked(px, pz)
+		}
+	}
+	g.evictColdFrontierLocked()
+	g.stateMu.Unlock()
 	return out, nil
 }
 
 func (g *liveWorldGenerator) maybeEvictProtoLocked(px, pz int32) {
 	key := [2]int32{px, pz}
-	if g.proto[key] == nil {
-		return
-	}
 	for nx := px - 1; nx <= px+1; nx++ {
 		for nz := pz - 1; nz <= pz+1; nz++ {
-			if !g.finalized[[2]int32{nx, nz}] {
+			if !g.finalized.has(nx, nz) {
 				return
 			}
 		}
 	}
-	delete(g.proto, key)
+	if p := g.proto[key]; p != nil {
+		g.protoOrder.Remove(p.elem)
+		delete(g.proto, key)
+	}
+	g.structDone.delete(key)
+	g.decorated.delete(key)
+}
+
+func (g *liveWorldGenerator) maybeEvictPortalLocked(px, pz int32) {
+	key := [2]int32{px, pz}
+	if !g.portalsPlaced.has(key) {
+		return
+	}
+	for nx := px - 2; nx <= px+2; nx++ {
+		for nz := pz - 2; nz <= pz+2; nz++ {
+			if !g.finalized.has(nx, nz) {
+				return
+			}
+		}
+	}
+	g.portalsPlaced.delete(key)
+}
+
+// evictColdFrontierLocked caps cold proto-chunks (for example along the outer
+// edge of a straight-line flight path) while never evicting any chunk inside
+// an active halo lock box. Already-finalized cold proto-chunks are evicted
+// first (preserving their stage flags in the bounded flag LRU), followed by
+// cold unfinalized frontier entries if still over budget. Caller holds g.stateMu.
+func (g *liveWorldGenerator) evictColdFrontierLocked() {
+	if len(g.proto) <= g.maxProto {
+		return
+	}
+	// Pass 1: evict cold proto-chunks that are already finalized.
+	for el := g.protoOrder.Back(); el != nil && len(g.proto) > g.maxProto; {
+		prev := el.Prev()
+		p := el.Value.(*liveProtoChunk)
+		if !g.isPinnedLocked(p.key[0], p.key[1]) && g.finalized.has(p.key[0], p.key[1]) {
+			g.protoOrder.Remove(el)
+			delete(g.proto, p.key)
+		}
+		el = prev
+	}
+	// Pass 2: if still over budget, evict coldest unfinalized frontier entries.
+	for el := g.protoOrder.Back(); el != nil && len(g.proto) > g.maxProto; {
+		prev := el.Prev()
+		p := el.Value.(*liveProtoChunk)
+		if !g.isPinnedLocked(p.key[0], p.key[1]) {
+			g.protoOrder.Remove(el)
+			delete(g.proto, p.key)
+			g.structDone.delete(p.key)
+			g.decorated.delete(p.key)
+		}
+		el = prev
+	}
 }

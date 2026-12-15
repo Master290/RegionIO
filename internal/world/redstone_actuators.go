@@ -15,18 +15,23 @@ import (
 // SetCrafterFireListener registers an optional callback invoked when a
 // scheduled 4-tick redstone update fires on a triggered crafter at (x, y, z).
 func (c *Cache) SetCrafterFireListener(fn func(x, y, z int)) {
-	if fn == nil {
-		crafterFireListeners.Delete(c)
+	if c == nil {
 		return
 	}
-	crafterFireListeners.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.crafterFireListener = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) fireCrafterAt(x, y, z int) {
-	if v, ok := crafterFireListeners.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int)); ok && fn != nil {
-			fn(x, y, z)
-		}
+	if c == nil {
+		return
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.crafterFireListener
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		fn(x, y, z)
 	}
 }
 
@@ -34,18 +39,23 @@ func (c *Cache) fireCrafterAt(x, y, z int) {
 // `minecraft:powered_rail` or `minecraft:activator_rail` at (x, y, z) changes
 // its redstone `powered` property.
 func (c *Cache) SetRailPowerChangeListener(fn func(x, y, z int, railName string, powered bool)) {
-	if fn == nil {
-		railPowerChangeListeners.Delete(c)
+	if c == nil {
 		return
 	}
-	railPowerChangeListeners.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.railPowerChangeListener = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) notifyRailPowerChanged(x, y, z int, railName string, powered bool) {
-	if v, ok := railPowerChangeListeners.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int, string, bool)); ok && fn != nil {
-			fn(x, y, z, railName, powered)
-		}
+	if c == nil {
+		return
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.railPowerChangeListener
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		fn(x, y, z, railName, powered)
 	}
 }
 
@@ -53,18 +63,23 @@ func (c *Cache) notifyRailPowerChanged(x, y, z int, railName string, powered boo
 // scheduled 4-tick redstone update fires on a triggered dispenser or dropper at
 // (x, y, z).
 func (c *Cache) SetDispenserFireListener(fn func(x, y, z int, isDropper bool)) {
-	if fn == nil {
-		dispenserFireListeners.Delete(c)
+	if c == nil {
 		return
 	}
-	dispenserFireListeners.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.dispenserFireListener = fn
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) fireDispenserAt(x, y, z int, isDropper bool) {
-	if v, ok := dispenserFireListeners.Load(c); ok && v != nil {
-		if fn, ok := v.(func(int, int, int, bool)); ok && fn != nil {
-			fn(x, y, z, isDropper)
-		}
+	if c == nil {
+		return
+	}
+	c.sub.mu.RLock()
+	fn := c.sub.dispenserFireListener
+	c.sub.mu.RUnlock()
+	if fn != nil {
+		fn(x, y, z, isDropper)
 	}
 }
 

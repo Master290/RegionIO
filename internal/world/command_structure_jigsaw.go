@@ -4,7 +4,6 @@ import (
 	"math"
 	"math/rand"
 	"strings"
-	"sync"
 
 	"regionio/internal/nbt"
 )
@@ -270,44 +269,22 @@ func ResolveCommandBlockPlacementState(blockName, playerLook3D string) uint16 {
 	return MakeCommandBlockState(blockName, facing, false)
 }
 
-type cacheBlockEntityKey struct {
-	c       *Cache
-	x, y, z int
+func (c *Cache) storeCommandBlockEntity(x, y, z int, data CommandBlockEntityData) {
+	c.sub.mu.Lock()
+	if c.sub.commandBlockEntities == nil {
+		c.sub.commandBlockEntities = make(map[[3]int]CommandBlockEntityData)
+	}
+	c.sub.commandBlockEntities[[3]int{x, y, z}] = data
+	c.sub.mu.Unlock()
 }
 
-var (
-	commandBlockEntities        sync.Map // map[cacheBlockEntityKey]CommandBlockEntityData
-	commandBlockExecutors       sync.Map // map[*Cache]CommandBlockExecutorFunc
-	commandBlockGameTimeGetters sync.Map // map[*Cache]func() int64
-	commandBlockChainLimits     sync.Map // map[*Cache]int
-	commandBlockAutoTicks       sync.Map // map[*Cache]int64
-)
-
-func init() {
-	registerCacheCleanup(func(c *Cache) {
-		commandBlockExecutors.Delete(c)
-		commandBlockGameTimeGetters.Delete(c)
-		commandBlockChainLimits.Delete(c)
-		commandBlockAutoTicks.Delete(c)
-		commandBlockEntities.Range(func(k, _ any) bool {
-			if key, ok := k.(cacheBlockEntityKey); ok && key.c == c {
-				commandBlockEntities.Delete(k)
-			}
-			return true
-		})
-		structureBlockEntities.Range(func(k, _ any) bool {
-			if key, ok := k.(cacheBlockEntityKey); ok && key.c == c {
-				structureBlockEntities.Delete(k)
-			}
-			return true
-		})
-		jigsawBlockEntities.Range(func(k, _ any) bool {
-			if key, ok := k.(cacheBlockEntityKey); ok && key.c == c {
-				jigsawBlockEntities.Delete(k)
-			}
-			return true
-		})
-	})
+func (c *Cache) storeStructureBlockEntity(x, y, z int, data StructureBlockEntityData) {
+	c.sub.mu.Lock()
+	if c.sub.structureBlockEntities == nil {
+		c.sub.structureBlockEntities = make(map[[3]int]StructureBlockEntityData)
+	}
+	c.sub.structureBlockEntities[[3]int{x, y, z}] = data
+	c.sub.mu.Unlock()
 }
 
 // SetCommandBlockExecutor registers the command execution callback for command
@@ -316,11 +293,9 @@ func (c *Cache) SetCommandBlockExecutor(fn CommandBlockExecutorFunc) {
 	if c == nil {
 		return
 	}
-	if fn == nil {
-		commandBlockExecutors.Delete(c)
-		return
-	}
-	commandBlockExecutors.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.commandBlockExecutor = fn
+	c.sub.mu.Unlock()
 }
 
 // SetCommandBlockGameTimeProvider registers an optional callback returning the
@@ -330,11 +305,9 @@ func (c *Cache) SetCommandBlockGameTimeProvider(fn func() int64) {
 	if c == nil {
 		return
 	}
-	if fn == nil {
-		commandBlockGameTimeGetters.Delete(c)
-		return
-	}
-	commandBlockGameTimeGetters.Store(c, fn)
+	c.sub.mu.Lock()
+	c.sub.commandBlockGameTimeGetter = fn
+	c.sub.mu.Unlock()
 }
 
 // SetMaxCommandChainLength overrides the maximum number of `chain_command_block`
@@ -346,15 +319,20 @@ func (c *Cache) SetMaxCommandChainLength(limit int) {
 	if limit < 0 {
 		limit = 0
 	}
-	commandBlockChainLimits.Store(c, limit)
+	c.sub.mu.Lock()
+	c.sub.commandBlockChainLimit = limit
+	c.sub.commandBlockChainLimitSet = true
+	c.sub.mu.Unlock()
 }
 
 func (c *Cache) maxCommandChainLength() int {
 	if c != nil {
-		if v, ok := commandBlockChainLimits.Load(c); ok {
-			if n, ok := v.(int); ok {
-				return n
-			}
+		c.sub.mu.RLock()
+		set := c.sub.commandBlockChainLimitSet
+		limit := c.sub.commandBlockChainLimit
+		c.sub.mu.RUnlock()
+		if set {
+			return limit
 		}
 	}
 	return DefaultMaxCommandChainLength
@@ -362,15 +340,19 @@ func (c *Cache) maxCommandChainLength() int {
 
 func (c *Cache) currentCommandBlockGameTime() int64 {
 	if c != nil {
-		if v, ok := commandBlockGameTimeGetters.Load(c); ok && v != nil {
-			if fn, ok := v.(func() int64); ok && fn != nil {
-				return fn()
-			}
+		c.sub.mu.RLock()
+		fn := c.sub.commandBlockGameTimeGetter
+		c.sub.mu.RUnlock()
+		if fn != nil {
+			return fn()
 		}
-		v, _ := commandBlockAutoTicks.LoadOrStore(c, int64(1))
-		cur, _ := v.(int64)
-		next := cur + 1
-		commandBlockAutoTicks.Store(c, next)
+		c.sub.mu.Lock()
+		if c.sub.commandBlockAutoTick == 0 {
+			c.sub.commandBlockAutoTick = 1
+		}
+		cur := c.sub.commandBlockAutoTick
+		c.sub.commandBlockAutoTick = cur + 1
+		c.sub.mu.Unlock()
 		return cur
 	}
 	return 0
@@ -385,10 +367,11 @@ func (c *Cache) CommandBlockEntityAt(x, y, z int) (CommandBlockEntityData, bool)
 	if !IsCommandBlock(st) {
 		return CommandBlockEntityData{}, false
 	}
-	if v, ok := commandBlockEntities.Load(cacheBlockEntityKey{c: c, x: x, y: y, z: z}); ok {
-		if d, ok := v.(CommandBlockEntityData); ok {
-			return d, true
-		}
+	c.sub.mu.RLock()
+	d, ok := c.sub.commandBlockEntities[[3]int{x, y, z}]
+	c.sub.mu.RUnlock()
+	if ok {
+		return d, true
 	}
 	return DefaultCommandBlockEntityData(x, y, z, st), true
 }
@@ -399,14 +382,15 @@ func (c *Cache) EnsureCommandBlockEntityAt(x, y, z int) CommandBlockEntityData {
 	if c == nil {
 		return CommandBlockEntityData{X: x, Y: y, Z: z, CustomName: DefaultCommandBlockName, TrackOutput: true, UpdateLastExecution: true, LastExecution: -1}
 	}
-	key := cacheBlockEntityKey{c: c, x: x, y: y, z: z}
-	if v, ok := commandBlockEntities.Load(key); ok {
-		if d, ok := v.(CommandBlockEntityData); ok {
-			return d
-		}
+	key := [3]int{x, y, z}
+	c.sub.mu.RLock()
+	d, ok := c.sub.commandBlockEntities[key]
+	c.sub.mu.RUnlock()
+	if ok {
+		return d
 	}
-	d := DefaultCommandBlockEntityData(x, y, z, c.GetBlock(x, y, z))
-	commandBlockEntities.Store(key, d)
+	d = DefaultCommandBlockEntityData(x, y, z, c.GetBlock(x, y, z))
+	c.storeCommandBlockEntity(x, y, z, d)
 	return d
 }
 
@@ -422,13 +406,13 @@ func (c *Cache) SetCommandBlockEntityAt(x, y, z int, data CommandBlockEntityData
 	if !IsCommandBlock(st) {
 		return res
 	}
-	key := cacheBlockEntityKey{c: c, x: x, y: y, z: z}
-	prev, hadPrev := commandBlockEntities.Load(key)
+	key := [3]int{x, y, z}
+	c.sub.mu.RLock()
+	prev, hadPrev := c.sub.commandBlockEntities[key]
+	c.sub.mu.RUnlock()
 	var wasAuto bool
 	if hadPrev {
-		if pd, ok := prev.(CommandBlockEntityData); ok {
-			wasAuto = pd.Auto
-		}
+		wasAuto = prev.Auto
 	}
 	data.X, data.Y, data.Z = x, y, z
 	if data.CustomName == "" {
@@ -439,7 +423,7 @@ func (c *Cache) SetCommandBlockEntityAt(x, y, z int, data CommandBlockEntityData
 		data.ConditionMet = c.CheckCommandBlockConditionAt(x, y, z)
 		c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, CommandBlockTickDelay)
 	}
-	commandBlockEntities.Store(key, data)
+	c.storeCommandBlockEntity(x, y, z, data)
 	sub := c.UpdateComparatorsAround(x, y, z)
 	res.merge(sub)
 	return res
@@ -450,7 +434,9 @@ func (c *Cache) RemoveCommandBlockEntityAt(x, y, z int) {
 	if c == nil {
 		return
 	}
-	commandBlockEntities.Delete(cacheBlockEntityKey{c: c, x: x, y: y, z: z})
+	c.sub.mu.Lock()
+	delete(c.sub.commandBlockEntities, [3]int{x, y, z})
+	c.sub.mu.Unlock()
 }
 
 // CommandBlockComparatorSignalAt returns the analog comparator output signal
@@ -503,7 +489,7 @@ func (c *Cache) evaluateCommandBlockRedstone(x, y, z int, state uint16, _ stateN
 		be.ConditionMet = c.CheckCommandBlockConditionAt(x, y, z)
 		c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, CommandBlockTickDelay)
 	}
-	commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+	c.storeCommandBlockEntity(x, y, z, be)
 }
 
 func (c *Cache) performCommandBlockAt(x, y, z int, be *CommandBlockEntityData) bool {
@@ -533,10 +519,11 @@ func (c *Cache) performCommandBlockAt(x, y, z int, be *CommandBlockEntityData) b
 	}
 	successCount := 1
 	lastOutput := ""
-	if v, ok := commandBlockExecutors.Load(c); ok && v != nil {
-		if fn, ok := v.(CommandBlockExecutorFunc); ok && fn != nil {
-			successCount, lastOutput = fn(x, y, z, rawCmd, name)
-		}
+	c.sub.mu.RLock()
+	execFn := c.sub.commandBlockExecutor
+	c.sub.mu.RUnlock()
+	if execFn != nil {
+		successCount, lastOutput = execFn(x, y, z, rawCmd, name)
 	} else {
 		lastOutput = "Executed: " + rawCmd
 	}
@@ -586,7 +573,7 @@ func (c *Cache) executeCommandBlockChainFrom(x, y, z int, initialFacing string, 
 			} else if chainCond {
 				chainBE.SuccessCount = 0
 			}
-			commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: curX, y: curY, z: curZ}, chainBE)
+			c.storeCommandBlockEntity(curX, curY, curZ, chainBE)
 			c.propagateRedstoneAround(curX, curY, curZ, st, st, res)
 		}
 		curFacing = chainFacing
@@ -606,13 +593,13 @@ func (c *Cache) stepCommandBlockUpdate(x, y, z int, state uint16, _ stateName, r
 		be.ConditionMet = c.CheckCommandBlockConditionAt(x, y, z)
 		if be.ConditionMet {
 			c.performCommandBlockAt(x, y, z, &be)
-			commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+			c.storeCommandBlockEntity(x, y, z, be)
 			c.executeCommandBlockChainFrom(x, y, z, facing, res)
 		} else if conditional {
 			be.SuccessCount = 0
-			commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+			c.storeCommandBlockEntity(x, y, z, be)
 		} else {
-			commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+			c.storeCommandBlockEntity(x, y, z, be)
 		}
 		if be.Powered || be.Auto {
 			c.ScheduleBlockUpdate(x, y, z, UpdateRedstone, CommandBlockTickDelay)
@@ -621,11 +608,11 @@ func (c *Cache) stepCommandBlockUpdate(x, y, z int, state uint16, _ stateName, r
 	case CommandBlockModeRedstone:
 		if be.ConditionMet {
 			c.performCommandBlockAt(x, y, z, &be)
-			commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+			c.storeCommandBlockEntity(x, y, z, be)
 			c.executeCommandBlockChainFrom(x, y, z, facing, res)
 		} else if conditional {
 			be.SuccessCount = 0
-			commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+			c.storeCommandBlockEntity(x, y, z, be)
 		}
 	}
 
@@ -647,7 +634,7 @@ func (c *Cache) TriggerCommandBlockAt(x, y, z int) (CommandBlockEntityData, Bloc
 	}
 	be := c.EnsureCommandBlockEntityAt(x, y, z)
 	be.ConditionMet = c.CheckCommandBlockConditionAt(x, y, z)
-	commandBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+	c.storeCommandBlockEntity(x, y, z, be)
 	c.stepCommandBlockUpdate(x, y, z, st, info, &res)
 	updated, _ := c.CommandBlockEntityAt(x, y, z)
 	return updated, res
@@ -897,11 +884,6 @@ type SavedStructureBlockEntry struct {
 	State uint16
 }
 
-var (
-	structureBlockEntities sync.Map // map[cacheBlockEntityKey]StructureBlockEntityData
-	savedStructureStore    sync.Map // map[string]SavedStructureTemplate
-)
-
 // NormalizeStructureName canonicalizes a structure template name (adding
 // `"minecraft:"` if no namespace is present).
 func NormalizeStructureName(name string) string {
@@ -924,10 +906,11 @@ func (c *Cache) StructureBlockDataAt(x, y, z int) (StructureBlockEntityData, boo
 	if !IsStructureBlock(st) {
 		return StructureBlockEntityData{}, false
 	}
-	if v, ok := structureBlockEntities.Load(cacheBlockEntityKey{c: c, x: x, y: y, z: z}); ok {
-		if d, ok := v.(StructureBlockEntityData); ok {
-			return d, true
-		}
+	c.sub.mu.RLock()
+	d, ok := c.sub.structureBlockEntities[[3]int{x, y, z}]
+	c.sub.mu.RUnlock()
+	if ok {
+		return d, true
 	}
 	return DefaultStructureBlockEntityData(x, y, z, st), true
 }
@@ -945,7 +928,7 @@ func (c *Cache) SetStructureBlockDataAt(x, y, z int, data StructureBlockEntityDa
 	}
 	data.X, data.Y, data.Z = x, y, z
 	data.Sanitize()
-	structureBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, data)
+	c.storeStructureBlockEntity(x, y, z, data)
 	wantSt := MakeStructureBlockState(data.Mode)
 	if wantSt != 0 && wantSt != st {
 		c.setBlockRecorded(x, y, z, wantSt, &res)
@@ -958,7 +941,9 @@ func (c *Cache) RemoveStructureBlockDataAt(x, y, z int) {
 	if c == nil {
 		return
 	}
-	structureBlockEntities.Delete(cacheBlockEntityKey{c: c, x: x, y: y, z: z})
+	c.sub.mu.Lock()
+	delete(c.sub.structureBlockEntities, [3]int{x, y, z})
+	c.sub.mu.Unlock()
 }
 
 // DetectStructureSizeAt ports `StructureBlockEntity.detectSize` (26.1.2):
@@ -971,49 +956,53 @@ func (c *Cache) DetectStructureSizeAt(x, y, z int) (StructureBlockEntityData, bo
 		return be, false
 	}
 	targetName := NormalizeStructureName(be.Name)
+	minYBound, maxYBound := c.yBounds()
+
+	// Snapshot matching CORNER candidates before calling c.GetBlock so c.sub.mu
+	// remains strictly a leaf lock.
+	var candidates [][3]int
+	c.sub.mu.RLock()
+	for pos, other := range c.sub.structureBlockEntities {
+		if pos[0] < x-StructureCornerSearchDist || pos[0] > x+StructureCornerSearchDist ||
+			pos[2] < z-StructureCornerSearchDist || pos[2] > z+StructureCornerSearchDist ||
+			pos[1] < minYBound || pos[1] >= maxYBound {
+			continue
+		}
+		if other.Mode != StructureModeCorner || NormalizeStructureName(other.Name) != targetName {
+			continue
+		}
+		candidates = append(candidates, pos)
+	}
+	c.sub.mu.RUnlock()
+
 	minX, maxX := x, x
 	minY, maxY := y, y
 	minZ, maxZ := z, z
 	foundCorner := false
-
-	structureBlockEntities.Range(func(k, v any) bool {
-		key, kOK := k.(cacheBlockEntityKey)
-		if !kOK || key.c != c {
-			return true
-		}
-		if key.x < x-StructureCornerSearchDist || key.x > x+StructureCornerSearchDist ||
-			key.z < z-StructureCornerSearchDist || key.z > z+StructureCornerSearchDist ||
-			key.y < c.minY() || key.y >= c.maxY() {
-			return true
-		}
-		if !IsStructureBlock(c.GetBlock(key.x, key.y, key.z)) {
-			return true
-		}
-		other, vOK := v.(StructureBlockEntityData)
-		if !vOK || other.Mode != StructureModeCorner || NormalizeStructureName(other.Name) != targetName {
-			return true
+	for _, pos := range candidates {
+		if !IsStructureBlock(c.GetBlock(pos[0], pos[1], pos[2])) {
+			continue
 		}
 		foundCorner = true
-		if key.x < minX {
-			minX = key.x
+		if pos[0] < minX {
+			minX = pos[0]
 		}
-		if key.x > maxX {
-			maxX = key.x
+		if pos[0] > maxX {
+			maxX = pos[0]
 		}
-		if key.y < minY {
-			minY = key.y
+		if pos[1] < minY {
+			minY = pos[1]
 		}
-		if key.y > maxY {
-			maxY = key.y
+		if pos[1] > maxY {
+			maxY = pos[1]
 		}
-		if key.z < minZ {
-			minZ = key.z
+		if pos[2] < minZ {
+			minZ = pos[2]
 		}
-		if key.z > maxZ {
-			maxZ = key.z
+		if pos[2] > maxZ {
+			maxZ = pos[2]
 		}
-		return true
-	})
+	}
 
 	dx := maxX - minX
 	dy := maxY - minY
@@ -1028,7 +1017,7 @@ func (c *Cache) DetectStructureSizeAt(x, y, z int) (StructureBlockEntityData, bo
 	be.SizeY = dy - 1
 	be.SizeZ = dz - 1
 	be.Sanitize()
-	structureBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+	c.storeStructureBlockEntity(x, y, z, be)
 	return be, true
 }
 
@@ -1071,25 +1060,40 @@ func (c *Cache) SaveStructureAt(x, y, z int) bool {
 			}
 		}
 	}
-	savedStructureStore.Store(name, SavedStructureTemplate{
+	tpl := SavedStructureTemplate{
 		Name:   name,
 		Author: be.Author,
 		SizeX:  be.SizeX,
 		SizeY:  be.SizeY,
 		SizeZ:  be.SizeZ,
 		Blocks: blocks,
-	})
+	}
+	c.sub.mu.Lock()
+	if c.sub.savedStructures == nil {
+		c.sub.savedStructures = make(map[string]SavedStructureTemplate)
+	}
+	c.sub.savedStructures[name] = tpl
+	c.sub.mu.Unlock()
+	putSavedStructureCompat(c, name, tpl)
 	return true
+}
+
+// SavedStructureByName looks up a structure template previously saved via
+// `SaveStructureAt` on c.
+func (c *Cache) SavedStructureByName(name string) (SavedStructureTemplate, bool) {
+	if c == nil {
+		return SavedStructureTemplate{}, false
+	}
+	norm := NormalizeStructureName(name)
+	c.sub.mu.RLock()
+	tpl, ok := c.sub.savedStructures[norm]
+	c.sub.mu.RUnlock()
+	return tpl, ok
 }
 
 // SavedStructureByName looks up a structure template previously saved via `SaveStructureAt`.
 func SavedStructureByName(name string) (SavedStructureTemplate, bool) {
-	v, ok := savedStructureStore.Load(NormalizeStructureName(name))
-	if !ok {
-		return SavedStructureTemplate{}, false
-	}
-	tpl, ok := v.(SavedStructureTemplate)
-	return tpl, ok
+	return lookupSavedStructureCompat(NormalizeStructureName(name))
 }
 
 func transformStructureRelPos(rx, ry, rz int, mirror, rotation string) (tx, ty, tz int) {
@@ -1188,7 +1192,7 @@ func (c *Cache) PlaceStructureAt(x, y, z int) (bool, BlockUpdateResult) {
 	if !ok {
 		return false, res
 	}
-	tpl, exists := SavedStructureByName(be.Name)
+	tpl, exists := c.SavedStructureByName(be.Name)
 	if !exists {
 		return false, res
 	}
@@ -1233,7 +1237,7 @@ func (c *Cache) evaluateStructureBlockRedstone(x, y, z int, _ uint16, _ stateNam
 		return
 	}
 	be.Powered = powered
-	structureBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, be)
+	c.storeStructureBlockEntity(x, y, z, be)
 	if powered {
 		switch be.Mode {
 		case StructureModeSave:
@@ -1452,8 +1456,6 @@ func CanJigsawAttach(stateA uint16, beA JigsawBlockEntityData, stateB uint16, be
 	return target == name
 }
 
-var jigsawBlockEntities sync.Map // map[cacheBlockEntityKey]JigsawBlockEntityData
-
 // JigsawBlockEntityAt returns the JigsawBlockEntityData at (x, y, z) if present.
 func (c *Cache) JigsawBlockEntityAt(x, y, z int) (JigsawBlockEntityData, bool) {
 	if c == nil || !c.inYBounds(y) {
@@ -1463,10 +1465,11 @@ func (c *Cache) JigsawBlockEntityAt(x, y, z int) (JigsawBlockEntityData, bool) {
 	if !IsJigsawBlock(st) {
 		return JigsawBlockEntityData{}, false
 	}
-	if v, ok := jigsawBlockEntities.Load(cacheBlockEntityKey{c: c, x: x, y: y, z: z}); ok {
-		if d, ok := v.(JigsawBlockEntityData); ok {
-			return d, true
-		}
+	c.sub.mu.RLock()
+	d, ok := c.sub.jigsawBlockEntities[[3]int{x, y, z}]
+	c.sub.mu.RUnlock()
+	if ok {
+		return d, true
 	}
 	return DefaultJigsawBlockEntityData(x, y, z, st), true
 }
@@ -1496,7 +1499,12 @@ func (c *Cache) SetJigsawBlockEntityAt(x, y, z int, data JigsawBlockEntityData) 
 	if data.Joint != JigsawJointRollable && data.Joint != JigsawJointAligned {
 		data.Joint = DefaultJigsawJointForState(st)
 	}
-	jigsawBlockEntities.Store(cacheBlockEntityKey{c: c, x: x, y: y, z: z}, data)
+	c.sub.mu.Lock()
+	if c.sub.jigsawBlockEntities == nil {
+		c.sub.jigsawBlockEntities = make(map[[3]int]JigsawBlockEntityData)
+	}
+	c.sub.jigsawBlockEntities[[3]int{x, y, z}] = data
+	c.sub.mu.Unlock()
 }
 
 // RemoveJigsawBlockEntityAt removes any stored JigsawBlockEntityData at (x, y, z).
@@ -1504,7 +1512,9 @@ func (c *Cache) RemoveJigsawBlockEntityAt(x, y, z int) {
 	if c == nil {
 		return
 	}
-	jigsawBlockEntities.Delete(cacheBlockEntityKey{c: c, x: x, y: y, z: z})
+	c.sub.mu.Lock()
+	delete(c.sub.jigsawBlockEntities, [3]int{x, y, z})
+	c.sub.mu.Unlock()
 }
 
 // --- SpawnerBlock (`minecraft:spawner` / `minecraft:mob_spawner`) ---
@@ -1730,37 +1740,56 @@ func (c *Cache) ChunkCommandStructureJigsawBlockEntitiesNBT(cx, cz int32) []*nbt
 	if c == nil {
 		return nil
 	}
+	type cmdSnap struct {
+		pos [3]int
+		be  CommandBlockEntityData
+	}
+	type structSnap struct {
+		pos [3]int
+		be  StructureBlockEntityData
+	}
+	type jigSnap struct {
+		pos [3]int
+		be  JigsawBlockEntityData
+	}
+	var cmds []cmdSnap
+	var structs []structSnap
+	var jigs []jigSnap
+
+	c.sub.mu.RLock()
+	for pos, d := range c.sub.commandBlockEntities {
+		if int32(pos[0]>>4) == cx && int32(pos[2]>>4) == cz {
+			cmds = append(cmds, cmdSnap{pos: pos, be: d})
+		}
+	}
+	for pos, d := range c.sub.structureBlockEntities {
+		if int32(pos[0]>>4) == cx && int32(pos[2]>>4) == cz {
+			structs = append(structs, structSnap{pos: pos, be: d})
+		}
+	}
+	for pos, d := range c.sub.jigsawBlockEntities {
+		if int32(pos[0]>>4) == cx && int32(pos[2]>>4) == cz {
+			jigs = append(jigs, jigSnap{pos: pos, be: d})
+		}
+	}
+	c.sub.mu.RUnlock()
+
 	var out []*nbt.Compound
-	commandBlockEntities.Range(func(k, v any) bool {
-		key, kOK := k.(cacheBlockEntityKey)
-		if !kOK || key.c != c || int32(key.x>>4) != cx || int32(key.z>>4) != cz {
-			return true
+	for _, s := range cmds {
+		if IsCommandBlock(c.GetBlock(s.pos[0], s.pos[1], s.pos[2])) {
+			out = append(out, s.be.ToNBT())
 		}
-		if d, ok := v.(CommandBlockEntityData); ok && IsCommandBlock(c.GetBlock(key.x, key.y, key.z)) {
-			out = append(out, d.ToNBT())
+	}
+	for _, s := range structs {
+		if IsStructureBlock(c.GetBlock(s.pos[0], s.pos[1], s.pos[2])) {
+			out = append(out, s.be.ToNBT())
 		}
-		return true
-	})
-	structureBlockEntities.Range(func(k, v any) bool {
-		key, kOK := k.(cacheBlockEntityKey)
-		if !kOK || key.c != c || int32(key.x>>4) != cx || int32(key.z>>4) != cz {
-			return true
+	}
+	for _, s := range jigs {
+		if IsJigsawBlock(c.GetBlock(s.pos[0], s.pos[1], s.pos[2])) {
+			out = append(out, s.be.ToNBT())
 		}
-		if d, ok := v.(StructureBlockEntityData); ok && IsStructureBlock(c.GetBlock(key.x, key.y, key.z)) {
-			out = append(out, d.ToNBT())
-		}
-		return true
-	})
-	jigsawBlockEntities.Range(func(k, v any) bool {
-		key, kOK := k.(cacheBlockEntityKey)
-		if !kOK || key.c != c || int32(key.x>>4) != cx || int32(key.z>>4) != cz {
-			return true
-		}
-		if d, ok := v.(JigsawBlockEntityData); ok && IsJigsawBlock(c.GetBlock(key.x, key.y, key.z)) {
-			out = append(out, d.ToNBT())
-		}
-		return true
-	})
+	}
 	return out
 }
 
@@ -1772,24 +1801,23 @@ func (c *Cache) UnloadChunkCommandStructureJigsawBlockEntities(cx, cz int32) []*
 		return nil
 	}
 	out := c.ChunkCommandStructureJigsawBlockEntitiesNBT(cx, cz)
-	commandBlockEntities.Range(func(k, _ any) bool {
-		if key, ok := k.(cacheBlockEntityKey); ok && key.c == c && int32(key.x>>4) == cx && int32(key.z>>4) == cz {
-			commandBlockEntities.Delete(k)
+	c.sub.mu.Lock()
+	for pos := range c.sub.commandBlockEntities {
+		if int32(pos[0]>>4) == cx && int32(pos[2]>>4) == cz {
+			delete(c.sub.commandBlockEntities, pos)
 		}
-		return true
-	})
-	structureBlockEntities.Range(func(k, _ any) bool {
-		if key, ok := k.(cacheBlockEntityKey); ok && key.c == c && int32(key.x>>4) == cx && int32(key.z>>4) == cz {
-			structureBlockEntities.Delete(k)
+	}
+	for pos := range c.sub.structureBlockEntities {
+		if int32(pos[0]>>4) == cx && int32(pos[2]>>4) == cz {
+			delete(c.sub.structureBlockEntities, pos)
 		}
-		return true
-	})
-	jigsawBlockEntities.Range(func(k, _ any) bool {
-		if key, ok := k.(cacheBlockEntityKey); ok && key.c == c && int32(key.x>>4) == cx && int32(key.z>>4) == cz {
-			jigsawBlockEntities.Delete(k)
+	}
+	for pos := range c.sub.jigsawBlockEntities {
+		if int32(pos[0]>>4) == cx && int32(pos[2]>>4) == cz {
+			delete(c.sub.jigsawBlockEntities, pos)
 		}
-		return true
-	})
+	}
+	c.sub.mu.Unlock()
 	return out
 }
 

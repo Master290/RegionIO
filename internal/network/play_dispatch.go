@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	"regionio/internal/nbt"
@@ -23,22 +22,30 @@ const (
 	MovePlayerFlagHorizontalCollision byte = 0x02
 )
 
-var playerHorizontalCollisionState sync.Map // map[*server.PlayerSession]bool (only true entries stored)
-
 // DecodeMovePlayerFlags decodes the protocol 775 movement packet flags byte
 // into onGround (bit 0) and horizontalCollision (bit 1).
 func DecodeMovePlayerFlags(flags byte) (onGround, horizontalCollision bool) {
 	return flags&MovePlayerFlagOnGround != 0, flags&MovePlayerFlagHorizontalCollision != 0
 }
 
-func setPlayerHorizontalCollision(session *server.PlayerSession, collided bool) {
-	if session == nil {
+func (h *handler) setHorizontalCollision(collided bool) {
+	if h == nil {
 		return
 	}
-	if collided {
-		playerHorizontalCollisionState.Store(session, true)
-	} else {
-		playerHorizontalCollisionState.Delete(session)
+	h.horizCollision.Store(collided)
+	if h.session == nil {
+		return
+	}
+	srv := h.srv
+	if srv == nil && h.listener != nil {
+		srv = h.listener.srv
+	}
+	if srv != nil {
+		if collided {
+			getServerNetState(srv).setHorizCollision(h.session, h, true)
+		} else if st := peekServerNetState(srv); st != nil {
+			st.setHorizCollision(h.session, h, false)
+		}
 	}
 }
 
@@ -48,18 +55,21 @@ func PlayerHorizontalCollision(session *server.PlayerSession) bool {
 	if session == nil {
 		return false
 	}
-	v, ok := playerHorizontalCollisionState.Load(session)
-	if !ok {
-		return false
+	for _, st := range snapshotAllServerNetStates() {
+		if st.hasHorizCollision(session) {
+			return true
+		}
 	}
-	b, _ := v.(bool)
-	return b
+	return false
 }
 
 // ClearPlayerHorizontalCollision clears any stored horizontalCollision state for session.
 func ClearPlayerHorizontalCollision(session *server.PlayerSession) {
-	if session != nil {
-		playerHorizontalCollisionState.Delete(session)
+	if session == nil {
+		return
+	}
+	for _, st := range snapshotAllServerNetStates() {
+		st.clearHorizCollision(session)
 	}
 }
 
@@ -67,7 +77,7 @@ func (h *handler) horizontalCollision() bool {
 	if h == nil {
 		return false
 	}
-	return PlayerHorizontalCollision(h.session)
+	return h.horizCollision.Load()
 }
 
 // blockStepSoundName maps a stepped-on block name to its Vanilla 26.1.2
@@ -161,9 +171,6 @@ func (h *handler) maybeBroadcastPlayerStepSound(prev server.PlayerSnapshot, x, y
 // handlePlay dispatches serverbound play packets. Most are tolerated for now;
 // teleport and keep-alive are acknowledged/logged.
 func (h *handler) handlePlay(pkt protocol.Packet) error {
-	if err := h.checkPacketRateLimit(time.Now()); err != nil {
-		return err
-	}
 	// While awaiting PlayConfigurationAcknowledged (0x10) after sending
 	// PlayStartConfiguration (0x76), drop late in-flight Play packets so no
 	// outbound Play responses are emitted after PlayStartConfiguration.
@@ -220,7 +227,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 			return err
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
-		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		h.setHorizontalCollision(horizontalCollision)
 		if err := h.onPlayerMove(x, y, z, yaw, pitch, onGround); err != nil {
 			return err
 		}
@@ -242,7 +249,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 			return err
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
-		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		h.setHorizontalCollision(horizontalCollision)
 		snapshot := h.session.Snapshot()
 		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, yaw, pitch, onGround)
 
@@ -252,7 +259,7 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 			return err
 		}
 		onGround, horizontalCollision := DecodeMovePlayerFlags(flags)
-		setPlayerHorizontalCollision(h.session, horizontalCollision)
+		h.setHorizontalCollision(horizontalCollision)
 		snapshot := h.session.Snapshot()
 		return h.onPlayerMove(snapshot.X, snapshot.Y, snapshot.Z, snapshot.Yaw, snapshot.Pitch, onGround)
 
@@ -674,14 +681,29 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
+		if h.srv != nil && h.srv.Config().OnlineMode {
+			validator, err := server.NewVerifiedChatSessionValidator(h.conn.Profile.UUID, cs, time.Now())
+			if err != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+				return err
+			}
+			h.chatValidator = validator
+		}
 		if h.srv != nil && h.session != nil {
 			h.srv.SetPlayerChatSession(h.session, &cs)
 		}
 		return nil
 
 	case protocol.PlayChatAckSB:
-		if _, err := server.DecodeChatAckPacket(pkt.Body()); err != nil {
+		offset, err := server.DecodeChatAckPacket(pkt.Body())
+		if err != nil {
 			return err
+		}
+		if h.chatValidator != nil {
+			if err := h.chatValidator.ApplyAck(offset); err != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+				return err
+			}
 		}
 		return nil
 
@@ -710,6 +732,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		desired, err := pkt.Body().Float32()
 		if err != nil {
 			return err
+		}
+		if math.IsNaN(float64(desired)) || math.IsInf(float64(desired), 0) {
+			return errors.New("chunk_batch_received: non-finite desired chunks per tick")
 		}
 		if h.streamer != nil {
 			h.streamer.onChunkBatchReceived(desired)
@@ -863,9 +888,21 @@ func (h *handler) handleChat(pkt protocol.Packet) error {
 	if err != nil {
 		return err
 	}
-	if h.srv != nil && h.srv.Config().EnforceSecureChat && chatMsg.Signature == nil {
-		_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))
-		return errors.New("network: unsigned chat rejected by enforce-secure-chat")
+	if h.srv != nil && h.srv.Config().EnforceSecureChat {
+		if chatMsg.Signature == nil {
+			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))
+			return errors.New("network: unsigned chat rejected by enforce-secure-chat")
+		}
+		if h.srv.Config().OnlineMode || h.chatValidator != nil {
+			if h.chatValidator == nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.missing_public_key")))
+				return server.ErrMissingChatSession
+			}
+			if err := h.chatValidator.VerifyChatMessage(chatMsg, time.Now()); err != nil {
+				_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+				return err
+			}
+		}
 	}
 	msg := chatMsg.Message
 	line := "<" + h.conn.Profile.Name + "> " + msg

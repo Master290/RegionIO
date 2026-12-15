@@ -154,8 +154,6 @@ type scoreboardManager struct {
 	memberTeam   map[string]string                 // memberName -> teamName
 }
 
-var serverScoreboards sync.Map // map[*Server]*scoreboardManager
-
 func newScoreboardManager() *scoreboardManager {
 	return &scoreboardManager{
 		objectives: make(map[string]*ScoreboardObjective),
@@ -169,12 +167,7 @@ func (s *Server) scoreboard() *scoreboardManager {
 	if s == nil {
 		return newScoreboardManager()
 	}
-	if v, ok := serverScoreboards.Load(s); ok {
-		return v.(*scoreboardManager)
-	}
-	sb := newScoreboardManager()
-	actual, _ := serverScoreboards.LoadOrStore(s, sb)
-	return actual.(*scoreboardManager)
+	return loadOrInitCore(&s.core.scoreboards, newScoreboardManager)
 }
 
 func defaultRenderTypeForCriteria(criteria string) int32 {

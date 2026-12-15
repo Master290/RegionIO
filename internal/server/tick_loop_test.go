@@ -247,3 +247,210 @@ func TestDroppedBookEntityMetaIsolationAndCleanup(t *testing.T) {
 		return true
 	})
 }
+
+func TestTickLoopLeaseRefCountingAndStartTickLoop(t *testing.T) {
+	srv := newTickLoopTestServer(t)
+
+	if srv.TickLoopDone() != nil {
+		t.Fatal("expected nil TickLoopDone before any lease")
+	}
+
+	lease1 := srv.AcquireTickLease()
+	if lease1 == nil || lease1.Done() == nil {
+		t.Fatal("expected non-nil lease1")
+	}
+	done1 := lease1.Done()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	lease2 := srv.StartTickLoop(ctx, nil)
+	if lease2 == nil || lease2.Done() != done1 {
+		t.Fatal("expected StartTickLoop to share the active unified tick loop")
+	}
+
+	// Releasing lease1 must keep the loop alive while lease2 is held.
+	lease1.Release()
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-done1:
+		t.Fatal("unified tick loop exited while lease2 was still active")
+	default:
+	}
+
+	// Cancelling ctx releases lease2 and stops the loop cleanly.
+	cancel()
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unified tick loop did not stop after last lease released")
+	}
+
+	// Acquiring a fresh lease restarts cleanly.
+	lease3 := srv.AcquireTickLease()
+	if lease3 == nil || lease3.Done() == nil || lease3.Done() == done1 {
+		t.Fatal("expected fresh unified tick loop on lease3")
+	}
+	lease3.Release()
+	select {
+	case <-lease3.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("restarted unified tick loop did not stop after release")
+	}
+}
+
+func TestTickLoopControlsFreezeStepSprintAndRate(t *testing.T) {
+	srv := newTickLoopTestServer(t)
+
+	// Freeze before starting the loop: world time must NOT advance while frozen.
+	srv.SetTickFrozen(true)
+	lease := srv.AcquireTickLease()
+	defer lease.Release()
+
+	startGT, _ := srv.WorldTime()
+	time.Sleep(150 * time.Millisecond)
+	if gt, _ := srv.WorldTime(); gt != startGT {
+		t.Fatalf("world gameTime advanced while frozen: got %d, want %d", gt, startGT)
+	}
+
+	// /tick step 3 while frozen must advance exactly 3 ticks and stay frozen.
+	srv.SetTickRate(100.0) // 10ms per tick for fast deterministic test
+	if !srv.StepServerTicks(3) {
+		t.Fatal("StepServerTicks(3) returned false while frozen")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if gt, _ := srv.WorldTime(); gt >= startGT+3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			gt, _ := srv.WorldTime()
+			t.Fatalf("StepServerTicks(3) timed out: gameTime=%d want %d", gt, startGT+3)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if gt, _ := srv.WorldTime(); gt != startGT+3 {
+		t.Fatalf("after StepServerTicks(3) gameTime=%d, want exact %d", gt, startGT+3)
+	}
+
+	// /tick sprint 15 must advance rapidly (even while frozen, matching vanilla sprint).
+	beforeSprint, _ := srv.WorldTime()
+	srv.SprintServerTicks(15)
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		if gt, _ := srv.WorldTime(); gt >= beforeSprint+15 {
+			break
+		}
+		if time.Now().After(deadline) {
+			gt, _ := srv.WorldTime()
+			t.Fatalf("SprintServerTicks(15) timed out: gameTime=%d want >= %d", gt, beforeSprint+15)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, _, _, remSprint := srv.TickState()
+	if remSprint != 0 {
+		t.Fatalf("expected remaining sprint ticks == 0, got %d", remSprint)
+	}
+
+	// Unfreeze at high rate (200 TPS -> 5ms/tick) and confirm ticks advance rapidly.
+	srv.SetTickRate(200.0)
+	srv.SetTickFrozen(false)
+	beforeRate, _ := srv.WorldTime()
+	time.Sleep(120 * time.Millisecond)
+	if gt, _ := srv.WorldTime(); gt < beforeRate+8 {
+		t.Fatalf("expected high tick rate (200 TPS) to advance >= 8 ticks in 120ms, got %d", gt-beforeRate)
+	}
+}
+
+func TestTickWatchdogMaxTickTimeTriggerAndDisable(t *testing.T) {
+	// 1. MaxTickTime > 0: stalled tick triggers watchdog, captures stack dump, and stops server.
+	cfg := DefaultConfig()
+	cfg.WorldDir = ""
+	cfg.CompressionThreshold = -1
+	cfg.MaxTickTime = 40 // 40ms threshold for fast test
+	srv, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
+	if err != nil {
+		t.Fatalf("NewWithCache: %v", err)
+	}
+	defer srv.Close()
+
+	var (
+		triggered   = make(chan []byte, 1)
+		unblockTick = make(chan struct{})
+		stallOnce   sync.Once
+	)
+	srv.tickLoopMu.Lock()
+	srv.tickWatchdogHook = func(_ time.Duration, stack []byte) {
+		select {
+		case triggered <- stack:
+		default:
+		}
+	}
+	srv.tickStepHook = func() {
+		stallOnce.Do(func() {
+			select {
+			case <-unblockTick:
+			case <-time.After(2 * time.Second):
+			}
+		})
+	}
+	srv.tickLoopMu.Unlock()
+
+	lease := srv.AcquireTickLease()
+	defer func() {
+		close(unblockTick)
+		lease.Release()
+	}()
+
+	select {
+	case stack := <-triggered:
+		if len(stack) == 0 {
+			t.Fatal("watchdog triggered with empty stack dump")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("MaxTickTime watchdog did not trigger on stalled tick")
+	}
+
+	select {
+	case <-srv.StopCh():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected watchdog to close Server.StopCh()")
+	}
+
+	// 2. MaxTickTime == -1 disables the watchdog completely.
+	cfgOff := DefaultConfig()
+	cfgOff.WorldDir = ""
+	cfgOff.CompressionThreshold = -1
+	cfgOff.MaxTickTime = -1
+	srvOff, err := NewWithCache(cfgOff, world.NewCache(-1, world.GenerateFlat))
+	if err != nil {
+		t.Fatalf("NewWithCache(disabled): %v", err)
+	}
+	defer srvOff.Close()
+
+	var offTriggered sync.Map
+	var stallOffOnce sync.Once
+	srvOff.tickLoopMu.Lock()
+	srvOff.tickWatchdogHook = func(_ time.Duration, _ []byte) {
+		offTriggered.Store("fired", true)
+	}
+	srvOff.tickStepHook = func() {
+		stallOffOnce.Do(func() {
+			time.Sleep(80 * time.Millisecond)
+		})
+	}
+	srvOff.tickLoopMu.Unlock()
+
+	leaseOff := srvOff.AcquireTickLease()
+	time.Sleep(150 * time.Millisecond)
+	leaseOff.Release()
+	<-leaseOff.Done()
+
+	if _, fired := offTriggered.Load("fired"); fired {
+		t.Fatal("watchdog must not trigger when MaxTickTime == -1")
+	}
+	select {
+	case <-srvOff.StopCh():
+		t.Fatal("StopCh must not close when MaxTickTime == -1")
+	default:
+	}
+}

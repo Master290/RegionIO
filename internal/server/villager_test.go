@@ -249,3 +249,56 @@ func TestVillagerRightClickViaInteractPacketAndNitwitRefusal(t *testing.T) {
 		t.Fatalf("expected merchant menu to open on right-click, got %+v", open)
 	}
 }
+
+func TestVillagerStopsWanderingWhileTrading(t *testing.T) {
+	srv := newSurvivalTestServer(t)
+	col := &survivalPacketCollector{}
+	session, err := srv.RegisterPlayer(Profile{Name: "TraderStop", UUID: OfflineUUID("TraderStop")}, col.send)
+	if err != nil {
+		t.Fatalf("RegisterPlayer: %v", err)
+	}
+	snap := session.Snapshot()
+	surfaceY := float64(world.FlatSurfaceY + 1)
+	srv.SetPlayerTransform(session, snap.X, surfaceY, snap.Z, 0, 0, true)
+
+	vid, err := srv.SpawnVillager(snap.X+1.5, surfaceY, snap.Z, VillagerProfessionFarmer, 1)
+	if err != nil {
+		t.Fatalf("SpawnVillager: %v", err)
+	}
+	start := srv.Entities().Get(vid)
+	if start == nil {
+		t.Fatal("missing spawned villager")
+	}
+
+	cid, err := srv.OpenMerchant(session, vid)
+	if err != nil || cid <= 0 {
+		t.Fatalf("OpenMerchant: cid=%d err=%v", cid, err)
+	}
+
+	tracker := srv.entityTracker()
+	rng := rand.New(rand.NewSource(42))
+	for i := 0; i < 60; i++ {
+		tracker.TickAndBroadcast(srv, rng)
+	}
+	during := srv.Entities().Get(vid)
+	if during == nil {
+		t.Fatal("villager disappeared while trading")
+	}
+	if during.X != start.X || during.Z != start.Z {
+		t.Fatalf("expected trading villager to remain stationary: start=(%v,%v) got=(%v,%v)",
+			start.X, start.Z, during.X, during.Z)
+	}
+
+	_ = srv.CloseMerchantContainer(session, cid, true)
+	moved := false
+	for i := 0; i < 60; i++ {
+		tracker.TickAndBroadcast(srv, rng)
+		if cur := srv.Entities().Get(vid); cur != nil && (math.Abs(cur.X-start.X) > 1e-4 || math.Abs(cur.Z-start.Z) > 1e-4) {
+			moved = true
+			break
+		}
+	}
+	if !moved {
+		t.Fatal("expected villager to resume wandering after closing trade screen")
+	}
+}

@@ -593,11 +593,10 @@ func (s *Server) TickMaps() {
 	}
 	// O(1) idle fast skip: if no maps exist on this server, no player or item frame
 	// can resolve a MapItemSavedData.
-	stRaw, hasStore := serverMapsRegistry.Load(s)
-	if !hasStore {
+	st := s.blockEntities.mapsRegistry.Load()
+	if st == nil {
 		return
 	}
-	st := stRaw.(*serverMapStore)
 	st.mu.RLock()
 	hasMaps := len(st.maps) > 0
 	st.mu.RUnlock()
@@ -614,8 +613,7 @@ func (s *Server) TickMaps() {
 	}
 
 	// Collect map IDs currently displayed in item frames by dimension (only if decorations exist).
-	if dtRaw, hasDec := serverDecorationTrackers.Load(s); hasDec {
-		dt := dtRaw.(*decorationTracker)
+	if dt := s.mobManagers.decorations.Load(); dt != nil {
 		dt.mu.RLock()
 		for _, fst := range dt.itemFrames {
 			if fst != nil && fst.HasMapID && !fst.Item.IsEmpty() {

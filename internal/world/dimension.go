@@ -70,9 +70,6 @@ func init() {
 		"minecraft:ender_eye":       1129,
 		"minecraft:fire_charge":     1219,
 	})
-	registerCacheCleanup(func(c *Cache) {
-		cachePortalPOIs.Delete(c)
-	})
 }
 
 // DimensionType holds the vanilla 26.1.2 dimension_type properties.
@@ -505,7 +502,7 @@ func (s *Store) DimensionStore(dim string) (*Store, error) {
 	if existing, ok := s.dimStores[norm]; ok {
 		return existing, nil
 	}
-	sub, err := newStore(dimDir, nil)
+	sub, err := newStoreWithPool(dimDir, nil, s.ensurePool())
 	if err != nil {
 		return nil, err
 	}
@@ -642,19 +639,23 @@ type portalPOISet struct {
 	pois map[BlockPos]string // BlockPos -> axis ("x" or "z")
 }
 
-var cachePortalPOIs sync.Map // map[*Cache]*portalPOISet
-
 func getPortalPOISet(c *Cache) *portalPOISet {
 	if c == nil {
 		return nil
 	}
-	if v, ok := cachePortalPOIs.Load(c); ok {
-		return v.(*portalPOISet)
+	if set := c.sub.portalPOIs.Load(); set != nil {
+		return set
 	}
-	actual, _ := cachePortalPOIs.LoadOrStore(c, &portalPOISet{
-		pois: make(map[BlockPos]string),
-	})
-	return actual.(*portalPOISet)
+	c.sub.mu.Lock()
+	set := c.sub.portalPOIs.Load()
+	if set == nil {
+		set = &portalPOISet{
+			pois: make(map[BlockPos]string),
+		}
+		c.sub.portalPOIs.Store(set)
+	}
+	c.sub.mu.Unlock()
+	return set
 }
 
 // RegisterPortalPOI registers a minecraft:nether_portal POI at pos in c.

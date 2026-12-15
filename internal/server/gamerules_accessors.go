@@ -452,8 +452,7 @@ func (s *Server) syncFluidConversionRulesToCaches() {
 		s.chunks.SetWaterSourceConversion(waterConv)
 		s.chunks.SetLavaSourceConversion(lavaConv)
 	}
-	if v, ok := serverDimensions.Load(s); ok {
-		ds := v.(*serverDimensionState)
+	if ds := s.core.dimensions.Load(); ds != nil {
 		ds.mu.Lock()
 		caches := make([]*world.Cache, 0, len(ds.caches))
 		for _, c := range ds.caches {

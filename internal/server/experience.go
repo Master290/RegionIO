@@ -310,10 +310,7 @@ func broadcastXPChunkRemove(players []xpPlayerSnap, sc *xpTickScratch, dim strin
 	}
 }
 
-var (
-	playerXPStates sync.Map // map[*PlayerSession]*playerXPState
-	serverXPOrbs   sync.Map // map[*Server]*serverXPOrbState
-)
+var playerXPStates sync.Map // map[*PlayerSession]*playerXPState
 
 func getPlayerXPState(session *PlayerSession) *playerXPState {
 	if session == nil {
@@ -344,15 +341,20 @@ func initialEnchantmentSeed(session *PlayerSession) int32 {
 }
 
 func (s *Server) xpOrbState() *serverXPOrbState {
-	if v, ok := serverXPOrbs.Load(s); ok {
-		return v.(*serverXPOrbState)
+	if s == nil {
+		return &serverXPOrbState{
+			values: make(map[int32]int32),
+			counts: make(map[int32]int32),
+			health: make(map[int32]int32),
+		}
 	}
-	actual, _ := serverXPOrbs.LoadOrStore(s, &serverXPOrbState{
-		values: make(map[int32]int32),
-		counts: make(map[int32]int32),
-		health: make(map[int32]int32),
+	return loadOrInitCore(&s.core.xpOrbs, func() *serverXPOrbState {
+		return &serverXPOrbState{
+			values: make(map[int32]int32),
+			counts: make(map[int32]int32),
+			health: make(map[int32]int32),
+		}
 	})
-	return actual.(*serverXPOrbState)
 }
 
 // XPForNextLevel returns the experience points required to advance from level
@@ -789,11 +791,10 @@ func (s *Server) TryMergeExperienceOrb(dim string, x, y, z float64, value int32)
 	if s == nil || s.entities == nil || value <= 0 {
 		return 0, false
 	}
-	v, ok := serverXPOrbs.Load(s)
-	if !ok {
+	orbs := s.core.xpOrbs.Load()
+	if orbs == nil {
 		return 0, false
 	}
-	orbs := v.(*serverXPOrbState)
 	if orbs.activeCount.Load() == 0 {
 		return 0, false
 	}
@@ -843,11 +844,10 @@ func (s *Server) MergeNearbyExperienceOrbsInDimension(dim string) int {
 	if s == nil || s.entities == nil {
 		return 0
 	}
-	v, ok := serverXPOrbs.Load(s)
-	if !ok {
+	orbs := s.core.xpOrbs.Load()
+	if orbs == nil {
 		return 0
 	}
-	orbs := v.(*serverXPOrbState)
 	if orbs.activeCount.Load() < 2 {
 		return 0
 	}
@@ -1119,11 +1119,10 @@ func (s *Server) TickExperienceOrbs() {
 	if s == nil || s.entities == nil {
 		return
 	}
-	v, ok := serverXPOrbs.Load(s)
-	if !ok {
+	orbs := s.core.xpOrbs.Load()
+	if orbs == nil {
 		return
 	}
-	orbs := v.(*serverXPOrbState)
 	if orbs.activeCount.Load() == 0 {
 		return
 	}
@@ -1422,11 +1421,10 @@ func (s *Server) PickupNearbyExperienceOrbs(session *PlayerSession) int32 {
 	if s == nil || s.entities == nil || session == nil || session.IsDead() {
 		return 0
 	}
-	v, ok := serverXPOrbs.Load(s)
-	if !ok {
+	orbs := s.core.xpOrbs.Load()
+	if orbs == nil {
 		return 0
 	}
-	orbs := v.(*serverXPOrbState)
 	if orbs.activeCount.Load() == 0 {
 		return 0
 	}

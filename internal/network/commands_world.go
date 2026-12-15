@@ -2768,11 +2768,6 @@ func DecodeWaypointPacket(r *protocol.Reader) (TrackedWaypointPacket, error) {
 	return p, nil
 }
 
-var (
-	waypointIconsMu sync.RWMutex
-	waypointIcons   = make(map[*server.Server]map[[16]byte]WaypointIcon)
-)
-
 var vanillaNamedColorRGB = map[string]uint32{
 	"black":        0x000000,
 	"dark_blue":    0x0000AA,
@@ -2805,10 +2800,14 @@ func parseWaypointHexColor(raw string) (uint32, bool) {
 }
 
 func getWaypointIcon(srv *server.Server, id [16]byte) WaypointIcon {
-	waypointIconsMu.RLock()
-	defer waypointIconsMu.RUnlock()
-	if m := waypointIcons[srv]; m != nil {
-		if ic, ok := m[id]; ok {
+	st := peekServerNetState(srv)
+	if st == nil {
+		return WaypointIcon{Style: DefaultWaypointStyle}
+	}
+	st.waypointMu.RLock()
+	defer st.waypointMu.RUnlock()
+	if st.waypointIcons != nil {
+		if ic, ok := st.waypointIcons[id]; ok {
 			if ic.Style == "" {
 				ic.Style = DefaultWaypointStyle
 			}
@@ -2819,17 +2818,19 @@ func getWaypointIcon(srv *server.Server, id [16]byte) WaypointIcon {
 }
 
 func setWaypointIcon(srv *server.Server, id [16]byte, icon WaypointIcon) {
+	if srv == nil {
+		return
+	}
 	if icon.Style == "" {
 		icon.Style = DefaultWaypointStyle
 	}
-	waypointIconsMu.Lock()
-	defer waypointIconsMu.Unlock()
-	m := waypointIcons[srv]
-	if m == nil {
-		m = make(map[[16]byte]WaypointIcon)
-		waypointIcons[srv] = m
+	st := getServerNetState(srv)
+	st.waypointMu.Lock()
+	defer st.waypointMu.Unlock()
+	if st.waypointIcons == nil {
+		st.waypointIcons = make(map[[16]byte]WaypointIcon)
 	}
-	m[id] = icon
+	st.waypointIcons[id] = icon
 }
 
 // BroadcastWaypointToDimension sends a ClientboundTrackedWaypointPacket (0x8a)
@@ -3073,9 +3074,12 @@ func DecodeShowDialogPacket(data []byte) (isInline bool, registryIdx int32, inli
 		return false, -1, nil, fmt.Errorf("show_dialog: negative holder id %d", holderID)
 	}
 	rem := data[len(data)-r.Remaining():]
-	tag, err := nbt.Unmarshal(rem)
+	tag, consumed, err := nbt.UnmarshalPrefixWithQuota(rem, nbt.NetworkMaxBytes)
 	if err != nil {
 		return false, -1, nil, fmt.Errorf("show_dialog: decode inline nbt: %w", err)
+	}
+	if consumed != len(rem) {
+		return false, -1, nil, fmt.Errorf("show_dialog: %d trailing bytes after inline nbt", len(rem)-consumed)
 	}
 	comp, ok := tag.(*nbt.Compound)
 	if !ok {
@@ -3146,74 +3150,18 @@ func execDialog(srv *server.Server, ctx CommandContext, args []string) string {
 	}
 }
 
-var (
-	randomSeqMu  sync.Mutex
-	randomSeqMap = make(map[*server.Server]map[string]*rand.Rand)
-)
-
-func getServerRandomSequence(srv *server.Server, seqID string) *rand.Rand {
-	randomSeqMu.Lock()
-	defer randomSeqMu.Unlock()
-	bySeq := randomSeqMap[srv]
-	if bySeq == nil {
-		bySeq = make(map[string]*rand.Rand)
-		randomSeqMap[srv] = bySeq
+func rollServerRandomSequence(srv *server.Server, seqID string, span int32) int32 {
+	if srv == nil {
+		return rand.New(rand.NewSource(1)).Int31n(span)
 	}
-	canon := strings.ToLower(strings.TrimSpace(seqID))
-	if canon != "" && !strings.Contains(canon, ":") {
-		canon = "minecraft:" + canon
-	}
-	if r, ok := bySeq[canon]; ok {
-		return r
-	}
-	var seed int64 = 1
-	if srv != nil {
-		seed = srv.Config().WorldSeed
-	}
-	for _, ch := range canon {
-		seed = seed*31 + int64(ch)
-	}
-	r := rand.New(rand.NewSource(seed))
-	bySeq[canon] = r
-	return r
+	return getServerNetState(srv).rollRandom(srv, seqID, span)
 }
 
 func resetServerRandomSequence(srv *server.Server, seqID string, customSeed int64, includeWorldSeed, includeSeqID bool) int {
-	randomSeqMu.Lock()
-	defer randomSeqMu.Unlock()
-	bySeq := randomSeqMap[srv]
-	if bySeq == nil {
-		bySeq = make(map[string]*rand.Rand)
-		randomSeqMap[srv] = bySeq
+	if srv == nil {
+		return 1
 	}
-	computeSeed := func(name string) int64 {
-		s := customSeed
-		if includeWorldSeed && srv != nil {
-			s ^= srv.Config().WorldSeed
-		}
-		if includeSeqID {
-			for _, ch := range name {
-				s = s*31 + int64(ch)
-			}
-		}
-		return s
-	}
-	if seqID == "*" {
-		if len(bySeq) == 0 {
-			bySeq["minecraft:default"] = rand.New(rand.NewSource(computeSeed("minecraft:default")))
-			return 1
-		}
-		for k := range bySeq {
-			bySeq[k] = rand.New(rand.NewSource(computeSeed(k)))
-		}
-		return len(bySeq)
-	}
-	canon := strings.ToLower(strings.TrimSpace(seqID))
-	if !strings.Contains(canon, ":") {
-		canon = "minecraft:" + canon
-	}
-	bySeq[canon] = rand.New(rand.NewSource(computeSeed(canon)))
-	return 1
+	return getServerNetState(srv).resetRandom(srv, seqID, customSeed, includeWorldSeed, includeSeqID)
 }
 
 func execRandom(srv *server.Server, ctx CommandContext, args []string) string {
@@ -3242,10 +3190,7 @@ func execRandom(srv *server.Server, ctx CommandContext, args []string) string {
 		if len(args) >= 3 {
 			seqID = args[2]
 		}
-		rng := getServerRandomSequence(srv, seqID)
-		randomSeqMu.Lock()
-		rolled := int32(minVal) + rng.Int31n(int32(span))
-		randomSeqMu.Unlock()
+		rolled := int32(minVal) + rollServerRandomSequence(srv, seqID, int32(span))
 		if sub == "roll" && srv != nil {
 			srv.BroadcastSystemChat(fmt.Sprintf("Rolled %d (from %d to %d)", rolled, minVal, maxVal))
 		}
@@ -3288,24 +3233,19 @@ func execRandom(srv *server.Server, ctx CommandContext, args []string) string {
 	}
 }
 
-var (
-	autoSaveMu       sync.RWMutex
-	autoSaveDisabled = make(map[*server.Server]bool)
-
-	stopwatchMu    sync.Mutex
-	serverStopMap  = make(map[*server.Server]map[string]time.Time)
-	stopwatchClock = time.Now
-)
+// stopwatchClock is a test hook overridden by unit tests for deterministic elapsed time.
+var stopwatchClock = time.Now
 
 // IsServerAutoSaveEnabled reports whether automatic world saving is currently
 // enabled for srv (true by default unless disabled via /save-off).
 func IsServerAutoSaveEnabled(srv *server.Server) bool {
-	if srv == nil {
+	st := peekServerNetState(srv)
+	if st == nil {
 		return true
 	}
-	autoSaveMu.RLock()
-	disabled := autoSaveDisabled[srv]
-	autoSaveMu.RUnlock()
+	st.autoSaveMu.RLock()
+	disabled := st.autoSaveDisabled
+	st.autoSaveMu.RUnlock()
 	return !disabled
 }
 
@@ -3315,17 +3255,28 @@ func SetServerAutoSaveEnabled(srv *server.Server, enabled bool) bool {
 	if srv == nil {
 		return false
 	}
-	autoSaveMu.Lock()
-	defer autoSaveMu.Unlock()
-	wasEnabled := !autoSaveDisabled[srv]
-	if wasEnabled == enabled {
+	if enabled {
+		st := peekServerNetState(srv)
+		if st == nil {
+			return false
+		}
+		st.autoSaveMu.Lock()
+		if !st.autoSaveDisabled {
+			st.autoSaveMu.Unlock()
+			return false
+		}
+		st.autoSaveDisabled = false
+		st.autoSaveMu.Unlock()
+		maybePruneServerNetState(srv, st)
+		return true
+	}
+	st := getServerNetState(srv)
+	st.autoSaveMu.Lock()
+	defer st.autoSaveMu.Unlock()
+	if st.autoSaveDisabled {
 		return false
 	}
-	if enabled {
-		delete(autoSaveDisabled, srv)
-	} else {
-		autoSaveDisabled[srv] = true
-	}
+	st.autoSaveDisabled = true
 	return true
 }
 
@@ -3465,39 +3416,63 @@ func execStopwatch(srv *server.Server, args []string) string {
 		return "Invalid stopwatch id"
 	}
 
-	stopwatchMu.Lock()
-	defer stopwatchMu.Unlock()
-	watches := serverStopMap[srv]
+	if srv == nil {
+		return fmt.Sprintf("Stopwatch %s does not exist", id)
+	}
+
+	var st *serverNetState
+	if sub == "create" {
+		st = getServerNetState(srv)
+	} else {
+		st = peekServerNetState(srv)
+		if st == nil {
+			switch sub {
+			case "query", "restart", "remove":
+				return fmt.Sprintf("Stopwatch %s does not exist", id)
+			default:
+				return "Usage: /stopwatch (create <id> | query <id> [<scale>] | restart <id> | remove <id>)"
+			}
+		}
+	}
+
+	st.stopwatchMu.Lock()
+	watches := st.stopwatches
 
 	switch sub {
 	case "create":
 		if watches == nil {
 			watches = make(map[string]time.Time)
-			serverStopMap[srv] = watches
+			st.stopwatches = watches
 		}
 		if _, exists := watches[id]; exists {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s already exists", id)
 		}
 		watches[id] = stopwatchClock()
+		st.stopwatchMu.Unlock()
 		return fmt.Sprintf("Created stopwatch %s", id)
 
 	case "query":
 		if watches == nil {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s does not exist", id)
 		}
 		start, exists := watches[id]
 		if !exists {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s does not exist", id)
 		}
 		scale := 1.0
 		if len(args) >= 3 {
 			v, err := strconv.ParseFloat(args[2], 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				st.stopwatchMu.Unlock()
 				return fmt.Sprintf("Invalid stopwatch scale %q", args[2])
 			}
 			scale = v
 		}
 		elapsed := stopwatchClock().Sub(start).Seconds()
+		st.stopwatchMu.Unlock()
 		if elapsed < 0 {
 			elapsed = 0
 		}
@@ -3508,28 +3483,39 @@ func execStopwatch(srv *server.Server, args []string) string {
 
 	case "restart":
 		if watches == nil {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s does not exist", id)
 		}
 		if _, exists := watches[id]; !exists {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s does not exist", id)
 		}
 		watches[id] = stopwatchClock()
+		st.stopwatchMu.Unlock()
 		return fmt.Sprintf("Restarted stopwatch %s", id)
 
 	case "remove":
 		if watches == nil {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s does not exist", id)
 		}
 		if _, exists := watches[id]; !exists {
+			st.stopwatchMu.Unlock()
 			return fmt.Sprintf("Stopwatch %s does not exist", id)
 		}
 		delete(watches, id)
-		if len(watches) == 0 {
-			delete(serverStopMap, srv)
+		emptied := len(watches) == 0
+		if emptied {
+			st.stopwatches = nil
+		}
+		st.stopwatchMu.Unlock()
+		if emptied {
+			maybePruneServerNetState(srv, st)
 		}
 		return fmt.Sprintf("Removed stopwatch %s", id)
 
 	default:
+		st.stopwatchMu.Unlock()
 		return "Usage: /stopwatch (create <id> | query <id> [<scale>] | restart <id> | remove <id>)"
 	}
 }

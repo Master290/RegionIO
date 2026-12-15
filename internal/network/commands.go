@@ -781,7 +781,7 @@ func DecodeCommandTreePacket(payload []byte) ([]CommandNode, int32, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("commands: read node count: %w", err)
 	}
-	if count <= 0 || count > 65536 {
+	if count <= 0 || count > 65536 || int(count) > r.Remaining()/2 {
 		return nil, 0, fmt.Errorf("commands: invalid node count %d", count)
 	}
 	nodes := make([]CommandNode, count)
@@ -794,7 +794,7 @@ func DecodeCommandTreePacket(payload []byte) ([]CommandNode, int32, error) {
 		if err != nil {
 			return nil, 0, fmt.Errorf("commands: node %d childCount: %w", i, err)
 		}
-		if childCount < 0 || childCount > count {
+		if childCount < 0 || childCount > count || int(childCount) > r.Remaining() {
 			return nil, 0, fmt.Errorf("commands: node %d invalid childCount %d", i, childCount)
 		}
 		children := make([]int32, childCount)
@@ -1006,12 +1006,32 @@ func (h *handler) handleChatCommand(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
+		if h.srv != nil && h.srv.Config().EnforceSecureChat && (h.srv.Config().OnlineMode || h.chatValidator != nil) {
+			if len(signedCmd.ArgumentSignatures) > 0 || server.CommandRequiresSignedArguments(signedCmd.Command) {
+				if h.chatValidator == nil {
+					_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.missing_public_key")))
+					return server.ErrMissingChatSession
+				}
+				if err := h.chatValidator.VerifySignedCommand(signedCmd, time.Now()); err != nil {
+					_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent(server.ChatValidationDisconnectKey(err))))
+					return err
+				}
+			}
+		}
 		cmd = signedCmd.Command
 	} else {
+		r := pkt.Body()
 		var err error
-		cmd, err = pkt.Body().String()
+		cmd, err = r.String()
 		if err != nil {
 			return err
+		}
+		if r.Remaining() != 0 {
+			return errors.New("network: trailing bytes in chat command")
+		}
+		if h.srv != nil && h.srv.Config().OnlineMode && h.srv.Config().EnforceSecureChat && server.CommandRequiresSignedArguments(cmd) {
+			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))
+			return server.ErrUnsignedChat
 		}
 	}
 	if h.log != nil {

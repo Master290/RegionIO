@@ -1016,11 +1016,10 @@ func (s *Server) getSnowGolemStateSnapshot(entityID int32) (SnowGolemRuntimeStat
 	if s == nil {
 		return SnowGolemRuntimeState{}, false
 	}
-	v, ok := serverBatNautilusTrackers.Load(s)
-	if !ok {
+	tr := s.mobManagers.batNautilus.Load()
+	if tr == nil {
 		return SnowGolemRuntimeState{}, false
 	}
-	tr := v.(*batNautilusGolemTracker)
 	tr.mu.RLock()
 	st := tr.snowGolems[entityID]
 	var out SnowGolemRuntimeState
@@ -1036,11 +1035,10 @@ func (s *Server) getCopperGolemExtraSnapshot(entityID int32) (CopperGolemExtraSt
 	if s == nil {
 		return CopperGolemExtraState{}, false
 	}
-	v, ok := serverBatNautilusTrackers.Load(s)
-	if !ok {
+	tr := s.mobManagers.batNautilus.Load()
+	if tr == nil {
 		return CopperGolemExtraState{}, false
 	}
-	tr := v.(*batNautilusGolemTracker)
 	tr.mu.RLock()
 	st := tr.copperExtra[entityID]
 	var out CopperGolemExtraState
@@ -1081,8 +1079,7 @@ func (s *Server) EntitySpawnEquipmentPackets(e *world.Entity) [][]byte {
 	hasAny := false
 
 	// 1. Generic mob equipment (dispenser armor/weapons, natural spawn equipment, pillagers, etc.).
-	if v, ok := serverDispensers.Load(s); ok {
-		ds := v.(*serverDispenserState)
+	if ds := s.blockEntities.dispensers.Load(); ds != nil {
 		ds.mu.Lock()
 		if stored, exists := ds.mobEquipment[id]; exists {
 			for i := 0; i < EquipmentSlotCount; i++ {
