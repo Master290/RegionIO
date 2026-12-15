@@ -101,7 +101,6 @@ func cleanupServerGlobalRegistries(s *Server) {
 	lecternStores.Delete(s)                 // lectern.go
 	serverChunkTickets.Delete(s)            // level_dat_and_core.go
 	serverResilienceMap.Delete(s)           // level_dat_and_core.go
-	serverTickProfilers.Delete(s)           // level_dat_and_core.go
 	serverMapsRegistry.Delete(s)            // mapdata.go
 	mobSystemsManagers.Delete(s)            // mob_systems_polish.go
 	leashManagers.Delete(s)                 // mount_leash_polish.go
@@ -145,6 +144,7 @@ func cleanupServerGlobalRegistries(s *Server) {
 		}
 		return true
 	})
+	deleteServerEntitySyncMap(&droppedBookEntityMetas, s)       // book.go
 	deleteServerEntitySyncMap(&spiderClimbingFlags, s)          // hostile_boss_polish.go
 	deleteServerEntitySyncMap(&creeperChargedMap, s)            // mobs.go
 	deleteServerEntitySyncMap(&boatBubbleColumnTicks, s)        // mobs.go

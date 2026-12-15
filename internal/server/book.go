@@ -636,17 +636,29 @@ type droppedBookEntityMeta struct {
 	written  *WrittenBookContent
 }
 
-var droppedBookEntityMetas sync.Map // map[int32]droppedBookEntityMeta
+var droppedBookEntityMetas sync.Map // map[serverEntityKey]droppedBookEntityMeta
 
-// SetDroppedBookEntityMeta associates WritableBookContent or WrittenBookContent
-// with a dropped item entity ID so its pages/title/author survive being dropped
-// from a broken lectern, chiseled bookshelf, or full player inventory.
-func SetDroppedBookEntityMeta(entityID int32, writable *WritableBookContent, written *WrittenBookContent) {
+func cloneDroppedBookMetaEntry(entry droppedBookEntityMeta) (*WritableBookContent, *WrittenBookContent, bool) {
+	var wrtOut *WritableBookContent
+	var sgnOut *WrittenBookContent
+	if entry.writable != nil {
+		cp := entry.writable.Clone()
+		wrtOut = &cp
+	}
+	if entry.written != nil {
+		cp := entry.written.Clone()
+		sgnOut = &cp
+	}
+	return wrtOut, sgnOut, wrtOut != nil || sgnOut != nil
+}
+
+func storeDroppedBookEntityMeta(s *Server, entityID int32, writable *WritableBookContent, written *WrittenBookContent) {
 	if entityID <= 0 {
 		return
 	}
+	key := serverEntityKey{srv: s, entityID: entityID}
 	if writable == nil && written == nil {
-		droppedBookEntityMetas.Delete(entityID)
+		droppedBookEntityMetas.Delete(key)
 		return
 	}
 	var entry droppedBookEntityMeta
@@ -658,60 +670,128 @@ func SetDroppedBookEntityMeta(entityID int32, writable *WritableBookContent, wri
 		cp := written.Clone()
 		entry.written = &cp
 	}
-	droppedBookEntityMetas.Store(entityID, entry)
+	droppedBookEntityMetas.Store(key, entry)
+}
+
+// SetDroppedBookEntityMeta associates WritableBookContent or WrittenBookContent
+// with a dropped item entity ID scoped to server s.
+func (s *Server) SetDroppedBookEntityMeta(entityID int32, writable *WritableBookContent, written *WrittenBookContent) {
+	storeDroppedBookEntityMeta(s, entityID, writable, written)
+}
+
+// GetDroppedBookEntityMeta returns the WritableBookContent / WrittenBookContent
+// associated with a dropped item entity ID scoped to server s, if any.
+func (s *Server) GetDroppedBookEntityMeta(entityID int32) (*WritableBookContent, *WrittenBookContent, bool) {
+	if entityID <= 0 {
+		return nil, nil, false
+	}
+	v, ok := droppedBookEntityMetas.Load(serverEntityKey{srv: s, entityID: entityID})
+	if !ok {
+		return nil, nil, false
+	}
+	return cloneDroppedBookMetaEntry(v.(droppedBookEntityMeta))
+}
+
+// TakeDroppedBookEntityMeta removes and returns the WritableBookContent /
+// WrittenBookContent associated with a dropped item entity ID scoped to server s.
+func (s *Server) TakeDroppedBookEntityMeta(entityID int32) (*WritableBookContent, *WrittenBookContent, bool) {
+	if entityID <= 0 {
+		return nil, nil, false
+	}
+	v, ok := droppedBookEntityMetas.LoadAndDelete(serverEntityKey{srv: s, entityID: entityID})
+	if !ok {
+		return nil, nil, false
+	}
+	return cloneDroppedBookMetaEntry(v.(droppedBookEntityMeta))
+}
+
+// ApplyDroppedBookEntityMetaToSlot transfers any stored book content from a
+// server-scoped picked-up item entity onto session's inventory slot and syncs
+// the slot component packet to the client.
+func (s *Server) ApplyDroppedBookEntityMetaToSlot(session *PlayerSession, slot int, entityID int32) bool {
+	if session == nil || slot < 0 || slot >= world.PlayerInventorySlots || entityID <= 0 {
+		return false
+	}
+	wrt, sgn, ok := s.TakeDroppedBookEntityMeta(entityID)
+	if !ok {
+		return false
+	}
+	if wrt != nil {
+		SetSlotWritableBook(session, slot, *wrt)
+	}
+	if sgn != nil {
+		SetSlotWrittenBook(session, slot, *sgn)
+	}
+	SyncPlayerSlotBookPacket(session, slot)
+	return true
+}
+
+// SetDroppedBookEntityMeta associates WritableBookContent or WrittenBookContent
+// with a dropped item entity ID so its pages/title/author survive being dropped
+// from a broken lectern, chiseled bookshelf, or full player inventory.
+// Prefer (*Server).SetDroppedBookEntityMeta when a *Server is available.
+func SetDroppedBookEntityMeta(entityID int32, writable *WritableBookContent, written *WrittenBookContent) {
+	storeDroppedBookEntityMeta(nil, entityID, writable, written)
 }
 
 // GetDroppedBookEntityMeta returns the WritableBookContent / WrittenBookContent
 // associated with a dropped item entity ID, if any.
+// Prefer (*Server).GetDroppedBookEntityMeta when a *Server is available.
 func GetDroppedBookEntityMeta(entityID int32) (*WritableBookContent, *WrittenBookContent, bool) {
 	if entityID <= 0 {
 		return nil, nil, false
 	}
-	v, ok := droppedBookEntityMetas.Load(entityID)
+	if v, ok := droppedBookEntityMetas.Load(serverEntityKey{srv: nil, entityID: entityID}); ok {
+		return cloneDroppedBookMetaEntry(v.(droppedBookEntityMeta))
+	}
+	var found droppedBookEntityMeta
+	var ok bool
+	droppedBookEntityMetas.Range(func(k, v any) bool {
+		if key, isKey := k.(serverEntityKey); isKey && key.entityID == entityID {
+			found = v.(droppedBookEntityMeta)
+			ok = true
+			return false
+		}
+		return true
+	})
 	if !ok {
 		return nil, nil, false
 	}
-	entry := v.(droppedBookEntityMeta)
-	var wrtOut *WritableBookContent
-	var sgnOut *WrittenBookContent
-	if entry.writable != nil {
-		cp := entry.writable.Clone()
-		wrtOut = &cp
-	}
-	if entry.written != nil {
-		cp := entry.written.Clone()
-		sgnOut = &cp
-	}
-	return wrtOut, sgnOut, wrtOut != nil || sgnOut != nil
+	return cloneDroppedBookMetaEntry(found)
 }
 
 // TakeDroppedBookEntityMeta removes and returns the WritableBookContent /
 // WrittenBookContent associated with a dropped item entity ID.
+// Prefer (*Server).TakeDroppedBookEntityMeta when a *Server is available.
 func TakeDroppedBookEntityMeta(entityID int32) (*WritableBookContent, *WrittenBookContent, bool) {
 	if entityID <= 0 {
 		return nil, nil, false
 	}
-	v, ok := droppedBookEntityMetas.LoadAndDelete(entityID)
+	if v, ok := droppedBookEntityMetas.LoadAndDelete(serverEntityKey{srv: nil, entityID: entityID}); ok {
+		return cloneDroppedBookMetaEntry(v.(droppedBookEntityMeta))
+	}
+	var found droppedBookEntityMeta
+	var ok bool
+	droppedBookEntityMetas.Range(func(k, _ any) bool {
+		if key, isKey := k.(serverEntityKey); isKey && key.entityID == entityID {
+			if deleted, loaded := droppedBookEntityMetas.LoadAndDelete(key); loaded {
+				found = deleted.(droppedBookEntityMeta)
+				ok = true
+				return false
+			}
+		}
+		return true
+	})
 	if !ok {
 		return nil, nil, false
 	}
-	entry := v.(droppedBookEntityMeta)
-	var wrtOut *WritableBookContent
-	var sgnOut *WrittenBookContent
-	if entry.writable != nil {
-		cp := entry.writable.Clone()
-		wrtOut = &cp
-	}
-	if entry.written != nil {
-		cp := entry.written.Clone()
-		sgnOut = &cp
-	}
-	return wrtOut, sgnOut, wrtOut != nil || sgnOut != nil
+	return cloneDroppedBookMetaEntry(found)
 }
 
 // ApplyDroppedBookEntityMetaToSlot transfers any stored book content from a
 // picked-up item entity `entityID` onto `session`'s inventory `slot` and syncs
 // the slot component packet to the client.
+// Prefer (*Server).ApplyDroppedBookEntityMetaToSlot when a *Server is available.
 func ApplyDroppedBookEntityMetaToSlot(session *PlayerSession, slot int, entityID int32) bool {
 	if session == nil || slot < 0 || slot >= world.PlayerInventorySlots || entityID <= 0 {
 		return false
@@ -732,7 +812,7 @@ func ApplyDroppedBookEntityMetaToSlot(session *PlayerSession, slot int, entityID
 
 // SpawnBookItemEntityInDimension spawns a dropped book item entity in `dim` at
 // `(x, y, z)` and attaches any `writable` / `written` book content to the
-// spawned entity ID.
+// spawned entity ID scoped to server s.
 func (s *Server) SpawnBookItemEntityInDimension(
 	dim string,
 	x, y, z float64,
@@ -745,7 +825,7 @@ func (s *Server) SpawnBookItemEntityInDimension(
 	}
 	id, ent := s.SpawnItemEntityInDimension(dim, x, y, z, stack)
 	if id > 0 && (writable != nil || written != nil) {
-		SetDroppedBookEntityMeta(id, writable, written)
+		s.SetDroppedBookEntityMeta(id, writable, written)
 	}
 	return id, ent
 }

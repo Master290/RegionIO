@@ -83,8 +83,11 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 	ticker := time.NewTicker(50 * time.Millisecond) // 20 TPS
 	defer ticker.Stop()
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	tracker := s.entityTracker()
-	prof := s.antiCheatProfiler()
+	opts := tickOnceOptions{
+		tracker:            s.entityTracker(),
+		onPeriodicAutosave: saveAll,
+		includeWorldBlocks: false,
+	}
 	for {
 		select {
 		case <-ctxDone:
@@ -97,109 +100,7 @@ func (s *Server) entityTickLoop(ctx context.Context, log *slog.Logger) {
 			if s.closed.Load() {
 				return
 			}
-			tickStart := time.Now()
-			profiling := prof.debugActive.Load()
-			var subStart time.Time
-
-			// world_events: world clock, weather cycle, and sleep check.
-			if profiling {
-				subStart = tickStart
-			}
-			// The world clock, weather cycle, and sleep check ride this 20 TPS loop.
-			if gameTime, _ := s.advanceWorldTime(); gameTime%timeSyncTicks == 0 {
-				s.Broadcast(protocol.PlaySetTime, s.SetTimePacket())
-				s.TickAllPlayerLodestoneCompasses()
-				if gameTime%timePersistTicks == 0 {
-					saveAll("periodic autosave")
-				}
-			}
-			s.TickWeather(rng)
-			s.TrySkipNightBySleep()
-			if profiling {
-				prof.recordSubsystem(TickSubsystemWorldEvents, time.Since(subStart))
-				subStart = time.Now()
-			}
-
-			// players: hunger, environment, block breaking, elytra, anti-flight.
-			s.TickAllPlayersHunger()
-			s.TickAllPlayersEnvironment()
-			s.TickAllPlayersBlockBreaking()
-			if s.PlayerCount() > 0 {
-				s.TickElytraPlayers()
-				s.TickAllPlayersAntiFlight()
-			}
-			if profiling {
-				prof.recordSubsystem(TickSubsystemPlayers, time.Since(subStart))
-				subStart = time.Now()
-			}
-
-			// containers_workstations: brewing stands, brushables, lecterns.
-			s.TickBrewingStands()
-			if _, ok := serverBrushables.Load(s); ok {
-				s.TickBrushableBlocks()
-			}
-			if _, ok := lecternStores.Load(s); ok {
-				s.TickLecterns()
-			}
-			if profiling {
-				prof.recordSubsystem(TickSubsystemContainersWorkstations, time.Since(subStart))
-				subStart = time.Now()
-			}
-
-			// world_events (continued): raids, maps, bells, chunk tickets, lightning, wandering trader.
-			s.TickRaids()
-			s.TickMaps()
-			if _, ok := serverBells.Load(s); ok {
-				s.TickBells("")
-			}
-			if _, ok := serverChunkTickets.Load(s); ok {
-				s.TickChunkTickets()
-			}
-			if s.IsRaining() && s.IsThundering() {
-				s.tickThunderstormLightning(rng)
-			}
-			if s.PlayerCount() > 0 {
-				s.StepWanderingTraderSpawner2612(rng, 1)
-			} else if _, ok := happyGhastParchedManagers.Load(s); ok {
-				s.StepWanderingTraderSpawner2612(rng, 1)
-			}
-			if profiling {
-				prof.recordSubsystem(TickSubsystemWorldEvents, time.Since(subStart))
-				subStart = time.Now()
-			}
-
-			// block_updates: trial spawners/vaults, mob spawners, dried ghasts.
-			s.TickTrialSpawnersAndVaults()
-			s.TickAllMobSpawners(rng)
-			s.TickDriedGhasts()
-			if profiling {
-				prof.recordSubsystem(TickSubsystemBlockUpdates, time.Since(subStart))
-				prof.recordSubsystem(TickSubsystemRandomTicks, 0)
-				subStart = time.Now()
-			}
-
-			// datapacks: #minecraft:tick functions.
-			s.TickDatapackFunctions()
-			if profiling {
-				prof.recordSubsystem(TickSubsystemDatapacks, time.Since(subStart))
-				subStart = time.Now()
-			}
-
-			// entities_ai: clouds, villagers, XP orbs, and entity physics/AI/broadcast.
-			s.TickLingeringClouds()
-			s.TickVillagers()
-			s.TickExperienceOrbs()
-			// Note: TickMobsInCauldrons is executed via the pooled fast-path
-			// s.tickMobsInCauldronsFast() inside tracker.TickAndBroadcast.
-			tracker.TickAndBroadcast(s, rng)
-			if profiling {
-				prof.recordSubsystem(TickSubsystemEntitiesAI, time.Since(subStart))
-			}
-
-			prof.recordTickDuration(time.Since(tickStart))
-			if profiling {
-				prof.debugTicks.Add(1)
-			}
+			s.tickOnceWithOptions(rng, opts)
 		}
 	}
 }
