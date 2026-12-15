@@ -93,11 +93,17 @@ const dataVersion26 = 4790
 // count_on_every_layer, biased_to_bottom, block_match, single-string
 // valid_blocks, dimension height/fast_lava springs, nether_fossil beard_thin
 // and cross-chunk placement (vanilla 26.1.2).
-const generatorVersion = 65
+// GeneratorVersion identifies the output of the current chunk generator. Every
+// chunk we save carries it, and loading rejects any chunk stamped differently.
+const GeneratorVersion = 65
 
-// generatorVersionTag is the NBT key holding generatorVersion. It is namespaced
+const generatorVersion = GeneratorVersion
+
+// GeneratorVersionTag is the NBT key holding GeneratorVersion. It is namespaced
 // because it is ours, not part of the vanilla chunk format.
-const generatorVersionTag = "RegionIOGeneratorVersion"
+const GeneratorVersionTag = "RegionIOGeneratorVersion"
+
+const generatorVersionTag = GeneratorVersionTag
 
 // minYSection is the on-disk "yPos": the section index at MinY (-64 → -4),
 // since sections are 16 blocks tall and the overworld is 24 sections from

@@ -31,7 +31,7 @@ const (
 	LevelDatVersionID      int32  = 4790
 	LevelDatSeries         string = "main"
 	LegacyLevelFlatCutoff  int32  = 2844 // 21w43a (1.18): chunk NBT moved from root."Level" to flat root
-	RegionIOGenVersion2612 int32  = 55
+	RegionIOGenVersion2612 int32  = world.GeneratorVersion
 )
 
 // Standard vanilla chunk ticket type names and default levels/TTLs.
@@ -1703,42 +1703,8 @@ func MigrateVanillaChunkNBT(root *nbt.Compound) (migrated *nbt.Compound, origina
 	return out, origDV, nil
 }
 
-var (
-	worldGenVersionOnce sync.Once
-	worldGenVersionVal  int32 = RegionIOGenVersion2612
-)
-
 func currentWorldGeneratorVersion() int32 {
-	worldGenVersionOnce.Do(func() {
-		tmpDir, err := os.MkdirTemp("", "regionio-genver-*")
-		if err != nil {
-			return
-		}
-		defer os.RemoveAll(tmpDir)
-		st, err := world.NewStore(tmpDir)
-		if err != nil {
-			return
-		}
-		_ = st.SaveChunk(world.NewChunk(0, 0, 0))
-		_ = st.Close()
-		rf, err := world.OpenRegion(filepath.Join(tmpDir, "region"), 0, 0)
-		if err != nil {
-			return
-		}
-		defer rf.Close()
-		raw, err := rf.ReadChunk(0, 0)
-		if err != nil {
-			return
-		}
-		if _, tag, err := nbt.UnmarshalNamed(raw); err == nil {
-			if comp, ok := tag.(*nbt.Compound); ok {
-				if v, ok := nbtInt32(comp, "RegionIOGeneratorVersion"); ok && v > 0 {
-					worldGenVersionVal = v
-				}
-			}
-		}
-	})
-	return worldGenVersionVal
+	return RegionIOGenVersion2612
 }
 
 func migrateLegacySectionsNBT(legacyList nbt.List) nbt.List {
