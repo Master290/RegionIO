@@ -183,6 +183,12 @@ func TestWriteFileAtomicConcurrentWriters(t *testing.T) {
 				if os.IsNotExist(err) {
 					continue
 				}
+				if runtime.GOOS == "windows" {
+					msg := strings.ToLower(err.Error())
+					if os.IsPermission(err) || strings.Contains(msg, "used by another process") || strings.Contains(msg, "access is denied") {
+						continue
+					}
+				}
 				readerErrMu.Lock()
 				if readerErr == nil {
 					readerErr = fmt.Errorf("ReadFile during concurrent writes: %w", err)

@@ -781,7 +781,7 @@ func DecodeCommandTreePacket(payload []byte) ([]CommandNode, int32, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("commands: read node count: %w", err)
 	}
-	if count <= 0 || count > 65536 {
+	if count <= 0 || count > 65536 || int(count) > r.Remaining()/2 {
 		return nil, 0, fmt.Errorf("commands: invalid node count %d", count)
 	}
 	nodes := make([]CommandNode, count)
@@ -794,7 +794,7 @@ func DecodeCommandTreePacket(payload []byte) ([]CommandNode, int32, error) {
 		if err != nil {
 			return nil, 0, fmt.Errorf("commands: node %d childCount: %w", i, err)
 		}
-		if childCount < 0 || childCount > count {
+		if childCount < 0 || childCount > count || int(childCount) > r.Remaining() {
 			return nil, 0, fmt.Errorf("commands: node %d invalid childCount %d", i, childCount)
 		}
 		children := make([]int32, childCount)
@@ -1020,10 +1020,14 @@ func (h *handler) handleChatCommand(pkt protocol.Packet) error {
 		}
 		cmd = signedCmd.Command
 	} else {
+		r := pkt.Body()
 		var err error
-		cmd, err = pkt.Body().String()
+		cmd, err = r.String()
 		if err != nil {
 			return err
+		}
+		if r.Remaining() != 0 {
+			return errors.New("network: trailing bytes in chat command")
 		}
 		if h.srv != nil && h.srv.Config().OnlineMode && h.srv.Config().EnforceSecureChat && server.CommandRequiresSignedArguments(cmd) {
 			_ = h.conn.Send(protocol.PlayDisconnect, server.EncodeDisconnectPacket(server.TranslatableComponent("multiplayer.disconnect.unsigned_chat")))

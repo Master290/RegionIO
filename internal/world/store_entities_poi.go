@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"regionio/internal/nbt"
+	"regionio/internal/world/anvil"
 )
 
 // CurrentDataVersion is the Minecraft Java 26.1.2 world (NBT) DataVersion
@@ -187,8 +188,8 @@ func dirExists(path string) bool {
 func (s *Store) acquirePOIRegion(cx, cz int32, create bool) (*RegionFile, func(), error) {
 	rx, rz, _, _ := regionIndex(cx, cz)
 	p := s.ensurePool()
-	pk := regionPoolKey{store: s, kind: regionKindPOI, rx: rx, rz: rz}
-	if rf, rel := p.getPinned(pk); rf != nil {
+	pk := anvil.RegionPoolKey{Owner: s, Kind: regionKindPOI, RX: rx, RZ: rz}
+	if rf, rel := p.GetPinned(pk); rf != nil {
 		return rf, rel, nil
 	}
 	key := [2]int{rx, rz}
@@ -220,8 +221,8 @@ func (s *Store) acquirePOIRegion(cx, cz int32, create bool) (*RegionFile, func()
 	if err != nil {
 		return nil, nil, err
 	}
-	rf.SetSyncWrites(p.syncWrites.Load())
-	rf, rel := p.insertOrGetPinned(pk, rf)
+	rf.SetSyncWrites(p.SyncWrites())
+	rf, rel := p.InsertOrGetPinned(pk, rf)
 	return rf, rel, nil
 }
 
@@ -289,7 +290,7 @@ func (s *Store) LoadChunkEntitiesNBT(cx, cz int32) ([]nbt.Compound, bool, error)
 	defer releaseCodecBuf(rawBuf)
 
 	if entRF != nil {
-		err = entRF.readChunkInto(lx, lz, rawBuf)
+		err = entRF.ReadChunkInto(lx, lz, rawBuf)
 		releaseEnt()
 	} else {
 		err = ErrChunkNotFound
@@ -300,7 +301,7 @@ func (s *Store) LoadChunkEntitiesNBT(cx, cz int32) ([]nbt.Compound, bool, error)
 		if _, statErr := os.Stat(fbPath); statErr == nil {
 			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
 				rawBuf.Reset()
-				err = fbRF.readChunkInto(lx, lz, rawBuf)
+				err = fbRF.ReadChunkInto(lx, lz, rawBuf)
 				_ = fbRF.Close()
 			}
 		}
@@ -441,7 +442,7 @@ func (s *Store) LoadChunkPOIs(cx, cz int32) ([]POIRecord, bool, error) {
 	defer releaseCodecBuf(rawBuf)
 
 	if poiRF != nil {
-		err = poiRF.readChunkInto(lx, lz, rawBuf)
+		err = poiRF.ReadChunkInto(lx, lz, rawBuf)
 		releasePOI()
 	} else {
 		err = ErrChunkNotFound
@@ -452,7 +453,7 @@ func (s *Store) LoadChunkPOIs(cx, cz int32) ([]POIRecord, bool, error) {
 		if _, statErr := os.Stat(fbPath); statErr == nil {
 			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
 				rawBuf.Reset()
-				err = fbRF.readChunkInto(lx, lz, rawBuf)
+				err = fbRF.ReadChunkInto(lx, lz, rawBuf)
 				_ = fbRF.Close()
 			}
 		}
@@ -612,10 +613,8 @@ func (s *Store) readRegionOffsetTable(path string, rx, rz int, isPOI bool) ([chu
 	if isPOI {
 		kind = regionKindPOI
 	}
-	if rf, release := s.ensurePool().getPinned(regionPoolKey{store: s, kind: kind, rx: rx, rz: rz}); rf != nil {
-		rf.mu.RLock()
-		offsets = rf.offsets
-		rf.mu.RUnlock()
+	if rf, release := s.ensurePool().GetPinned(anvil.RegionPoolKey{Owner: s, Kind: kind, RX: rx, RZ: rz}); rf != nil {
+		offsets = rf.OffsetsSnapshot()
 		release()
 		return offsets, nil
 	}

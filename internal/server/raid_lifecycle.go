@@ -731,8 +731,7 @@ func (s *Server) TickRaids() {
 	}
 
 	// Fast-skip StepIllagerPatrols when no patrols exist on this server.
-	if v, ok := illagerManagers.Load(s); ok {
-		im := v.(*serverIllagerManager)
+	if im := s.mobManagers.illagers.Load(); im != nil {
 		im.mu.RLock()
 		hasPatrols := len(im.patrols) > 0
 		im.mu.RUnlock()

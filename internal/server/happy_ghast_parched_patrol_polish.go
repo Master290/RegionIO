@@ -245,10 +245,8 @@ type happyGhastParchedPolishManager struct {
 	traderSpawner WanderingTraderSpawnerState
 }
 
-var happyGhastParchedManagers sync.Map // map[*Server]*happyGhastParchedPolishManager
-
 func (s *Server) happyGhastParchedMgr() *happyGhastParchedPolishManager {
-	if s == nil {
+	initFn := func() *happyGhastParchedPolishManager {
 		return &happyGhastParchedPolishManager{
 			happyGhasts: make(map[int32]*HappyGhastBehaviorState),
 			camelHusks:  make(map[int32]*CamelHuskBehaviorState),
@@ -263,24 +261,10 @@ func (s *Server) happyGhastParchedMgr() *happyGhastParchedPolishManager {
 			},
 		}
 	}
-	if v, ok := happyGhastParchedManagers.Load(s); ok {
-		return v.(*happyGhastParchedPolishManager)
+	if s == nil {
+		return initFn()
 	}
-	mgr := &happyGhastParchedPolishManager{
-		happyGhasts: make(map[int32]*HappyGhastBehaviorState),
-		camelHusks:  make(map[int32]*CamelHuskBehaviorState),
-		parcheds:    make(map[int32]*ParchedBehaviorState),
-		patrolSpawner: PatrolSpawnerState{
-			NextTick: PatrolSpawnerBaseDelayTicks,
-		},
-		traderSpawner: WanderingTraderSpawnerState{
-			TickDelay:   WanderingTraderSpawnerTickDelay,
-			SpawnDelay:  WanderingTraderSpawnerSpawnDelay,
-			SpawnChance: WanderingTraderSpawnerMinChance,
-		},
-	}
-	actual, _ := happyGhastParchedManagers.LoadOrStore(s, mgr)
-	return actual.(*happyGhastParchedPolishManager)
+	return loadOrInitCore(&s.mobManagers.happyGhastParched, initFn)
 }
 
 // EncodeHappyGhastEntityDataPacket encodes a ClientboundSetEntityDataPacket (0x63)

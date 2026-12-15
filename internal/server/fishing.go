@@ -157,21 +157,21 @@ type serverFishingTracker struct {
 	rng            *rand.Rand
 }
 
-var serverFishingStates sync.Map // map[*Server]*serverFishingTracker
-
 func (s *Server) fishingTracker() *serverFishingTracker {
-	if v, ok := serverFishingStates.Load(s); ok {
-		return v.(*serverFishingTracker)
+	initFn := func() *serverFishingTracker {
+		return &serverFishingTracker{
+			byEntity:       make(map[int32]*FishingBobberState),
+			byOwner:        make(map[*PlayerSession]*FishingBobberState),
+			lastCatch:      make(map[*PlayerSession]FishingLootDrop),
+			droppedMeta:    make(map[int32]ItemMeta),
+			jungleOverride: make(map[world.BlockPos]bool),
+			rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
+		}
 	}
-	actual, _ := serverFishingStates.LoadOrStore(s, &serverFishingTracker{
-		byEntity:       make(map[int32]*FishingBobberState),
-		byOwner:        make(map[*PlayerSession]*FishingBobberState),
-		lastCatch:      make(map[*PlayerSession]FishingLootDrop),
-		droppedMeta:    make(map[int32]ItemMeta),
-		jungleOverride: make(map[world.BlockPos]bool),
-		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
-	})
-	return actual.(*serverFishingTracker)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.mobManagers.fishing, initFn)
 }
 
 // LastCaughtFishingLoot returns the most recent FishingLootDrop caught by session.
@@ -767,7 +767,10 @@ func (s *Server) DespawnPlayerFishingBobber(session *PlayerSession) bool {
 	if s == nil || session == nil {
 		return false
 	}
-	ft := s.fishingTracker()
+	ft := s.mobManagers.fishing.Load()
+	if ft == nil {
+		return false
+	}
 	ft.mu.Lock()
 	st := ft.byOwner[session]
 	if st == nil {

@@ -231,3 +231,110 @@ func TestServerBlockEntityStateIsolationAndCloseCleanup(t *testing.T) {
 	checkReset("sculkStates", s1.blockEntities.sculkStates.Load() == nil, s2.blockEntities.sculkStates.Load() != nil)
 	checkReset("signs", s1.blockEntities.signs.Load() == nil, s2.blockEntities.signs.Load() != nil)
 }
+
+func TestServerMobManagerStateIsolationAndCloseCleanup(t *testing.T) {
+	newSrv := func() *Server {
+		cfg := DefaultConfig()
+		cfg.WorldDir = ""
+		cfg.CompressionThreshold = -1
+		s, err := NewWithCache(cfg, world.NewCache(-1, world.GenerateFlat))
+		if err != nil {
+			t.Fatalf("NewWithCache: %v", err)
+		}
+		return s
+	}
+
+	s1 := newSrv()
+	s2 := newSrv()
+	defer s2.Close()
+
+	// Exercise all 28 migrated per-Server mob-manager state slots on both servers.
+	for _, s := range []*Server{s1, s2} {
+		_ = s.allayManager()
+		_ = s.aquaticManager()
+		_ = s.armadilloManager()
+		_ = s.axolotlManager()
+		_ = s.batNautilusTracker()
+		_ = s.netherHostileManager()
+		_ = s.breezeManager()
+		_ = s.camelManager()
+		_ = s.creakingRabbitMgr()
+		_ = s.dragonManager()
+		_ = s.endermanManager()
+		_ = s.farmPolish()
+		_ = s.fireworkManager()
+		_ = s.fishingTracker()
+		_ = s.wildPetMgr()
+		_ = s.frogManager()
+		_ = s.goatManager()
+		_ = s.golemManager()
+		_ = s.copperGolemMgr()
+		_ = s.shulkerMgr()
+		_ = s.decorationTracker()
+		_ = s.happyGhastParchedMgr()
+		_ = s.equineManager()
+		_ = s.illagerManager()
+		_ = s.mobSystemsMgr()
+		_ = s.leashManager()
+		_ = s.phantomManager()
+	}
+
+	s1.SetCopperGolemStatueReviveHook(func(dim string, x, y, z int, facing string) (int32, bool) { return 101, true })
+	s2.SetCopperGolemStatueReviveHook(func(dim string, x, y, z int, facing string) (int32, bool) { return 202, true })
+
+	// Verify strict pointer & callback isolation between s1 and s2.
+	if s1.aquaticManager() == s2.aquaticManager() || s1.dragonManager() == s2.dragonManager() || s1.illagerManager() == s2.illagerManager() {
+		t.Fatal("s1 and s2 unexpectedly share mobManagers store pointers")
+	}
+	if fn := s1.copperGolemReviveHook(); fn == nil {
+		t.Fatal("s1 copperGolemReviveHook unexpectedly nil")
+	} else if id, ok := fn(world.DimensionOverworld, 0, 64, 0, "north"); !ok || id != 101 {
+		t.Fatalf("s1 copperGolemReviveHook = (%d,%v), want (101,true)", id, ok)
+	}
+	if fn := s2.copperGolemReviveHook(); fn == nil {
+		t.Fatal("s2 copperGolemReviveHook unexpectedly nil")
+	} else if id, ok := fn(world.DimensionOverworld, 0, 64, 0, "north"); !ok || id != 202 {
+		t.Fatalf("s2 copperGolemReviveHook = (%d,%v), want (202,true)", id, ok)
+	}
+
+	// Close s1: every single mobManagers slot on s1 must clear while s2 stays intact.
+	s1.Close()
+
+	checkReset := func(name string, cleared bool, siblingLive bool) {
+		t.Helper()
+		if !cleared {
+			t.Errorf("s1.Close() failed to clear mobManagers.%s", name)
+		}
+		if !siblingLive {
+			t.Errorf("s1.Close() unexpectedly cleared sibling s2.mobManagers.%s", name)
+		}
+	}
+	checkReset("allays", s1.mobManagers.allays.Load() == nil, s2.mobManagers.allays.Load() != nil)
+	checkReset("aquatic", s1.mobManagers.aquatic.Load() == nil, s2.mobManagers.aquatic.Load() != nil)
+	checkReset("armadillos", s1.mobManagers.armadillos.Load() == nil, s2.mobManagers.armadillos.Load() != nil)
+	checkReset("axolotls", s1.mobManagers.axolotls.Load() == nil, s2.mobManagers.axolotls.Load() != nil)
+	checkReset("batNautilus", s1.mobManagers.batNautilus.Load() == nil, s2.mobManagers.batNautilus.Load() != nil)
+	checkReset("netherHostiles", s1.mobManagers.netherHostiles.Load() == nil, s2.mobManagers.netherHostiles.Load() != nil)
+	checkReset("breezes", s1.mobManagers.breezes.Load() == nil, s2.mobManagers.breezes.Load() != nil)
+	checkReset("camels", s1.mobManagers.camels.Load() == nil, s2.mobManagers.camels.Load() != nil)
+	checkReset("copperGolemReviveHook", s1.mobManagers.copperGolemReviveHook.Load() == nil, s2.mobManagers.copperGolemReviveHook.Load() != nil)
+	checkReset("creakingRabbits", s1.mobManagers.creakingRabbits.Load() == nil, s2.mobManagers.creakingRabbits.Load() != nil)
+	checkReset("dragons", s1.mobManagers.dragons.Load() == nil, s2.mobManagers.dragons.Load() != nil)
+	checkReset("endermen", s1.mobManagers.endermen.Load() == nil, s2.mobManagers.endermen.Load() != nil)
+	checkReset("farmPolish", s1.mobManagers.farmPolish.Load() == nil, s2.mobManagers.farmPolish.Load() != nil)
+	checkReset("fireworks", s1.mobManagers.fireworks.Load() == nil, s2.mobManagers.fireworks.Load() != nil)
+	checkReset("fishing", s1.mobManagers.fishing.Load() == nil, s2.mobManagers.fishing.Load() != nil)
+	checkReset("wildPets", s1.mobManagers.wildPets.Load() == nil, s2.mobManagers.wildPets.Load() != nil)
+	checkReset("frogs", s1.mobManagers.frogs.Load() == nil, s2.mobManagers.frogs.Load() != nil)
+	checkReset("goats", s1.mobManagers.goats.Load() == nil, s2.mobManagers.goats.Load() != nil)
+	checkReset("golems", s1.mobManagers.golems.Load() == nil, s2.mobManagers.golems.Load() != nil)
+	checkReset("copperGolems", s1.mobManagers.copperGolems.Load() == nil, s2.mobManagers.copperGolems.Load() != nil)
+	checkReset("shulkers", s1.mobManagers.shulkers.Load() == nil, s2.mobManagers.shulkers.Load() != nil)
+	checkReset("decorations", s1.mobManagers.decorations.Load() == nil, s2.mobManagers.decorations.Load() != nil)
+	checkReset("happyGhastParched", s1.mobManagers.happyGhastParched.Load() == nil, s2.mobManagers.happyGhastParched.Load() != nil)
+	checkReset("equines", s1.mobManagers.equines.Load() == nil, s2.mobManagers.equines.Load() != nil)
+	checkReset("illagers", s1.mobManagers.illagers.Load() == nil, s2.mobManagers.illagers.Load() != nil)
+	checkReset("mobSystems", s1.mobManagers.mobSystems.Load() == nil, s2.mobManagers.mobSystems.Load() != nil)
+	checkReset("leashes", s1.mobManagers.leashes.Load() == nil, s2.mobManagers.leashes.Load() != nil)
+	checkReset("phantoms", s1.mobManagers.phantoms.Load() == nil, s2.mobManagers.phantoms.Load() != nil)
+}

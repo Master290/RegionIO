@@ -6,6 +6,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/server/persistence"
 	"regionio/internal/world"
 )
@@ -190,22 +191,7 @@ func DecodeMapItemDataPacket(r *protocol.Reader) (mapID int32, scale byte, locke
 // EncodeSlotWithMapID writes a protocol 775 Slot carrying DataComponentMapID (46)
 // when stack is a filled_map and hasMapID is true.
 func EncodeSlotWithMapID(w *protocol.Writer, stack world.ItemStack, mapID int32, hasMapID bool) {
-	itemID := stack.ResolvedItemID()
-	if stack.IsEmpty() || itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	if hasMapID && stack.ResolvedID() == FilledMapItemID {
-		w.VarInt(1)                  // 1 added component
-		w.VarInt(0)                  // 0 removed components
-		w.VarInt(DataComponentMapID) // minecraft:map_id (46)
-		w.VarInt(mapID)              // MapId value
-	} else {
-		w.VarInt(0)
-		w.VarInt(0)
-	}
+	itemmeta.EncodeSlotWithMapID(w, stack, mapID, hasMapID)
 }
 
 func encodeContainerSetSlotWithMapID(containerID, stateID int32, slot int, stack world.ItemStack, mapID int32, hasMapID bool) []byte {
@@ -220,35 +206,7 @@ func encodeContainerSetSlotWithMapID(containerID, stateID int32, slot int, stack
 // EncodeSlotWithMapIDAndPostProcessing writes a protocol 775 Slot carrying DataComponentMapID (46)
 // and optional DataComponentMapPostProcessing (48: Lock=0, Scale=1) when stack is a filled_map.
 func EncodeSlotWithMapIDAndPostProcessing(w *protocol.Writer, stack world.ItemStack, mapID int32, hasMapID bool, postProc int32, hasPostProc bool) {
-	itemID := stack.ResolvedItemID()
-	if stack.IsEmpty() || itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-	if stack.ResolvedID() != FilledMapItemID || (!hasMapID && !hasPostProc) {
-		w.VarInt(0)
-		w.VarInt(0)
-		return
-	}
-	added := int32(0)
-	if hasMapID {
-		added++
-	}
-	if hasPostProc {
-		added++
-	}
-	w.VarInt(added)
-	w.VarInt(0)
-	if hasMapID {
-		w.VarInt(DataComponentMapID)
-		w.VarInt(mapID)
-	}
-	if hasPostProc {
-		w.VarInt(DataComponentMapPostProcessing)
-		w.VarInt(postProc)
-	}
+	itemmeta.EncodeSlotWithMapIDAndPostProcessing(w, stack, mapID, hasMapID, postProc, hasPostProc)
 }
 
 func encodeContainerSetSlotWithMapIDAndPostProcessing(containerID, stateID int32, slot int, stack world.ItemStack, mapID int32, hasMapID bool, postProc int32, hasPostProc bool) []byte {

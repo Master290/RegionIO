@@ -220,16 +220,17 @@ type serverArmadilloManager struct {
 	armadillos map[int32]*ArmadilloBehaviorState
 }
 
-var armadilloManagers sync.Map // map[*Server]*serverArmadilloManager
-
 func (s *Server) armadilloManager() *serverArmadilloManager {
-	if v, ok := armadilloManagers.Load(s); ok {
-		return v.(*serverArmadilloManager)
+	if s == nil {
+		return &serverArmadilloManager{
+			armadillos: make(map[int32]*ArmadilloBehaviorState),
+		}
 	}
-	actual, _ := armadilloManagers.LoadOrStore(s, &serverArmadilloManager{
-		armadillos: make(map[int32]*ArmadilloBehaviorState),
+	return loadOrInitCore(&s.mobManagers.armadillos, func() *serverArmadilloManager {
+		return &serverArmadilloManager{
+			armadillos: make(map[int32]*ArmadilloBehaviorState),
+		}
 	})
-	return actual.(*serverArmadilloManager)
 }
 
 // IsArmadilloThreatMob reports whether a mob of typeName is an undead threat

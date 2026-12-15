@@ -596,7 +596,7 @@ func (s *Server) tickOnceWithOptions(rng *rand.Rand, opts tickOnceOptions) TickP
 	}
 	if s.PlayerCount() > 0 {
 		s.StepWanderingTraderSpawner2612(rng, 1)
-	} else if _, ok := happyGhastParchedManagers.Load(s); ok {
+	} else if s.mobManagers.happyGhastParched.Load() != nil {
 		s.StepWanderingTraderSpawner2612(rng, 1)
 	}
 	if profiling {

@@ -111,8 +111,6 @@ type serverFrogManager struct {
 	frogspawns map[frogspawnPosKey]*FrogspawnTrackerState
 }
 
-var frogManagers sync.Map // map[*Server]*serverFrogManager
-
 func (s *Server) frogManager() *serverFrogManager {
 	if s == nil {
 		return &serverFrogManager{
@@ -121,16 +119,13 @@ func (s *Server) frogManager() *serverFrogManager {
 			frogspawns: make(map[frogspawnPosKey]*FrogspawnTrackerState),
 		}
 	}
-	if v, ok := frogManagers.Load(s); ok {
-		return v.(*serverFrogManager)
-	}
-	mgr := &serverFrogManager{
-		frogs:      make(map[int32]*FrogBehaviorState),
-		slimeSizes: make(map[int32]int),
-		frogspawns: make(map[frogspawnPosKey]*FrogspawnTrackerState),
-	}
-	actual, _ := frogManagers.LoadOrStore(s, mgr)
-	return actual.(*serverFrogManager)
+	return loadOrInitCore(&s.mobManagers.frogs, func() *serverFrogManager {
+		return &serverFrogManager{
+			frogs:      make(map[int32]*FrogBehaviorState),
+			slimeSizes: make(map[int32]int),
+			frogspawns: make(map[frogspawnPosKey]*FrogspawnTrackerState),
+		}
+	})
 }
 
 // ResolveFrogVariantForBiome maps a biome identifier to the corresponding

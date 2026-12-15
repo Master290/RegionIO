@@ -83,20 +83,15 @@ type serverAllayManager struct {
 	allays map[int32]*AllayBehaviorState
 }
 
-var allayManagers sync.Map // map[*Server]*serverAllayManager
-
 func (s *Server) allayManager() *serverAllayManager {
 	if s == nil {
 		return &serverAllayManager{allays: make(map[int32]*AllayBehaviorState)}
 	}
-	if v, ok := allayManagers.Load(s); ok {
-		return v.(*serverAllayManager)
-	}
-	mgr := &serverAllayManager{
-		allays: make(map[int32]*AllayBehaviorState),
-	}
-	actual, _ := allayManagers.LoadOrStore(s, mgr)
-	return actual.(*serverAllayManager)
+	return loadOrInitCore(&s.mobManagers.allays, func() *serverAllayManager {
+		return &serverAllayManager{
+			allays: make(map[int32]*AllayBehaviorState),
+		}
+	})
 }
 
 func (s *Server) ensureAllayState(entityID int32) *AllayBehaviorState {

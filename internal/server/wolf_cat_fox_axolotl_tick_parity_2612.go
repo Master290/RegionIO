@@ -11,6 +11,7 @@ import (
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/world"
 )
 
@@ -61,28 +62,7 @@ const (
 
 // AxolotlBucketData2612 stores per-item-stack entity data for `minecraft:axolotl_bucket`
 // matching vanilla `Bucketable.saveDefaultDataToBucketTag` + `Axolotl.saveToBucketTag`.
-type AxolotlBucketData2612 struct {
-	Variant         int32
-	AgeTicks        int
-	AgeLocked       bool
-	Health          float32
-	HuntingCooldown int64
-	NoAI            bool
-	Silent          bool
-	NoGravity       bool
-	Glowing         bool
-	Invulnerable    bool
-	CustomName      string
-}
-
-// Clone returns a value copy of d.
-func (d *AxolotlBucketData2612) Clone() *AxolotlBucketData2612 {
-	if d == nil {
-		return nil
-	}
-	cp := *d
-	return &cp
-}
+type AxolotlBucketData2612 = itemmeta.AxolotlBucketData2612
 
 type wildCatScareTracker struct {
 	mu          sync.Mutex

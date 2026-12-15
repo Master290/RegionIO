@@ -84,8 +84,6 @@ type serverAxolotlManager struct {
 	bucketedMap map[*PlayerSession]bucketedAxolotlInfo
 }
 
-var axolotlManagers sync.Map // map[*Server]*serverAxolotlManager
-
 func (s *Server) axolotlManager() *serverAxolotlManager {
 	if s == nil {
 		return &serverAxolotlManager{
@@ -93,15 +91,12 @@ func (s *Server) axolotlManager() *serverAxolotlManager {
 			bucketedMap: make(map[*PlayerSession]bucketedAxolotlInfo),
 		}
 	}
-	if v, ok := axolotlManagers.Load(s); ok {
-		return v.(*serverAxolotlManager)
-	}
-	mgr := &serverAxolotlManager{
-		axolotls:    make(map[int32]*AxolotlBehaviorState),
-		bucketedMap: make(map[*PlayerSession]bucketedAxolotlInfo),
-	}
-	actual, _ := axolotlManagers.LoadOrStore(s, mgr)
-	return actual.(*serverAxolotlManager)
+	return loadOrInitCore(&s.mobManagers.axolotls, func() *serverAxolotlManager {
+		return &serverAxolotlManager{
+			axolotls:    make(map[int32]*AxolotlBehaviorState),
+			bucketedMap: make(map[*PlayerSession]bucketedAxolotlInfo),
+		}
+	})
 }
 
 // IsAxolotlPassivePrey reports whether typeName is a passive aquatic mob that

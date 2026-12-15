@@ -24,60 +24,34 @@ func cleanupServerGlobalRegistries(s *Server) {
 		return
 	}
 
-	// Reset per-Server core & block-entity subsystem state (closes lazily created
-	// non-overworld dimension caches and drops references to all migrated stores).
+	// Reset per-Server core, block-entity & mob-manager subsystem state (closes
+	// lazily created non-overworld dimension caches and drops references to all
+	// migrated stores).
 	s.core.reset(s)
 	s.blockEntities.reset()
+	s.mobManagers.reset()
 
 	// Package-level sync.Maps keyed by *Server.
-	allayManagers.Delete(s)                // allay.go
-	aquaticManagers.Delete(s)              // aquatic_mobs.go
-	armadilloManagers.Delete(s)            // armadillo.go
-	axolotlManagers.Delete(s)              // axolotl.go
-	serverBatNautilusTrackers.Delete(s)    // bat_nautilus_golem_polish.go
-	serverNetherHostileManagers.Delete(s)  // blaze_ghast_magma_creeper.go
-	breezeManagers.Delete(s)               // breeze.go
-	camelManagers.Delete(s)                // camel.go
-	copperGolemReviveHooks.Delete(s)       // copper.go
-	serverCreakingRabbitManagers.Delete(s) // creaking_rabbit_polish.go
-	serverDragons.Delete(s)                // dragon.go
-	serverEndermanManagers.Delete(s)       // enderman_endermite.go
-	serverFarmPolishManagers.Delete(s)     // farm_mobs_polish.go
-	serverFireworkManagers.Delete(s)       // firework.go
-	serverFishingStates.Delete(s)          // fishing.go
-	serverWildPetManagers.Delete(s)        // fox_panda_ocelot.go
-	frogManagers.Delete(s)                 // frog.go
-	goatManagers.Delete(s)                 // goat.go
-	serverGolemManagers.Delete(s)          // golem.go
-	copperGolemStatesMap.Delete(s)         // golem.go
-	serverShulkerManagers.Delete(s)        // guardian_elder_shulker.go
-	serverDecorationTrackers.Delete(s)     // hanging.go
-	happyGhastParchedManagers.Delete(s)    // happy_ghast_parched_patrol_polish.go
-	equineManagers.Delete(s)               // horse_llama.go
-	illagerManagers.Delete(s)              // illager_witch_ravager_vex.go
-	mobSystemsManagers.Delete(s)           // mob_systems_polish.go
-	leashManagers.Delete(s)                // mount_leash_polish.go
-	serverPhantomManagers.Delete(s)        // phantom.go
-	serverNetherMobManagers.Delete(s)      // piglin_hoglin_strider_barter.go
-	serverDroppedPotions.Delete(s)         // potion.go
-	serverLingeringClouds.Delete(s)        // potion.go
-	serverRangedManagers.Delete(s)         // ranged_weapons.go
-	showcaseTrackers.Delete(s)             // showcase_persistence.go
-	snifferManagers.Delete(s)              // sniffer.go
-	serverStorages.Delete(s)               // storage_block_entities.go
-	serverDroppedShulkers.Delete(s)        // storage_block_entities.go
-	tadpoleManagers.Delete(s)              // tadpole.go
-	serverTamedManagers.Delete(s)          // taming.go
-	serverTrialVaultStates.Delete(s)       // trial_spawner_vault.go
-	undeadManagers.Delete(s)               // undead_silverfish.go
-	serverVehicleManagers.Delete(s)        // vehicle.go
-	serverVillagers.Delete(s)              // villager.go
-	serverVillagerSocial.Delete(s)         // villager_gossip_poi.go
-	serverWardens.Delete(s)                // warden.go
-	windChargeManagers.Delete(s)           // windcharge.go
-	serverWithers.Delete(s)                // wither.go
-	serverWildCatScareTrackers.Delete(s)   // wolf_cat_fox_axolotl_tick_parity_2612.go
-	serverPetDetailManagers.Delete(s)      // wolf_cat_parrot.go
+	serverNetherMobManagers.Delete(s)    // piglin_hoglin_strider_barter.go
+	serverDroppedPotions.Delete(s)       // potion.go
+	serverLingeringClouds.Delete(s)      // potion.go
+	serverRangedManagers.Delete(s)       // ranged_weapons.go
+	showcaseTrackers.Delete(s)           // showcase_persistence.go
+	snifferManagers.Delete(s)            // sniffer.go
+	serverStorages.Delete(s)             // storage_block_entities.go
+	serverDroppedShulkers.Delete(s)      // storage_block_entities.go
+	tadpoleManagers.Delete(s)            // tadpole.go
+	serverTamedManagers.Delete(s)        // taming.go
+	serverTrialVaultStates.Delete(s)     // trial_spawner_vault.go
+	undeadManagers.Delete(s)             // undead_silverfish.go
+	serverVehicleManagers.Delete(s)      // vehicle.go
+	serverVillagers.Delete(s)            // villager.go
+	serverVillagerSocial.Delete(s)       // villager_gossip_poi.go
+	serverWardens.Delete(s)              // warden.go
+	windChargeManagers.Delete(s)         // windcharge.go
+	serverWithers.Delete(s)              // wither.go
+	serverWildCatScareTrackers.Delete(s) // wolf_cat_fox_axolotl_tick_parity_2612.go
+	serverPetDetailManagers.Delete(s)    // wolf_cat_parrot.go
 
 	// Package-level sync.Maps with composite keys containing *Server.
 	playerDiggingStates.Range(func(k, _ any) bool {
@@ -172,15 +146,13 @@ func cleanupServerPlayerSubMaps(s *Server, session *PlayerSession) {
 	playerDiggingStates.Delete(playerDigKey{srv: s, uuid: session.Profile.UUID})
 
 	// Per-server manager structs holding *PlayerSession-keyed sub-maps.
-	// Use Load(s) directly so cleanup never lazily allocates managers for unused subsystems.
-	if v, ok := aquaticManagers.Load(s); ok {
-		mgr := v.(*serverAquaticManager)
+	// Use Load() directly so cleanup never lazily allocates managers for unused subsystems.
+	if mgr := s.mobManagers.aquatic.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.bucketedFish, session)
 		mgr.mu.Unlock()
 	}
-	if v, ok := axolotlManagers.Load(s); ok {
-		mgr := v.(*serverAxolotlManager)
+	if mgr := s.mobManagers.axolotls.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.bucketedMap, session)
 		mgr.mu.Unlock()
@@ -204,21 +176,18 @@ func cleanupServerPlayerSubMaps(s *Server, session *PlayerSession) {
 		delete(st.slotSherds, session)
 		st.mu.Unlock()
 	}
-	if v, ok := serverFishingStates.Load(s); ok {
-		ft := v.(*serverFishingTracker)
+	if ft := s.mobManagers.fishing.Load(); ft != nil {
 		ft.mu.Lock()
 		delete(ft.byOwner, session)
 		delete(ft.lastCatch, session)
 		ft.mu.Unlock()
 	}
-	if v, ok := goatManagers.Load(s); ok {
-		mgr := v.(*serverGoatManager)
+	if mgr := s.mobManagers.goats.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.playerHornTick, session)
 		mgr.mu.Unlock()
 	}
-	if v, ok := serverShulkerManagers.Load(s); ok {
-		mgr := v.(*shulkerManager)
+	if mgr := s.mobManagers.shulkers.Load(); mgr != nil {
 		mgr.mu.Lock()
 		delete(mgr.levitationStartY, session)
 		mgr.mu.Unlock()

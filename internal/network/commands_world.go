@@ -3074,9 +3074,12 @@ func DecodeShowDialogPacket(data []byte) (isInline bool, registryIdx int32, inli
 		return false, -1, nil, fmt.Errorf("show_dialog: negative holder id %d", holderID)
 	}
 	rem := data[len(data)-r.Remaining():]
-	tag, err := nbt.Unmarshal(rem)
+	tag, consumed, err := nbt.UnmarshalPrefixWithQuota(rem, nbt.NetworkMaxBytes)
 	if err != nil {
 		return false, -1, nil, fmt.Errorf("show_dialog: decode inline nbt: %w", err)
+	}
+	if consumed != len(rem) {
+		return false, -1, nil, fmt.Errorf("show_dialog: %d trailing bytes after inline nbt", len(rem)-consumed)
 	}
 	comp, ok := tag.(*nbt.Compound)
 	if !ok {

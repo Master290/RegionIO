@@ -206,6 +206,7 @@ type Server struct {
 	pois          serverPOIState
 	core          serverCoreState
 	blockEntities serverBlockEntityState
+	mobManagers   serverMobManagerState
 }
 
 var (

@@ -111,11 +111,10 @@ type golemManager struct {
 }
 
 var (
-	serverGolemManagers sync.Map // map[*Server]*golemManager
-	golemBlocksOnce     sync.Once
-	ironBlockStateID    uint16
-	snowBlockStateID    uint16
-	pumpkinBlockStates  map[uint16]bool
+	golemBlocksOnce    sync.Once
+	ironBlockStateID   uint16
+	snowBlockStateID   uint16
+	pumpkinBlockStates map[uint16]bool
 )
 
 func initGolemBlockStates() {
@@ -143,13 +142,16 @@ func initGolemBlockStates() {
 }
 
 func (s *Server) golemManager() *golemManager {
-	if v, ok := serverGolemManagers.Load(s); ok {
-		return v.(*golemManager)
+	if s == nil {
+		return &golemManager{
+			golems: make(map[int32]*IronGolemState),
+		}
 	}
-	actual, _ := serverGolemManagers.LoadOrStore(s, &golemManager{
-		golems: make(map[int32]*IronGolemState),
+	return loadOrInitCore(&s.mobManagers.golems, func() *golemManager {
+		return &golemManager{
+			golems: make(map[int32]*IronGolemState),
+		}
 	})
-	return actual.(*golemManager)
 }
 
 // IsGolemPumpkinBlockState reports whether state is a carved_pumpkin,
@@ -825,10 +827,6 @@ type CopperGolemState struct {
 	OxidationTicks int
 }
 
-var (
-	copperGolemStatesMap sync.Map // map[*Server]*copperGolemManager
-)
-
 type copperGolemManager struct {
 	mu         sync.RWMutex
 	golems     map[int32]*CopperGolemState
@@ -836,13 +834,16 @@ type copperGolemManager struct {
 }
 
 func (s *Server) copperGolemMgr() *copperGolemManager {
-	if v, ok := copperGolemStatesMap.Load(s); ok {
-		return v.(*copperGolemManager)
+	if s == nil {
+		return &copperGolemManager{
+			golems: make(map[int32]*CopperGolemState),
+		}
 	}
-	actual, _ := copperGolemStatesMap.LoadOrStore(s, &copperGolemManager{
-		golems: make(map[int32]*CopperGolemState),
+	return loadOrInitCore(&s.mobManagers.copperGolems, func() *copperGolemManager {
+		return &copperGolemManager{
+			golems: make(map[int32]*CopperGolemState),
+		}
 	})
-	return actual.(*copperGolemManager)
 }
 
 // EnsureCopperGolemStatueReviveHook registers the server's `SetCopperGolemStatueReviveHook`

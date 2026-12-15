@@ -296,22 +296,22 @@ type farmMobPolishManager struct {
 	farmAnimals map[int32]*farmVariantState
 }
 
-var serverFarmPolishManagers sync.Map // map[*Server]*farmMobPolishManager
-
 func (s *Server) farmPolish() *farmMobPolishManager {
-	if v, ok := serverFarmPolishManagers.Load(s); ok {
-		return v.(*farmMobPolishManager)
+	initFn := func() *farmMobPolishManager {
+		return &farmMobPolishManager{
+			wolves:      make(map[int32]*wolfPolishState),
+			cats:        make(map[int32]*catPolishState),
+			parrots:     make(map[int32]*parrotPolishState),
+			goats:       make(map[int32]*goatPolishState),
+			mooshrooms:  make(map[int32]*mooshroomState),
+			sheep:       make(map[int32]*sheepPolishState),
+			farmAnimals: make(map[int32]*farmVariantState),
+		}
 	}
-	actual, _ := serverFarmPolishManagers.LoadOrStore(s, &farmMobPolishManager{
-		wolves:      make(map[int32]*wolfPolishState),
-		cats:        make(map[int32]*catPolishState),
-		parrots:     make(map[int32]*parrotPolishState),
-		goats:       make(map[int32]*goatPolishState),
-		mooshrooms:  make(map[int32]*mooshroomState),
-		sheep:       make(map[int32]*sheepPolishState),
-		farmAnimals: make(map[int32]*farmVariantState),
-	})
-	return actual.(*farmMobPolishManager)
+	if s == nil {
+		return initFn()
+	}
+	return loadOrInitCore(&s.mobManagers.farmPolish, initFn)
 }
 
 func (s *Server) ensureWolfPolishState(entityID int32) *wolfPolishState {

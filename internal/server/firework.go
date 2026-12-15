@@ -863,30 +863,22 @@ var fireworkTickScratchPool = sync.Pool{
 	},
 }
 
-var serverFireworkManagers sync.Map // map[*Server]*fireworkRocketManager
-
 func (s *Server) peekFireworkManager() *fireworkRocketManager {
 	if s == nil {
 		return nil
 	}
-	if v, ok := serverFireworkManagers.Load(s); ok {
-		return v.(*fireworkRocketManager)
-	}
-	return nil
+	return s.mobManagers.fireworks.Load()
 }
 
 func (s *Server) fireworkManager() *fireworkRocketManager {
 	if s == nil {
 		return &fireworkRocketManager{rockets: make(map[int32]*FireworkRocketState)}
 	}
-	if v, ok := serverFireworkManagers.Load(s); ok {
-		return v.(*fireworkRocketManager)
-	}
-	initMgr := &fireworkRocketManager{
-		rockets: make(map[int32]*FireworkRocketState),
-	}
-	actual, _ := serverFireworkManagers.LoadOrStore(s, initMgr)
-	return actual.(*fireworkRocketManager)
+	return loadOrInitCore(&s.mobManagers.fireworks, func() *fireworkRocketManager {
+		return &fireworkRocketManager{
+			rockets: make(map[int32]*FireworkRocketState),
+		}
+	})
 }
 
 // FireworkRocketStateByID returns a snapshot of an active firework rocket entity.

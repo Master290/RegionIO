@@ -311,8 +311,6 @@ type serverAquaticManager struct {
 	turtleEggHook TurtleEggPlaceHook
 }
 
-var aquaticManagers sync.Map // map[*Server]*serverAquaticManager
-
 func (s *Server) aquaticManager() *serverAquaticManager {
 	if s == nil {
 		return &serverAquaticManager{
@@ -324,19 +322,16 @@ func (s *Server) aquaticManager() *serverAquaticManager {
 			bucketedFish: make(map[*PlayerSession]bucketedFishInfo),
 		}
 	}
-	if v, ok := aquaticManagers.Load(s); ok {
-		return v.(*serverAquaticManager)
-	}
-	mgr := &serverAquaticManager{
-		dolphins:     make(map[int32]*DolphinBehaviorState),
-		turtles:      make(map[int32]*TurtleBehaviorState),
-		squids:       make(map[int32]*SquidBehaviorState),
-		fish:         make(map[int32]*FishBehaviorState),
-		guardians:    make(map[int32]*GuardianBehaviorState),
-		bucketedFish: make(map[*PlayerSession]bucketedFishInfo),
-	}
-	actual, _ := aquaticManagers.LoadOrStore(s, mgr)
-	return actual.(*serverAquaticManager)
+	return loadOrInitCore(&s.mobManagers.aquatic, func() *serverAquaticManager {
+		return &serverAquaticManager{
+			dolphins:     make(map[int32]*DolphinBehaviorState),
+			turtles:      make(map[int32]*TurtleBehaviorState),
+			squids:       make(map[int32]*SquidBehaviorState),
+			fish:         make(map[int32]*FishBehaviorState),
+			guardians:    make(map[int32]*GuardianBehaviorState),
+			bucketedFish: make(map[*PlayerSession]bucketedFishInfo),
+		}
+	})
 }
 
 // IsAquaticMob reports whether typeName is one of the aquatic mob types in

@@ -2,12 +2,12 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"sync"
 
 	"regionio/internal/nbt"
 	"regionio/internal/protocol"
+	"regionio/internal/server/itemmeta"
 	"regionio/internal/server/recipes"
 	"regionio/internal/world"
 )
@@ -26,28 +26,28 @@ const (
 	SmithingMenuSlotCount      = 40 // 4 smithing slots (0..3) + 27 main inventory (4..30) + 9 hotbar (31..39)
 
 	// DataComponentDamageID is BuiltInRegistries.DATA_COMPONENT_TYPE index 3 ("minecraft:damage").
-	DataComponentDamageID int32 = 3
+	DataComponentDamageID = itemmeta.DataComponentDamageID
 
 	// DataComponentCustomNameID is BuiltInRegistries.DATA_COMPONENT_TYPE index 6 ("minecraft:custom_name").
-	DataComponentCustomNameID int32 = 6
+	DataComponentCustomNameID = itemmeta.DataComponentCustomNameID
 
 	// DataComponentEnchantmentsID is BuiltInRegistries.DATA_COMPONENT_TYPE index 13 ("minecraft:enchantments").
-	DataComponentEnchantmentsID int32 = 13
+	DataComponentEnchantmentsID = itemmeta.DataComponentEnchantmentsID
 
 	// DataComponentCanPlaceOnID is BuiltInRegistries.DATA_COMPONENT_TYPE index 14 ("minecraft:can_place_on").
-	DataComponentCanPlaceOnID int32 = 14
+	DataComponentCanPlaceOnID = itemmeta.DataComponentCanPlaceOnID
 
 	// DataComponentCanBreakID is BuiltInRegistries.DATA_COMPONENT_TYPE index 15 ("minecraft:can_break").
-	DataComponentCanBreakID int32 = 15
+	DataComponentCanBreakID = itemmeta.DataComponentCanBreakID
 
 	// DataComponentRepairCostID is BuiltInRegistries.DATA_COMPONENT_TYPE index 19 ("minecraft:repair_cost").
-	DataComponentRepairCostID int32 = 19
+	DataComponentRepairCostID = itemmeta.DataComponentRepairCostID
 
 	// DataComponentStoredEnchantmentsID is BuiltInRegistries.DATA_COMPONENT_TYPE index 42 ("minecraft:stored_enchantments").
-	DataComponentStoredEnchantmentsID int32 = 42
+	DataComponentStoredEnchantmentsID = itemmeta.DataComponentStoredEnchantmentsID
 
 	// DataComponentTrim is BuiltInRegistries.DATA_COMPONENT_TYPE index 56 ("minecraft:trim").
-	DataComponentTrim int32 = 56
+	DataComponentTrim = itemmeta.DataComponentTrim
 
 	SmithingTableBlockID = "minecraft:smithing_table"
 )
@@ -59,9 +59,9 @@ func IsSmithingTableBlock(state uint16) bool {
 
 // Type aliases preserving backwards compatibility with internal/server and internal/network.
 type (
-	TrimPatternEntry  = recipes.TrimPatternEntry
-	TrimMaterialEntry = recipes.TrimMaterialEntry
-	ArmorTrim         = recipes.ArmorTrim
+	TrimPatternEntry  = itemmeta.TrimPatternEntry
+	TrimMaterialEntry = itemmeta.TrimMaterialEntry
+	ArmorTrim         = itemmeta.ArmorTrim
 )
 
 // AllTrimPatterns returns a copy of all 18 vanilla 26.1.2 trim pattern registry entries.
@@ -119,70 +119,12 @@ func DecodeArmorTrimPayload(raw []byte) (ArmorTrim, error) {
 // WriteSlotWithArmorTrim writes a protocol 775 ItemStack slot with optional ItemMeta
 // (damage, custom_name, enchantments/stored_enchantments, repair_cost) and `minecraft:trim` (component 56).
 func WriteSlotWithArmorTrim(w *protocol.Writer, stack world.ItemStack, meta ItemMeta, trim ArmorTrim) {
-	itemID := stack.ResolvedItemID()
-	if stack.IsEmpty() || itemID <= 0 {
-		w.VarInt(0)
-		return
-	}
-	w.VarInt(stack.Count)
-	w.VarInt(itemID)
-
-	type rawComp struct {
-		id   int32
-		data []byte
-	}
-	var comps []rawComp
-
-	if meta.Damage > 0 {
-		cw := protocol.NewWriter(4)
-		cw.VarInt(meta.Damage)
-		comps = append(comps, rawComp{id: DataComponentDamageID, data: cw.Bytes()})
-	}
-	if meta.CustomName != "" {
-		comps = append(comps, rawComp{id: DataComponentCustomNameID, data: TextComponent(meta.CustomName).MarshalNBT()})
-	}
-	if meta.HasEnchantments() {
-		sorted := meta.SortedEnchantments()
-		cw := protocol.NewWriter(4 + len(sorted)*4)
-		cw.VarInt(int32(len(sorted)))
-		for _, inst := range sorted {
-			def, ok := EnchantmentByID(inst.ID)
-			idx := int32(0)
-			if ok {
-				idx = int32(def.RegistryIndex)
-			}
-			cw.VarInt(idx)
-			cw.VarInt(int32(inst.Level))
+	itemmeta.WriteSlotWithArmorTrim(w, stack, meta, trim, func(id string) (int32, bool) {
+		if def, ok := EnchantmentByID(id); ok {
+			return int32(def.RegistryIndex), true
 		}
-		enchCompID := DataComponentEnchantmentsID
-		if stack.ResolvedID() == "minecraft:enchanted_book" {
-			enchCompID = DataComponentStoredEnchantmentsID
-		}
-		comps = append(comps, rawComp{id: enchCompID, data: cw.Bytes()})
-	}
-	if len(meta.CanPlaceOn) > 0 {
-		comps = append(comps, rawComp{id: DataComponentCanPlaceOnID, data: EncodeAdventurePredicatePayload(meta.CanPlaceOn)})
-	}
-	if len(meta.CanBreak) > 0 {
-		comps = append(comps, rawComp{id: DataComponentCanBreakID, data: EncodeAdventurePredicatePayload(meta.CanBreak)})
-	}
-	if meta.RepairCost > 0 {
-		cw := protocol.NewWriter(4)
-		cw.VarInt(meta.RepairCost)
-		comps = append(comps, rawComp{id: DataComponentRepairCostID, data: cw.Bytes()})
-	}
-	if trim.IsValid() {
-		if trimBytes, err := EncodeArmorTrimPayload(trim); err == nil {
-			comps = append(comps, rawComp{id: DataComponentTrim, data: trimBytes})
-		}
-	}
-
-	w.VarInt(int32(len(comps)))
-	w.VarInt(0) // 0 removed components
-	for _, c := range comps {
-		w.VarInt(c.id)
-		w.Raw(c.data)
-	}
+		return 0, false
+	})
 }
 
 // EncodeSlotWithArmorTrim encodes a Slot (stack + ItemMeta + `minecraft:trim` component 56) into a byte slice.
@@ -194,106 +136,13 @@ func EncodeSlotWithArmorTrim(stack world.ItemStack, meta ItemMeta, trim ArmorTri
 
 // ReadSlotWithArmorTrim decodes a protocol 775 Slot written by WriteSlotWithArmorTrim.
 func ReadSlotWithArmorTrim(r *protocol.Reader) (world.ItemStack, ItemMeta, ArmorTrim, error) {
-	count, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-	}
-	if count <= 0 {
-		return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, nil
-	}
-	itemID, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-	}
-	stack := world.NewItemStack(itemID, count)
-
-	addedCount, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-	}
-	removedCount, err := r.VarInt()
-	if err != nil {
-		return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-	}
-
-	var meta ItemMeta
-	var trim ArmorTrim
 	reg := DefaultEnchantmentRegistry()
-	byIdx := make(map[int]string, len(reg.defs))
-	for _, d := range reg.defs {
-		byIdx[d.RegistryIndex] = d.ID
-	}
-
-	for i := int32(0); i < addedCount; i++ {
-		compID, err := r.VarInt()
-		if err != nil {
-			return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
+	return itemmeta.ReadSlotWithArmorTrim(r, func(idx int32) (string, bool) {
+		if def, ok := reg.ByIndex(int(idx)); ok {
+			return def.ID, true
 		}
-		switch compID {
-		case DataComponentDamageID:
-			dmg, err := r.VarInt()
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			meta.Damage = dmg
-		case DataComponentCustomNameID:
-			chatComp, err := ReadChatComponentNBT(r)
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			meta.CustomName = chatComp.PlainText()
-		case DataComponentEnchantmentsID, DataComponentStoredEnchantmentsID:
-			enchCount, err := r.VarInt()
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			for j := int32(0); j < enchCount; j++ {
-				eIdx, err := r.VarInt()
-				if err != nil {
-					return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-				}
-				lvl, err := r.VarInt()
-				if err != nil {
-					return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-				}
-				if id, ok := byIdx[int(eIdx)]; ok && lvl > 0 {
-					meta.SetEnchantment(id, int(lvl))
-				}
-			}
-		case DataComponentRepairCostID:
-			rc, err := r.VarInt()
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			meta.RepairCost = rc
-		case DataComponentCanPlaceOnID:
-			entries, err := DecodeAdventurePredicatePayload(r)
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			meta.CanPlaceOn = entries
-		case DataComponentCanBreakID:
-			entries, err := DecodeAdventurePredicatePayload(r)
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			meta.CanBreak = entries
-		case DataComponentTrim:
-			t, err := DecodeArmorTrimComponent(r)
-			if err != nil {
-				return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-			}
-			trim = t
-		default:
-			return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, fmt.Errorf("smithing: unsupported slot component ID %d", compID)
-		}
-	}
-	for i := int32(0); i < removedCount; i++ {
-		if _, err := r.VarInt(); err != nil {
-			return world.ItemStack{}, ItemMeta{}, ArmorTrim{}, err
-		}
-	}
-	return stack, meta, trim, nil
+		return "", false
+	})
 }
 
 // DecodeSlotWithArmorTrim decodes a Slot byte slice produced by EncodeSlotWithArmorTrim.

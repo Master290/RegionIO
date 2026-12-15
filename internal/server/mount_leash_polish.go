@@ -62,26 +62,18 @@ type serverLeashManager struct {
 	horseArmors map[int32]ItemMeta        // horseEntityID -> equipped horse armor ItemMeta (dye color / enchantments)
 }
 
-var leashManagers sync.Map // map[*Server]*serverLeashManager
-
 func (s *Server) leashManager() *serverLeashManager {
-	if s == nil {
+	initFn := func() *serverLeashManager {
 		return &serverLeashManager{
 			leashed:     make(map[int32]*LeashState),
 			knots:       make(map[int32]*LeashKnotState),
 			horseArmors: make(map[int32]ItemMeta),
 		}
 	}
-	if v, ok := leashManagers.Load(s); ok {
-		return v.(*serverLeashManager)
+	if s == nil {
+		return initFn()
 	}
-	mgr := &serverLeashManager{
-		leashed:     make(map[int32]*LeashState),
-		knots:       make(map[int32]*LeashKnotState),
-		horseArmors: make(map[int32]ItemMeta),
-	}
-	actual, _ := leashManagers.LoadOrStore(s, mgr)
-	return actual.(*serverLeashManager)
+	return loadOrInitCore(&s.mobManagers.leashes, initFn)
 }
 
 // --- 1. Leash / Lead & Leash Knot Protocol & Mechanics (vanilla 26.1.2) ---

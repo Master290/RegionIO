@@ -8,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
-	"strings"
 
 	"regionio/internal/nbt"
 )
@@ -1064,23 +1062,6 @@ func extractFurnacesFromChunkRoot(root *nbt.Compound) []FurnaceBlockEntity {
 		}
 	}
 	return out
-}
-
-func parseRegionFileName(name string) (rx, rz int, ok bool) {
-	if !strings.HasPrefix(name, "r.") || !strings.HasSuffix(name, ".mca") {
-		return 0, 0, false
-	}
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(name, "r."), ".mca")
-	parts := strings.Split(trimmed, ".")
-	if len(parts) != 2 {
-		return 0, 0, false
-	}
-	x, err1 := strconv.Atoi(parts[0])
-	z, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
-		return 0, 0, false
-	}
-	return x, z, true
 }
 
 func mapValuesSorted(m map[[3]int]FurnaceBlockEntity) []FurnaceBlockEntity {

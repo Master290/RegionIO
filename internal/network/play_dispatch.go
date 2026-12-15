@@ -733,6 +733,9 @@ func (h *handler) handlePlay(pkt protocol.Packet) error {
 		if err != nil {
 			return err
 		}
+		if math.IsNaN(float64(desired)) || math.IsInf(float64(desired), 0) {
+			return errors.New("chunk_batch_received: non-finite desired chunks per tick")
+		}
 		if h.streamer != nil {
 			h.streamer.onChunkBatchReceived(desired)
 		}

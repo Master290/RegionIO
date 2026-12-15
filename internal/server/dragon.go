@@ -191,23 +191,22 @@ type serverDragonManager struct {
 	clouds    map[int32]*DragonBreathCloud
 }
 
-var serverDragons sync.Map // map[*Server]*serverDragonManager
-
 func (s *Server) dragonManager() *serverDragonManager {
-	if v, ok := serverDragons.Load(s); ok {
-		return v.(*serverDragonManager)
+	initFn := func() *serverDragonManager {
+		return &serverDragonManager{
+			fight: EnderDragonFightState{
+				PortalY:   EnderDragonDefaultPortalY,
+				MaxHealth: DefaultEnderDragonMaxHealth,
+			},
+			crystals:  make(map[int32]*EndCrystalState),
+			fireballs: make(map[int32]*DragonFireballProjectile),
+			clouds:    make(map[int32]*DragonBreathCloud),
+		}
 	}
-	mgr := &serverDragonManager{
-		fight: EnderDragonFightState{
-			PortalY:   EnderDragonDefaultPortalY,
-			MaxHealth: DefaultEnderDragonMaxHealth,
-		},
-		crystals:  make(map[int32]*EndCrystalState),
-		fireballs: make(map[int32]*DragonFireballProjectile),
-		clouds:    make(map[int32]*DragonBreathCloud),
+	if s == nil {
+		return initFn()
 	}
-	actual, _ := serverDragons.LoadOrStore(s, mgr)
-	return actual.(*serverDragonManager)
+	return loadOrInitCore(&s.mobManagers.dragons, initFn)
 }
 
 // SpawnEnderDragon spawns a minecraft:ender_dragon boss at (x, y, z) in

@@ -152,8 +152,6 @@ type netherHostileManager struct {
 	magmaCubes map[int32]*MagmaCubeState
 }
 
-var serverNetherHostileManagers sync.Map // map[*Server]*netherHostileManager
-
 func (s *Server) netherHostileManager() *netherHostileManager {
 	if s == nil {
 		return &netherHostileManager{
@@ -163,17 +161,14 @@ func (s *Server) netherHostileManager() *netherHostileManager {
 			magmaCubes: make(map[int32]*MagmaCubeState),
 		}
 	}
-	if v, ok := serverNetherHostileManagers.Load(s); ok {
-		return v.(*netherHostileManager)
-	}
-	mgr := &netherHostileManager{
-		blazes:     make(map[int32]*BlazeState),
-		ghasts:     make(map[int32]*GhastState),
-		fireballs:  make(map[int32]*FireballProjectileState),
-		magmaCubes: make(map[int32]*MagmaCubeState),
-	}
-	actual, _ := serverNetherHostileManagers.LoadOrStore(s, mgr)
-	return actual.(*netherHostileManager)
+	return loadOrInitCore(&s.mobManagers.netherHostiles, func() *netherHostileManager {
+		return &netherHostileManager{
+			blazes:     make(map[int32]*BlazeState),
+			ghasts:     make(map[int32]*GhastState),
+			fireballs:  make(map[int32]*FireballProjectileState),
+			magmaCubes: make(map[int32]*MagmaCubeState),
+		}
+	})
 }
 
 // NetherHostileXPReward returns the vanilla 26.1.2 XP reward for Blaze (10),

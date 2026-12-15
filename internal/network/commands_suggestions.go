@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"regionio/internal/protocol"
 	"regionio/internal/server"
 )
+
+const maxCommandSuggestionLen = 32500 // Vanilla ServerboundCommandSuggestionPacket max command length
 
 // EncodeCommandSuggestionSBPacket encodes ServerboundCommandSuggestionPacket (0x0f):
 // VarInt(id), String(command).
@@ -28,6 +31,12 @@ func DecodeCommandSuggestionSBPacket(r *protocol.Reader) (id int32, command stri
 	command, err = r.String()
 	if err != nil {
 		return 0, "", err
+	}
+	if utf8.RuneCountInString(command) > maxCommandSuggestionLen {
+		return 0, "", fmt.Errorf("command_suggestion: command exceeds max length %d", maxCommandSuggestionLen)
+	}
+	if r.Remaining() != 0 {
+		return 0, "", fmt.Errorf("command_suggestion: %d trailing bytes", r.Remaining())
 	}
 	return id, command, nil
 }
@@ -65,7 +74,7 @@ func DecodeCommandSuggestionsPacket(r *protocol.Reader) (id, start, length int32
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	if count < 0 || count > 4096 {
+	if count < 0 || count > 4096 || int(count) > r.Remaining()/2 {
 		return 0, 0, 0, nil, fmt.Errorf("command_suggestions: invalid count %d", count)
 	}
 	suggestions = make([]string, 0, count)
@@ -89,8 +98,12 @@ func DecodeCommandSuggestionsPacket(r *protocol.Reader) (id, start, length int32
 // ComputeCommandSuggestions computes Brigadier tab-completion candidates for an
 // input command buffer (e.g. "/gamem", "/gamemode c", "/gamerule keep", "/tp A").
 func ComputeCommandSuggestions(srv *server.Server, sender *server.PlayerSession, input string) (start, length int32, suggestions []string) {
-	if len(input) > 32500 {
-		input = input[:32500]
+	if len(input) > maxCommandSuggestionLen {
+		end := maxCommandSuggestionLen
+		for end > 0 && !utf8.RuneStart(input[end]) {
+			end--
+		}
+		input = input[:end]
 	}
 	hasSlash := strings.HasPrefix(input, "/")
 	raw := input

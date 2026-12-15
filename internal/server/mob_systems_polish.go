@@ -1138,18 +1138,13 @@ type serverMobSystemsManager struct {
 	meta map[int32]*mobCustomMetaState
 }
 
-var mobSystemsManagers sync.Map // map[*Server]*serverMobSystemsManager
-
 func (s *Server) mobSystemsMgr() *serverMobSystemsManager {
 	if s == nil {
 		return &serverMobSystemsManager{meta: make(map[int32]*mobCustomMetaState)}
 	}
-	if v, ok := mobSystemsManagers.Load(s); ok {
-		return v.(*serverMobSystemsManager)
-	}
-	mgr := &serverMobSystemsManager{meta: make(map[int32]*mobCustomMetaState)}
-	actual, _ := mobSystemsManagers.LoadOrStore(s, mgr)
-	return actual.(*serverMobSystemsManager)
+	return loadOrInitCore(&s.mobManagers.mobSystems, func() *serverMobSystemsManager {
+		return &serverMobSystemsManager{meta: make(map[int32]*mobCustomMetaState)}
+	})
 }
 
 func (mgr *serverMobSystemsManager) getOrCreate(entityID int32) *mobCustomMetaState {

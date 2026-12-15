@@ -1,4 +1,4 @@
-package world
+package anvil
 
 import (
 	"bytes"
@@ -9,8 +9,9 @@ import (
 	"sync"
 )
 
-// compress.go wraps compress/zlib for region-file chunk payloads. zlib is the
-// default compression for Anvil .mca chunk records (compression type 2).
+// compress.go wraps compress/zlib and compress/gzip for Anvil region-file chunk
+// payloads. zlib is the default compression for Anvil .mca chunk records
+// (compression type 2).
 //
 // A zlib.Writer carries roughly 800 KiB of compressor state and a zlib.Reader a
 // 32 KiB window, so building one per chunk save or load dominated the cost of
@@ -23,24 +24,30 @@ import (
 // state of a new writer at the default level, so the output is identical to
 // what zlib.NewWriter produced.
 
-// maxPooledCodecBufCap caps the capacity of a scratch buffer returned to the
+// MaxPooledCodecBufCap caps the capacity of a scratch buffer returned to the
 // pool, so one giant chunk (or a corrupt length field) does not pin memory for
 // the process lifetime.
-const maxPooledCodecBufCap = 256 * 1024
+const MaxPooledCodecBufCap = 256 * 1024
 
-// maxChunkDecompressedBytes bounds zlib decompression of on-disk Anvil chunk,
-// entity, and POI payloads to prevent zip-bomb memory exhaustion.
-const maxChunkDecompressedBytes = 16 << 20 // 16 MiB
+// MaxChunkDecompressedBytes bounds zlib/gzip decompression of on-disk Anvil
+// chunk, entity, and POI payloads to prevent zip-bomb memory exhaustion.
+const MaxChunkDecompressedBytes = 16 << 20 // 16 MiB
 
 // ErrChunkPayloadTooLarge is returned when a compressed Anvil chunk payload
-// expands beyond maxChunkDecompressedBytes (or an external .mcc exceeds its
+// expands beyond MaxChunkDecompressedBytes (or an external .mcc exceeds its
 // compressed size limit).
 var ErrChunkPayloadTooLarge = errors.New("world: decompressed chunk payload exceeds maximum size")
 
-// maxExternalCompressedBytes bounds the raw size read from an external
+// MaxExternalCompressedBytes bounds the raw size read from an external
 // c.<cx>.<cz>.mcc file before decompression to prevent memory exhaustion on
 // corrupted or malicious files.
-const maxExternalCompressedBytes = maxChunkDecompressedBytes + 64*1024
+const MaxExternalCompressedBytes = MaxChunkDecompressedBytes + 64*1024
+
+const (
+	maxPooledCodecBufCap       = MaxPooledCodecBufCap
+	maxChunkDecompressedBytes  = MaxChunkDecompressedBytes
+	maxExternalCompressedBytes = MaxExternalCompressedBytes
+)
 
 var (
 	// codecBufPool holds scratch bytes.Buffers shared by the zlib and gzip
@@ -63,16 +70,16 @@ type pooledZlibReader struct {
 	br bytes.Reader
 }
 
-// acquireCodecBuf returns an empty scratch buffer from the pool.
-func acquireCodecBuf() *bytes.Buffer {
+// AcquireCodecBuf returns an empty scratch buffer from the shared codec pool.
+func AcquireCodecBuf() *bytes.Buffer {
 	buf := codecBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	return buf
 }
 
-// releaseCodecBuf returns buf to the pool unless it grew past the cap, in
-// which case it is left for the garbage collector.
-func releaseCodecBuf(buf *bytes.Buffer) {
+// ReleaseCodecBuf returns buf to the shared codec pool unless it grew past
+// MaxPooledCodecBufCap, in which case it is left for the garbage collector.
+func ReleaseCodecBuf(buf *bytes.Buffer) {
 	if buf == nil || buf.Cap() > maxPooledCodecBufCap {
 		return
 	}
@@ -80,9 +87,16 @@ func releaseCodecBuf(buf *bytes.Buffer) {
 	codecBufPool.Put(buf)
 }
 
-// zlibDeflateInto compresses src and appends the zlib stream to dst. On error
+func acquireCodecBuf() *bytes.Buffer                      { return AcquireCodecBuf() }
+func releaseCodecBuf(b *bytes.Buffer)                     { ReleaseCodecBuf(b) }
+func zlibDeflateInto(dst *bytes.Buffer, src []byte) error { return ZlibDeflateInto(dst, src) }
+func zlibDeflate(src []byte) ([]byte, error)              { return ZlibDeflate(src) }
+func zlibInflate(src []byte) ([]byte, error)              { return ZlibInflate(src) }
+func gzipInflateInto(dst *bytes.Buffer, src []byte) error { return GzipInflateInto(dst, src) }
+
+// ZlibDeflateInto compresses src and appends the zlib stream to dst. On error
 // dst may hold a partial stream and the caller must discard it.
-func zlibDeflateInto(dst *bytes.Buffer, src []byte) error {
+func ZlibDeflateInto(dst *bytes.Buffer, src []byte) error {
 	w := zlibWriterPool.Get().(*zlib.Writer)
 	w.Reset(dst)
 	if _, err := w.Write(src); err != nil {
@@ -98,22 +112,23 @@ func zlibDeflateInto(dst *bytes.Buffer, src []byte) error {
 	return nil
 }
 
-// zlibDeflate compresses src into a new byte slice.
-func zlibDeflate(src []byte) ([]byte, error) {
-	buf := acquireCodecBuf()
-	defer releaseCodecBuf(buf)
+// ZlibDeflate compresses src into a new byte slice.
+func ZlibDeflate(src []byte) ([]byte, error) {
+	buf := AcquireCodecBuf()
+	defer ReleaseCodecBuf(buf)
 	buf.Grow(len(src)/4 + 64)
-	if err := zlibDeflateInto(buf, src); err != nil {
+	if err := ZlibDeflateInto(buf, src); err != nil {
 		return nil, err
 	}
 	return bytes.Clone(buf.Bytes()), nil
 }
 
-// zlibInflate decompresses src (a zlib stream). It returns an error if src is
-// not a valid zlib payload. The returned slice is owned by the caller.
-func zlibInflate(src []byte) ([]byte, error) {
-	buf := acquireCodecBuf()
-	defer releaseCodecBuf(buf)
+// ZlibInflate decompresses src (a zlib stream). It returns an error if src is
+// not a valid zlib payload or expands beyond MaxChunkDecompressedBytes. The
+// returned slice is owned by the caller.
+func ZlibInflate(src []byte) ([]byte, error) {
+	buf := AcquireCodecBuf()
+	defer ReleaseCodecBuf(buf)
 
 	p, _ := zlibReaderPool.Get().(*pooledZlibReader)
 	if p == nil {
@@ -154,9 +169,9 @@ func zlibInflate(src []byte) ([]byte, error) {
 	return bytes.Clone(buf.Bytes()), nil
 }
 
-// gzipInflateInto decompresses a gzip stream directly into dst while enforcing
-// maxChunkDecompressedBytes to defend against zip-bombs.
-func gzipInflateInto(dst *bytes.Buffer, src []byte) error {
+// GzipInflateInto decompresses a gzip stream directly into dst while enforcing
+// MaxChunkDecompressedBytes to defend against zip-bombs.
+func GzipInflateInto(dst *bytes.Buffer, src []byte) error {
 	gr, err := gzip.NewReader(bytes.NewReader(src))
 	if err != nil {
 		return err

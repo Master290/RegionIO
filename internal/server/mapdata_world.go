@@ -613,8 +613,7 @@ func (s *Server) TickMaps() {
 	}
 
 	// Collect map IDs currently displayed in item frames by dimension (only if decorations exist).
-	if dtRaw, hasDec := serverDecorationTrackers.Load(s); hasDec {
-		dt := dtRaw.(*decorationTracker)
+	if dt := s.mobManagers.decorations.Load(); dt != nil {
 		dt.mu.RLock()
 		for _, fst := range dt.itemFrames {
 			if fst != nil && fst.HasMapID && !fst.Item.IsEmpty() {

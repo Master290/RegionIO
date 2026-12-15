@@ -9,6 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
 
 	"regionio/internal/nbt"
 )
@@ -71,14 +74,59 @@ func WriteFileAtomicWithBackup(path, backupPath string, data []byte, perm os.Fil
 	}
 	if backupPath != "" {
 		if _, err := os.Stat(path); err == nil {
-			_ = os.Rename(path, backupPath)
+			_ = renameAtomic(path, backupPath)
 		}
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameAtomic(tmpPath, path); err != nil {
 		return err
 	}
 	renamed = true
 	return nil
+}
+
+// renameAtomic performs os.Rename directly on POSIX platforms. On Windows NTFS,
+// concurrent MoveFileExW replacements or concurrent readers of dst can
+// transiently return ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION; retry
+// briefly unless dst is an existing directory.
+func renameAtomic(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	if info, statErr := os.Stat(dst); statErr == nil && info.IsDir() {
+		return err
+	}
+	backoff := time.Millisecond
+	for attempt := 0; attempt < 40; attempt++ {
+		if !isTransientWindowsRenameErr(err) {
+			return err
+		}
+		time.Sleep(backoff)
+		if backoff < 20*time.Millisecond {
+			backoff *= 2
+			if backoff > 20*time.Millisecond {
+				backoff = 20 * time.Millisecond
+			}
+		}
+		err = os.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
+		if info, statErr := os.Stat(dst); statErr == nil && info.IsDir() {
+			return err
+		}
+	}
+	return err
+}
+
+func isTransientWindowsRenameErr(err error) bool {
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "access is denied") ||
+		strings.Contains(msg, "used by another process") ||
+		strings.Contains(msg, "sharing violation")
 }
 
 // MarshalGzipNBT encodes root as a gzip-compressed named NBT document (with an

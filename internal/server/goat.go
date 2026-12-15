@@ -198,8 +198,6 @@ type serverGoatManager struct {
 	playerHornTick map[*PlayerSession]int64
 }
 
-var goatManagers sync.Map // map[*Server]*serverGoatManager
-
 func (s *Server) goatManager() *serverGoatManager {
 	if s == nil {
 		return &serverGoatManager{
@@ -208,16 +206,13 @@ func (s *Server) goatManager() *serverGoatManager {
 			playerHornTick: make(map[*PlayerSession]int64),
 		}
 	}
-	if v, ok := goatManagers.Load(s); ok {
-		return v.(*serverGoatManager)
-	}
-	mgr := &serverGoatManager{
-		goats:          make(map[int32]*GoatBehaviorState),
-		hornInstrument: make(map[int32]string),
-		playerHornTick: make(map[*PlayerSession]int64),
-	}
-	actual, _ := goatManagers.LoadOrStore(s, mgr)
-	return actual.(*serverGoatManager)
+	return loadOrInitCore(&s.mobManagers.goats, func() *serverGoatManager {
+		return &serverGoatManager{
+			goats:          make(map[int32]*GoatBehaviorState),
+			hornInstrument: make(map[int32]string),
+			playerHornTick: make(map[*PlayerSession]int64),
+		}
+	})
 }
 
 func initialGoatRamCooldown(isScreaming bool, rng *rand.Rand) int {
