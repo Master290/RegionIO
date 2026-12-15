@@ -794,10 +794,9 @@ func TestAllGlobalMapsHaveCleanupHooks(t *testing.T) {
 	})
 
 	// Explicit allowlist for package-level sync.Maps whose API is intentionally
-	// server-independent (no *Server or *PlayerSession key).
-	allowedNonServerSyncMaps := map[string]bool{
-		"droppedBookEntityMetas": true, // package-level entityID API in book.go
-	}
+	// server-independent (no *Server or *PlayerSession key). Currently empty:
+	// every package-level sync.Map must be scoped and purged by cleanup.go.
+	allowedNonServerSyncMaps := map[string]bool{}
 
 	var (
 		parsedFiles         int

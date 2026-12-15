@@ -2,7 +2,6 @@ package world
 
 import (
 	"fmt"
-	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -13,10 +12,62 @@ import (
 var (
 	configuredGenWorkers atomic.Int32
 	activeGenWorkers     atomic.Int32
-	filteredBatchGens    sync.Map // map[uintptr]filteredBatchGenerator
 )
 
-type filteredBatchGenerator func(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error)
+// FilteredBatchGenerator builds the requested chunk and any neighboring chunks
+// accepted by include (when non-nil) in a single operation.
+type FilteredBatchGenerator func(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error)
+
+// GeneratorOptions configures per-instance chunk generation parameters.
+// Zero values fall back to the package defaults.
+type GeneratorOptions struct {
+	// Workers limits parallel chunk generation workers for this generator
+	// instance. When <= 0, GeneratorWorkers() is used.
+	Workers int
+}
+
+type genWorkerPool struct {
+	workers int
+	active  atomic.Int32
+}
+
+func newGenWorkerPool(workers int) *genWorkerPool {
+	if workers < 0 {
+		workers = 0
+	}
+	return &genWorkerPool{workers: workers}
+}
+
+func (p *genWorkerPool) limit() int {
+	if p != nil && p.workers > 0 {
+		return p.workers
+	}
+	return GeneratorWorkers()
+}
+
+func (p *genWorkerPool) tryAcquire() bool {
+	if p == nil || p.workers <= 0 {
+		return tryAcquireGenWorker()
+	}
+	limit := int32(p.workers)
+	for {
+		cur := p.active.Load()
+		if cur >= limit {
+			return false
+		}
+		if p.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (p *genWorkerPool) release() {
+	if p == nil || p.workers <= 0 {
+		releaseGenWorker()
+		return
+	}
+	p.active.Add(-1)
+}
 
 func tryAcquireGenWorker() bool {
 	limit := int32(GeneratorWorkers())
@@ -82,6 +133,7 @@ type vanillaTerrainCache struct {
 	entries map[[2]int32]terrainEntry
 	loads   map[[2]int32]*terrainLoad
 	max     int
+	pool    *genWorkerPool
 }
 
 type terrainLoad struct {
@@ -90,10 +142,15 @@ type terrainLoad struct {
 }
 
 func newVanillaTerrainCache(max int) *vanillaTerrainCache {
+	return newVanillaTerrainCacheWithPool(max, nil)
+}
+
+func newVanillaTerrainCacheWithPool(max int, pool *genWorkerPool) *vanillaTerrainCache {
 	return &vanillaTerrainCache{
 		entries: make(map[[2]int32]terrainEntry, max),
 		loads:   make(map[[2]int32]*terrainLoad),
 		max:     max,
+		pool:    pool,
 	}
 }
 
@@ -227,19 +284,19 @@ func (c *vanillaTerrainCache) getEntriesParallel(keys [][2]int32, build func(cx,
 			}
 		}
 	}
-	maxHelpers := GeneratorWorkers() - 1
+	maxHelpers := c.pool.limit() - 1
 	if maxHelpers > len(missing)-1 {
 		maxHelpers = len(missing) - 1
 	}
 	var wg sync.WaitGroup
 	for w := 0; w < maxHelpers; w++ {
-		if !tryAcquireGenWorker() {
+		if !c.pool.tryAcquire() {
 			break
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer releaseGenWorker()
+			defer c.pool.release()
 			workLoop()
 		}()
 	}
@@ -287,10 +344,20 @@ func NewVanillaRegionBatchGenerator(seed int64) BatchGenerator {
 // NewVanillaRegionGenerators returns the region-faithful single and batch
 // generators sharing one immutable worldgen input set.
 func NewVanillaRegionGenerators(seed int64) (Generator, BatchGenerator) {
+	gen, filtered := NewVanillaRegionGeneratorsWithOptions(seed, GeneratorOptions{})
+	batchGen := BatchGenerator(func(targetX, targetZ int32) (map[[2]int32]*Chunk, error) {
+		return filtered(targetX, targetZ, nil)
+	})
+	return gen, batchGen
+}
+
+// NewVanillaRegionGeneratorsWithOptions returns the region-faithful single and
+// filtered batch generators configured with per-instance options.
+func NewVanillaRegionGeneratorsWithOptions(seed int64, opts GeneratorOptions) (Generator, FilteredBatchGenerator) {
 	od, fluidPicker, veins, carver := vanillaGeneratorInputs(seed)
-	terrain := newVanillaTerrainCache(1024)
+	terrain := newVanillaTerrainCacheWithPool(1024, newGenWorkerPool(opts.Workers))
 	return vanillaRegionGeneratorFromInputs(seed, od, fluidPicker, veins, carver, terrain, decorationSources),
-		vanillaRegionBatchGeneratorFromInputs(seed, od, fluidPicker, veins, carver, terrain)
+		vanillaRegionFilteredBatchGeneratorFromInputs(seed, od, fluidPicker, veins, carver, terrain)
 }
 
 func NewVanillaRegionH4Generator(seed int64) Generator {
@@ -444,18 +511,15 @@ func vanillaRegionGeneratorFromInputs(seed int64, od *worldgen.OverworldDensity,
 	}
 }
 
-func lookupFilteredBatchGenerator(gen BatchGenerator) filteredBatchGenerator {
-	if gen == nil {
-		return nil
+func vanillaRegionBatchGeneratorFromInputs(seed int64, od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, terrain *vanillaTerrainCache) BatchGenerator {
+	filtered := vanillaRegionFilteredBatchGeneratorFromInputs(seed, od, fluidPicker, veins, carver, terrain)
+	return func(targetX, targetZ int32) (map[[2]int32]*Chunk, error) {
+		return filtered(targetX, targetZ, nil)
 	}
-	if v, ok := filteredBatchGens.Load(reflect.ValueOf(gen).Pointer()); ok {
-		return v.(filteredBatchGenerator)
-	}
-	return nil
 }
 
-func vanillaRegionBatchGeneratorFromInputs(seed int64, od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, terrain *vanillaTerrainCache) BatchGenerator {
-	runFiltered := func(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error) {
+func vanillaRegionFilteredBatchGeneratorFromInputs(seed int64, od *worldgen.OverworldDensity, fluidPicker worldgen.FluidPicker, veins *worldgen.OreVeinifier, carver *worldgen.Carver, terrain *vanillaTerrainCache) FilteredBatchGenerator {
+	return func(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error) {
 		targets := make([][2]int32, 0, 9)
 		baseKeys := make([][2]int32, 0, 56)
 		seenBase := make(map[[2]int32]bool, 56)
@@ -529,7 +593,8 @@ func vanillaRegionBatchGeneratorFromInputs(seed int64, od *worldgen.OverworldDen
 		}
 
 		outChunks := make([]*Chunk, len(targets))
-		if len(targets) <= 1 || GeneratorWorkers() <= 1 {
+		workerLimit := terrain.pool.limit()
+		if len(targets) <= 1 || workerLimit <= 1 {
 			for i, tKey := range targets {
 				ch, err := decorateOne(tKey[0], tKey[1])
 				if err != nil {
@@ -563,18 +628,18 @@ func vanillaRegionBatchGeneratorFromInputs(seed int64, od *worldgen.OverworldDen
 					outChunks[i] = ch
 				}
 			}
-			maxHelpers := GeneratorWorkers() - 1
+			maxHelpers := workerLimit - 1
 			if maxHelpers > len(targets)-1 {
 				maxHelpers = len(targets) - 1
 			}
 			for w := 0; w < maxHelpers; w++ {
-				if !tryAcquireGenWorker() {
+				if !terrain.pool.tryAcquire() {
 					break
 				}
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					defer releaseGenWorker()
+					defer terrain.pool.release()
 					workLoop()
 				}()
 			}
@@ -591,11 +656,6 @@ func vanillaRegionBatchGeneratorFromInputs(seed int64, od *worldgen.OverworldDen
 		}
 		return batch, nil
 	}
-	batchGen := BatchGenerator(func(targetX, targetZ int32) (map[[2]int32]*Chunk, error) {
-		return runFiltered(targetX, targetZ, nil)
-	})
-	filteredBatchGens.Store(reflect.ValueOf(batchGen).Pointer(), filteredBatchGenerator(runFiltered))
-	return batchGen
 }
 
 func buildParallel3x3Batch(targetX, targetZ int32, buildOne func(cx, cz int32) *Chunk) map[[2]int32]*Chunk {

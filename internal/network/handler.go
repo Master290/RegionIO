@@ -60,10 +60,33 @@ type handler struct {
 	chatSpamPoints     int
 	lastChatAt         time.Time
 
+	statusRequested bool
+	statusDone      bool
+
+	handshakePhaseTimeout time.Duration
+	loginPhaseTimeout     time.Duration
+	configPhaseTimeout    time.Duration
+	phaseTimer            *time.Timer
+	phaseTimerGroup       uint8
+
 	// Creative inventory state for block placement.
 	heldSlot int32    // selected hotbar index (0-8)
 	hotbar   [9]int32 // item network IDs per hotbar slot (-1 = empty)
 }
+
+const (
+	maxHandshakeAddrLen  = 255
+	handshakePhaseWindow = 10 * time.Second
+	loginPhaseWindow     = 30 * time.Second
+	configPhaseWindow    = 60 * time.Second
+)
+
+const (
+	phaseGroupNone uint8 = iota
+	phaseGroupHandshakeStatus
+	phaseGroupLogin
+	phaseGroupConfig
+)
 
 var (
 	// ErrPacketRateLimitExceeded is returned when a connection exceeds its configured packet rate limit.
@@ -71,6 +94,55 @@ var (
 	// ErrChatSpamDisconnect is returned when a player exceeds the vanilla chat/command spam threshold.
 	ErrChatSpamDisconnect = errors.New("network: disconnect.spam")
 )
+
+func (h *handler) phaseTimeoutForState(s protocol.State) (uint8, time.Duration) {
+	switch s {
+	case protocol.StateHandshaking, protocol.StateStatus:
+		d := handshakePhaseWindow
+		if h.handshakePhaseTimeout > 0 {
+			d = h.handshakePhaseTimeout
+		}
+		return phaseGroupHandshakeStatus, d
+	case protocol.StateLogin:
+		d := loginPhaseWindow
+		if h.loginPhaseTimeout > 0 {
+			d = h.loginPhaseTimeout
+		}
+		return phaseGroupLogin, d
+	case protocol.StateConfiguration:
+		d := configPhaseWindow
+		if h.configPhaseTimeout > 0 {
+			d = h.configPhaseTimeout
+		}
+		return phaseGroupConfig, d
+	default:
+		return phaseGroupNone, 0
+	}
+}
+
+func (h *handler) updatePhaseDeadline(state protocol.State) {
+	group, d := h.phaseTimeoutForState(state)
+	if group == h.phaseTimerGroup {
+		return
+	}
+	h.stopPhaseTimer()
+	h.phaseTimerGroup = group
+	if group == phaseGroupNone || d <= 0 || h.conn == nil {
+		return
+	}
+	conn := h.conn
+	h.phaseTimer = time.AfterFunc(d, func() {
+		conn.abort()
+	})
+}
+
+func (h *handler) stopPhaseTimer() {
+	if h.phaseTimer != nil {
+		h.phaseTimer.Stop()
+		h.phaseTimer = nil
+	}
+	h.phaseTimerGroup = phaseGroupNone
+}
 
 func (h *handler) checkPacketRateLimit(now time.Time) error {
 	if h == nil {
@@ -131,27 +203,40 @@ func (h *handler) checkChatRateLimit(now time.Time) error {
 // stopping generation and sending so no goroutine outlives the connection.
 func (h *handler) serve() {
 	defer h.conn.Close()
+	defer h.stopPhaseTimer()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel() // stops the streamer when the read loop ends
 	defer h.releaseServerTickLoop()
 	h.ctx = ctx
 
-	defer func() { h.srv.UnregisterPlayer(h.session) }()
+	defer func() {
+		if h.srv != nil {
+			h.srv.UnregisterPlayer(h.session)
+		}
+	}()
+
+	h.updatePhaseDeadline(h.conn.State())
 
 	for {
 		pkt, err := h.conn.ReadPacket()
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			if h.log != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				h.log.Debug("connection closed", "err", err)
 			}
 			return
 		}
 
 		if err := h.dispatch(pkt); err != nil {
-			h.log.Debug("dispatch error", "state", h.conn.State(), "id", pkt.ID, "err", err)
+			if h.log != nil {
+				h.log.Debug("dispatch error", "state", h.conn.State(), "id", pkt.ID, "err", err)
+			}
 			return
 		}
+		if h.statusDone {
+			return
+		}
+		h.updatePhaseDeadline(h.conn.State())
 	}
 }
 
@@ -189,6 +274,9 @@ func (h *handler) handleHandshake(pkt protocol.Packet) error {
 	if err != nil {
 		return err
 	}
+	if len(addr) > maxHandshakeAddrLen {
+		return errors.New("network: handshake server address exceeds 255 bytes")
+	}
 	port, err := r.Uint16()
 	if err != nil {
 		return err
@@ -196,6 +284,9 @@ func (h *handler) handleHandshake(pkt protocol.Packet) error {
 	next, err := r.VarInt()
 	if err != nil {
 		return err
+	}
+	if r.Remaining() != 0 {
+		return errors.New("network: trailing bytes in handshake")
 	}
 
 	h.log.Debug("handshake",
@@ -216,8 +307,18 @@ func (h *handler) handleHandshake(pkt protocol.Packet) error {
 
 // handleStatus answers the server-list ping: status request and ping/pong.
 func (h *handler) handleStatus(pkt protocol.Packet) error {
+	if h.statusDone {
+		return errors.New("network: status exchange already complete")
+	}
 	switch pkt.ID {
 	case protocol.StatusRequestID:
+		if h.statusRequested {
+			return errors.New("network: duplicate status request")
+		}
+		if pkt.Body().Remaining() != 0 {
+			return errors.New("network: trailing bytes in status request")
+		}
+		h.statusRequested = true
 		if h.srv != nil && !h.srv.StatusEnabled() {
 			return nil
 		}
@@ -230,14 +331,23 @@ func (h *handler) handleStatus(pkt protocol.Packet) error {
 		return h.conn.SendWriter(protocol.StatusResponseID, w)
 
 	case protocol.PingRequestID:
-		// Echo the client's payload back verbatim for latency measurement.
-		payload, err := pkt.Body().Int64()
+		// Echo the client's payload back verbatim for latency measurement, then
+		// mark the status exchange complete so serve() closes the connection.
+		r := pkt.Body()
+		payload, err := r.Int64()
 		if err != nil {
 			return err
 		}
+		if r.Remaining() != 0 {
+			return errors.New("network: trailing bytes in ping request")
+		}
 		w := protocol.NewWriter(8)
 		w.Int64(payload)
-		return h.conn.SendWriter(protocol.PongResponseID, w)
+		if err := h.conn.SendWriter(protocol.PongResponseID, w); err != nil {
+			return err
+		}
+		h.statusDone = true
+		return nil
 
 	default:
 		return errors.New("unexpected packet in status state")

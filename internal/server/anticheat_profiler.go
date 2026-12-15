@@ -145,6 +145,14 @@ type serverAntiCheatProfiler struct {
 	tickCount     atomic.Uint64
 	tickDurations [MSPTWindowSize]atomic.Int64
 
+	// Unified tick overload counters and last completed phase timings
+	// (shared by /mspt, /debug, TickMetrics, and StepServerTick).
+	overloadWarnings atomic.Int64
+	skippedTicks     atomic.Int64
+	phaseMu          sync.RWMutex
+	lastPhaseOrder   []string
+	lastPhases       TickPhaseDurations
+
 	// Detailed per-subsystem debug profiler (/debug start|stop).
 	// Zero overhead when debugActive is false (single atomic bool check).
 	debugMu        sync.Mutex
@@ -771,6 +779,85 @@ func (p *serverAntiCheatProfiler) recordTickDuration(d time.Duration) {
 	}
 	idx := p.tickCount.Add(1) - 1
 	p.tickDurations[idx%MSPTWindowSize].Store(ns)
+}
+
+func (p *serverAntiCheatProfiler) recordTickPhases(order []string, phases TickPhaseDurations) {
+	if p == nil {
+		return
+	}
+	orderCopy := append([]string(nil), order...)
+	p.phaseMu.Lock()
+	p.lastPhaseOrder = orderCopy
+	p.lastPhases = phases
+	p.phaseMu.Unlock()
+}
+
+func (p *serverAntiCheatProfiler) recordTickOverload(skipped int64) {
+	if p == nil {
+		return
+	}
+	p.overloadWarnings.Add(1)
+	p.skippedTicks.Add(skipped)
+}
+
+func (p *serverAntiCheatProfiler) snapshotMetrics() TickMetricsSnapshot {
+	if p == nil {
+		return TickMetricsSnapshot{TPS: 20.0}
+	}
+	total := p.tickCount.Load()
+	n := int(total)
+	if n > MSPTWindowSize {
+		n = MSPTWindowSize
+	}
+	var buf [MSPTWindowSize]int64
+	var sum int64
+	for i := 0; i < n; i++ {
+		v := p.tickDurations[i].Load()
+		buf[i] = v
+		sum += v
+	}
+
+	p.phaseMu.RLock()
+	lastOrder := append([]string(nil), p.lastPhaseOrder...)
+	lastPhases := p.lastPhases
+	p.phaseMu.RUnlock()
+
+	snap := TickMetricsSnapshot{
+		TotalTicks:       int64(total),
+		TPS:              20.0,
+		OverloadWarnings: p.overloadWarnings.Load(),
+		SkippedTicks:     p.skippedTicks.Load(),
+		LastPhaseOrder:   lastOrder,
+		LastPhases:       lastPhases,
+	}
+	if n == 0 {
+		return snap
+	}
+
+	// Insertion sort on stack buffer (n <= 100, zero allocations).
+	for i := 1; i < n; i++ {
+		v := buf[i]
+		j := i - 1
+		for j >= 0 && buf[j] > v {
+			buf[j+1] = buf[j]
+			j--
+		}
+		buf[j+1] = v
+	}
+
+	avgMS := float64(sum) / float64(n) / 1e6
+	snap.AverageMSPT = avgMS
+	snap.MinMSPT = float64(buf[0]) / 1e6
+	snap.MaxMSPT = float64(buf[n-1]) / 1e6
+	snap.P50MSPT = float64(buf[(n-1)*50/100]) / 1e6
+	snap.P95MSPT = float64(buf[(n-1)*95/100]) / 1e6
+	snap.P99MSPT = float64(buf[(n-1)*99/100]) / 1e6
+	if avgMS > 50.0 {
+		snap.TPS = 1000.0 / avgMS
+	} else {
+		snap.TPS = 20.0
+	}
+	return snap
 }
 
 func (p *serverAntiCheatProfiler) recordSubsystem(sub TickSubsystem, d time.Duration) {

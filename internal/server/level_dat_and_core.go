@@ -31,7 +31,7 @@ const (
 	LevelDatVersionID      int32  = 4790
 	LevelDatSeries         string = "main"
 	LegacyLevelFlatCutoff  int32  = 2844 // 21w43a (1.18): chunk NBT moved from root."Level" to flat root
-	RegionIOGenVersion2612 int32  = 55
+	RegionIOGenVersion2612 int32  = world.GeneratorVersion
 )
 
 // Standard vanilla chunk ticket type names and default levels/TTLs.
@@ -1703,42 +1703,8 @@ func MigrateVanillaChunkNBT(root *nbt.Compound) (migrated *nbt.Compound, origina
 	return out, origDV, nil
 }
 
-var (
-	worldGenVersionOnce sync.Once
-	worldGenVersionVal  int32 = RegionIOGenVersion2612
-)
-
 func currentWorldGeneratorVersion() int32 {
-	worldGenVersionOnce.Do(func() {
-		tmpDir, err := os.MkdirTemp("", "regionio-genver-*")
-		if err != nil {
-			return
-		}
-		defer os.RemoveAll(tmpDir)
-		st, err := world.NewStore(tmpDir)
-		if err != nil {
-			return
-		}
-		_ = st.SaveChunk(world.NewChunk(0, 0, 0))
-		_ = st.Close()
-		rf, err := world.OpenRegion(filepath.Join(tmpDir, "region"), 0, 0)
-		if err != nil {
-			return
-		}
-		defer rf.Close()
-		raw, err := rf.ReadChunk(0, 0)
-		if err != nil {
-			return
-		}
-		if _, tag, err := nbt.UnmarshalNamed(raw); err == nil {
-			if comp, ok := tag.(*nbt.Compound); ok {
-				if v, ok := nbtInt32(comp, "RegionIOGeneratorVersion"); ok && v > 0 {
-					worldGenVersionVal = v
-				}
-			}
-		}
-	})
-	return worldGenVersionVal
+	return RegionIOGenVersion2612
 }
 
 func migrateLegacySectionsNBT(legacyList nbt.List) nbt.List {
@@ -2125,203 +2091,36 @@ type TickMetricsSnapshot struct {
 	LastPhases       TickPhaseDurations
 }
 
-const tickHistoryWindow = 100
-
-type serverTickProfiler struct {
-	mu               sync.RWMutex
-	totalTicks       int64
-	samples          [tickHistoryWindow]time.Duration
-	sampleCount      int
-	sampleWriteIdx   int
-	overloadWarnings int64
-	skippedTicks     int64
-	lastPhaseOrder   []string
-	lastPhases       TickPhaseDurations
-}
-
-var serverTickProfilers sync.Map // map[*Server]*serverTickProfiler
-
-func (s *Server) tickProfiler() *serverTickProfiler {
-	if s == nil {
-		return &serverTickProfiler{}
-	}
-	if v, ok := serverTickProfilers.Load(s); ok {
-		return v.(*serverTickProfiler)
-	}
-	actual, _ := serverTickProfilers.LoadOrStore(s, &serverTickProfiler{})
-	return actual.(*serverTickProfiler)
-}
-
 // RecordTickOverload evaluates a tick loop lag duration against vanilla's 2000ms
 // overload warning threshold ("Can't keep up! Is the server overloaded?"),
-// recording skipped ticks (behind / 50ms) when behind >= 2000ms.
+// recording skipped ticks (behind / 50ms) when behind >= 2000ms into the
+// server's unified serverAntiCheatProfiler.
 func (s *Server) RecordTickOverload(behind time.Duration) (warned bool, skipped int64) {
 	if s == nil || behind < 2*time.Second {
 		return false, 0
 	}
 	skipped = int64(behind / (50 * time.Millisecond))
-	prof := s.tickProfiler()
-	prof.mu.Lock()
-	prof.overloadWarnings++
-	prof.skippedTicks += skipped
-	prof.mu.Unlock()
+	s.antiCheatProfiler().recordTickOverload(skipped)
 	return true, skipped
 }
 
-// StepServerTick executes one complete server tick in deterministic phase order:
-//  1. time_weather   (clock advance, weather cycle, sleep night-skip)
-//  2. chunk_tickets  (ticket TTL expiry, thunderstorm chunk lightning & ice/snow)
-//  3. block_ticks    (scheduled block/fluid ticks, redstone, random ticks, cauldrons)
-//  4. block_entities (furnaces, brewing stands, hoppers, dispensers, campfires, beacons, conduits, sculk)
-//  5. entities       (player hunger, lingering clouds, villagers, raids, maps, entity tracker AI/physics)
-//  6. world_border   (world border size lerp and outside-border damage)
+// StepServerTick executes one complete server tick in deterministic phase order
+// via the unified tickOnce engine and returns the updated rolling tick metrics.
 func (s *Server) StepServerTick(rng *rand.Rand) TickMetricsSnapshot {
 	if s == nil {
 		return TickMetricsSnapshot{}
 	}
-	if rng == nil {
-		gt, _ := s.WorldTime()
-		rng = rand.New(rand.NewSource(gt + 0x5E27E2))
-	}
-
-	tickStart := time.Now()
-	var phases TickPhaseDurations
-	order := make([]string, 0, len(TickPhaseOrder))
-
-	// Phase 1: time_weather
-	t0 := time.Now()
-	order = append(order, TickPhaseTimeWeather)
-	gameTime, _ := s.advanceWorldTime()
-	if gameTime%timeSyncTicks == 0 {
-		s.Broadcast(protocol.PlaySetTime, s.SetTimePacket())
-	}
-	s.TickWeather(rng)
-	s.TrySkipNightBySleep()
-	phases.TimeWeather = time.Since(t0)
-
-	// Phase 2: chunk_tickets
-	t1 := time.Now()
-	order = append(order, TickPhaseChunkTickets)
-	s.TickChunkTickets()
-	if s.IsRaining() && s.IsThundering() {
-		for _, c := range s.ActiveTicketedChunks(world.DimensionOverworld) {
-			if rng.Intn(100000) == 0 {
-				_, _, _ = s.TickThunderstormChunkLightning(c[0], c[1], rng)
-			}
-		}
-	}
-	phases.ChunkTickets = time.Since(t1)
-
-	// Phase 3: block_ticks
-	t2 := time.Now()
-	order = append(order, TickPhaseBlockTicks)
-	s.TickAllBlockUpdates()
-	s.TickCauldrons(rng)
-	phases.BlockTicks = time.Since(t2)
-
-	// Phase 4: block_entities (furnaces already ticked by advanceWorldTime in Phase 1)
-	t3 := time.Now()
-	order = append(order, TickPhaseBlockEntities)
-	s.TickBrewingStands()
-	s.TickHoppers()
-	s.TickCrafters()
-	s.TickCampfires()
-	s.TickJukeboxes()
-	s.TickBeacons()
-	s.TickConduits()
-	s.TickSculk()
-	s.TickTrialSpawnersAndVaults()
-	phases.BlockEntities = time.Since(t3)
-
-	// Phase 5: entities
-	t4 := time.Now()
-	order = append(order, TickPhaseEntities)
-	s.TickAllPlayersHunger()
-	s.TickAllPlayersBlockBreaking()
-	s.TickLingeringClouds()
-	s.TickVillagers()
-	s.TickRaids()
-	s.TickMaps()
-	s.TickExperienceOrbs()
-	s.TickEntities(rng)
-	s.TickInFlightEnderPearls()
-	phases.Entities = time.Since(t4)
-
-	// Phase 6: world_border
-	t5 := time.Now()
-	order = append(order, TickPhaseWorldBorder)
-	s.TickWorldBorder()
-	phases.WorldBorder = time.Since(t5)
-
-	phases.Total = time.Since(tickStart)
-	if phases.Total <= 0 {
-		phases.Total = time.Nanosecond
-	}
-
-	prof := s.tickProfiler()
-	prof.mu.Lock()
-	prof.totalTicks++
-	prof.samples[prof.sampleWriteIdx] = phases.Total
-	prof.sampleWriteIdx = (prof.sampleWriteIdx + 1) % tickHistoryWindow
-	if prof.sampleCount < tickHistoryWindow {
-		prof.sampleCount++
-	}
-	prof.lastPhaseOrder = order
-	prof.lastPhases = phases
-	prof.mu.Unlock()
-
+	_ = s.tickOnce(rng)
 	return s.TickMetrics()
 }
 
-// TickMetrics returns a snapshot of the server's rolling tick performance metrics.
+// TickMetrics returns a snapshot of the server's rolling tick performance
+// metrics from the unified serverAntiCheatProfiler.
 func (s *Server) TickMetrics() TickMetricsSnapshot {
 	if s == nil {
 		return TickMetricsSnapshot{TPS: 20.0}
 	}
-	prof := s.tickProfiler()
-	prof.mu.RLock()
-	total := prof.totalTicks
-	count := prof.sampleCount
-	samples := make([]time.Duration, count)
-	for i := 0; i < count; i++ {
-		samples[i] = prof.samples[i]
-	}
-	warnings := prof.overloadWarnings
-	skipped := prof.skippedTicks
-	lastOrder := append([]string(nil), prof.lastPhaseOrder...)
-	lastPhases := prof.lastPhases
-	prof.mu.RUnlock()
-
-	snap := TickMetricsSnapshot{
-		TotalTicks:       total,
-		TPS:              20.0,
-		OverloadWarnings: warnings,
-		SkippedTicks:     skipped,
-		LastPhaseOrder:   lastOrder,
-		LastPhases:       lastPhases,
-	}
-	if count == 0 {
-		return snap
-	}
-
-	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-	var sum time.Duration
-	for _, d := range samples {
-		sum += d
-	}
-	avgMS := float64(sum.Nanoseconds()) / float64(count) / 1e6
-	snap.AverageMSPT = avgMS
-	snap.MinMSPT = float64(samples[0].Nanoseconds()) / 1e6
-	snap.MaxMSPT = float64(samples[count-1].Nanoseconds()) / 1e6
-	snap.P50MSPT = float64(samples[(count-1)*50/100].Nanoseconds()) / 1e6
-	snap.P95MSPT = float64(samples[(count-1)*95/100].Nanoseconds()) / 1e6
-	snap.P99MSPT = float64(samples[(count-1)*99/100].Nanoseconds()) / 1e6
-	if avgMS > 50.0 {
-		snap.TPS = 1000.0 / avgMS
-	} else {
-		snap.TPS = 20.0
-	}
-	return snap
+	return s.antiCheatProfiler().snapshotMetrics()
 }
 
 // TickThunderstormChunkLightning executes vanilla ServerLevel.tickThunder lightning

@@ -202,6 +202,7 @@ func BenchmarkConnReadPacketCompressed(b *testing.B) {
 	stream := bytes.Repeat(frame, 64)
 	raw := &loopingReaderConn{data: stream}
 	conn := NewConn(raw)
+	conn.SetState(protocol.StatePlay)
 	conn.EnableCompression(256)
 	defer conn.Close()
 
@@ -363,6 +364,7 @@ func TestConnFramingWireExactness(t *testing.T) {
 		// reads (Peek fast path) and 3-byte trickle reads (readBuf slow path).
 		for _, chunkSz := range []int{0, 3} {
 			rc := NewConn(&trickleReaderConn{data: gotWire, maxChunk: chunkSz})
+			rc.SetState(protocol.StatePlay)
 			if threshold >= 0 {
 				rc.EnableCompression(threshold)
 			}

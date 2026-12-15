@@ -9,7 +9,53 @@ import (
 	"sync"
 )
 
-const maxPooledZlibBufCap = 64 * 1024
+const (
+	maxPooledZlibBufCap   = 64 * 1024
+	initialFrameReadChunk = 16 * 1024
+)
+
+// readExactChunked reads exactly n bytes from r without upfront multi-megabyte
+// allocation. Payloads <= initialFrameReadChunk take a single-allocation fast
+// path; larger payloads grow incrementally (16 KiB -> 32 KiB -> ... -> n) so
+// truncated or forged length headers allocate at most 16 KiB before failing.
+func readExactChunked(r io.Reader, n int) ([]byte, error) {
+	if n == 0 {
+		return []byte{}, nil
+	}
+	if n <= initialFrameReadChunk {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+
+	buf := make([]byte, 0, initialFrameReadChunk)
+	remaining := n
+	for remaining > 0 {
+		chunk := cap(buf) - len(buf)
+		if chunk == 0 {
+			nextCap := cap(buf) * 2
+			if nextCap > n {
+				nextCap = n
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+			chunk = cap(buf) - len(buf)
+		}
+		if chunk > remaining {
+			chunk = remaining
+		}
+		start := len(buf)
+		buf = buf[:start+chunk]
+		if _, err := io.ReadFull(r, buf[start:]); err != nil {
+			return nil, err
+		}
+		remaining -= chunk
+	}
+	return buf, nil
+}
 
 type pooledZlibWriter struct {
 	zw    *zlib.Writer
@@ -115,14 +161,14 @@ func ReadPacket(br *bufio.Reader, threshold int32) (Packet, error) {
 	}
 
 	if threshold < 0 {
-		frame := make([]byte, length)
-		if _, err := io.ReadFull(br, frame); err != nil {
+		frame, err := readExactChunked(br, int(length))
+		if err != nil {
 			return Packet{}, err
 		}
 		return parseIDBody(frame)
 	}
 
-	if int(length) <= maxPooledZlibBufCap {
+	if int(length) <= initialFrameReadChunk {
 		bp := frameBufPool.Get().(*[]byte)
 		var frame []byte
 		if cap(*bp) >= int(length) {
@@ -139,8 +185,8 @@ func ReadPacket(br *bufio.Reader, threshold int32) (Packet, error) {
 		return pkt, err
 	}
 
-	frame := make([]byte, length)
-	if _, err := io.ReadFull(br, frame); err != nil {
+	frame, err := readExactChunked(br, int(length))
+	if err != nil {
 		return Packet{}, err
 	}
 	return parseCompressed(frame, threshold, false)
@@ -190,8 +236,8 @@ func parseCompressed(frame []byte, threshold int32, copyUncompressed bool) (Pack
 		multistream.Multistream(false)
 	}
 
-	out := make([]byte, dataLen)
-	if _, err := io.ReadFull(p.zr, out); err != nil {
+	out, err := readExactChunked(io.LimitReader(p.zr, int64(dataLen)), int(dataLen))
+	if err != nil {
 		_ = p.zr.Close()
 		releaseZlibReader(p)
 		return Packet{}, err

@@ -92,9 +92,9 @@ func (s *Server) BindBrushableCallbacks(dim string) {
 		if be := st.blocks[key]; be != nil {
 			be.BrushCount = newBrushCount
 			be.Dusted = newDusted
+			be.IdleTicks = 0
 			if newBrushCount <= 0 {
 				be.HitDirection = ""
-				be.IdleTicks = 0
 			}
 		}
 		st.mu.Unlock()
@@ -539,6 +539,19 @@ func (s *Server) stepBrushBlockInternal(
 // `BrushableBlockEntity` instances by 1 game tick, stepping `dusted` down
 // (`3 -> 2 -> 1 -> 0`) every 4 ticks once 40 idle ticks have elapsed.
 func (s *Server) TickBrushableBlocks() int {
+	return s.tickBrushableBlocks(false)
+}
+
+// tickUntrackedBrushableBlocks advances idle cooldown only for brushable block
+// entities not currently driven by world.Cache's scheduled BrushableBlock tick
+// (`checkBrushableResetOnTick` executed during TickAllBlockUpdates in Phase 3),
+// preventing double-decay within the same server tick while still decaying
+// loaded or manually injected BrushableBlockEntities.
+func (s *Server) tickUntrackedBrushableBlocks() int {
+	return s.tickBrushableBlocks(true)
+}
+
+func (s *Server) tickBrushableBlocks(skipScheduled bool) int {
 	if s == nil {
 		return 0
 	}
@@ -551,9 +564,35 @@ func (s *Server) TickBrushableBlocks() int {
 	var updates []decayUpdate
 
 	st := s.brushableStore()
+	var scheduled map[hopperBlockKey]bool
+	if skipScheduled {
+		st.mu.Lock()
+		var active []hopperBlockKey
+		for k, be := range st.blocks {
+			if be != nil && (be.Dusted > 0 || be.BrushCount > 0) {
+				active = append(active, k)
+			}
+		}
+		st.mu.Unlock()
+		if len(active) == 0 {
+			return 0
+		}
+		for _, k := range active {
+			if cache := s.DimensionChunks(k.dim); cache != nil && cache.HasBrushableRuntimeAt(k.x, k.y, k.z) {
+				if scheduled == nil {
+					scheduled = make(map[hopperBlockKey]bool, len(active))
+				}
+				scheduled[k] = true
+			}
+		}
+	}
+
 	st.mu.Lock()
-	for _, be := range st.blocks {
+	for k, be := range st.blocks {
 		if be == nil || (be.Dusted <= 0 && be.BrushCount <= 0) {
+			continue
+		}
+		if skipScheduled && scheduled[k] {
 			continue
 		}
 		be.IdleTicks++

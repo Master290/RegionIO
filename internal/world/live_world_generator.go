@@ -2,7 +2,6 @@ package world
 
 import (
 	"fmt"
-	"reflect"
 	"sort"
 	"sync"
 
@@ -29,8 +28,19 @@ import (
 // exactly once into the shared proto-chunks of itself and its 8 neighbors,
 // cross-chunk trees and canopies cannot be sheared or orphaned at chunk borders.
 func NewVanillaLiveGenerators(seed int64) (Generator, BatchGenerator) {
+	gen, filtered := NewVanillaLiveGeneratorsWithOptions(seed, GeneratorOptions{})
+	batchGen := BatchGenerator(func(targetX, targetZ int32) (map[[2]int32]*Chunk, error) {
+		return filtered(targetX, targetZ, nil)
+	})
+	return gen, batchGen
+}
+
+// NewVanillaLiveGeneratorsWithOptions returns the vanilla-faithful single-pass
+// Overworld single-chunk and filtered batch generators configured with
+// per-instance options (no global registry or shared worker configuration).
+func NewVanillaLiveGeneratorsWithOptions(seed int64, opts GeneratorOptions) (Generator, FilteredBatchGenerator) {
 	od, fluidPicker, veins, carver := vanillaGeneratorInputs(seed)
-	g := newLiveWorldGenerator(seed, od, fluidPicker, veins, carver)
+	g := newLiveWorldGenerator(seed, od, fluidPicker, veins, carver, newGenWorkerPool(opts.Workers))
 	gen := Generator(func(cx, cz int32) *Chunk {
 		ch, err := g.generateOne(cx, cz)
 		if err != nil {
@@ -38,14 +48,10 @@ func NewVanillaLiveGenerators(seed int64) (Generator, BatchGenerator) {
 		}
 		return ch
 	})
-	runFiltered := func(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error) {
+	runFiltered := FilteredBatchGenerator(func(targetX, targetZ int32, include func(cx, cz int32) bool) (map[[2]int32]*Chunk, error) {
 		return g.generateBatch(targetX, targetZ, include)
-	}
-	batchGen := BatchGenerator(func(targetX, targetZ int32) (map[[2]int32]*Chunk, error) {
-		return runFiltered(targetX, targetZ, nil)
 	})
-	filteredBatchGens.Store(reflect.ValueOf(batchGen).Pointer(), filteredBatchGenerator(runFiltered))
-	return gen, batchGen
+	return gen, runFiltered
 }
 
 // NewVanillaLiveGenerator returns the single-chunk vanilla-faithful live
@@ -115,6 +121,7 @@ func newLiveWorldGenerator(
 	fluidPicker worldgen.FluidPicker,
 	veins *worldgen.OreVeinifier,
 	carver *worldgen.Carver,
+	pool *genWorkerPool,
 ) *liveWorldGenerator {
 	return &liveWorldGenerator{
 		seed:          seed,
@@ -122,7 +129,7 @@ func newLiveWorldGenerator(
 		fluidPicker:   fluidPicker,
 		veins:         veins,
 		carver:        carver,
-		terrain:       newVanillaTerrainCache(1024),
+		terrain:       newVanillaTerrainCacheWithPool(1024, pool),
 		proto:         make(map[[2]int32]*liveProtoChunk, 256),
 		structDone:    make(map[[2]int32]bool, 256),
 		structStarts:  make(map[[2]int32]*liveChunkStructureStarts, 1024),

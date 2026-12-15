@@ -4,151 +4,27 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  verify:
-    runs-on: [self-hosted, windows]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          cache: true
-          cache-dependency-path: go.mod
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/AppData/Local/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('go.mod', '**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-go-build-
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test -short ./...
-      - name: Run e2e integration tests
-        run: go test -v -timeout 2m -count=1 ./internal/e2e
-      # The tree arrives from checkout with nothing in it, so anything dirty after
-      # the suite was put there by a test. This is the class of defect the plan's
-      # diagnostics work exists to end: a committed debug probe that rewrote a
-      # repo path on every run, which no assertion would ever have caught because
-      # the probe passed. Deliberately not in the Makefile's `test` target - a
-      # developer's own uncommitted edits would trip it, and there they are the
-      # expected state, not a defect.
-      - name: Fail if the test suite dirtied the working tree
-        run: |
-          $dirty = git status --porcelain
-          if ($dirty) {
-            Write-Host "The test suite left the working tree dirty:"
-            $dirty
-            exit 1
-          }
-
-  race:
-    runs-on: [self-hosted, windows]
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - name: other-packages
-            args: "./cmd/... ./internal/e2e ./internal/nbt ./internal/network ./internal/protocol ./internal/registry ./internal/server ./internal/worldgen"
-          - name: world-A-G
-            args: "./internal/world -run ^Test[A-G]"
-          - name: world-H-U
-            args: "./internal/world -run ^Test[H-U]"
-          - name: world-V-Z
-            args: "./internal/world -run ^Test[V-Z]"
-    env:
-      CGO_ENABLED: 1
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          cache: true
-          cache-dependency-path: go.mod
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/AppData/Local/go-build
-          key: ${{ runner.os }}-go-race-build-${{ hashFiles('go.mod', '**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-go-race-build-
-            ${{ runner.os }}-go-build-
-      # The runner service account carries only the machine PATH, which has no
-      # C compiler; point at the machine-wide MSYS2 mingw64 toolchain so the
-      # race detector can build its cgo runtime.
-      - run: Add-Content $env:GITHUB_PATH 'C:\msys64\mingw64\bin'
-      # Previously a single unsharded `go test -race -timeout 30m ./...` took 27.6m
-      # on internal/world (leaving ~2.4m of slack under the 30m bound). Sharding
-      # internal/world by test-name prefix (`^Test[A-G]`, `^Test[H-U]`, `^Test[V-Z]`)
-      # and skipping heavy multi-chunk parity fixtures under `-short` (which are
-      # covered by the dedicated `parity` and `diagnostics` jobs) reduces each shard
-      # to ~1-4 minutes under -race (~6-11m even without -short), leaving >10m of
-      # slack per shard under a 15m timeout.
-      - name: Run race shard (${{ matrix.shard.name }})
-        run: go test -race -short -timeout 15m ${{ matrix.shard.args }}
-
-  parity:
-    runs-on: [self-hosted, windows]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          cache: true
-          cache-dependency-path: go.mod
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/AppData/Local/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('go.mod', '**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-go-build-
-      # Deliberately without REGIONIO_REQUIRE_PARITY: exact equality is what
-      # `make parity` demands and the generator does not reach it yet, so this
-      # job is the regression floor (minBlockPercent) and not a red light.
-      # The diagnostic gate is on because the per-state net and the y-band split it
-      # prints are what the README's and CLAUDE.md's residual claims quote, and a
-      # number a doc cites should appear in a log on every push.
-      - env:
-          REGIONIO_PARITY_DIAGNOSTIC: "1"
-        run: go test ./internal/world -run TestVanillaBlockParity -count=1 -v
-      # The land fixture, mirroring `make parity`. It belongs in CI for a specific
-      # reason rather than by symmetry: the ocean capture above has no surface at all,
-      # so nothing in it can notice a forest going wrong. These are the assertions that
-      # can - the fixture-content guard, which fails if the capture ever stops holding
-      # a surface, the surface-band ratchet, which only tightens, and the per-chain
-      # differential against the chain-disabled captures.
-      - env:
-          REGIONIO_PARITY_DIAGNOSTIC: "1"
-        run: go test ./internal/world -run "TestVanillaLandFixtureHasSurface|TestVanillaLandBlockParity|TestVanillaLandTreeChainDiff" -count=1 -v
-
   # The gated diagnostics are where the worldgen gaps get attributed, and a
   # mode nothing runs rots: the lush-caves probe shipped carrying a private copy
   # of the stage-9 dispatch that had already silently dropped two feature types.
-  # This mirrors the Makefile's diagnostics target; `make` is not on the runner.
+  # Build, unit/race, and parity jobs run on GitHub-hosted Linux in verify-linux.yml.
   diagnostics:
-    runs-on: [self-hosted, windows]
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
           cache: true
           cache-dependency-path: go.mod
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/AppData/Local/go-build
-          key: ${{ runner.os }}-go-build-${{ hashFiles('go.mod', '**/*.go') }}
-          restore-keys: |
-            ${{ runner.os }}-go-build-
       # Compile every test binary first - `go build ./...` never touches
       # _test.go files, which is how the instrumentation broke the tree twice
       # without any CI job noticing.
@@ -166,9 +42,7 @@ jobs:
           go test -run 'Clay|LushClay|OreSchedule|Moss|VegetationResidual|BaseTerrain|Kelp'
           ./internal/world -count=1
       # Every gate the source reads is set by some step here or excused in
-      # excusedGates, which TestEveryDiagnosticGateIsReachable checks both ways. The
-      # ore family and the trapezoid diagnostic were gated with no runner at all,
-      # and the in-generator trace flag was set under a different flag's name.
+      # excusedGates, which TestEveryDiagnosticGateIsReachable checks both ways.
       - env:
           REGIONIO_ORE_FEATURE_DIAGNOSTIC: "1"
           REGIONIO_ORE_INDEX_DIAGNOSTIC: "1"
@@ -180,10 +54,6 @@ jobs:
       - env:
           REGIONIO_TRAPEZOID_DIAGNOSTIC: "1"
         run: go test -run Trapezoid ./internal/worldgen -count=1
-      # The decoration-source arm sweep: four candidate orders replayed against both
-      # captures, printing which of them the fixtures actually support. Gated because
-      # it costs about a minute, and inside the -race binary it would eat the slack the
-      # 30m per-binary bound has left with.
       - env:
           REGIONIO_DECORATION_ORDER_DIAGNOSTIC: "1"
         run: go test -run TestDecorationSourceOrderParity ./internal/world -count=1 -v
@@ -191,17 +61,12 @@ jobs:
           REGIONIO_LUSH_CLAY_PROBE: "1"
           REGIONIO_LUSH_CLAY_PROBE_STATE: "1"
           REGIONIO_SETBLOCK_TRACE: "-15,-16,-13;-15,-17,-13"
-        # -v because these are printf diagnostics: without it `go test` discards
-        # the output, and a log with no table in it cannot show a finding moving.
         run: go test -run TestProbeLushClayStream ./internal/world -count=1 -v
       - env:
           REGIONIO_LUSH_CLAY_PROBE: "1"
           REGIONIO_LUSH_CLAY_PROBE_STATE: "1"
           REGIONIO_LUSH_CLAY_PROBE_TARGET: "-1,-1"
           REGIONIO_LUSH_CLAY_PROBE_SOURCE: "-1,-1"
-        # The chunk decorationSources has no branch for, and the one that carries a
-        # third of the residual. Its position table is asserted by
-        # TestLushClayPositionsAreRecorded; this prints the column around it.
         run: go test -run TestProbeLushClayStream ./internal/world -count=1 -v
       - env:
           REGIONIO_LUSH_CLAY_PROBE: "1"

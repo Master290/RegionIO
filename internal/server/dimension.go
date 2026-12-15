@@ -113,6 +113,7 @@ func (s *Server) DimensionChunks(dim string) *world.Cache {
 
 	var gen world.Generator
 	var batchGen world.BatchGenerator
+	var filteredBatchGen world.FilteredBatchGenerator
 	var dt world.DimensionType
 	switch norm {
 	case world.DimensionNether:
@@ -128,7 +129,7 @@ func (s *Server) DimensionChunks(dim string) *world.Cache {
 			ds.mu.Unlock()
 			return s.chunks
 		}
-		gen, batchGen = world.NewVanillaLiveGenerators(s.cfg.WorldSeed)
+		gen, filteredBatchGen = world.NewVanillaLiveGeneratorsWithOptions(s.cfg.WorldSeed, world.GeneratorOptions{Workers: s.cfg.GenWorkers})
 		dt = world.OverworldDimensionType
 	}
 
@@ -139,7 +140,12 @@ func (s *Server) DimensionChunks(dim string) *world.Cache {
 		}
 	}
 	cache := world.NewCacheWithLimit(int32(s.cfg.CompressionThreshold), gen, dimStore, s.cfg.MaxCachedChunks)
-	if batchGen != nil {
+	if s.cfg.GenWorkers > 0 {
+		cache.SetFrameWorkers(s.cfg.GenWorkers)
+	}
+	if filteredBatchGen != nil {
+		cache.SetFilteredBatchGenerator(filteredBatchGen)
+	} else if batchGen != nil {
 		cache.SetBatchGenerator(batchGen)
 	}
 	if dimStore != nil {

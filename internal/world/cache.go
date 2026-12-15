@@ -76,7 +76,7 @@ type Cache struct {
 	batchLoads    map[[2]int32]*batchLoad
 	frameLoads    map[[2]int32]*frameLoad
 	batchAnchor   func(int32, int32) [2]int32
-	filteredBatch filteredBatchGenerator
+	filteredBatch FilteredBatchGenerator
 }
 
 // SetPersistGenerated enables persisting newly generated chunks to disk on
@@ -173,10 +173,54 @@ func (c *Cache) SetBatchGenerator(gen BatchGenerator) {
 	c.mu.Lock()
 	c.batchGen = gen
 	c.batchAnchor = nil
-	c.filteredBatch = lookupFilteredBatchGenerator(gen)
+	c.filteredBatch = nil
 	c.hasBatchGen.Store(gen != nil)
 	c.hasCanonical.Store(false)
 	c.mu.Unlock()
+}
+
+// SetFilteredBatchGenerator enables optional filtered batch generation bound
+// directly to this cache instance without any global lookup table. It must be
+// called before the cache is used.
+func (c *Cache) SetFilteredBatchGenerator(gen FilteredBatchGenerator) {
+	c.mu.Lock()
+	c.filteredBatch = gen
+	if gen != nil {
+		c.batchGen = func(cx, cz int32) (map[[2]int32]*Chunk, error) {
+			return gen(cx, cz, nil)
+		}
+	} else {
+		c.batchGen = nil
+	}
+	c.batchAnchor = nil
+	c.hasBatchGen.Store(gen != nil)
+	c.hasCanonical.Store(false)
+	c.mu.Unlock()
+}
+
+// SetFrameWorkers configures the per-instance concurrency limit for chunk
+// framing/loading on this cache. It must be called before the cache is used.
+func (c *Cache) SetFrameWorkers(n int) {
+	if c == nil || n <= 0 {
+		return
+	}
+	if n < 2 {
+		n = 2
+	}
+	c.mu.Lock()
+	c.frameSlots = make(chan struct{}, n)
+	c.mu.Unlock()
+}
+
+// FrameWorkers returns the configured per-instance frame concurrency capacity.
+func (c *Cache) FrameWorkers() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	n := cap(c.frameSlots)
+	c.mu.RUnlock()
+	return n
 }
 
 func (c *Cache) SetCanonicalBatchGenerator(gen BatchGenerator, anchor func(int32, int32) [2]int32) {
@@ -495,7 +539,7 @@ func (c *Cache) chunkAtErr(cx, cz int32) (*Chunk, error) {
 	}
 	if ch == nil && loadErr == nil {
 		var batchGen BatchGenerator
-		var filteredBatch filteredBatchGenerator
+		var filteredBatch FilteredBatchGenerator
 		if c.hasBatchGen.Load() {
 			c.mu.RLock()
 			batchGen = c.batchGen

@@ -11,9 +11,17 @@ var (
 	errBadTag      = errors.New("nbt: unknown tag id")
 	errNegativeLen = errors.New("nbt: negative length")
 	errTooDeep     = errors.New("nbt: nesting exceeds limit")
+
+	// ErrQuotaExceeded is returned when decoding would exceed the byte budget
+	// configured via UnmarshalWithQuota or UnmarshalPrefixWithQuota.
+	ErrQuotaExceeded = errors.New("nbt: decoded size exceeds quota")
 )
 
 const (
+	// NetworkMaxBytes is the vanilla 2 MiB NBT allocation budget enforced on
+	// untrusted network payloads (equivalent to Minecraft's NbtAccounter).
+	NetworkMaxBytes int64 = 2 * 1024 * 1024
+
 	maxDecodeDepth = 512
 
 	// Slab sizes used during Unmarshal of non-trivial inputs to amortize
@@ -258,10 +266,23 @@ type decoder struct {
 	b        []byte
 	pos      int
 	depth    int
+	quota    int64 // >0 enables per-tag memory accounting (NbtAccounter)
+	used     int64
 	useSlabs bool
 	compSlab []Compound
 	keySlab  []string
 	tagSlab  []Tag
+}
+
+func (d *decoder) account(n int64) error {
+	if d.quota <= 0 {
+		return nil
+	}
+	if n < 0 || n > d.quota-d.used {
+		return ErrQuotaExceeded
+	}
+	d.used += n
+	return nil
 }
 
 // Unmarshal decodes a network-format payload (unnamed root) into a Tag.
@@ -270,15 +291,41 @@ func Unmarshal(b []byte) (Tag, error) {
 	return t, err
 }
 
+// UnmarshalWithQuota decodes a network-format payload (unnamed root) into a Tag
+// while enforcing a maximum decoded byte quota (e.g. NetworkMaxBytes for
+// untrusted network packets).
+func UnmarshalWithQuota(b []byte, maxBytes int64) (Tag, error) {
+	t, _, err := UnmarshalPrefixWithQuota(b, maxBytes)
+	return t, err
+}
+
 // UnmarshalPrefix decodes a single network-format payload (unnamed root) from
 // the start of b, returning the decoded Tag and the number of bytes consumed.
 func UnmarshalPrefix(b []byte) (Tag, int, error) {
-	d := decoder{b: b, useSlabs: len(b) >= decoderSlabMinInput}
+	return unmarshalPrefix(b, 0)
+}
+
+// UnmarshalPrefixWithQuota decodes a single network-format payload (unnamed
+// root) from the start of b while bounding decoded memory allocation to
+// maxBytes (such as NetworkMaxBytes = 2 MiB). It returns ErrQuotaExceeded if
+// the decoded structure would exceed the budget.
+func UnmarshalPrefixWithQuota(b []byte, maxBytes int64) (Tag, int, error) {
+	if maxBytes <= 0 {
+		return nil, 0, ErrQuotaExceeded
+	}
+	return unmarshalPrefix(b, maxBytes)
+}
+
+func unmarshalPrefix(b []byte, quota int64) (Tag, int, error) {
+	d := decoder{b: b, quota: quota, useSlabs: len(b) >= decoderSlabMinInput}
 	id, err := d.u8()
 	if err != nil {
 		return nil, 0, err
 	}
 	if id == TagEnd {
+		if err := d.account(8); err != nil {
+			return nil, d.pos, err
+		}
 		return nil, d.pos, nil
 	}
 	t, err := d.payload(id)
@@ -393,6 +440,9 @@ func (d *decoder) keyStr() (string, error) {
 	if ln > len(d.b)-d.pos {
 		return "", errTruncated
 	}
+	if err := d.account(28 + int64(ln)*2); err != nil {
+		return "", err
+	}
 	if ln == 0 {
 		return "", nil
 	}
@@ -416,6 +466,9 @@ func (d *decoder) stringTag() (Tag, error) {
 	d.pos += 2
 	if ln > len(d.b)-d.pos {
 		return nil, errTruncated
+	}
+	if err := d.account(36 + int64(ln)*2); err != nil {
+		return nil, err
 	}
 	if ln == 0 {
 		return emptyStringTag, nil
@@ -444,10 +497,16 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.account(9); err != nil {
+			return nil, err
+		}
 		return byteTags[v], nil
 	case TagShort:
 		v, err := d.u16()
 		if err != nil {
+			return nil, err
+		}
+		if err := d.account(10); err != nil {
 			return nil, err
 		}
 		sv := int16(v)
@@ -460,6 +519,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.account(12); err != nil {
+			return nil, err
+		}
 		iv := int32(v)
 		if iv >= cachedIntMin && iv <= cachedIntMax {
 			return intTags[iv-cachedIntMin], nil
@@ -470,6 +532,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.account(16); err != nil {
+			return nil, err
+		}
 		lv := int64(v)
 		if lv >= 0 && lv <= cachedLongMax {
 			return longTags[lv], nil
@@ -478,6 +543,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 	case TagFloat:
 		v, err := d.u32()
 		if err != nil {
+			return nil, err
+		}
+		if err := d.account(12); err != nil {
 			return nil, err
 		}
 		switch v {
@@ -500,6 +568,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.account(16); err != nil {
+			return nil, err
+		}
 		if v == 0 {
 			return doubleZeroTag, nil
 		}
@@ -511,6 +582,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		}
 		count, err := d.count(n, 1)
 		if err != nil {
+			return nil, err
+		}
+		if err := d.account(24 + int64(count)); err != nil {
 			return nil, err
 		}
 		if count == 0 {
@@ -531,6 +605,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := d.account(24 + int64(count)*4); err != nil {
+			return nil, err
+		}
 		if count == 0 {
 			return emptyIntArrayTag, nil
 		}
@@ -549,6 +626,9 @@ func (d *decoder) payload(id byte) (Tag, error) {
 		}
 		count, err := d.count(n, 8)
 		if err != nil {
+			return nil, err
+		}
+		if err := d.account(24 + int64(count)*8); err != nil {
 			return nil, err
 		}
 		if count == 0 {
@@ -627,6 +707,9 @@ func (d *decoder) list() (Tag, error) {
 		return nil, errNegativeLen
 	}
 	if count == 0 {
+		if err := d.account(37); err != nil {
+			return nil, err
+		}
 		if int(elemID) < len(emptyListTags) {
 			return emptyListTags[elemID], nil
 		}
@@ -638,6 +721,9 @@ func (d *decoder) list() (Tag, error) {
 	}
 	if count*int64(minWidth) > int64(len(d.b)-d.pos) {
 		return nil, errTruncated
+	}
+	if err := d.account(37 + count*16); err != nil {
+		return nil, err
 	}
 	elems := d.allocTags(int(count))
 	for i := range elems {
@@ -651,6 +737,9 @@ func (d *decoder) list() (Tag, error) {
 }
 
 func (d *decoder) compound() (Tag, error) {
+	if err := d.account(48); err != nil {
+		return nil, err
+	}
 	// Accumulate small compounds (<= compoundIndexThreshold) on the stack so
 	// we know the exact entry count before carving slices from the decoder slab.
 	// stackKeys/stackVals never escape because we copy out of them on exit.
@@ -683,6 +772,9 @@ func (d *decoder) compound() (Tag, error) {
 			c.keys = ck
 			c.vals = cv
 			return c, nil
+		}
+		if err := d.account(32); err != nil {
+			return nil, err
 		}
 		name, err := d.keyStr()
 		if err != nil {
