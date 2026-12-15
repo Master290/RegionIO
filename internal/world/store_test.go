@@ -84,11 +84,11 @@ func TestRegionFileOverwriteUsesCopyOnWrite(t *testing.T) {
 	if err := rf.WriteChunk(1, 1, []byte("first")); err != nil {
 		t.Fatal(err)
 	}
-	first := rf.offsets[locationIndex(1, 1)] >> 8
+	first := rf.Location(1, 1) >> 8
 	if err := rf.WriteChunk(1, 1, []byte("second")); err != nil {
 		t.Fatal(err)
 	}
-	second := rf.offsets[locationIndex(1, 1)] >> 8
+	second := rf.Location(1, 1) >> 8
 	if second <= first {
 		t.Fatalf("overwrite reused published sector %d; new location is %d", first, second)
 	}

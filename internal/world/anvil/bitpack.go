@@ -1,21 +1,30 @@
-package world
+package anvil
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 
 	"regionio/internal/nbt"
 )
 
-// store_bitpack.go implements SimpleBitStorage bit-width rules, packing,
-// validation, and unpacking for chunk heightmaps, block-state palettes, and
-// biome palettes in both nbt.LongArray and raw big-endian byte layouts.
+// bitpack.go implements SimpleBitStorage bit-width rules, packing, validation,
+// and unpacking for chunk heightmaps, block-state palettes, and biome palettes
+// in both nbt.LongArray and raw big-endian byte layouts.
 
-// packHeightmapLongs is packHeightmap writing straight into an NBT long array:
-// 256 heights at 9 bits each, 7 per long, 37 longs.
-func packHeightmapLongs(h *[256]uint16) nbt.LongArray {
+// BitsFor returns the bits needed to index n distinct values (0 when n <= 1).
+func BitsFor(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return bits.Len(uint(n - 1))
+}
+
+// PackHeightmapLongs packs 256 9-bit heightmap values into an NBT LongArray
+// (7 per long, 37 longs total) using vanilla's SimpleBitStorage layout.
+func PackHeightmapLongs(h *[256]uint16) nbt.LongArray {
 	longs := make(nbt.LongArray, 37)
 	for l := 0; l < 36; l++ {
 		base := l * 7
@@ -40,23 +49,22 @@ func packHeightmapLongs(h *[256]uint16) nbt.LongArray {
 // the same four-bit linear configuration, so a palette of 2..16 states is stored
 // four bits wide even though two would fit. Packing it tighter, as we did,
 // produces a long array of the wrong length and vanilla refuses the section.
-func blockStorageBits(paletteSize int) int {
-	bits := bitsFor(paletteSize)
-	if bits > 0 && bits < 4 {
+func BlockStorageBits(paletteSize int) int {
+	b := BitsFor(paletteSize)
+	if b > 0 && b < 4 {
 		return 4
 	}
-	return bits
+	return b
 }
 
-// biomeStorageBits is the same for a biome palette, where Strategy$2 has no
-// floor: the width really is ceil(log2(size)), and a Global configuration above
-// three bits still stores palette indices, just at its own width.
-func biomeStorageBits(paletteSize int) int { return bitsFor(paletteSize) }
+// BiomeStorageBits is Strategy$2.getConfigurationForPaletteSize(...).bitsInStorage()
+// for a biome palette, where there is no 4-bit floor: the width is ceil(log2(size)).
+func BiomeStorageBits(paletteSize int) int { return BitsFor(paletteSize) }
 
-// packMapped packs palette indices into a long array at the given bit width,
+// PackMapped packs palette indices into a long array at the given bit width,
 // with no value spanning a long boundary — vanilla's SimpleBitStorage layout.
 // A width of zero means the container carries no data array at all.
-func packMapped(indices []uint16, bits int) nbt.LongArray {
+func PackMapped(indices []uint16, bits int) nbt.LongArray {
 	if bits < 1 {
 		return nil
 	}
@@ -128,7 +136,9 @@ func packMapped(indices []uint16, bits int) nbt.LongArray {
 	return longs
 }
 
-func appendHeightmapLongsBE(dst []byte, h *[256]uint16) []byte {
+// AppendHeightmapLongsBE appends a length-prefixed big-endian 37-long heightmap
+// payload directly to dst.
+func AppendHeightmapLongsBE(dst []byte, h *[256]uint16) []byte {
 	dst = slices.Grow(dst, 4+37*8)
 	dst = binary.BigEndian.AppendUint32(dst, 37)
 	off := len(dst)
@@ -153,7 +163,9 @@ func appendHeightmapLongsBE(dst []byte, h *[256]uint16) []byte {
 	return dst
 }
 
-func appendPackedLongsBE(dst []byte, indices []uint16, bits int) []byte {
+// AppendPackedLongsBE appends a length-prefixed big-endian SimpleBitStorage
+// long array directly to dst.
+func AppendPackedLongsBE(dst []byte, indices []uint16, bits int) []byte {
 	perLong := 64 / bits
 	numLongs := (len(indices) + perLong - 1) / perLong
 	dst = slices.Grow(dst, 4+numLongs*8)
@@ -231,9 +243,9 @@ func appendPackedLongsBE(dst []byte, indices []uint16, bits int) []byte {
 	return dst
 }
 
-// unpackIndices reverses packIndices: fills dst with palette IDs using the
-// packed long array.
-func validatePackedData(entries, bits int, data nbt.LongArray) error {
+// ValidatePackedData checks that data has the exact SimpleBitStorage long count
+// required for entries values at width bits.
+func ValidatePackedData(entries, bits int, data nbt.LongArray) error {
 	if bits < 1 {
 		return errors.New("invalid zero-bit packed data")
 	}
@@ -256,7 +268,9 @@ func findInvalidPaletteIndex(w uint64, perLong, count int, uBits uint, mask uint
 	return nil
 }
 
-func unpackIndices(dst []uint16, ids []uint16, data nbt.LongArray, bits int) error {
+// UnpackIndices reverses PackMapped: fills dst with palette IDs using the
+// packed long array.
+func UnpackIndices(dst []uint16, ids []uint16, data nbt.LongArray, bits int) error {
 	if bits < 1 {
 		return errors.New("invalid zero-bit packed data")
 	}
@@ -575,7 +589,10 @@ func unpackIndicesGeneric(dst []uint16, ids []uint16, data nbt.LongArray, bits i
 // unpackIndicesBytes unpacks palette indices directly from big-endian packed
 // int64 bytes (as stored in an NBT TagLongArray) into dst without allocating an
 // intermediate nbt.LongArray.
-func unpackIndicesBytes(dst []uint16, ids []uint16, raw []byte, bits int) error {
+// UnpackIndicesBytes unpacks palette indices directly from big-endian packed
+// 64-bit long bytes (e.g. from raw NBT LongArray bytes) without allocating a
+// temporary nbt.LongArray.
+func UnpackIndicesBytes(dst []uint16, ids []uint16, raw []byte, bits int) error {
 	if bits < 1 {
 		return errors.New("invalid zero-bit packed data")
 	}

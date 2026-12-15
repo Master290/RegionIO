@@ -835,7 +835,7 @@ func TestStoreWritesLegacyRegionBytes(t *testing.T) {
 			}
 			rx, rz, lx, lz := regionIndex(c.X, c.Z)
 			rf := store.regions[[2]int{rx, rz}]
-			loc := rf.offsets[locationIndex(lx, lz)]
+			loc := rf.Location(lx, lz)
 			file, err := os.ReadFile(filepath.Join(dir, "region", fmt.Sprintf("r.%d.%d.mca", rx, rz)))
 			if err != nil {
 				t.Fatal(err)
@@ -875,10 +875,18 @@ func TestRegionFileCorruptRecordDoesNotPoisonReads(t *testing.T) {
 	if err := rf.WriteChunk(1, 0, bad); err != nil {
 		t.Fatal(err)
 	}
-	loc := rf.offsets[locationIndex(1, 0)]
+	loc := rf.Location(1, 0)
 	// Flip bytes in the middle of the zlib stream (past length + type + header).
 	corruptAt := int64(loc>>8)*sectorSize + 4 + 1 + 2 + 200
-	if _, err := rf.f.WriteAt([]byte{0xDE, 0xAD, 0xBE, 0xEF}, corruptAt); err != nil {
+	rawFile, err := os.OpenFile(rf.Path(), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawFile.WriteAt([]byte{0xDE, 0xAD, 0xBE, 0xEF}, corruptAt); err != nil {
+		rawFile.Close()
+		t.Fatal(err)
+	}
+	if err := rawFile.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 20; i++ {
@@ -1087,7 +1095,7 @@ func TestZlibLargePayloadsAreNotPinnedByPool(t *testing.T) {
 	// that nothing retained exceeds the cap.
 	var held []*bytes.Buffer
 	for i := 0; i < 16; i++ {
-		buf := codecBufPool.Get().(*bytes.Buffer)
+		buf := acquireCodecBuf()
 		if buf.Cap() > maxPooledCodecBufCap {
 			t.Fatalf("pooled buffer capacity %d exceeds cap %d", buf.Cap(), maxPooledCodecBufCap)
 		}
@@ -1099,7 +1107,7 @@ func TestZlibLargePayloadsAreNotPinnedByPool(t *testing.T) {
 	huge := bytes.NewBuffer(make([]byte, 0, 4*maxPooledCodecBufCap))
 	releaseCodecBuf(huge)
 	for i := 0; i < 16; i++ {
-		if buf := codecBufPool.Get().(*bytes.Buffer); buf == huge {
+		if buf := acquireCodecBuf(); buf == huge {
 			t.Fatal("an oversized buffer was returned to the pool")
 		}
 	}

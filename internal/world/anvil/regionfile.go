@@ -1,4 +1,4 @@
-package world
+package anvil
 
 import (
 	"bytes"
@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,14 +29,23 @@ import (
 // chunk is absent.
 
 const (
-	sectorSize              = 4096
-	headerSectors           = 2 // offset table + timestamp table = 8192 bytes
-	chunksPerRegion         = 32 * 32
-	maxInlineSectors        = 255 // 255 * 4096 = 1,044,480 bytes (1 MiB - 4 KiB)
-	compressionGzip         = 1
-	compressionZlib         = 2
-	compressionNone         = 3
-	compressionExternalFlag = 0x80
+	SectorSize              = 4096
+	HeaderSectors           = 2 // offset table + timestamp table = 8192 bytes
+	ChunksPerRegion         = 32 * 32
+	MaxInlineSectors        = 255 // 255 * 4096 = 1,044,480 bytes (1 MiB - 4 KiB)
+	CompressionGzip         = 1
+	CompressionZlib         = 2
+	CompressionNone         = 3
+	CompressionExternalFlag = 0x80
+
+	sectorSize              = SectorSize
+	headerSectors           = HeaderSectors
+	chunksPerRegion         = ChunksPerRegion
+	maxInlineSectors        = MaxInlineSectors
+	compressionGzip         = CompressionGzip
+	compressionZlib         = CompressionZlib
+	compressionNone         = CompressionNone
+	compressionExternalFlag = CompressionExternalFlag
 )
 
 // zeroSector supplies the zero padding that rounds a record up to a sector.
@@ -168,6 +179,62 @@ func (r *RegionFile) Timestamp(localX, localZ int) uint32 {
 	ts := r.timestamps[locationIndex(localX, localZ)]
 	r.mu.RUnlock()
 	return ts
+}
+
+// Location returns the packed Anvil header offset-table entry
+// ((sectorOffset<<8)|sectorCount) for local chunk (localX, localZ), or 0 if
+// unset/out of bounds.
+func (r *RegionFile) Location(localX, localZ int) uint32 {
+	if r == nil || localX < 0 || localX > 31 || localZ < 0 || localZ > 31 {
+		return 0
+	}
+	r.mu.RLock()
+	loc := r.offsets[locationIndex(localX, localZ)]
+	r.mu.RUnlock()
+	return loc
+}
+
+// OffsetsSnapshot returns a concurrency-safe copy of the 1024-entry Anvil
+// offset table for this open region file.
+func (r *RegionFile) OffsetsSnapshot() [ChunksPerRegion]uint32 {
+	var out [ChunksPerRegion]uint32
+	if r == nil {
+		return out
+	}
+	r.mu.RLock()
+	out = r.offsets
+	r.mu.RUnlock()
+	return out
+}
+
+// Path returns the filesystem path of the open .mca region file.
+func (r *RegionFile) Path() string {
+	if r == nil {
+		return ""
+	}
+	return r.path
+}
+
+// SetSyncHook overrides the fsync implementation (used by tests to count or
+// inject fsync errors). Pass nil to restore standard file syncing.
+func (r *RegionFile) SetSyncHook(fn func() error) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onSync = fn
+	r.mu.Unlock()
+}
+
+// SetClockHook overrides the Unix timestamp source used when updating chunk
+// header timestamps. Pass nil to restore time.Now().
+func (r *RegionFile) SetClockHook(fn func() uint32) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.nowUnix = fn
+	r.mu.Unlock()
 }
 
 // Sync flushes any buffered writes to disk, syncs deferred external .mcc files
@@ -384,6 +451,13 @@ func (r *RegionFile) ReadChunk(localX, localZ int) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.Clone(dst.Bytes()), nil
+}
+
+// ReadChunkInto reads and inflates the chunk's NBT payload directly into dst
+// (which is reset before use), avoiding the final clone when the caller only
+// needs the bytes until decoding finishes.
+func (r *RegionFile) ReadChunkInto(localX, localZ int, dst *bytes.Buffer) error {
+	return r.readChunkInto(localX, localZ, dst)
 }
 
 // readChunkInto reads and inflates the chunk's NBT payload directly into dst
@@ -1164,15 +1238,38 @@ func (r *RegionFile) Close() error {
 	return firstErr
 }
 
-// regionIndex computes world-chunk → (region, local) coordinates with proper
+// RegionIndex computes world-chunk -> (region, local) coordinates with proper
 // floor division for negative chunk coordinates.
-func regionIndex(cx, cz int32) (regionX, regionZ, localX, localZ int) {
+func RegionIndex(cx, cz int32) (regionX, regionZ, localX, localZ int) {
 	// Arithmetic shift floors toward negative infinity for negative values.
 	regionX = int(cx >> 5)
 	regionZ = int(cz >> 5)
 	localX = int(cx) - regionX*32
 	localZ = int(cz) - regionZ*32
 	return
+}
+
+func regionIndex(cx, cz int32) (regionX, regionZ, localX, localZ int) {
+	return RegionIndex(cx, cz)
+}
+
+// ParseRegionFileName parses an Anvil region filename of the form
+// "r.<rx>.<rz>.mca" and returns its region coordinates.
+func ParseRegionFileName(name string) (rx, rz int, ok bool) {
+	if !strings.HasPrefix(name, "r.") || !strings.HasSuffix(name, ".mca") {
+		return 0, 0, false
+	}
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(name, "r."), ".mca")
+	parts := strings.Split(trimmed, ".")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	x, err1 := strconv.Atoi(parts[0])
+	z, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return x, z, true
 }
 
 // ensure io.EOF is referenced to keep the import honest when ReadAt paths vary.

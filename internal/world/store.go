@@ -1,17 +1,16 @@
 package world
 
 import (
-	"container/list"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 
 	"regionio/internal/nbt"
 	"regionio/internal/registry"
+	"regionio/internal/world/anvil"
 )
 
 // store.go is the persistence layer between the in-memory Chunk model and the
@@ -163,221 +162,23 @@ func biomeIDByName(name string) uint16 {
 	return BiomePlains
 }
 
-// defaultMaxOpenRegions bounds the total number of simultaneously open Anvil
-// .mca file descriptors shared across a root Store and all of its dimension /
-// entity / POI sub-stores.
-const defaultMaxOpenRegions = 192
-
 // maxMissingRegionCache caps negative os.Stat cache entries for absent
 // entities/ and poi/ region files so unbounded exploration cannot leak memory.
 const maxMissingRegionCache = 4096
 
-const (
-	regionKindChunk uint8 = iota
-	regionKindEntity
-	regionKindPOI
-)
-
-type regionPoolKey struct {
-	store *Store
-	kind  uint8
-	rx    int
-	rz    int
-}
-
-type regionPoolEntry struct {
-	key     regionPoolKey
-	rf      *RegionFile
-	refs    int
-	elem    *list.Element
-	evicted bool
-}
-
-// regionPool manages a shared refcounted LRU of open Anvil RegionFiles across
-// a Store hierarchy (root + dimension + entity/POI sub-stores) so total open
-// file descriptors stay bounded without ever closing an in-use handle.
-type regionPool struct {
-	mu         sync.Mutex
-	maxOpen    int
-	syncWrites atomic.Bool
-	entries    map[regionPoolKey]*regionPoolEntry
-	order      *list.List // MRU front -> LRU back
-}
-
-func newRegionPool(maxOpen int) *regionPool {
-	if maxOpen <= 0 {
-		maxOpen = defaultMaxOpenRegions
-	}
-	p := &regionPool{
-		maxOpen: maxOpen,
-		entries: make(map[regionPoolKey]*regionPoolEntry),
-		order:   list.New(),
-	}
-	p.syncWrites.Store(true)
-	return p
-}
-
-func (p *regionPool) setMaxOpen(maxOpen int) {
-	if maxOpen <= 0 {
-		maxOpen = defaultMaxOpenRegions
-	}
-	p.mu.Lock()
-	p.maxOpen = maxOpen
-	toClose := p.evictOverflowLocked()
-	p.mu.Unlock()
-	for _, rf := range toClose {
-		_ = rf.Close()
-	}
-}
-
-func (p *regionPool) openCount() int {
-	p.mu.Lock()
-	n := len(p.entries)
-	p.mu.Unlock()
-	return n
-}
-
-func (p *regionPool) setSyncWrites(enabled bool) {
-	p.syncWrites.Store(enabled)
-	p.mu.Lock()
-	pinned := make([]*regionPoolEntry, 0, len(p.entries))
-	for _, e := range p.entries {
-		e.refs++
-		pinned = append(pinned, e)
-	}
-	p.mu.Unlock()
-	for _, e := range pinned {
-		e.rf.SetSyncWrites(enabled)
-		p.releaseEntry(e)
-	}
-}
-
-func (p *regionPool) syncAll() error {
-	p.mu.Lock()
-	pinned := make([]*regionPoolEntry, 0, len(p.entries))
-	for _, e := range p.entries {
-		e.refs++
-		pinned = append(pinned, e)
-	}
-	p.mu.Unlock()
-	var firstErr error
-	for _, e := range pinned {
-		if err := e.rf.Sync(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		p.releaseEntry(e)
-	}
-	return firstErr
-}
-
-func (p *regionPool) getPinned(key regionPoolKey) (*RegionFile, func()) {
-	p.mu.Lock()
-	e, ok := p.entries[key]
-	if !ok {
-		p.mu.Unlock()
-		return nil, nil
-	}
-	e.refs++
-	p.order.MoveToFront(e.elem)
-	p.mu.Unlock()
-	return e.rf, func() { p.releaseEntry(e) }
-}
-
-func (p *regionPool) insertOrGetPinned(key regionPoolKey, rf *RegionFile) (*RegionFile, func()) {
-	p.mu.Lock()
-	if existing, dup := p.entries[key]; dup {
-		existing.refs++
-		p.order.MoveToFront(existing.elem)
-		p.mu.Unlock()
-		_ = rf.Close()
-		return existing.rf, func() { p.releaseEntry(existing) }
-	}
-	e := &regionPoolEntry{
-		key:  key,
-		rf:   rf,
-		refs: 1,
-	}
-	e.elem = p.order.PushFront(e)
-	p.entries[key] = e
-	key.store.setMirrorRegion(key.kind, [2]int{key.rx, key.rz}, rf)
-	toClose := p.evictOverflowLocked()
-	p.mu.Unlock()
-	for _, oldRF := range toClose {
-		_ = oldRF.Close()
-	}
-	return e.rf, func() { p.releaseEntry(e) }
-}
-
-func (p *regionPool) releaseEntry(e *regionPoolEntry) {
-	if e == nil {
-		return
-	}
-	var toClose []*RegionFile
-	p.mu.Lock()
-	e.refs--
-	if e.refs <= 0 {
-		e.refs = 0
-		if e.evicted {
-			toClose = append(toClose, e.rf)
-		} else if len(p.entries) > p.maxOpen {
-			toClose = p.evictOverflowLocked()
-		}
-	}
-	p.mu.Unlock()
-	for _, rf := range toClose {
-		_ = rf.Close()
-	}
-}
-
-// evictOverflowLocked removes the coldest unpinned entries while len > maxOpen.
-// Caller holds p.mu. Returned RegionFiles must be closed outside p.mu.
-func (p *regionPool) evictOverflowLocked() []*RegionFile {
-	if len(p.entries) <= p.maxOpen {
-		return nil
-	}
-	var toClose []*RegionFile
-	for el := p.order.Back(); el != nil && len(p.entries) > p.maxOpen; {
-		prev := el.Prev()
-		e := el.Value.(*regionPoolEntry)
-		if e.refs == 0 {
-			p.order.Remove(el)
-			delete(p.entries, e.key)
-			e.evicted = true
-			e.key.store.deleteMirrorRegion(e.key.kind, [2]int{e.key.rx, e.key.rz}, e.rf)
-			toClose = append(toClose, e.rf)
-		}
-		el = prev
-	}
-	return toClose
-}
-
-// closeStore detaches all open RegionFiles owned by s from the pool and closes
-// every unpinned handle (pinned handles close upon final release).
-func (p *regionPool) closeStore(s *Store) error {
-	if p == nil || s == nil {
-		return nil
-	}
-	var toClose []*RegionFile
-	p.mu.Lock()
-	for k, e := range p.entries {
-		if k.store != s {
-			continue
-		}
-		p.order.Remove(e.elem)
-		delete(p.entries, k)
-		e.evicted = true
-		if e.refs == 0 {
-			toClose = append(toClose, e.rf)
-		}
-	}
-	p.mu.Unlock()
-	var firstErr error
-	for _, rf := range toClose {
-		if err := rf.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+func newStoreRegionPool(maxOpen int) *anvil.RegionPool {
+	return anvil.NewRegionPool(maxOpen, anvil.RegionPoolHooks{
+		OnInsert: func(k anvil.RegionPoolKey, rf *anvil.RegionFile) {
+			if st, ok := k.Owner.(*Store); ok && st != nil {
+				st.setMirrorRegion(k.Kind, [2]int{k.RX, k.RZ}, rf)
+			}
+		},
+		OnEvict: func(k anvil.RegionPoolKey, rf *anvil.RegionFile) {
+			if st, ok := k.Owner.(*Store); ok && st != nil {
+				st.deleteMirrorRegion(k.Kind, [2]int{k.RX, k.RZ}, rf)
+			}
+		},
+	})
 }
 
 // Store reads and writes chunks under a world directory's region/ folder,
@@ -385,7 +186,7 @@ func (p *regionPool) closeStore(s *Store) error {
 type Store struct {
 	dir                  string
 	mu                   sync.RWMutex
-	pool                 *regionPool
+	pool                 *anvil.RegionPool
 	regions              map[[2]int]*RegionFile
 	entityRegions        map[[2]int]*RegionFile
 	poiRegions           map[[2]int]*RegionFile
@@ -402,7 +203,7 @@ type Store struct {
 	anvilDimStores map[string]*Store
 }
 
-func (s *Store) ensurePool() *regionPool {
+func (s *Store) ensurePool() *anvil.RegionPool {
 	s.mu.RLock()
 	p := s.pool
 	s.mu.RUnlock()
@@ -411,7 +212,7 @@ func (s *Store) ensurePool() *regionPool {
 	}
 	s.mu.Lock()
 	if s.pool == nil {
-		s.pool = newRegionPool(defaultMaxOpenRegions)
+		s.pool = newStoreRegionPool(defaultMaxOpenRegions)
 	}
 	p = s.pool
 	s.mu.Unlock()
@@ -468,7 +269,7 @@ func (s *Store) SetMaxOpenRegions(n int) {
 	if s == nil {
 		return
 	}
-	s.ensurePool().setMaxOpen(n)
+	s.ensurePool().SetMaxOpen(n)
 }
 
 // OpenRegionCount returns the number of currently open .mca file descriptors
@@ -477,7 +278,7 @@ func (s *Store) OpenRegionCount() int {
 	if s == nil {
 		return 0
 	}
-	return s.ensurePool().openCount()
+	return s.ensurePool().OpenCount()
 }
 
 // SetSyncChunkWrites configures whether Anvil chunk/entity/POI writes call
@@ -487,7 +288,7 @@ func (s *Store) SetSyncChunkWrites(enabled bool) {
 	if s == nil {
 		return
 	}
-	s.ensurePool().setSyncWrites(enabled)
+	s.ensurePool().SetSyncWrites(enabled)
 }
 
 // SyncChunkWrites reports whether synchronous fsync is enabled on this Store.
@@ -495,7 +296,7 @@ func (s *Store) SyncChunkWrites() bool {
 	if s == nil {
 		return false
 	}
-	return s.ensurePool().syncWrites.Load()
+	return s.ensurePool().SyncWrites()
 }
 
 // Sync flushes all open RegionFiles in this Store's shared pool to disk and
@@ -504,7 +305,7 @@ func (s *Store) Sync() error {
 	if s == nil {
 		return nil
 	}
-	return s.ensurePool().syncAll()
+	return s.ensurePool().SyncAll()
 }
 
 const worldMetadataFile = "regionio-world.json"
@@ -532,16 +333,16 @@ func NewStoreForSeed(dir string, seed int64) (*Store, error) {
 }
 
 func newStore(dir string, seed *int64) (*Store, error) {
-	return newStoreWithPool(dir, seed, newRegionPool(defaultMaxOpenRegions))
+	return newStoreWithPool(dir, seed, newStoreRegionPool(defaultMaxOpenRegions))
 }
 
-func newStoreWithPool(dir string, seed *int64, pool *regionPool) (*Store, error) {
+func newStoreWithPool(dir string, seed *int64, pool *anvil.RegionPool) (*Store, error) {
 	regionDir := filepath.Join(dir, "region")
 	if err := mkdirAll(regionDir); err != nil {
 		return nil, err
 	}
 	if pool == nil {
-		pool = newRegionPool(defaultMaxOpenRegions)
+		pool = newStoreRegionPool(defaultMaxOpenRegions)
 	}
 	store := &Store{
 		dir:           dir,
@@ -647,16 +448,16 @@ func writeWorldMetadata(dir string, meta worldMetadata) error {
 func (s *Store) acquireRegion(cx, cz int32) (*RegionFile, func(), error) {
 	rx, rz, _, _ := regionIndex(cx, cz)
 	p := s.ensurePool()
-	pk := regionPoolKey{store: s, kind: regionKindChunk, rx: rx, rz: rz}
-	if rf, rel := p.getPinned(pk); rf != nil {
+	pk := anvil.RegionPoolKey{Owner: s, Kind: regionKindChunk, RX: rx, RZ: rz}
+	if rf, rel := p.GetPinned(pk); rf != nil {
 		return rf, rel, nil
 	}
 	rf, err := OpenRegion(filepath.Join(s.dir, "region"), rx, rz)
 	if err != nil {
 		return nil, nil, err
 	}
-	rf.SetSyncWrites(p.syncWrites.Load())
-	rf, rel := p.insertOrGetPinned(pk, rf)
+	rf.SetSyncWrites(p.SyncWrites())
+	rf, rel := p.InsertOrGetPinned(pk, rf)
 	return rf, rel, nil
 }
 
@@ -679,8 +480,8 @@ func (s *Store) regionFor(cx, cz int32) (*RegionFile, error) {
 func (s *Store) acquireEntityRegion(cx, cz int32, create bool) (*RegionFile, func(), error) {
 	rx, rz, _, _ := regionIndex(cx, cz)
 	p := s.ensurePool()
-	pk := regionPoolKey{store: s, kind: regionKindEntity, rx: rx, rz: rz}
-	if rf, rel := p.getPinned(pk); rf != nil {
+	pk := anvil.RegionPoolKey{Owner: s, Kind: regionKindEntity, RX: rx, RZ: rz}
+	if rf, rel := p.GetPinned(pk); rf != nil {
 		return rf, rel, nil
 	}
 	key := [2]int{rx, rz}
@@ -712,8 +513,8 @@ func (s *Store) acquireEntityRegion(cx, cz int32, create bool) (*RegionFile, fun
 	if err != nil {
 		return nil, nil, err
 	}
-	rf.SetSyncWrites(p.syncWrites.Load())
-	rf, rel := p.insertOrGetPinned(pk, rf)
+	rf.SetSyncWrites(p.SyncWrites())
+	rf, rel := p.InsertOrGetPinned(pk, rf)
 	return rf, rel, nil
 }
 
@@ -752,7 +553,7 @@ func (s *Store) LoadVanillaHeightmaps(cx, cz int32) ([3][256]int16, error) {
 	defer release()
 	rawBuf := acquireCodecBuf()
 	defer releaseCodecBuf(rawBuf)
-	if err := rf.readChunkInto(lx, lz, rawBuf); err != nil {
+	if err := rf.ReadChunkInto(lx, lz, rawBuf); err != nil {
 		return out, err
 	}
 	_, tag, err := nbt.UnmarshalNamed(rawBuf.Bytes())
@@ -805,7 +606,7 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 	}
 	rawBuf := acquireCodecBuf()
 	defer releaseCodecBuf(rawBuf)
-	err = rf.readChunkInto(lx, lz, rawBuf)
+	err = rf.ReadChunkInto(lx, lz, rawBuf)
 	release()
 	if errors.Is(err, ErrChunkNotFound) && s.fallbackDir != "" {
 		fbDir := filepath.Join(s.fallbackDir, "region")
@@ -813,7 +614,7 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 		if _, statErr := os.Stat(fbPath); statErr == nil {
 			if fbRF, fbErr := OpenRegion(fbDir, rx, rz); fbErr == nil {
 				rawBuf.Reset()
-				err = fbRF.readChunkInto(lx, lz, rawBuf)
+				err = fbRF.ReadChunkInto(lx, lz, rawBuf)
 				fbRF.Close()
 			}
 		}
@@ -847,7 +648,7 @@ func (s *Store) loadChunk(cx, cz int32, requireGeneratorVersion bool) (*Chunk, e
 	}
 	if entRF, releaseEnt, entErr := s.acquireEntityRegion(cx, cz, false); entErr == nil && entRF != nil {
 		entBuf := acquireCodecBuf()
-		if readErr := entRF.readChunkInto(lx, lz, entBuf); readErr == nil {
+		if readErr := entRF.ReadChunkInto(lx, lz, entBuf); readErr == nil {
 			if _, entTag, decErr := nbt.UnmarshalNamed(entBuf.Bytes()); decErr == nil {
 				if entRoot, ok := entTag.(*nbt.Compound); ok && entRoot != nil {
 					if listTag, hasList := entRoot.Get("Entities"); hasList {
@@ -963,7 +764,7 @@ func (s *Store) saveRegionEntitiesBatch(snapshots []*Chunk) error {
 		var preserved []nbt.Tag
 		hadStoredChunk := false
 		entBuf.Reset()
-		if readErr := entRF.readChunkInto(lx, lz, entBuf); readErr == nil {
+		if readErr := entRF.ReadChunkInto(lx, lz, entBuf); readErr == nil {
 			hadStoredChunk = true
 			if _, entTag, decErr := nbt.UnmarshalNamed(entBuf.Bytes()); decErr == nil {
 				if entRoot, ok := entTag.(*nbt.Compound); ok && entRoot != nil {
@@ -1036,7 +837,7 @@ func (s *Store) saveChunkEntities(cx, cz int32, lx, lz int, falling []FallingBlo
 	var preserved []nbt.Tag
 	hadStoredChunk := false
 	entBuf := acquireCodecBuf()
-	if readErr := entRF.readChunkInto(lx, lz, entBuf); readErr == nil {
+	if readErr := entRF.ReadChunkInto(lx, lz, entBuf); readErr == nil {
 		hadStoredChunk = true
 		if _, entTag, decErr := nbt.UnmarshalNamed(entBuf.Bytes()); decErr == nil {
 			if entRoot, ok := entTag.(*nbt.Compound); ok && entRoot != nil {
@@ -1096,7 +897,7 @@ func (s *Store) Close() error {
 	s.missingPOIRegions = nil
 	s.mu.Unlock()
 	if p != nil {
-		if err := p.closeStore(s); err != nil && firstErr == nil {
+		if err := p.CloseOwner(s); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

@@ -44,7 +44,7 @@ func TestRegionFileSectorReuseAndFileSizePlateau(t *testing.T) {
 		if err := rf.WriteChunk(2, 3, payload); err != nil {
 			t.Fatalf("WriteChunk iter %d: %v", i, err)
 		}
-		curSector := rf.offsets[locationIndex(2, 3)] >> 8
+		curSector := rf.Location(2, 3) >> 8
 		if i > 0 && curSector == prevSector {
 			t.Fatalf("iter %d: WriteChunk overwrote currently published sector %d in place", i, curSector)
 		}
@@ -85,11 +85,11 @@ func TestRegionFileMultiSectorReuseAndReopen(t *testing.T) {
 	for round := 0; round < 12; round++ {
 		for i, c := range coords {
 			p := incompressiblePayload(uint64(round*100+i+1), sizes[i])
-			prevLoc := rf.offsets[locationIndex(c[0], c[1])]
+			prevLoc := rf.Location(c[0], c[1])
 			if err := rf.WriteChunk(c[0], c[1], p); err != nil {
 				t.Fatalf("round %d chunk %v WriteChunk: %v", round, c, err)
 			}
-			newLoc := rf.offsets[locationIndex(c[0], c[1])]
+			newLoc := rf.Location(c[0], c[1])
 			if prevLoc != 0 {
 				oldStart, oldEnd := int(prevLoc>>8), int(prevLoc>>8)+int(prevLoc&0xFF)
 				newStart, newEnd := int(newLoc>>8), int(newLoc>>8)+int(newLoc&0xFF)
